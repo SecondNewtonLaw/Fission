@@ -1256,3 +1256,22 @@ TEST_CASE("Integration: a deep register-local chain is recovered and congruent",
         }
     }
 }
+
+TEST_CASE("Integration: a closure's dead local does not shadow a later global", "[Decompiler][Scoping][Integration][Rosetta]") {
+    // The free name is declared as a dead local inside an inline-able closure, then assigned as a
+    // global after it. Folding the branch into an if-expression used to rebuild the assignment target
+    // and drop its global flag, so the hoister declared a local and the global write vanished.
+    const auto source = R"LUA(local items = { 1, 2 }
+local _ = (function()
+    local value
+end)()
+if #items > 1 then
+    value = "\0"
+else
+    value = "few"
+end
+print(value)
+print(items[1], #items))LUA";
+
+    integration_test::CheckWithFlags(source, kProductionFlags, {0, 1, 2}, {1, 2});
+}

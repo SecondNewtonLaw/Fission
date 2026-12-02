@@ -91,7 +91,8 @@ class IfExpressionFolder {
     }
 
     // `<ident> = <expr>` -> capture name + value.
-    static bool AsSimpleAssign(const std::shared_ptr<Statement> &s, std::string &name, std::shared_ptr<Expression> &value) {
+    static bool
+    AsSimpleAssign(const std::shared_ptr<Statement> &s, std::string &name, std::shared_ptr<Expression> &value, std::shared_ptr<Expression> *target = nullptr) {
         auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(s);
         if (!asn)
             return false;
@@ -100,6 +101,8 @@ class IfExpressionFolder {
             return false;
         name = id->identifier->name;
         value = asn->right;
+        if (target)
+            *target = asn->left;
         return true;
     }
 
@@ -131,13 +134,15 @@ class IfExpressionFolder {
 
     // If `ifStmt` is a pure diamond that assigns a single target in every arm (the else arm may be a
     // nested diamond -> `elseif`), return the folded IfExpression and set `name`; else nullptr.
-    std::shared_ptr<IfExpressionNode> AsIfExpr(const std::shared_ptr<IfStatementNode> &ifStmt, std::string &name) {
+    std::shared_ptr<IfExpressionNode>
+    AsIfExpr(const std::shared_ptr<IfStatementNode> &ifStmt, std::string &name, std::shared_ptr<Expression> *target = nullptr) {
         if (!ifStmt || !ifStmt->condition || !ifStmt->thenBranch || !ifStmt->elseBranch)
             return nullptr;
         std::string tn;
         std::shared_ptr<Expression> tv;
+        std::shared_ptr<Expression> thenTarget;
         auto thenOnly = OnlyStmt(ifStmt->thenBranch);
-        if (!thenOnly || !AsSimpleAssign(thenOnly, tn, tv))
+        if (!thenOnly || !AsSimpleAssign(thenOnly, tn, tv, &thenTarget))
             return nullptr;
 
         std::shared_ptr<Expression> elseExpr;
@@ -159,6 +164,8 @@ class IfExpressionFolder {
         }
 
         name = tn;
+        if (target)
+            *target = thenTarget;
         if (auto inverse = std::dynamic_pointer_cast<UnaryExpressionNode>(ifStmt->condition);
             inverse && inverse->op == "not " && !std::dynamic_pointer_cast<IfExpressionNode>(elseExpr))
             return Fission::MakeShared<IfExpressionNode>(inverse->operand, elseExpr, tv);
@@ -263,7 +270,8 @@ class IfExpressionFolder {
             if (!ifStmt)
                 continue;
             std::string name;
-            auto ifExpr = Simplify(AsIfExpr(ifStmt, name));
+            std::shared_ptr<Expression> foldTarget;
+            auto ifExpr = Simplify(AsIfExpr(ifStmt, name, &foldTarget));
             if (!ifExpr)
                 continue;
 
@@ -293,7 +301,9 @@ class IfExpressionFolder {
             // stay statements, as a chain assigning an existing local reads.
             if (Calls(ifExpr))
                 continue;
-            auto lhs = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name));
+            // keep the folded arm's own target: rebuilding it drops flags such as bIsGlobal, which
+            // would turn a global store into a local assignment and shadow the global for later reads.
+            auto lhs = foldTarget ? foldTarget : Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name));
             stmts[i] = Fission::MakeShared<AssignmentStatementNode>(lhs, ifExpr);
         }
     }
