@@ -581,3 +581,50 @@ print(counters[1](1), counters[2](1), counters[1](1)))LUA";
     CheckSemanticParity(source, 1, 2);
     CheckSemanticParity(source, 2, 2);
 }
+
+TEST_CASE("Loop audit: a while-true break test read as the loop test keeps the body's other breaks", "[Decompiler][ReplayRegress][Semantics]") {
+    // `while true do if a then ... break elseif b then ... break else ... end end` reaches its
+    // header through the first break's test, so that arm looks like a `while a do` test. It is a
+    // break arm: it runs its own code before joining the block after the loop. Reading it as the
+    // test left the second break falling into the next iteration, which never terminates.
+    const auto source = R"LUA(local t = {}
+local function classify(n)
+    local a, b = 100, 200
+    local code, extra = 0, 0
+    if n > 5000 then
+        code = 9
+    else
+        while true do
+            if n <= a then
+                extra = a + b
+                break
+            elseif n <= b then
+                extra = b - a
+                code += 1
+                break
+            else
+                code += 2
+                a = a * 2
+                b = b * 2
+            end
+        end
+    end
+    if code > 3 then
+        code += 1
+    else
+        code -= 1
+    end
+    for i = 1, 3 do
+        t[#t + 1] = i + code
+    end
+    t[#t + 1] = code
+    t[#t + 1] = extra
+    return code
+end
+print(classify(50), classify(150), classify(1000), classify(9000))
+print(#t, table.concat(t, ","))
+)LUA";
+    CheckSemanticParity(source, 1, 2);
+    CheckSemanticParity(source, 1, 1);
+    CheckSemanticParity(source, 2, 2);
+}

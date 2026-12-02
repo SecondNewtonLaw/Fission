@@ -46,6 +46,8 @@ struct ASTLifterFunctionState {
     boost::unordered_flat_set<int32_t> m_capturedRegisters;
     // SSA values of locals a closure captures by reference; any call may write them.
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_referenceCapturedValues;
+    // The versions that define a by-reference captured cell (the capture and the phi inputs feeding it).
+    boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_referenceCaptureStarts;
     // SSA values a closure captures by copy; Luau copies only a local never written after its declaration.
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_valueCapturedValues;
     // Registers some instruction writes below a register it reads (see AssignedLocal).
@@ -258,6 +260,11 @@ struct ASTLifterFunctionState {
     }
 };
 
+// Lifted closure bodies collected during the whole lift; the caller places them at the chunk top.
+std::vector<std::shared_ptr<Statement>> TakeHoistedClosureImpls();
+// Retry mode: share closure bodies instead of emitting one per site.
+void SetForcedClosureLifting(bool enabled);
+
 class ASTLifter : private ASTLifterFunctionState {
   public:
     std::shared_ptr<Expression> InvertCondition(const std::shared_ptr<Expression> &cond);
@@ -290,7 +297,9 @@ class ASTLifter : private ASTLifterFunctionState {
     };
 
     // Renders a closure at a constructor slot or its own block's return instead of declaring it; true when handled.
-    bool RenderClosureInPlace(const LiftedInstruction &closure, const std::shared_ptr<FunctionDeclarationNode> &function, bool anonymous);
+    // `capturesSelf` marks a named closure whose body reads its own binding, which needs the declaration.
+    bool
+    RenderClosureInPlace(const LiftedInstruction &closure, const std::shared_ptr<FunctionDeclarationNode> &function, bool anonymous, bool capturesSelf = false);
 
     int32_t m_dwLastFunctionIndex = 0;
 
@@ -401,6 +410,8 @@ class ASTLifter : private ASTLifterFunctionState {
     bool InliningReordersEffect(const LiftedInstruction *def, const LiftedInstruction *use);
     // True when a binding `def` reads is reassigned before `use`, so inlining would read the new value.
     bool InputRebound(const LiftedInstruction *def, const LiftedInstruction *use, int32_t skipIndex = -1, bool sameRegister = true);
+    // True when a table-element snapshot read is stored over at the same key before this use.
+    bool ElementReadStored(const LiftedInstruction *def, const LiftedInstruction *use, int32_t skipIndex);
     // True if an instruction satisfying `changes` runs on some path from `def` to `use` without re-running `def`.
     bool ChangedOnPath(const LiftedInstruction *def, const LiftedInstruction *use, const std::function<bool(const LiftedInstruction &)> &changes);
     // Adds to `seen` the blocks reachable from `pending` along successor (or predecessor) edges without entering block `avoid`; false past the budget.
@@ -423,13 +434,17 @@ class ASTLifter : private ASTLifterFunctionState {
     const LiftedInstruction *ValueReader(const SSARef &ref) const;
     // Follows the inlined value `inst` defines through its single readers, entering an inlined constructor through its population
     // store, until it reaches `target` (a reader, or a constructor it is stored into); returns the value read there.
-    std::optional<SSARef> InlinedChainInto(const LiftedInstruction &inst, const LiftedInstruction *target);
+    std::optional<SSARef> InlinedChainInto(const LiftedInstruction &inst, const LiftedInstruction *target, int depthLimit = 16);
     // True if a debug local in `reg` begins right after `inst` (and its AUX word), so `inst` declares it.
     bool BeginsDebugLocal(const LiftedInstruction &inst, int32_t reg) const;
     // A later write to a captured register whose declaration was never emitted; assigns instead.
     bool AssignsCapturedOrphan(const LiftedInstruction &inst) const;
     // True if `inst`'s write to `target` declares a local although its register was used before.
     bool DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand &target) const;
+    // True if `target` is a by-reference captured value created inside a loop and never carried to the
+    // loop header: each iteration owns a fresh cell, so its declaration belongs at the definition
+    // instead of being hoisted above the loop (where every iteration would share one binding).
+    bool DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const;
     void CollectCompoundAssignments();
     // Drops compounds whose right-hand side does not fully inline: a part left as a statement would run before the load.
     void KeepOrderedCompoundAssignments();
@@ -443,7 +458,24 @@ class ASTLifter : private ASTLifterFunctionState {
     // The register's previous write in this block belongs to a differently named variable.
     bool RegisterHeldOtherVariable(const LiftedInstruction &inst, const LiftedOperand &target);
     void SeedEnclosingNames(AnalyzedFunction &target) const;
+    // Lambda-lift a shared closure prototype: its body is emitted once as a local function whose
+    // leading parameters are the captured variables, and each site forwards its own captures.
+    bool TryLambdaLiftClosure(
+        const LiftedInstruction &inst, int32_t siteIndex, AnalyzedFunction &target, const DeserializedFunction &proto,
+        const std::vector<std::pair<std::string, int32_t>> &captures, bool capturesSelf, const std::string &funcName,
+        std::vector<std::shared_ptr<Statement>> &statements
+    );
+    std::unordered_map<uint32_t, std::string> m_lambdaImpl;
+    std::unordered_set<std::string> m_lambdaImplNames;
+    std::vector<std::shared_ptr<Statement>> m_lambdaImplDecls;
     int32_t FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJumpsExit = false);
+    // Nearest common post-dominator of two arms: where both paths necessarily meet on the way to the
+    // function exit. Computed over the reversed CFG with a virtual exit, so it does not depend on
+    // block layout (the hard tier shuffles blocks). InvalidBlockId when the arms never rejoin.
+    int32_t NearestCommonPostDominator(uint32_t branchA, uint32_t branchB);
+    void BuildPostDominators();
+    std::map<int32_t, int32_t> m_postDominators;
+    bool m_postDominatorsBuilt = false;
     // True if `blockId` is the latch of the innermost active loop. A `while`/`repeat` latch jumps
     // back to its own header instead of the exit, so match its recorded exit too.
     bool IsInnermostLoopLatch(uint32_t blockId) const;
@@ -458,8 +490,8 @@ class ASTLifter : private ASTLifterFunctionState {
 
     // Hoist phi targets that must outlive branch scopes.
     void HoistPhiLocals(
-        int32_t mergeIdx, uint32_t stopBlockId, const std::shared_ptr<IfStatementNode> &ifStmt, std::vector<std::shared_ptr<Statement>> &nodes,
-        const boost::unordered_flat_set<int32_t> &definedBeforeBranches
+        int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,
+        std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches
     );
 
     // Materialized comparison encoded as a LOADB diamond.

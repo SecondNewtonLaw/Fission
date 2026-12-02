@@ -58,10 +58,14 @@ class DeclarationHoister {
 
             resetWalk();
             int root = NewScope(/*parent*/ -1, /*isLoopBody*/ false, functions[i].body);
+            if (functions[i].implicitSelf)
+                m_scopedBindings["self"].insert(root);
             WalkBlock(*functions[i].body, root);
             if (m_namedCaptureDiscovered) {
                 resetWalk();
                 root = NewScope(/*parent*/ -1, /*isLoopBody*/ false, functions[i].body);
+                if (functions[i].implicitSelf)
+                    m_scopedBindings["self"].insert(root);
                 WalkBlock(*functions[i].body, root);
             }
 
@@ -81,6 +85,9 @@ class DeclarationHoister {
     struct FunctionWork {
         std::vector<std::shared_ptr<Statement>> *body;
         std::unordered_set<std::string> capturedNames;
+        // `function T:m()` binds `self` implicitly: a `self = ...` in the body assigns it, it never
+        // opens a new local (a hoisted `local self` would shadow the receiver with nil).
+        bool implicitSelf = false;
     };
 
     struct ScopeInfo {
@@ -147,8 +154,8 @@ class DeclarationHoister {
         }
     }
 
-    void RecordDecl(const std::string &name, int scopeId) {
-        if (IsTrackedBinding(name)) {
+    void RecordDecl(const std::string &name, int scopeId, bool nonGlobal = false) {
+        if (IsTrackedBinding(name, nonGlobal)) {
             m_declCount[name]++;
             m_declScope[name] = scopeId;
             m_declSites[name].emplace_back(scopeId, m_currentOrder);
@@ -190,8 +197,20 @@ class DeclarationHoister {
 
     bool IsOwnedRegisterName(const std::string &name) const { return IsRegisterName(name) && !m_excludedNames.contains(name); }
 
-    bool IsTrackedBinding(const std::string &name) const {
-        return (IsRegisterName(name) || m_locallyCapturedNames.contains(name)) && !m_excludedNames.contains(name);
+    // Names the lifter/naming passes synthesize rather than take from source debug info.
+    static bool IsSyntheticName(std::string_view s) {
+        const auto digitsAfter = [&](std::string_view prefix) {
+            return s.size() > prefix.size() && s.starts_with(prefix) && s[prefix.size()] >= '0' && s[prefix.size()] <= '9';
+        };
+        return IsRegisterName(s) || digitsAfter("upv") || digitsAfter("arg") || digitsAfter("upv_");
+    }
+
+    // A non-global identifier is a source binding even when its name is a real debug name rather than
+    // a generated `vN`. Tracking it lets the missing-declaration pass recover `local name` for a write
+    // whose declaration was inlined away. Genuine globals carry `bIsGlobal`, and synthetic names keep
+    // their existing register/capture handling.
+    bool IsTrackedBinding(const std::string &name, bool nonGlobal = false) const {
+        return !m_excludedNames.contains(name) && ((nonGlobal && !IsSyntheticName(name)) || IsRegisterName(name) || m_locallyCapturedNames.contains(name));
     }
 
     void RecordAccess(const std::string &name, int scopeId) {
@@ -202,8 +221,8 @@ class DeclarationHoister {
         }
     }
 
-    void RecordTrackedAccess(const std::string &name, int scopeId) {
-        if (IsTrackedBinding(name)) {
+    void RecordTrackedAccess(const std::string &name, int scopeId, bool nonGlobal = false) {
+        if (IsTrackedBinding(name, nonGlobal)) {
             m_access[name].insert(scopeId);
             m_accessSites[name].emplace_back(scopeId, m_currentOrder);
             (m_recordingWrite ? m_writeSites : m_readSites)[name].emplace_back(scopeId, m_currentOrder);
@@ -255,7 +274,7 @@ class DeclarationHoister {
         switch (e->nodeKind) {
         case ASTNodeKind::IdentifierExpression:
             if (auto id = std::static_pointer_cast<IdentifierExpressionNode>(e); id->identifier && !id->identifier->bIsGlobal)
-                RecordTrackedAccess(id->identifier->name, scopeId);
+                RecordTrackedAccess(id->identifier->name, scopeId, true);
             break;
         case ASTNodeKind::Identifier:
             if (auto id = std::dynamic_pointer_cast<Identifier>(e))
@@ -332,7 +351,7 @@ class DeclarationHoister {
                     RecordTrackedAccess(name, scopeId);
                     m_capturedNames.insert(name);
                 }
-                m_nestedFunctions.push_back({&fn->lpFunctionBody->body, BoundOutsideBody(*fn)});
+                m_nestedFunctions.push_back({&fn->lpFunctionBody->body, BoundOutsideBody(*fn), fn->functionName.find(':') != std::string::npos});
             }
             break;
         }
@@ -358,9 +377,9 @@ class DeclarationHoister {
         case ASTNodeKind::VariableDeclaration: {
             const auto decl = std::static_pointer_cast<VariableDeclarationNode>(s);
             if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier); id && id->identifier) {
-                RecordDecl(id->identifier->name, scopeId);
+                RecordDecl(id->identifier->name, scopeId, true);
                 m_recordingWrite = true;
-                RecordTrackedAccess(id->identifier->name, scopeId);
+                RecordTrackedAccess(id->identifier->name, scopeId, true);
                 m_recordingWrite = false;
             }
             CollectExpr(decl->value, scopeId);
@@ -369,7 +388,7 @@ class DeclarationHoister {
         case ASTNodeKind::AssignmentStatement: {
             const auto asn = std::static_pointer_cast<AssignmentStatementNode>(s);
             if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->left);
-                id && id->identifier && !id->identifier->bIsGlobal && IsTrackedBinding(id->identifier->name)) {
+                id && id->identifier && !id->identifier->bIsGlobal && IsTrackedBinding(id->identifier->name, true)) {
                 m_bareAssigned.insert(id->identifier->name);
                 m_bareAssignmentScopes[id->identifier->name].insert(scopeId);
             }
@@ -380,7 +399,7 @@ class DeclarationHoister {
         case ASTNodeKind::CompoundAssignment: {
             const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(s);
             if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(compound->left);
-                id && id->identifier && !id->identifier->bIsGlobal && IsTrackedBinding(id->identifier->name)) {
+                id && id->identifier && !id->identifier->bIsGlobal && IsTrackedBinding(id->identifier->name, true)) {
                 m_bareAssigned.insert(id->identifier->name);
                 m_bareAssignmentScopes[id->identifier->name].insert(scopeId);
             }
@@ -494,7 +513,7 @@ class DeclarationHoister {
                     RecordTrackedAccess(name, scopeId);
                     m_capturedNames.insert(name);
                 }
-                m_nestedFunctions.push_back({&fdn->lpFunctionBody->body, BoundOutsideBody(*fdn)});
+                m_nestedFunctions.push_back({&fdn->lpFunctionBody->body, BoundOutsideBody(*fdn), fdn->functionName.find(':') != std::string::npos});
             }
             return;
         }
@@ -536,6 +555,53 @@ class DeclarationHoister {
         if (assignments == m_bareAssignmentScopes.end())
             return false;
         return std::any_of(assignments->second.begin(), assignments->second.end(), [&](int scopeId) { return !IsWithinScopedBinding(name, scopeId); });
+    }
+
+    // A nested `local function name` can be the lifter's rendering of `name = function ...` for an
+    // assignment whose declaration was hoisted above it. Once the outer declaration exists, that nested
+    // form would shadow the binding; rewrite it to an assignment.
+    static void DemoteNestedLocalFunctions(std::vector<std::shared_ptr<Statement>> &body, const std::string &name) {
+        for (auto &stmt : body) {
+            if (!stmt)
+                continue;
+            if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && fn->functionName == name) {
+                fn->bIsLocalDeclaration = false;
+                fn->bAnonymousInline = true;
+                fn->functionName.clear();
+                stmt = Fission::MakeShared<AssignmentStatementNode>(Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name)), fn);
+                continue;
+            }
+            if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
+                if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(es->expression); fn && fn->bIsLocalDeclaration && fn->functionName == name) {
+                    fn->bIsLocalDeclaration = false;
+                    fn->bAnonymousInline = true;
+                    fn->functionName.clear();
+                    stmt =
+                        Fission::MakeShared<AssignmentStatementNode>(Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name)), fn);
+                    continue;
+                }
+            }
+            if (auto ifS = std::dynamic_pointer_cast<IfStatementNode>(stmt)) {
+                if (ifS->thenBranch)
+                    DemoteNestedLocalFunctions(ifS->thenBranch->body, name);
+                if (ifS->elseBranch)
+                    DemoteNestedLocalFunctions(ifS->elseBranch->body, name);
+            } else if (auto w = std::dynamic_pointer_cast<WhileStatementNode>(stmt)) {
+                if (w->body)
+                    DemoteNestedLocalFunctions(w->body->body, name);
+            } else if (auto r = std::dynamic_pointer_cast<RepeatStatementNode>(stmt)) {
+                if (r->body)
+                    DemoteNestedLocalFunctions(r->body->body, name);
+            } else if (auto f = std::dynamic_pointer_cast<ForNumericNode>(stmt)) {
+                if (f->lpLoopBody)
+                    DemoteNestedLocalFunctions(f->lpLoopBody->body, name);
+            } else if (auto g = std::dynamic_pointer_cast<ForGeneralNode>(stmt)) {
+                if (g->body)
+                    DemoteNestedLocalFunctions(g->body->body, name);
+            } else if (auto b = std::dynamic_pointer_cast<BlockStatementNode>(stmt)) {
+                DemoteNestedLocalFunctions(b->body, name);
+            }
+        }
     }
 
     static void InsertLeadingDeclaration(std::vector<std::shared_ptr<Statement>> &body, const std::string &name) {
@@ -596,6 +662,14 @@ class DeclarationHoister {
             for (auto &stmt : *m_scopes[scopeId].body) {
                 if (auto vd = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt); vd && vd->value && DeclName(vd) == name) {
                     stmt = Fission::MakeShared<AssignmentStatementNode>(vd->identifier, vd->value);
+                } else if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && fn->functionName == name) {
+                    // `local function name` in a nested scope becomes an assignment to the declaration
+                    // hoisted above it; a bare `function name` would bind a global instead.
+                    fn->bIsLocalDeclaration = false;
+                    fn->bAnonymousInline = true;
+                    fn->functionName.clear();
+                    stmt =
+                        Fission::MakeShared<AssignmentStatementNode>(Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name)), fn);
                 } else if (auto call = LocalDeclCall(stmt)) {
                     bool multi = false;
                     const auto callName = call->nodeKind == ASTNodeKind::CallExpression
@@ -649,7 +723,6 @@ class DeclarationHoister {
                 }
                 return false;
             };
-            // a loop body that writes before any read carries nothing; a captured binding stays out so iterations share it
             if (m_scopes[target].isLoopBody && !m_capturedNames.contains(name) && promote(*m_scopes[target].body))
                 continue;
 
@@ -666,13 +739,33 @@ class DeclarationHoister {
             // Otherwise the bare assignment lives in a deeper scope (e.g. a loop body while the value is
             // carried across iterations / read after the loop). Declare `local name` once at the target
             // scope so every use; including the deeper writes; binds to it instead of leaking a global.
-            if (!promoted)
+            if (!promoted) {
                 InsertLeadingDeclaration(*body, name);
+                DemoteNestedLocalFunctions(*body, name);
+            }
         }
     }
 
     // is `anc` an ancestor of (or equal to) scope `s` in the scope tree? The walk numbers scopes in preorder, so a
     // scope's subtree is the id range up to its last descendant.
+    bool HasOuterDeclaration(const std::string &name, int scopeId) const {
+        const auto declarations = m_declSites.find(name);
+        if (declarations == m_declSites.end())
+            return false;
+        return std::any_of(declarations->second.begin(), declarations->second.end(), [&](const auto &declaration) {
+            return declaration.first != scopeId && IsAncestorOrSelf(declaration.first, scopeId);
+        });
+    }
+
+    bool HasOuterWrite(const std::string &name, int scopeId) const {
+        const auto writes = m_writeSites.find(name);
+        if (writes == m_writeSites.end())
+            return false;
+        return std::any_of(writes->second.begin(), writes->second.end(), [&](const auto &write) {
+            return write.first != scopeId && IsAncestorOrSelf(write.first, scopeId);
+        });
+    }
+
     bool IsAncestorOrSelf(int anc, int s) const {
         if (m_subtreeEnd.size() != m_scopes.size()) {
             m_subtreeEnd.assign(m_scopes.size(), 0);
@@ -745,6 +838,12 @@ class DeclarationHoister {
             const int declScope = scopeIt->second;
             // earlier reads bind to the enclosing loop variable of the same name, not to this shadowing local
             if (IsWithinScopedBinding(name, declScope))
+                continue;
+            // A captured local declared in a loop body is already a per-iteration binding. Its closure
+            // access is recorded in an outer scope, but demoting the declaration there would make every
+            // iteration share it; leave the declaration where the binding is created.
+            if (m_capturedNames.contains(name) && m_scopes[declScope].isLoopBody && !IsSyntheticName(name) && !HasOuterDeclaration(name, declScope) &&
+                !HasOuterWrite(name, declScope))
                 continue;
 
             int lca = *accIt->second.begin();
@@ -827,8 +926,10 @@ class DeclarationHoister {
             for (const auto &stmt : *m_scopes[target].body)
                 if (auto vd = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt); vd && DeclName(vd) == name)
                     alreadyDeclared = true;
-            if (!alreadyDeclared)
+            if (!alreadyDeclared) {
                 InsertLeadingDeclaration(*m_scopes[target].body, name);
+                DemoteNestedLocalFunctions(*m_scopes[target].body, name);
+            }
             indexes.clear();
         }
     }
@@ -845,6 +946,7 @@ class DeclarationHoister {
             if (!HasUnboundBareAssignment(name) || m_declCount[name] <= 1 || rootDeclarations.contains(name) || AllAccessesCovered(name))
                 continue;
             InsertLeadingDeclaration(*root, name);
+            DemoteNestedLocalFunctions(*root, name);
             rootDeclarations.insert(name);
         }
     }

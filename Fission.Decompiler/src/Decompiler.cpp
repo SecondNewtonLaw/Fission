@@ -11,6 +11,7 @@
 #include "Rewriters/ClassMethodRewriter.hpp"
 #include "Rewriters/ConditionFolder.hpp"
 #include "Rewriters/ConstLocalMarker.hpp"
+#include "Rewriters/ConstantConditionFolder.hpp"
 #include "Rewriters/ConstructorResultRenamer.hpp"
 #include "Rewriters/DeadLocalEliminator.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
@@ -42,6 +43,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <optional>
@@ -613,6 +615,23 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
         result.debugNotes = m_debugNotes.Render();
         return result;
     } catch (const std::exception &error) {
+        // A legitimately deep closure chain is refused by the nesting guard; retry once with closure
+        // body sharing, which collapses the DAG unfolding instead of refusing valid compiler output.
+        if (std::strstr(error.what(), "closure nesting is too deep") != nullptr) {
+            astLifter.ReleaseRetainedState();
+            m_debugNotes.Reset(debugEnabled);
+            SetForcedClosureLifting(true);
+            struct ResetForced {
+                ~ResetForced() { SetForcedClosureLifting(false); }
+            } resetForced;
+            try {
+                auto retried = CommonDecompilerEntryImpl(bytecode, decoder, flags, targetBytecodeId);
+                retried.debugNotes = m_debugNotes.Render();
+                return retried;
+            } catch (const std::exception &retryError) {
+                m_debugNotes.Add(FissionDebugStage::Pipeline, "sharing retry aborted: {}", retryError.what());
+            }
+        }
         DecompilationResult failure{};
         failure.resultCode = DecompileResult::FailedToDecompile;
         m_debugNotes.Add(FissionDebugStage::Pipeline, "aborted: {}", error.what());
@@ -723,6 +742,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto astStart = std::chrono::steady_clock::now();
     astLifter.SetInlineSources(inlineSources);
     auto liftedAST = astLifter.Lift(controlFlowAnalyzedFunction);
+    if (auto impls = TakeHoistedClosureImpls(); !impls.empty())
+        liftedAST.statements.insert(liftedAST.statements.begin(), impls.begin(), impls.end());
     AddDecompilerOptionsToHeader(liftedAST, flags);
     const size_t statementsBeforeRewrite = liftedAST.statements.size();
 
@@ -771,6 +792,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("And-Chain Folder", [&] { AndChainFolder{}.Run(liftedAST.statements); });
     timeRewriter("Dead Local Eliminator 2", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
 
+    // Export folding reads the module's statements in their unwrapped shape, so it has to run before
+    // scope blocks split them apart.
+    if (deserializedBytecode->lpMainFunction->flags & LPF_USES_EXPORT)
+        ExportDeclarationRewriter::Run(liftedAST.statements);
     // Scope blocks run last against final statement lifetimes.
     timeRewriter("Scope Block Introducer", [&] { ScopeBlockIntroducer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 3", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
@@ -792,10 +817,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto autoNameVariables = (flags & DecompilerFlags::AutoNameVariables) == DecompilerFlags::AutoNameVariables;
     if (inferRobloxTypes || autoNameVariables)
         RobloxTypeInferer{}.Infer(liftedAST, inferRobloxTypes, autoNameVariables);
-    if (deserializedBytecode->lpMainFunction->flags & LPF_USES_EXPORT)
-        ExportDeclarationRewriter::Run(liftedAST.statements);
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
     ConstLocalMarker{}.Run(liftedAST.statements);
+    // ConstantConditionFolder{}.Run(liftedAST.statements);
     const auto robloxPropagationEnd = std::chrono::steady_clock::now();
 
     RootNode root{liftedAST.statements};
@@ -943,13 +967,78 @@ namespace {
 #endif
         return result.get(); // rethrows a compile failure on the caller thread
     }
+    // Deeply nested ASTs recurse through every rewriter, one frame per nesting level. A branch-heavy
+    // program (hundreds of nested `if`s, long `and` chains) overflows the caller's 1 MB stack, so the
+    // pipeline runs on a dedicated thread with room to spare; the time budget arms itself there.
+    constexpr size_t kDecompileStackSize = 32u * 1024u * 1024u;
+
+    struct DecompileTask {
+        std::function<void()> run;
+    };
+
+#ifdef _WIN32
+    unsigned __stdcall DecompileThreadMain(void *param) {
+        static_cast<DecompileTask *>(param)->run();
+        return 0;
+    }
+#else
+    void *DecompileThreadMain(void *param) {
+        static_cast<DecompileTask *>(param)->run();
+        return nullptr;
+    }
+#endif
+
+    void RunOnLargeStack(size_t stackSize, const std::function<void()> &run) {
+        DecompileTask task{run};
+#ifdef _WIN32
+        const uintptr_t thread = _beginthreadex(nullptr, static_cast<unsigned>(stackSize), &DecompileThreadMain, &task, 0, nullptr);
+        if (thread == 0) {
+            run(); // same as before when no thread is available
+            return;
+        }
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): Win32 thread APIs traffic in HANDLE.
+        auto handle = reinterpret_cast<HANDLE>(thread);
+        WaitForSingleObject(handle, INFINITE);
+        CloseHandle(handle);
+#else
+        pthread_attr_t attr{};
+        pthread_t thread{};
+        bool created = pthread_attr_init(&attr) == 0;
+        if (created) {
+            created = pthread_attr_setstacksize(&attr, stackSize) == 0 && pthread_create(&thread, &attr, &DecompileThreadMain, &task) == 0;
+            pthread_attr_destroy(&attr);
+        }
+        if (!created) {
+            run(); // same as before when no thread is available
+            return;
+        }
+        pthread_join(thread, nullptr);
+#endif
+    }
 } // namespace
+
+DecompilationResult Decompiler::CommonDecompilerEntryOnLargeStack(
+    const std::string &bytecode, Fission::InstructionDecoder *decoder, DecompilerFlags flags, uint32_t targetBytecodeId
+) {
+    DecompilationResult result{};
+    std::exception_ptr failure;
+    RunOnLargeStack(kDecompileStackSize, [&] {
+        try {
+            result = CommonDecompilerEntry(bytecode, decoder, flags, targetBytecodeId);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    if (failure)
+        std::rethrow_exception(failure);
+    return result;
+}
 
 DecompilationResult Decompiler::DecompileTestCode(const std::string &testCode, const DecompilerFlags flags, const Luau::CompileOptions &compileOpts) {
     try {
         const auto compiledBytecode = CompileOnLargeStack(testCode, compileOpts);
         auto normalDecoder = Fission::InstructionDecoder{};
-        return CommonDecompilerEntry(compiledBytecode, &normalDecoder, flags);
+        return CommonDecompilerEntryOnLargeStack(compiledBytecode, &normalDecoder, flags);
     } catch (...) {
         return {"", "", "", DecompileResult::FailedToDecompile};
     }
@@ -965,17 +1054,17 @@ DecompilationResult Decompiler::DecompileTestCodeFromFile(const std::string &fil
 
 DecompilationResult Decompiler::DecompileVanillaBytecode(const std::string &bytecode, DecompilerFlags flags) {
     auto normalDecoder = Fission::InstructionDecoder{};
-    return CommonDecompilerEntry(bytecode, &normalDecoder, flags);
+    return CommonDecompilerEntryOnLargeStack(bytecode, &normalDecoder, flags);
 }
 
 DecompilationResult Decompiler::DecompileVanillaFunction(const std::string &bytecode, uint32_t bytecodeId, DecompilerFlags flags) {
     auto normalDecoder = Fission::InstructionDecoder{};
-    return CommonDecompilerEntry(bytecode, &normalDecoder, flags, bytecodeId);
+    return CommonDecompilerEntryOnLargeStack(bytecode, &normalDecoder, flags, bytecodeId);
 }
 
 DecompilationResult Decompiler::DecompileRobloxBytecode(const std::string &bytecode, DecompilerFlags flags) {
     auto robloxDecoder = Fission::RobloxClientDecoder{};
-    return CommonDecompilerEntry(bytecode, &robloxDecoder, flags);
+    return CommonDecompilerEntryOnLargeStack(bytecode, &robloxDecoder, flags);
 }
 
 DecompilationResult Decompiler::DecompileRobloxBytecodeFromFile(const std::string &fileName, DecompilerFlags flags) {

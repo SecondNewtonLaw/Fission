@@ -121,9 +121,72 @@ void ControlFlowAnalyzer::LinkBasicBlocks(std::vector<BasicBlock> &blocks) {
             if ((currentBlock.lpTail->operation == LiftedOperation::FORNLOOP || currentBlock.lpTail->operation == LiftedOperation::FORGLOOP) &&
                 currentBlock.bType == BlockType::LoopLatch) {
                 int32_t offset = GetJumpOffset(currentBlock.lpTail);
-                nextInstructions.push_back((currentBlock.lpTail) + offset);
+                LiftedInstruction *target = (currentBlock.lpTail) + offset;
+                LiftedInstruction *header = target;
 
-                currentBlock.loopHeader = GetBlockIdAtInstruction((currentBlock.lpTail) + offset, leaderToBlockId);
+                // In the canonical layout the back-edge lands on the FORxPREP word. A shuffled layout
+                // puts the body-start block there instead, so trust the FORxPREP that jumps to this
+                // latch. Pairing the wrong block invents a natural loop over unrelated code and
+                // swallows the rest of the function.
+                uint32_t naiveTargetId = static_cast<uint32_t>(-1);
+                if (const auto naiveIt = leaderToBlockId.find(target); naiveIt != leaderToBlockId.end())
+                    naiveTargetId = static_cast<uint32_t>(naiveIt->second);
+                const bool targetIsForPrep = [&] {
+                    const auto it = leaderToBlockId.find(target);
+                    if (it == leaderToBlockId.end())
+                        return false;
+                    const auto &tail = blocks.at(it->second).lpTail;
+                    return tail &&
+                           (tail->operation == LiftedOperation::FORNPREP || tail->operation == LiftedOperation::FORGPREP ||
+                            tail->operation == LiftedOperation::FORGPREP_INEXT || tail->operation == LiftedOperation::FORGPREP_NEXT) &&
+                           !tail->operands.empty() && !currentBlock.lpTail->operands.empty() &&
+                           tail->operands[0].value.reg == currentBlock.lpTail->operands[0].value.reg;
+                }();
+                if (!targetIsForPrep && !currentBlock.lpTail->operands.empty()) {
+                    const int32_t baseRegister = currentBlock.lpTail->operands[0].value.reg;
+                    for (const auto &candidate : blocks) {
+                        const auto *tail = candidate.lpTail;
+                        if (!tail || (tail->operation != LiftedOperation::FORNPREP && tail->operation != LiftedOperation::FORGPREP &&
+                                      tail->operation != LiftedOperation::FORGPREP_INEXT && tail->operation != LiftedOperation::FORGPREP_NEXT))
+                            continue;
+                        if (tail->operands.empty() || tail->operands[0].value.reg != baseRegister)
+                            continue;
+                        if (tail + GetJumpOffset(tail) != currentBlock.lpHead)
+                            continue;
+                        // The naive target is already the prep's fallthrough body start when the layout is
+                        // canonical (level-1 inserts move the body but keep it on that chain). Re-pointing
+                        // there loses the loop, so only step in when the back-edge lands elsewhere.
+                        if (candidate.ifStatementFalse.has_value()) {
+                            uint32_t bodyStart = *candidate.ifStatementFalse;
+                            bool sameBody = false;
+                            for (int hop = 0; hop < 4 && bodyStart < blocks.size(); ++hop) {
+                                if (bodyStart == naiveTargetId) {
+                                    sameBody = true;
+                                    break;
+                                }
+                                const auto &glue = blocks[bodyStart];
+                                if (glue.successors.size() != 1 || !glue.lpHead ||
+                                    std::ranges::any_of(glue.lpHead, glue.lpTail + 1, [](const LiftedInstruction &instruction) {
+                                        return instruction.operation != LiftedOperation::NOP && instruction.operation != LiftedOperation::JUMP;
+                                    }))
+                                    break;
+                                bodyStart = glue.successors.front();
+                            }
+                            if (sameBody)
+                                continue;
+                        }
+                        header = candidate.lpHead;
+                        ExplainDetail(
+                            currentBlock, "link: {} back-edge lands on a shuffled body-start block; B{} prep jumps here",
+                            OperationToString(currentBlock.lpTail->operation), candidate.dwBlockId
+                        );
+                        break;
+                    }
+                }
+
+                nextInstructions.push_back(header);
+
+                currentBlock.loopHeader = GetBlockIdAtInstruction(header, leaderToBlockId);
                 blocks.at(*currentBlock.loopHeader).loopLatch = i; // current block is exit for the loop.
                 ExplainDetail(
                     currentBlock, "link: {} back-edge selects B{} as loop header", OperationToString(currentBlock.lpTail->operation), *currentBlock.loopHeader
@@ -319,15 +382,14 @@ std::vector<BasicBlock> ControlFlowAnalyzer::PartitionBlocks(LiftedFunction *lpL
             block.bTerminator = BlockTerminator::Unconditional;
 
             if (hasNextInst && ((tailInst + 1)->operation == LiftedOperation::FORNLOOP || (tailInst + 1)->operation == LiftedOperation::FORGLOOP)) {
-                // FORXLOOP owns the back-edge; this forward jump leaves the loop.
-                auto jmpOffset = GetJumpOffset(tailInst);
-                if (jmpOffset > 0)
-                    block.bType = BlockType::Break; // possibly breaking out of a loop.
-                else
-                    block.bType = BlockType::Continue; // possibly breaking out of a loop.
-
-                ExplainDetail(block, "partition: JUMP before FORxLOOP uses offset {}; provisional {}", jmpOffset, jmpOffset > 0 ? "break" : "continue");
-
+                // Physical adjacency is not logical order in the shuffled hard tier: the jump can
+                // target a body block laid out after the latch. Leave the forward role to the loop
+                // pass, which compares the target with the actual exit; a backward edge is still a
+                // continue candidate.
+                const auto jmpOffset = GetJumpOffset(tailInst);
+                if (jmpOffset < 0)
+                    block.bType = BlockType::Continue;
+                ExplainDetail(block, "partition: JUMP before FORxLOOP uses offset {}; role left to loop pass", jmpOffset);
                 break;
             }
 
@@ -352,8 +414,30 @@ std::vector<BasicBlock> ControlFlowAnalyzer::PartitionBlocks(LiftedFunction *lpL
             }
 
             break;
-        case LiftedOperation::JUMPXEQK:
+        case LiftedOperation::JUMPXEQK: {
             block.bTerminator = BlockTerminator::Conditional;
+            // A backward conditional is normally a loop latch, but a long `break` inside a huge loop
+            // is lowered as a short backward conditional onto an unconditional jump that leaves the
+            // loop forwards (a trampoline). Treating that as the latch ends the body at the break test
+            // and silently drops every statement after it.
+            const int32_t offset = GetJumpOffset(tailInst);
+            const LiftedInstruction *const lpInstructionsBegin = lpLiftedFunction->instructions.data();
+            const auto isForwardEscapeTrampoline = [&](int32_t jumpOffset) {
+                const LiftedInstruction *target = tailInst + jumpOffset;
+                if (target <= lpInstructionsBegin || target > lpInstructionsEnd || target->operation != LiftedOperation::JUMP)
+                    return false;
+                const int32_t escape = GetJumpOffset(target);
+                return escape > 0 && target + escape > tailInst;
+            };
+            if (offset < 0 && !isForwardEscapeTrampoline(offset)) {
+                block.bType = BlockType::LoopLatch;
+                ExplainDetail(block, "partition: backward JUMPXEQK offset {} creates loop-latch candidate", offset);
+            } else {
+                block.bType = BlockType::IfHeader;
+                ExplainDetail(block, "partition: forward JUMPXEQK offset {} creates conditional header", offset);
+            }
+            break;
+        }
             if (GetJumpOffset(tailInst) < 0) {
                 block.bType = BlockType::LoopLatch;
                 ExplainDetail(block, "partition: backward JUMPXEQK offset {} creates loop-latch candidate", GetJumpOffset(tailInst));
@@ -830,6 +914,14 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
 
         auto &header = blocks[headerId];
 
+        // The x2 shuffle lays blocks out in an arbitrary order and glues them with jumps, so a jump
+        // can target a lower-indexed block without being a loop. A natural loop header dominates its
+        // latch; anything else is a layout edge that must lift as ordinary control flow.
+        if (!dominates(headerId, blk.dwBlockId)) {
+            Explain(blk, "structure: backward jump to B{} is a layout edge, not a loop (header does not dominate latch)", headerId);
+            continue;
+        }
+
         // A back-edge into a FORxPREP header belongs to an enclosing while loop. Marking that header
         // as both loop types makes ASTLifter choose WhileLoop and drop the for body.
         const bool headerIsForPrep =
@@ -1282,11 +1374,36 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                         continue;
 
                     std::optional<uint32_t> loopExit;
+                    std::optional<uint32_t> exitArm;
                     for (const uint32_t succId : successor.successors)
                         if (!reachesBefore(succId, block.dwBlockId, successor.dwBlockId) && !returnsToSharedHeader(succId, successor, block)) {
                             loopExit = joinedExit(succId, block, successor);
+                            exitArm = succId;
                             break;
                         }
+                    // A `while true` whose first body statement is `if condition then ... break end` reaches the
+                    // loop through a header that is that very test, so the arm looks like the loop test. It is not
+                    // one: a test's exit arm falls straight out of the loop, while this arm runs its own code and
+                    // joins the block after the JUMPBACK, and the body's other `break` joins that same block.
+                    // Luau leaves a loop through the instruction after its latch, so take that natural exit; the
+                    // arm then lifts as the break it is. Reading it as the exit would strand every other break.
+                    if (exitArm && exitArm == loopExit && *exitArm != block.dwBlockId) {
+                        const auto &arm = blocks[*exitArm];
+                        bool armRunsCode = false;
+                        for (const LiftedInstruction *instruction = arm.lpHead; instruction && instruction <= arm.lpTail; ++instruction)
+                            if (instruction->operation != LiftedOperation::NOP && instruction->operation != LiftedOperation::JUMP) {
+                                armRunsCode = true;
+                                break;
+                            }
+                        const auto natural = exitAfterLatch(block, successor);
+                        if (armRunsCode && natural && *natural != *exitArm && reachesBefore(*exitArm, *natural, block.dwBlockId)) {
+                            Explain(
+                                block, "structure: header arm B{} runs code before joining the post-latch block B{}; it is a break arm, not the loop test",
+                                *exitArm, *natural
+                            );
+                            loopExit = joinedExit(*natural, block, successor);
+                        }
+                    }
                     if (!loopExit && block.lpTail->operation == LiftedOperation::JUMP)
                         if (const auto natural = exitAfterLatch(block, successor))
                             loopExit = joinedExit(*natural, block, successor);

@@ -1294,3 +1294,22 @@ TEST_CASE("Replay: a materialized and/or chain keeps its shared tail bounded", "
     INFO("decompiled bytes: " << result.output.size());
     CHECK(result.output.size() < 32 * 1024);
 }
+
+// A materialized chain whose `and` tail is tested again by the enclosing `or` lifts to
+// `else <store>; if not <cond> then <tail> end`. Collapsing that pair into `if C1 and C2` moves the
+// guard's evaluation above the store, so the guard may only be folded when it does not read what the
+// store writes; otherwise the arm folded onto the store's own target (`"s" and v2`), referencing the
+// result being computed. Each arm must keep the value the chain produces.
+TEST_CASE("Replay: a folded short-circuit tail never reads its own store target", "[Decompiler][ReplayRegress][Semantics]") {
+    const std::string source = R"LUA(local function probe(flag)
+    local v = not (if ((flag or (0 / 0)) and false) then not (0 / 0) else (("s" and true) or (if true then nil else nil)))
+    return v
+end
+return tostring(probe(nil)) .. "," .. tostring(probe(true)))LUA";
+    for (int optimization = 0; optimization <= 2; ++optimization) {
+        for (int debug = 1; debug <= 2; ++debug) {
+            INFO("optimization " << optimization << " debug " << debug);
+            CheckSemanticParity(source, optimization, debug);
+        }
+    }
+}

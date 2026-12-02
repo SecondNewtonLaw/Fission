@@ -295,8 +295,10 @@ namespace Fission::ConstantPropagationDetail {
 
     static Value EvaluateBuiltin(const SymbolValue &symbol, const std::vector<Value> &arguments) {
         if (symbol.path == "bit32.bnot" && arguments.size() == 1) {
-            if (auto value = ToUint32(arguments[0]))
-                return Value::Known(static_cast<double>(~*value));
+            if (auto value = ToUint32(arguments[0])) {
+                const uint32_t complement = ~*value;
+                return Value::Known(static_cast<double>(complement));
+            }
             return arguments[0].state == LatticeState::Unknown ? Value{} : Value::Overdefined();
         }
         if ((symbol.path == "bit32.bxor" || symbol.path == "bit32.band" || symbol.path == "bit32.bor") && !arguments.empty()) {
@@ -624,9 +626,16 @@ namespace Fission::ConstantPropagationDetail {
             if (context && function.lpLiftedFunction && instruction.operands.size() > 1) {
                 LiftedFunction *target = nullptr;
                 if (instruction.operation == LiftedOperation::NEWCLOSURE) {
+                    // resolve through the proto id the closure names, exactly like DUPCLOSURE below: the
+                    // lifted children are deduplicated per proto, so an inner function index is not the
+                    // NEWCLOSURE subfunction index whenever the parent lists a proto more than once.
                     const int32_t index = instruction.operands[1].value.imm.k;
-                    if (index >= 0 && static_cast<size_t>(index) < function.innerFunctions.size())
-                        target = function.innerFunctions[index].lpLiftedFunction;
+                    const auto *owner = function.lpLiftedFunction->lpDeserialized;
+                    if (owner && index >= 0 && static_cast<size_t>(index) < owner->subfunctions.size() && owner->subfunctions[index]) {
+                        const auto found = context->functionsByBytecodeId.find(owner->subfunctions[index]->bytecodeId);
+                        if (found != context->functionsByBytecodeId.end())
+                            target = found->second;
+                    }
                 } else if (instruction.operands.size() > 2) {
                     const auto found = context->functionsByBytecodeId.find(instruction.operands[2].value.imm.n);
                     if (found != context->functionsByBytecodeId.end())

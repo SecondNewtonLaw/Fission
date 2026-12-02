@@ -7,11 +7,13 @@
 #pragma once
 #include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
+#include "Rewriters/ScopeAwareRenamer.hpp"
 #include "SourceGenerator/Generator.hpp"
 
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 class ShortCircuitFolder : public ASTRewriter {
@@ -75,6 +77,11 @@ class ShortCircuitFolder : public ASTRewriter {
             return false;
         auto innerNot = std::dynamic_pointer_cast<UnaryExpressionNode>(guard->condition);
         if (!innerNot || innerNot->op != "not ")
+            return false;
+        // folding evaluates the guard before the store, so the guard cannot read what the store writes
+        std::unordered_set<std::string> guardNames;
+        ScopeAwareRenamer::CollectIdentifierNames(Fission::MakeShared<ExpressionStatementNode>(innerNot->operand), guardNames);
+        if (guardNames.contains(*storedName))
             return false;
         if (!StatementsEqual(tailArm->body, guard->thenBranch->body))
             return false;

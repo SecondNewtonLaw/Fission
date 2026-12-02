@@ -32,6 +32,7 @@ namespace integration_test {
         REQUIRE(expected.comparable);
         REQUIRE_FALSE(expected.trace.empty());
         const auto actual = fuzz::RunLuauTrace(reconstructedBytecode, prelude, std::chrono::milliseconds(1000), driverBytecode);
+        INFO("actual error: " << actual.error.value_or("<none>"));
         CHECK(actual.status == expected.status);
         CHECK(actual.comparable);
         CHECK(actual.trace == expected.trace);
@@ -67,5 +68,37 @@ namespace integration_test {
     }
     inline void Check(const std::string &source, const std::string &driver = "", const std::string &environment = "math.randomseed(0)") {
         Check(std::initializer_list<std::string>{source}, driver, environment);
+    }
+
+    // Same oracle, but with an explicit production flag set and profile matrix. The public bench and
+    // the CLI run vanilla bytecode with no inferred names/IR optimization, so regressions that only
+    // appear there must be exercised with the same flags. rosetta's quick/full profiles are O0-O2 at
+    // debug 1 (no local names) and debug 2 (local names).
+    inline void CheckWithFlags(
+        std::initializer_list<std::string> sources, DecompilerFlags flags, std::initializer_list<int> optimizations, std::initializer_list<int> debugs,
+        const std::string &driver = "", const std::string &environment = "math.randomseed(0)"
+    ) {
+        fuzz::EnableLuauFlags();
+        for (int optimization : optimizations) {
+            for (int debug : debugs) {
+                Decompiler decompiler;
+                for (const auto &source : sources) {
+                    INFO("O" << optimization << " D" << debug << "\n" << source);
+                    const Luau::CompileOptions options{optimization, debug};
+                    const auto originalBytecode = Luau::compile(source, options);
+                    REQUIRE_FALSE(originalBytecode.empty());
+                    REQUIRE(originalBytecode.front() != '\0');
+                    const auto result = decompiler.DecompileVanillaBytecode(originalBytecode, flags);
+                    REQUIRE(result.resultCode == DecompileResult::Success);
+                    CheckOutput(originalBytecode, result.decompilationOutput, options, environment, driver);
+                }
+            }
+        }
+    }
+    inline void CheckWithFlags(
+        const std::string &source, DecompilerFlags flags, std::initializer_list<int> optimizations, std::initializer_list<int> debugs,
+        const std::string &driver = "", const std::string &environment = "math.randomseed(0)"
+    ) {
+        CheckWithFlags(std::initializer_list<std::string>{source}, flags, optimizations, debugs, driver, environment);
     }
 } // namespace integration_test

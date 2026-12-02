@@ -414,12 +414,30 @@ struct AnalyzedFunction {
         }
 
         for (size_t i = 0; i < lpDeserialized->numparams; i++) {
-            // a parameter's debug local opens at the function entry and spans the whole body
-            const auto debugLocal = std::ranges::find_if(lpDeserialized->locvars, [&](const auto &local) {
-                return local.reg == static_cast<int32_t>(i) && local.startpc <= 1 && IsIdentifier(local.varname);
-            });
-            std::string name = debugLocal != lpDeserialized->locvars.end() ? DebugLocalName(debugLocal->varname) : std::format("arg{}", i);
-            while (debugLocal == lpDeserialized->locvars.end() && IsReservedName(name))
+            // A parameter's debug local opens at the function entry and spans the whole body. Inlining a
+            // callee pushes the callee's parameter locals onto the caller's stack with the register each
+            // argument was evaluated into, and an unmodified local argument keeps the caller's register:
+            // the callee's parameter then owns a debug local on the caller's register too. Locals are
+            // serialized as their scope closes, so that inlined local precedes the caller's parameters.
+            // Prefer the local that opens at pc 0 -- the parameter binding itself -- and, among those, the
+            // widest range, so an inlined callee's parameter never stands in for the caller's parameter.
+            const LuauLocalVar *debugLocal = nullptr;
+            for (const auto &local : lpDeserialized->locvars) {
+                if (local.reg != static_cast<int32_t>(i) || local.startpc != 0 || !IsIdentifier(local.varname))
+                    continue;
+                if (debugLocal == nullptr || local.endpc > debugLocal->endpc)
+                    debugLocal = &local;
+            }
+            // tolerate bytecode that records the opening one instruction after the entry
+            if (debugLocal == nullptr)
+                for (const auto &local : lpDeserialized->locvars) {
+                    if (local.reg != static_cast<int32_t>(i) || local.startpc > 1 || !IsIdentifier(local.varname))
+                        continue;
+                    if (debugLocal == nullptr || local.endpc > debugLocal->endpc)
+                        debugLocal = &local;
+                }
+            std::string name = debugLocal != nullptr ? DebugLocalName(debugLocal->varname) : std::format("arg{}", i);
+            while (debugLocal == nullptr && IsReservedName(name))
                 name = "_" + name;
             this->SetGlobalName(i, name);
         }

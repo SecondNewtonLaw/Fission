@@ -12,16 +12,288 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 class ScopeBlockIntroducer {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
+        ScopeDeclarations(statements);
         std::unordered_set<std::string> sink;
         ProcessList(statements, sink);
+        UnwrapHoistedImpls(statements);
+    }
+
+    // Lifted closure implementations must stay visible for the whole chunk; a do-block introduced
+    // around them (to scope registers) would hide them from later call sites.
+    static void UnwrapHoistedImpls(std::vector<std::shared_ptr<Statement>> &body) {
+        std::vector<std::shared_ptr<Statement>> rebuilt;
+        for (auto &stmt : body) {
+            bool flattened = false;
+            if (auto block = std::dynamic_pointer_cast<BlockStatementNode>(stmt); block && block->bEmitAsDoBlock) {
+                const bool hasImpl = std::any_of(block->body.begin(), block->body.end(), [](const std::shared_ptr<Statement> &child) {
+                    const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(child);
+                    return fn && fn->bIsHoistedImpl;
+                });
+                if (hasImpl) {
+                    for (auto &child : block->body)
+                        rebuilt.push_back(child);
+                    flattened = true;
+                }
+            }
+            if (!flattened)
+                rebuilt.push_back(stmt);
+        }
+        body = std::move(rebuilt);
+        for (auto &stmt : body)
+            ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &child) { UnwrapHoistedImpls(child); });
     }
 
   private:
+    // Names a statement reads (or writes) at this lexical level. A nested function body is another
+    // scope: only the names it captures from here count as uses here.
+    static void CollectExprRefs(const std::shared_ptr<Expression> &expr, std::unordered_set<std::string> &refs) {
+        if (!expr)
+            return;
+        if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr); id && id->identifier) {
+            refs.insert(id->identifier->name);
+            return;
+        }
+        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(expr)) {
+            refs.insert(fn->capturedNames.begin(), fn->capturedNames.end());
+            return;
+        }
+        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectExprRefs(child, refs); });
+    }
+
+    // A binding's own name is not a use of an outer binding: counting it made every redeclaration
+    // look like a use of the previous one, so lifetimes of repeated `local temporary` phases chained
+    // into one ever-growing block.
+    static void CollectStatementRefs(const std::shared_ptr<Statement> &stmt, std::unordered_set<std::string> &refs) {
+        if (!stmt)
+            return;
+        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt)) {
+            refs.insert(fn->capturedNames.begin(), fn->capturedNames.end());
+            return;
+        }
+        if (auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
+            CollectExprRefs(declaration->value, refs); // the declared identifier is the binding, not a read
+            return;
+        }
+        if (auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
+            if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration) {
+                CollectExprRefs(call->callee, refs);
+                for (const auto &arg : call->arguments)
+                    CollectExprRefs(arg, refs);
+                return;
+            }
+            if (auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration) {
+                CollectExprRefs(call->calledOn, refs);
+                for (const auto &arg : call->arguments)
+                    CollectExprRefs(arg, refs);
+                return;
+            }
+        }
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectExprRefs(expr, refs); });
+        ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                CollectStatementRefs(child, refs);
+        });
+    }
+
+    static void RecurseFunctionBodies(const std::shared_ptr<Statement> &stmt) {
+        if (!stmt)
+            return;
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) {
+            const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(expr);
+            if (!fn || !fn->lpFunctionBody)
+                return;
+            ScopeDeclarations(fn->lpFunctionBody->body);
+        });
+        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->lpFunctionBody)
+            ScopeDeclarations(fn->lpFunctionBody->body);
+        ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                RecurseFunctionBodies(child);
+        });
+    }
+
+    // Module-level constructs (`export ...`, class declarations) must stay in the list they belong to:
+    // wrapping one in a `do ... end` detaches it from the module's export surface.
+    static bool IsModuleLevel(const std::shared_ptr<Statement> &stmt) {
+        if (!stmt)
+            return false;
+        if (std::dynamic_pointer_cast<ClassDeclarationNode>(stmt) != nullptr)
+            return true;
+        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt); declaration && declaration->bExported)
+            return true;
+        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bExported)
+            return true;
+        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bIsHoistedImpl)
+            return true;
+        return false;
+    }
+
+    // A statement that only introduces a binding (or is a comment) for register-lifetime purposes.
+    static bool IsDeclarationOnly(const std::shared_ptr<Statement> &stmt) {
+        if (!stmt)
+            return true;
+        if (std::dynamic_pointer_cast<CommentNode>(stmt) != nullptr)
+            return true;
+        if (std::dynamic_pointer_cast<VariableDeclarationNode>(stmt) != nullptr)
+            return true;
+        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration)
+            return true;
+        const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt);
+        if (!expression)
+            return false;
+        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+            return true;
+        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+            return true;
+        return false;
+    }
+
+    // Every name a statement binds as a fresh local in this list.
+    static void CollectDeclaredNames(const std::shared_ptr<Statement> &stmt, std::vector<std::string> &out) {
+        if (!stmt)
+            return;
+        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
+            if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier); id && id->identifier)
+                out.push_back(id->identifier->name);
+            return;
+        }
+        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && !fn->bAnonymousInline) {
+            out.push_back(fn->functionName);
+            return;
+        }
+        const auto collectRets = [&](const std::vector<std::shared_ptr<Expression>> &rets) {
+            for (const auto &ret : rets)
+                if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(ret); id && id->identifier)
+                    out.push_back(id->identifier->name);
+        };
+        if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
+            if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+                collectRets(call->rets);
+            else if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+                collectRets(call->rets);
+        }
+    }
+
+    // Per-binding last use in this list. A use extends the latest declaration of that name at or before
+    // it, so a later declaration of the same name opens a fresh binding instead of reusing the old one:
+    // phases like `do local temporary = {...}; use(temporary) end` stay separate.
+    static std::vector<size_t> BindingLastUses(
+        const std::vector<std::shared_ptr<Statement>> &body, const std::vector<std::unordered_set<std::string>> &refs,
+        const std::vector<std::vector<std::string>> &declNames
+    ) {
+        const size_t n = body.size();
+        std::vector<size_t> lifeLastUse(n, 0);
+        std::unordered_map<std::string, size_t> currentDecl;
+        for (size_t i = 0; i < n; ++i) {
+            for (const auto &name : refs[i])
+                if (const auto it = currentDecl.find(name); it != currentDecl.end())
+                    lifeLastUse[it->second] = i;
+            for (const auto &name : declNames[i])
+                currentDecl[name] = i;
+        }
+        return lifeLastUse;
+    }
+
+    // A block scopes away every binding declared inside it, so its end must cover the last use of each
+    // of them; otherwise an inner declaration used later silently turns into a global write.
+    static size_t
+    EncloseDeclaredNames(const std::vector<std::vector<std::string>> &declNames, const std::vector<size_t> &lifeLastUse, size_t start, size_t end) {
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (size_t i = start; i <= end && i < declNames.size(); ++i)
+                if (!declNames[i].empty() && lifeLastUse[i] > end) {
+                    end = lifeLastUse[i];
+                    grew = true;
+                }
+        }
+        return end;
+    }
+
+    // A declaration whose uses all sit inside one contiguous run of this list is wrapped in its own
+    // `do ... end`. The lifter hoists names to the lowest scope dominating every access; for a big
+    // script that leaves dozens of function-scope locals alive to the end, and Luau's 200-register
+    // limit rejects the recompile although the original compiled fine. Wrapping ends the binding's
+    // lifetime at its last use.
+    static void ScopeDeclarations(std::vector<std::shared_ptr<Statement>> &body) {
+        for (const auto &stmt : body)
+            RecurseFunctionBodies(stmt);
+
+        const size_t n = body.size();
+        if (n < 3)
+            return;
+        std::vector<std::unordered_set<std::string>> refs(n);
+        std::vector<std::vector<std::string>> declNames(n);
+        for (size_t i = 0; i < n; ++i) {
+            CollectStatementRefs(body[i], refs[i]);
+            CollectDeclaredNames(body[i], declNames[i]);
+        }
+        const std::vector<size_t> lifeLastUse = BindingLastUses(body, refs, declNames);
+
+        std::vector<std::pair<size_t, size_t>> intervals;
+        for (size_t d = 0; d < n; ++d) {
+            if (declNames[d].empty() || IsModuleLevel(body[d]))
+                continue;
+            const size_t lastUse = lifeLastUse[d];
+            // a binding that dies with the list gains nothing from a block
+            if (lastUse <= d || lastUse + 1 >= n)
+                continue;
+            // enclosing declarations can pull the region to the list end; a block that spans the whole
+            // list scopes nothing away and would only hide top-level constructs from later passes
+            const size_t regionEnd = EncloseDeclaredNames(declNames, lifeLastUse, d, lastUse);
+            if (regionEnd + 1 >= n)
+                continue;
+            const auto regionBegin = body.begin() + static_cast<std::ptrdiff_t>(d);
+            const auto regionEndIt = body.begin() + static_cast<std::ptrdiff_t>(regionEnd) + 1;
+            if (std::any_of(regionBegin, regionEndIt, [](const std::shared_ptr<Statement> &stmt) { return IsModuleLevel(stmt); }))
+                continue;
+            // A region holding only declarations ends no observable lifetime: the values are consumed by
+            // later statements (which the region would have to include) or by closures that keep them.
+            if (std::all_of(regionBegin, regionEndIt, [](const std::shared_ptr<Statement> &stmt) { return IsDeclarationOnly(stmt); }))
+                continue;
+            intervals.emplace_back(d, regionEnd);
+        }
+        if (intervals.empty())
+            return;
+
+        std::vector<size_t> intervalEnd(n, 0);
+        for (const auto [start, end] : intervals)
+            intervalEnd[start] = (std::max)(intervalEnd[start], end + 1);
+
+        struct OpenBlock {
+            std::shared_ptr<BlockStatementNode> block;
+            size_t end;
+        };
+        std::vector<std::shared_ptr<Statement>> rebuilt;
+        std::vector<OpenBlock> open;
+        const auto append = [&](const std::shared_ptr<Statement> &statement) {
+            if (open.empty())
+                rebuilt.push_back(statement);
+            else
+                open.back().block->body.push_back(statement);
+        };
+        for (size_t i = 0; i < n; ++i) {
+            if (intervalEnd[i] != 0) {
+                auto block = Fission::MakeShared<BlockStatementNode>();
+                block->bEmitAsDoBlock = true;
+                append(block);
+                // a child that outlives every enclosing block extends it rather than escaping it
+                for (auto &outer : open)
+                    outer.end = (std::max)(outer.end, intervalEnd[i]);
+                open.push_back({block, intervalEnd[i]});
+            }
+            append(body[i]);
+            while (!open.empty() && open.back().end == i + 1)
+                open.pop_back();
+        }
+        body = std::move(rebuilt);
+    }
+
     // Scope each child list before splitting this list at local redefinitions.
     void ProcessList(
         std::vector<std::shared_ptr<Statement>> &stmts, std::unordered_set<std::string> &refsOut, const std::unordered_set<std::string> *liveOut = nullptr,

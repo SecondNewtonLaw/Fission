@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <limits>
 
 #ifndef NDEBUG
 #if defined(__clang__)
@@ -153,8 +154,76 @@ bool ASTLifter::BeginsDebugLocal(const LiftedInstruction &inst, int32_t reg) con
 }
 
 bool ASTLifter::DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand &target) const {
-    return !m_hoistedRegisters.contains(target.value.reg) &&
-           (m_valueCapturedValues.contains({static_cast<uint8_t>(target.value.reg), target.ssaVersion}) || BeginsDebugLocal(inst, target.value.reg));
+    return !m_hoistedRegisters.contains(target.value.reg) && (m_valueCapturedValues.contains({static_cast<uint8_t>(target.value.reg), target.ssaVersion}) ||
+                                                              BeginsDebugLocal(inst, target.value.reg) || DeclaresLoopLocal(inst, target));
+}
+
+bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const {
+    if (target.type != LiftedOperandType::Register)
+        return false;
+    const SSARef ref{static_cast<uint8_t>(target.value.reg), target.ssaVersion};
+    if (!m_referenceCaptureStarts.contains(ref))
+        return false;
+    const int32_t block = BlockOf(&inst);
+    if (block < 0 || static_cast<size_t>(block) >= m_loopsOfBlock.size() || m_loopsOfBlock[block].empty())
+        return false;
+
+    // The innermost loop holding the definition decides what "after the loop" means.
+    const auto &blocks = m_currentFunction->basicBlocks;
+    std::optional<std::pair<int32_t, int32_t>> loop;
+    for (const auto &header : blocks) {
+        if (header.bType != BlockType::LoopHeader || !header.loopLatch || *header.loopLatch >= blocks.size() || !header.lpHead)
+            continue;
+        const auto *latchTail = blocks[*header.loopLatch].lpTail;
+        if (!latchTail || header.lpHead->instructionIndex > inst.instructionIndex || inst.instructionIndex > latchTail->instructionIndex)
+            continue;
+        if (!loop || latchTail->instructionIndex - header.lpHead->instructionIndex < loop->second - loop->first)
+            loop.emplace(header.lpHead->instructionIndex, latchTail->instructionIndex);
+    }
+    if (!loop)
+        return false;
+
+    // A merge at the header of a loop that encloses the definition carries the value across that
+    // loop's back edge, so the binding has to outlive one iteration. A merge from a loop nested
+    // inside the body is only that inner loop's own state and does not escape this iteration. Phis
+    // have no instruction index, so they are matched against the enclosing loops' header blocks.
+    const auto users = m_currentFunction->users.find(ref);
+    if (users != m_currentFunction->users.end())
+        for (const auto *user : users->second) {
+            if (user->operation != LiftedOperation::PHI)
+                continue;
+            for (const uint32_t loopIndex : m_loopsOfBlock[block])
+                if (loopIndex < m_loops.size() && blocks[m_loops[loopIndex].header].lpHead &&
+                    blocks[m_loops[loopIndex].header].lpHead->instructionIndex <= inst.instructionIndex &&
+                    std::ranges::any_of(blocks[m_loops[loopIndex].header].phiNodes, [&](const LiftedInstruction &phi) { return &phi == user; }))
+                    return false;
+        }
+
+    // CLOSEUPVALS is the compiler saying the captured cell's lifetime ends here. Closing it at the
+    // end of an iteration means the local is created fresh each time round; a cell that survives the
+    // back edge is closed after the loop and needs an enclosing declaration instead.
+    int32_t closeIndex = std::numeric_limits<int32_t>::max();
+    for (const auto &[index, lowest] : m_currentFunction->lpLiftedFunction->upvalueCloses)
+        if (index > inst.instructionIndex && lowest <= target.value.reg) {
+            closeIndex = index;
+            break;
+        }
+    if (closeIndex > loop->second)
+        return false;
+
+    // A read past the back edge outlives one iteration's binding, so it still needs an enclosing
+    // declaration; the hoister supplies that one.
+    if (users == m_currentFunction->users.end())
+        return false;
+    for (const auto *user : users->second) {
+        if (user->operation == LiftedOperation::CAPTURE || user->operation == LiftedOperation::PHI)
+            continue;
+        if (user->instructionIndex < loop->first || user->instructionIndex > loop->second) {
+            ExplainKeep(&inst, "a by-reference captured value is read after its loop", user, nullptr);
+            return false;
+        }
+    }
+    return true;
 }
 
 // A later write to a captured register whose declaration was never emitted (a multret-empty
@@ -449,6 +518,16 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         if (IsDiamondBoolLoad(inst->operands[i]))
             return true;
 
+    // `local x` without an initializer compiles to a nil load nothing reads. Materializing it keeps the
+    // declaration the debug local opens: inlined into nothing, later writes to the recycled register
+    // would resolve to a global instead of that local.
+    if (inst->operation == LiftedOperation::LOAD && inst->operands.size() > 1 && inst->operands[0].type == LiftedOperandType::Register &&
+        inst->operands[1].type == LiftedOperandType::ImmediateNil && BeginsDebugLocal(*inst, inst->operands[0].value.reg)) {
+        const auto users = m_currentFunction->users.find({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
+        if (users == m_currentFunction->users.end() || users->second.empty())
+            return true;
+    }
+
     // loop-cond consumer from another block: inlining would move this call into the loop
     if (m_forcedMaterialization.contains(inst))
         return true;
@@ -725,8 +804,12 @@ bool ASTLifter::InlinesCopy(const LiftedInstruction *inst) {
 
     const SSARef defRef{static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion};
     const auto usersIt = m_currentFunction->users.find(defRef);
+    // SETLIST lists its first element twice (the operand and the implicit use). That is one semantic
+    // consumer, not two, so the source write scan below still applies.
+    const bool doubleSetListUse = usersIt != m_currentFunction->users.end() && usersIt->second.size() == 2 && usersIt->second[0] == usersIt->second[1] &&
+                                  usersIt->second[0]->operation == LiftedOperation::SETLIST;
     if (inst->operands.size() < 2 || inst->operands[1].type != LiftedOperandType::Register || usersIt == m_currentFunction->users.end() ||
-        usersIt->second.size() != 1)
+        (usersIt->second.size() != 1 && !doubleSetListUse))
         return true;
 
     const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
@@ -1089,12 +1172,83 @@ const ASTLifter::ValueReads &ASTLifter::CollectReads(const LiftedInstruction *de
     return reads;
 }
 
+// A table element read is a snapshot: `local top = items[1]` must stay `top` even after
+// `items[1] = ...`. Register versions say nothing about table contents, so a store to the same
+// table at the same key is the barrier that keeps the read from being inlined past it.
+bool ASTLifter::ElementReadStored(const LiftedInstruction *def, const LiftedInstruction *use, int32_t skipIndex) {
+    if (!def || !use || def->operands.size() < 2 || def->operands[1].type != LiftedOperandType::Register)
+        return false;
+    if (def->operation != LiftedOperation::GETTABLE && def->operation != LiftedOperation::GETTABLEKS && def->operation != LiftedOperation::GETTABLEN)
+        return false;
+    // The table's identity is its base binding (register + version); a field load resolves to its base.
+    const auto tableRoot = [&](const LiftedOperand &operand, auto &&self, int depth) -> std::pair<int32_t, int32_t> {
+        if (operand.type != LiftedOperandType::Register || depth > 6)
+            return operand.type == LiftedOperandType::Register ? std::pair<int32_t, int32_t>{operand.value.reg, operand.ssaVersion}
+                                                               : std::pair<int32_t, int32_t>{-1, -1};
+        const auto *definition = m_currentFunction->GetDefinition(operand);
+        if (definition &&
+            (definition->operation == LiftedOperation::GETTABLE || definition->operation == LiftedOperation::GETTABLEKS ||
+             definition->operation == LiftedOperation::GETTABLEN) &&
+            definition->operands.size() > 1)
+            return self(definition->operands[1], self, depth + 1);
+        return definition ? std::pair<int32_t, int32_t>{operand.value.reg, operand.ssaVersion} : std::pair<int32_t, int32_t>{operand.value.reg, -1};
+    };
+    if (!m_currentFunction->GetDefinition(def->operands[1]))
+        return false;
+    const auto readRoot = tableRoot(def->operands[1], tableRoot, 0);
+
+    // The key each access uses: the same register binding, or the same literal index/constant.
+    const auto sameKey = [&](const LiftedInstruction &store) {
+        switch (def->operation) {
+        case LiftedOperation::GETTABLEN:
+            return store.operation == LiftedOperation::SETTABLEN && store.operands.size() > 2 && def->operands.size() > 2 &&
+                   store.operands[2].value.imm.n == def->operands[2].value.imm.n;
+        case LiftedOperation::GETTABLEKS:
+            return store.operation == LiftedOperation::SETTABLEKS && store.operands.size() > 2 && def->operands.size() > 2 &&
+                   store.operands[2].value.imm.k == def->operands[2].value.imm.k;
+        default:
+            if (store.operation != LiftedOperation::SETTABLE || store.operands.size() < 3 || def->operands.size() < 3)
+                return false;
+            const auto &a = def->operands[2];
+            const auto &b = store.operands[2];
+            if (a.type != LiftedOperandType::Register || b.type != LiftedOperandType::Register)
+                return a.type == b.type && a.ssaVersion == b.ssaVersion;
+            return (a.value.reg == b.value.reg && a.ssaVersion == b.ssaVersion) ||
+                   (!m_currentFunction->GetVarName(a.value.reg, a.ssaVersion).empty() &&
+                    m_currentFunction->GetVarName(a.value.reg, a.ssaVersion) == m_currentFunction->GetVarName(b.value.reg, b.ssaVersion));
+        }
+    };
+
+    const int32_t home = BlockOf(def);
+    if (home < 0)
+        return false;
+    return ChangedOnPath(def, use, [&](const LiftedInstruction &inst) {
+        if (inst.instructionIndex == skipIndex)
+            return false;
+        switch (inst.operation) {
+        case LiftedOperation::SETTABLE:
+        case LiftedOperation::SETTABLEKS:
+        case LiftedOperation::SETTABLEN:
+            break;
+        default:
+            return false;
+        }
+        if (inst.operands.size() < 2 || inst.operands[1].type != LiftedOperandType::Register)
+            return false;
+        return tableRoot(inst.operands[1], tableRoot, 0) == readRoot && sameKey(inst);
+    });
+}
+
 bool ASTLifter::InputRebound(const LiftedInstruction *def, const LiftedInstruction *use, int32_t skipIndex, bool sameRegister) {
     const auto &reads = CollectReads(def);
     if (reads.incomplete)
         return true;
     if (reads.registers.empty())
         return false;
+    if (ElementReadStored(def, use, skipIndex)) {
+        ExplainKeep(def, "an element read is stored over before its use", use, nullptr);
+        return true;
+    }
     const LiftedInstruction *barrier = nullptr;
     const bool rebound = ChangedOnPath(def, use, [&](const LiftedInstruction &inst) {
         if (inst.instructionIndex == skipIndex)
@@ -1107,6 +1261,15 @@ bool ASTLifter::InputRebound(const LiftedInstruction *def, const LiftedInstructi
             inst.operation == LiftedOperation::CALL || inst.operation == LiftedOperation::CALLFB || inst.operation == LiftedOperation::NAMECALL;
         for (size_t n = 0; n < reads.registers.size(); ++n) {
             const auto &input = reads.registers[n];
+            // An operand that inlines renders as its own expression, so its register's binding never
+            // appears in the output and a same-named write elsewhere cannot be read through it. Without
+            // this, sibling arguments of one call (each reusing the same scratch registers) look like
+            // they overwrite each other's inputs and the whole argument run is forced to stay declared.
+            // A merged (phi) value is excluded: it may still be declared and read by name even when its
+            // if-expression form is what renders, so it keeps the ordinary rebinding check.
+            if (const auto *inputDef = m_currentFunction->GetDefinition(input);
+                inputDef && inputDef != def && inputDef->operation != LiftedOperation::PHI && ShouldInline(inputDef))
+                continue;
             const auto inputName = m_currentFunction->GetVarName(input.value.reg, input.ssaVersion);
             for (const auto &output : outputs->second) {
                 LiftedOperand written{};
@@ -1287,10 +1450,10 @@ const LiftedInstruction *ASTLifter::ValueReader(const SSARef &ref) const {
     return reader;
 }
 
-std::optional<SSARef> ASTLifter::InlinedChainInto(const LiftedInstruction &inst, const LiftedInstruction *target) {
+std::optional<SSARef> ASTLifter::InlinedChainInto(const LiftedInstruction &inst, const LiftedInstruction *target, int depthLimit) {
     const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
     const LiftedInstruction *current = &inst;
-    for (int depth = 0; depth < 16 && BlockOf(current) == BlockOf(target); ++depth) {
+    for (int depth = 0; depth < depthLimit && BlockOf(current) == BlockOf(target); ++depth) {
         // a method setup belongs to the call that follows it
         if (current->operation == LiftedOperation::NAMECALL || current->operation == LiftedOperation::NAMECALLUDATA) {
             auto next = static_cast<size_t>(current->instructionIndex) + 1;
@@ -1352,7 +1515,9 @@ bool ASTLifter::ReadLocationChanged(const LiftedInstruction *def) {
     const auto &reads = CollectReads(def);
     if (reads.incomplete)
         return true;
-    if (!reads.capturedLocal && reads.globals.empty() && reads.upvalues.empty())
+    const bool elementRead =
+        def->operation == LiftedOperation::GETTABLE || def->operation == LiftedOperation::GETTABLEKS || def->operation == LiftedOperation::GETTABLEN;
+    if (!elementRead && !reads.capturedLocal && reads.globals.empty() && reads.upvalues.empty())
         return false;
     const auto defs = m_defsByInstruction.find(def);
     if (defs == m_defsByInstruction.end())
@@ -1374,7 +1539,7 @@ bool ASTLifter::ReadLocationChanged(const LiftedInstruction *def) {
     if (users == m_currentFunction->users.end())
         return false;
     return std::ranges::any_of(users->second, [&](const LiftedInstruction *user) {
-        return ChangedOnPath(def, user, [&](const LiftedInstruction &inst) { return writes(inst, user); });
+        return (elementRead && ElementReadStored(def, user, -1)) || ChangedOnPath(def, user, [&](const LiftedInstruction &inst) { return writes(inst, user); });
     });
 }
 
@@ -1591,7 +1756,25 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
             ExplainKeep(def, "intervening call would execute first", use, &insts[k]);
             return true;
         }
-        if ((CanOperationRaise(insts[k].operation) || KeyMayRaise(insts[k])) && !elementAfterDef(insts[k])) {
+        // A sibling argument's raising operation that also renders at this same use evaluates after
+        // `def` inside the emitted argument list (arguments keep bytecode order), so moving `def` past
+        // it reorders nothing. This is what lets a whole call's argument run inline: each arithmetic
+        // chain otherwise blocks the one before it. The callee is excluded: in `f(a, b)` the callee is
+        // evaluated before every argument, so a value that ran before the lookup cannot move past it.
+        const auto calleeOfUse = [&]() -> const LiftedInstruction * {
+            if (use->operation != LiftedOperation::CALL && use->operation != LiftedOperation::CALLFB)
+                return nullptr;
+            if (use->operands.empty() || use->operands[0].type != LiftedOperandType::Register)
+                return nullptr;
+            const LiftedInstruction *callee = m_currentFunction->GetDefinition(use->operands[0]);
+            while (callee && callee->operation == LiftedOperation::MOVE && ShouldInline(callee))
+                callee = m_currentFunction->GetDefinition(callee->operands[1]);
+            return callee;
+        };
+        // The walk here crosses a whole call argument run (the register-pressure case builds ten 19-term
+        // sums), which is longer than the short-chain cap the ordering checks use.
+        const bool rendersAtSameUse = ShouldInline(&insts[k]) && &insts[k] != calleeOfUse() && InlinedChainInto(insts[k], use, 256).has_value();
+        if (!rendersAtSameUse && (CanOperationRaise(insts[k].operation) || KeyMayRaise(insts[k])) && !elementAfterDef(insts[k])) {
             ExplainKeep(def, "intervening evaluation can raise", use, &insts[k]);
             return true;
         }

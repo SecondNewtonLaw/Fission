@@ -344,6 +344,25 @@ class ScopeAwareRenamer {
             RenameStmt(fn->lpFunctionBody, rename, *use);
             return;
         }
+        if (expr->nodeKind == ASTNodeKind::LiteralValue) {
+            const auto literal = std::static_pointer_cast<LiteralNode>(expr);
+            if (literal->bIsTableLiteral) {
+                // A constructor field's key is a literal name (`{y = 2}`), not a reference to a binding
+                // named `y`; renaming a local must never rewrite it. Only a computed key
+                // (`{[k] = 2}`, a TableBinaryExpression) holds a real expression. A plain element that
+                // happens to be a binary expression (`{a .. b}`) is not a field and is renamed whole.
+                const auto table = std::static_pointer_cast<TableLiteralNode>(expr);
+                for (const auto &element : table->expressions) {
+                    if (element && element->nodeKind == ASTNodeKind::BinaryExpression && std::static_pointer_cast<BinaryExpressionNode>(element)->op == "=") {
+                        const auto field = std::static_pointer_cast<BinaryExpressionNode>(element);
+                        RenameExpr(field->right, rename, shadowed);
+                        continue;
+                    }
+                    RenameExpr(element, rename, shadowed);
+                }
+                return;
+            }
+        }
         ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { RenameExpr(child, rename, shadowed); });
     }
 

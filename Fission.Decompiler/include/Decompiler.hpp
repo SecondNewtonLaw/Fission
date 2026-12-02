@@ -101,6 +101,12 @@ class Decompiler {
     // CommonDecompilerEntry converts pipeline exceptions into FailedToDecompile.
     DecompilationResult
     CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, DecompilerFlags flags, uint32_t targetBytecodeId);
+    // CommonDecompilerEntry runs every rewriter over an AST nested one node per source level. Deeply
+    // nested input overflows a default stack in those recursive walks, so the pipeline runs on a
+    // dedicated thread with a larger stack.
+    DecompilationResult CommonDecompilerEntryOnLargeStack(
+        const std::string &bytecode, Fission::InstructionDecoder *decoder, DecompilerFlags flags, uint32_t targetBytecodeId = UINT32_MAX
+    );
 
   public:
     DecompilationResult

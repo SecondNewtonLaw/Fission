@@ -206,10 +206,18 @@ class LoopVariableRenamer {
             return;
         }
         case ASTNodeKind::IfStatement: {
-            const auto ifs = std::static_pointer_cast<IfStatementNode>(stmt);
-            WalkExpr(ifs->condition, active);
-            WalkStmt(ifs->thenBranch, active);
-            WalkStmt(ifs->elseBranch, active);
+            // An `elseif` chain is a right-nested else -> if chain; walking it as a recursion costs one
+            // frame per arm, and combined with the arm bodies' nesting it overflows the stack on
+            // branch-heavy programs. Walk the chain as a loop instead.
+            std::shared_ptr<Statement> current = stmt;
+            while (current && current->nodeKind == ASTNodeKind::IfStatement) {
+                const auto ifs = std::static_pointer_cast<IfStatementNode>(current);
+                WalkExpr(ifs->condition, active);
+                WalkStmt(ifs->thenBranch, active);
+                current = ifs->elseBranch;
+            }
+            if (current)
+                WalkStmt(current, active);
             return;
         }
         case ASTNodeKind::BlockStatement: {
@@ -249,73 +257,82 @@ class LoopVariableRenamer {
     }
 
     // Hunt for closures inside an expression. Register namespace is fresh, but lexical parent names remain occupied.
-    void WalkExpr(const std::shared_ptr<Expression> &expr, const std::unordered_set<std::string> &active) {
-        if (!expr)
+    // Iterative: literals like a 300-term `and` chain nest one binary per term, and recursing per
+    // node overflows the stack on branch-heavy code.
+    void WalkExpr(const std::shared_ptr<Expression> &root, const std::unordered_set<std::string> &active) {
+        if (!root)
             return;
-        switch (expr->nodeKind) {
-        case ASTNodeKind::FunctionDeclarationNode: {
-            const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
-            if (fn->lpFunctionBody) {
-                std::unordered_set<std::string> fresh = active;
-                for (const auto &[_, arg] : fn->argumentsNames)
-                    if (arg)
-                        AddBinding(arg->argumentName, fresh);
-                WalkBlock(fn->lpFunctionBody->body, fresh);
+        std::vector<std::shared_ptr<Expression>> pending{root};
+        while (!pending.empty()) {
+            Fission::CheckDecompileDeadline();
+            const std::shared_ptr<Expression> expr = std::move(pending.back());
+            pending.pop_back();
+            if (!expr)
+                continue;
+            switch (expr->nodeKind) {
+            case ASTNodeKind::FunctionDeclarationNode: {
+                const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
+                if (fn->lpFunctionBody) {
+                    std::unordered_set<std::string> fresh = active;
+                    for (const auto &[_, arg] : fn->argumentsNames)
+                        if (arg)
+                            AddBinding(arg->argumentName, fresh);
+                    WalkBlock(fn->lpFunctionBody->body, fresh);
+                }
+                break;
             }
-            return;
-        }
-        case ASTNodeKind::CallExpression: {
-            const auto call = std::static_pointer_cast<CallExpressionNode>(expr);
-            WalkExpr(call->callee, active);
-            for (auto &a : call->arguments)
-                WalkExpr(a, active);
-            return;
-        }
-        case ASTNodeKind::MethodCallExpression: {
-            const auto nc = std::static_pointer_cast<NameCallExpressionNode>(expr);
-            WalkExpr(nc->calledOn, active);
-            for (auto &a : nc->arguments)
-                WalkExpr(a, active);
-            return;
-        }
-        case ASTNodeKind::MemberExpression: {
-            const auto mem = std::static_pointer_cast<MemberExpressionNode>(expr);
-            WalkExpr(mem->table, active);
-            WalkExpr(mem->key, active);
-            return;
-        }
-        case ASTNodeKind::IndexExpression: {
-            const auto idx = std::static_pointer_cast<IndexExpressionNode>(expr);
-            WalkExpr(idx->left, active);
-            WalkExpr(idx->right, active);
-            return;
-        }
-        case ASTNodeKind::BinaryExpression:
-        case ASTNodeKind::TableBinaryExpression: {
-            const auto bin = std::static_pointer_cast<BinaryExpressionNode>(expr);
-            WalkExpr(bin->left, active);
-            WalkExpr(bin->right, active);
-            return;
-        }
-        case ASTNodeKind::CompoundAssignment: {
-            const auto cmp = std::static_pointer_cast<CompoundBinaryExpressionNode>(expr);
-            WalkExpr(cmp->left, active);
-            WalkExpr(cmp->right, active);
-            return;
-        }
-        case ASTNodeKind::UnaryExpression: {
-            const auto un = std::static_pointer_cast<UnaryExpressionNode>(expr);
-            WalkExpr(un->operand, active);
-            return;
-        }
-        case ASTNodeKind::LiteralValue:
-            if (const auto tbl = AsLiteral<TableLiteralNode>(expr)) {
-                for (auto &e : tbl->expressions)
-                    WalkExpr(e, active);
+            case ASTNodeKind::CallExpression: {
+                const auto call = std::static_pointer_cast<CallExpressionNode>(expr);
+                pending.push_back(call->callee);
+                for (const auto &argument : call->arguments)
+                    pending.push_back(argument);
+                break;
             }
-            break;
-        default:
-            break;
+            case ASTNodeKind::MethodCallExpression: {
+                const auto nc = std::static_pointer_cast<NameCallExpressionNode>(expr);
+                pending.push_back(nc->calledOn);
+                for (const auto &argument : nc->arguments)
+                    pending.push_back(argument);
+                break;
+            }
+            case ASTNodeKind::MemberExpression: {
+                const auto mem = std::static_pointer_cast<MemberExpressionNode>(expr);
+                pending.push_back(mem->table);
+                pending.push_back(mem->key);
+                break;
+            }
+            case ASTNodeKind::IndexExpression: {
+                const auto idx = std::static_pointer_cast<IndexExpressionNode>(expr);
+                pending.push_back(idx->left);
+                pending.push_back(idx->right);
+                break;
+            }
+            case ASTNodeKind::BinaryExpression:
+            case ASTNodeKind::TableBinaryExpression: {
+                const auto bin = std::static_pointer_cast<BinaryExpressionNode>(expr);
+                pending.push_back(bin->left);
+                pending.push_back(bin->right);
+                break;
+            }
+            case ASTNodeKind::CompoundAssignment: {
+                const auto cmp = std::static_pointer_cast<CompoundBinaryExpressionNode>(expr);
+                pending.push_back(cmp->left);
+                pending.push_back(cmp->right);
+                break;
+            }
+            case ASTNodeKind::UnaryExpression: {
+                const auto un = std::static_pointer_cast<UnaryExpressionNode>(expr);
+                pending.push_back(un->operand);
+                break;
+            }
+            case ASTNodeKind::LiteralValue:
+                if (const auto tbl = AsLiteral<TableLiteralNode>(expr))
+                    for (const auto &element : tbl->expressions)
+                        pending.push_back(element);
+                break;
+            default:
+                break;
+            }
         }
     }
 };

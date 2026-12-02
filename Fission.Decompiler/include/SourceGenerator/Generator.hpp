@@ -106,8 +106,20 @@ class SourceGenerator : public Visitor {
         auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(type);
         return !id || !id->identifier || id->identifier->name != "nil";
     }
+    // `("a%*b"):format(x)` renders as an interpolated string literal, which is not a prefix
+    // expression: as a method/call receiver it must be parenthesized (`` `a{x}b`:m() `` is invalid).
+    static bool RendersAsInterpolation(const std::shared_ptr<Expression> &e) {
+        auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(e);
+        if (!nameCall || nameCall->bIsVariadicCall || nameCall->arguments.empty())
+            return false;
+        if (!AsLiteral<StringLiteralNode>(nameCall->calledOn))
+            return false;
+        auto method = std::dynamic_pointer_cast<IdentifierExpressionNode>(nameCall->callWhat);
+        return method && method->identifier && method->identifier->name == "format";
+    }
+
     void EmitPrefix(const std::shared_ptr<Expression> &e) {
-        if (e == nullptr || IsPrefixSafe(e)) {
+        if (e == nullptr || (IsPrefixSafe(e) && !RendersAsInterpolation(e))) {
             if (e != nullptr)
                 e->Accept(this);
             return;

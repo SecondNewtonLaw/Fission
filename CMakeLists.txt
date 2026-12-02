@@ -513,6 +513,9 @@ if (BUILD_TESTING)
             Fission.Tests/Decompiler/ClassDeclarations.cpp
             Fission.Tests/Decompiler/CheckPendingRegressions.cpp
             Fission.Tests/Decompiler/ScopeCaptureRegressions.cpp
+            Fission.Tests/Decompiler/RosettaIntegrationRegressions.cpp
+            Fission.Tests/Decompiler/MethodReceiverInliningRegressions.cpp
+            Fission.Tests/Decompiler/RecycledRegisterDeclarations.cpp
             Fission.Tests/Decompiler/FuzzCampaignRegressions.cpp
             Fission.Tests/Decompiler/FuzzRecompileRegressions.cpp
             Fission.Tests/Decompiler/FuzzRecompileLoopSyntaxRegressions.cpp

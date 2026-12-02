@@ -21,6 +21,8 @@
 #include "SourceGenerator/Generator.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <regex>
 #include <set>
@@ -437,6 +439,54 @@ TEST_CASE("Regress: nested table constructors up to the register limit decompile
     Decompiler decompiler{};
     const auto result = decompiler.DecompileTestCode(source, static_cast<DecompilerFlags>(0), Luau::CompileOptions{});
     REQUIRE(result.resultCode == DecompileResult::Success);
+}
+
+TEST_CASE("Regress: deeply nested branches decompile without overflowing the stack", "[Decompiler][Regression][Robustness][Branches]") {
+    EnableLuauFFlagsOnce();
+    // Every rewriter walks the AST recursively, one frame per nesting level, and long `and` chains
+    // nest one binary node per term. Both used to overflow the caller's default stack (exit
+    // 0xC00000FD), so they share one program here: the decompiler must return a result, not crash.
+    constexpr int kDepth = 400;
+    std::string source = "local acc = 0\n";
+    for (int i = 0; i < kDepth; ++i)
+        source += "if acc >= " + std::to_string(-i) + " then\nacc += 1\n";
+    source += "acc += 1\n";
+    for (int i = 0; i < kDepth; ++i)
+        source += "end\n";
+    std::string chain = "local flag = true\nif flag";
+    for (int i = 0; i < kDepth; ++i)
+        chain += " and flag";
+    chain += " then\nacc += 1\nend\nprint(acc)\n";
+    source += chain;
+
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileTestCode(source, static_cast<DecompilerFlags>(0), Luau::CompileOptions{1, 2});
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    CHECK(result.decompilationOutput.find("print(acc)") != std::string::npos);
+}
+
+TEST_CASE("Regress: branch-heavy shuffled bytecode decompiles without overflowing the stack", "[Decompiler][Regression][Robustness][Branches]") {
+    // rosetta cases/deep_branches.luau at O0g2+x2: 150 nested if/else, a 300-arm elseif chain and 300
+    // short-circuit conditions. The lifted AST nests ~900 levels, and every rewriter walks it
+    // recursively, so this used to take the process down with exit 0xC00000FD (stack overflow).
+    std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/deep_branches_shuffled.luauc", std::ios::binary);
+    REQUIRE(input);
+    const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    REQUIRE_FALSE(bytecode.empty());
+
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, static_cast<DecompilerFlags>(0));
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    CHECK_FALSE(result.decompilationOutput.empty());
+    // the whole branch-heavy program is present, not just the first few statements
+    CHECK(result.decompilationOutput.find("print(") != std::string::npos);
+    CHECK(result.decompilationOutput.size() > 100000);
+    // Full VM trace parity: the decompiled program must recompile and print the same three lines as
+    // the original bytecode.
+    integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{0, 2}, "math.randomseed(0)");
+    const auto recompiled = Luau::compile(result.decompilationOutput, Luau::CompileOptions{1, 1});
+    CHECK_FALSE(recompiled.empty());
+    CHECK(recompiled.front() != '\0');
 }
 
 TEST_CASE("Regress: tables nested through closures past 256 levels decompile", "[Decompiler][Regression][Robustness]") {

@@ -622,7 +622,9 @@ std::shared_ptr<Expression> ASTLifter::LiftSetListElement(const LiftedInstructio
     return expr ? expr : std::static_pointer_cast<Expression>(Fission::MakeShared<NilLiteralNode>());
 }
 
-bool ASTLifter::RenderClosureInPlace(const LiftedInstruction &closure, const std::shared_ptr<FunctionDeclarationNode> &function, bool anonymous) {
+bool ASTLifter::RenderClosureInPlace(
+    const LiftedInstruction &closure, const std::shared_ptr<FunctionDeclarationNode> &function, bool anonymous, bool capturesSelf
+) {
     const SSARef ref{static_cast<uint8_t>(closure.operands[0].value.reg), closure.operands[0].ssaVersion};
     if (const auto slots = m_closureSlots.find(ref); slots != m_closureSlots.end()) {
         function->bAnonymousInline = true;
@@ -643,18 +645,21 @@ bool ASTLifter::RenderClosureInPlace(const LiftedInstruction &closure, const std
             return true;
         }
     }
-    if (!anonymous)
+    if (!anonymous && capturesSelf)
         return false;
     // `(function(...) ... end)(args)`: a nameless closure called where it is made
-    if (const auto *call = SoleUser(ref); call && (call->operation == LiftedOperation::CALL || call->operation == LiftedOperation::CALLFB) &&
-                                          call->operands[0].value.reg == ref.regIndex && call->operands[0].ssaVersion == ref.version &&
-                                          BlockOf(call) == BlockOf(&closure)) {
-        function->bAnonymousInline = true;
-        function->bIsLocalDeclaration = false;
-        m_inlineableClosures[ref] = function;
-        return true;
-    }
-    // `t[k] = function() ... end`: a nameless closure stored right after its captures
+    if (anonymous)
+        if (const auto *call = SoleUser(ref); call && (call->operation == LiftedOperation::CALL || call->operation == LiftedOperation::CALLFB) &&
+                                              call->operands[0].value.reg == ref.regIndex && call->operands[0].ssaVersion == ref.version &&
+                                              BlockOf(call) == BlockOf(&closure)) {
+            function->bAnonymousInline = true;
+            function->bIsLocalDeclaration = false;
+            m_inlineableClosures[ref] = function;
+            return true;
+        }
+    // `t[k] = function() ... end`: a closure stored right after its captures. A named closure qualifies
+    // too as long as its body does not read its own name: the field assignment is the binding
+    // (`T.k = function ... end`), while a declared local would shadow the table it is stored into.
     const auto readsRef = [&](const LiftedOperand &operand) {
         return operand.type == LiftedOperandType::Register && operand.value.reg == ref.regIndex && operand.ssaVersion == ref.version;
     };
@@ -674,6 +679,8 @@ bool ASTLifter::RenderClosureInPlace(const LiftedInstruction &closure, const std
         }
     }
     // `return function() ... end`: a nameless closure whose one use is its own block's return
+    if (!anonymous)
+        return false;
     const auto users = m_currentFunction->users.find(ref);
     if (users == m_currentFunction->users.end() || users->second.size() != 1 || users->second.front()->operation != LiftedOperation::RETURN ||
         BlockOf(users->second.front()) != BlockOf(&closure))
@@ -1667,9 +1674,12 @@ std::shared_ptr<TableLiteralNode> ASTLifter::RenderTableLiteral(const LiftedInst
             const auto setListElements = SetListElements(candidate);
             for (size_t k = 0; k < setListElements.size(); k++)
                 elements.push_back(store.closureSlots[k] ? value(setListElements[k], true) : LiftSetListElement(candidate, k, true));
-            // a fixed-count SETLIST truncated its last element to one value: `{a, (g())}`
+            // a fixed-count SETLIST truncated its last element to one value: `{a, (g())}`. The call can be
+            // reached through a move when the element slot was not the call's own base register.
             if (!setListElements.empty() && candidate.operands.size() > 2 && candidate.operands[2].value.imm.n != 0 && !elements.empty()) {
                 const auto *ldef = m_currentFunction->GetDefinition(setListElements.back());
+                for (int guard = 0; ldef && ldef->operation == LiftedOperation::MOVE && !ldef->operands.empty() && guard < 8; ++guard)
+                    ldef = ldef->operands[1].type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(ldef->operands[1]) : nullptr;
                 if (ldef &&
                     (ldef->operation == LiftedOperation::CALL || ldef->operation == LiftedOperation::CALLFB || ldef->operation == LiftedOperation::NAMECALL) &&
                     IsMultretCall(*ldef, ldef->instructionIndex)) {

@@ -507,6 +507,8 @@ class FunctionDeclarationNode : public Expression {
     bool bIsLocalDeclaration = false; // to be defined in lifter. If the only usage of this is inside of a function, and such function holds no debug name.
     // Emit a single-use call-argument closure at its expression site.
     bool bAnonymousInline = false;
+    // A body hoisted by the closure-lifting pass: it must stay visible for the whole chunk.
+    bool bIsHoistedImpl = false;
     std::shared_ptr<BlockStatementNode> lpFunctionBody = nullptr;
     std::unordered_set<std::string> capturedNames{};
 

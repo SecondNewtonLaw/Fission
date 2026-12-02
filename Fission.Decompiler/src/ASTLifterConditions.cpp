@@ -123,9 +123,18 @@ std::optional<ASTLifter::BoolMaterialization> ASTLifter::DetectBooleanMaterializ
     return BoolMaterialization{assignment, mIdx};
 }
 
+// `name` is the rendered spelling a debug local bound to `rendered` can take: the name itself, or the
+// name with the pass's numeric shadow suffix (`n5_2`).
+static bool RendersAsDebugLocal(std::string_view name, std::string_view rendered) {
+    if (name == rendered)
+        return true;
+    return name.size() > rendered.size() + 1 && name.starts_with(rendered) && name[rendered.size()] == '_' &&
+           std::ranges::all_of(name.substr(rendered.size() + 1), [](char c) { return c >= '0' && c <= '9'; });
+}
+
 void ASTLifter::HoistPhiLocals(
-    int32_t mergeIdx, uint32_t stopBlockId, const std::shared_ptr<IfStatementNode> &ifStmt, std::vector<std::shared_ptr<Statement>> &nodes,
-    const boost::unordered_flat_set<int32_t> &definedBeforeBranches
+    int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,
+    std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches
 ) {
     if (mergeIdx < 0 || mergeIdx >= static_cast<int32_t>(m_currentFunction->basicBlocks.size()))
         return;
@@ -144,6 +153,31 @@ void ASTLifter::HoistPhiLocals(
         branches.push_back(b);
     if (auto *b = branchBody(ifStmt->elseBranch))
         branches.push_back(b);
+
+    // Does `block` run before the test? A value produced there is live at the branch and is what the
+    // merge names, so it belongs to a binding that already exists.
+    const auto dominatesHeader = [&](int32_t block) {
+        if (block < 0)
+            return false;
+        if (!m_dominators)
+            m_dominators = AnalyzeDenominators(*m_currentFunction);
+        for (int32_t cursor = static_cast<int32_t>(headerBlockId); cursor >= 0;) {
+            if (cursor == block)
+                return true;
+            const auto idom = m_dominators->find(cursor);
+            if (idom == m_dominators->end() || idom->second.idom == cursor)
+                return false;
+            cursor = idom->second.idom;
+        }
+        return false;
+    };
+
+    // Names this block already declares: a second `local` of the same name would shadow the first.
+    std::unordered_set<std::string> declaredInBlock;
+    for (const auto &stmt : nodes)
+        if (const auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt))
+            if (const auto ident = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier); ident && ident->identifier)
+                declaredInBlock.insert(ident->identifier->name);
 
     for (const auto &phi : mergeBlock.phiNodes) {
         if (phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register)
@@ -201,8 +235,66 @@ void ASTLifter::HoistPhiLocals(
 
         // Declare only new branch-local merges. Existing outer bindings and enclosing stop-block phis
         // must keep their owning scope or branch declarations will shadow the value seen after the merge.
-        if (needsHoist && !definedBeforeBranches.contains(reg) && mergeIdx != static_cast<int32_t>(stopBlockId)) {
+        bool hoist = needsHoist && mergeIdx != static_cast<int32_t>(stopBlockId);
+        if (hoist && definedBeforeBranches.contains(reg)) {
+            // The register slot already holds a value from an enclosing scope, but that alone does not
+            // prove the merge targets the same binding: the allocator recycles dead slots, so the
+            // enclosing value may be an unrelated temporary (`v28`) while the branch declarations open
+            // a *new* debug local in the same slot (`n211`). Converting those declarations to
+            // assignments while suppressing the hoist leaks them to a global. The debug local that
+            // supplies the merged name gives the answer: if it was already open when the test ran, the
+            // name is the enclosing binding and the arms must assign it; if it opens with the branch,
+            // the name is new here and its declaration has to be hoisted.
+            bool nameOpenBeforeTest = false;
+            bool nameNamesAJoint = false;
+            for (const auto &local : m_currentFunction->lpLiftedFunction->lpDeserialized->locvars) {
+                if (local.reg != reg || local.varname.empty())
+                    continue;
+                if (!RendersAsDebugLocal(name, m_currentFunction->DebugLocalName(local.varname)))
+                    continue;
+                nameNamesAJoint = true;
+                nameOpenBeforeTest |= headerIndex >= 0 && local.startpc <= headerIndex && headerIndex < local.endpc;
+            }
+            // A phi that consumes a value produced before the test merges into the slot's existing
+            // binding (`local x = a or b` keeps the tested `a`), so the arms must keep assigning it.
+            bool mergesPriorValue = false;
+            for (size_t input = 1; input < phi.operands.size() && !mergesPriorValue; ++input) {
+                const auto &operand = phi.operands[input];
+                if (operand.type != LiftedOperandType::Register)
+                    continue;
+                if (const auto *definition = m_currentFunction->GetDefinition(operand))
+                    mergesPriorValue = dominatesHeader(BlockOf(definition));
+            }
+            hoist = nameNamesAJoint && !nameOpenBeforeTest && !mergesPriorValue && !declaredInBlock.contains(name);
+        }
+        // A merge value that is tested again by an enclosing short-circuit (`local a = (if c then x else y) or
+        // z`) belongs to that expression's binding, which the enclosing statement declares. Declaring it at
+        // this merge would put the binding inside the inner value's scope, so the outer assignment would read
+        // a freshly shadowed local instead of the value computed here.
+        if (hoist) {
+            const SSARef merged{static_cast<uint8_t>(reg), phi.operands[0].ssaVersion};
+            // The tested value can be moved into another register before the test (`or`/`and` on a merged
+            // value); follow one move hop so the guard still recognises the short-circuit consumer.
+            std::vector<const LiftedInstruction *> pendingUsers;
+            if (const auto users = m_currentFunction->users.find(merged); users != m_currentFunction->users.end())
+                pendingUsers.assign(users->second.begin(), users->second.end());
+            for (size_t index = 0; index < pendingUsers.size() && index < 16 && hoist; ++index) {
+                const auto *user = pendingUsers[index];
+                if (user->operation == LiftedOperation::JUMPIF || user->operation == LiftedOperation::JUMPIFNOT ||
+                    user->operation == LiftedOperation::JUMPXEQK || user->operation == LiftedOperation::CAPTURE) {
+                    hoist = false;
+                    break;
+                }
+                if (user->operation == LiftedOperation::MOVE && !user->operands.empty() && user->operands[0].type == LiftedOperandType::Register) {
+                    const SSARef moved{static_cast<uint8_t>(user->operands[0].value.reg), user->operands[0].ssaVersion};
+                    if (const auto users = m_currentFunction->users.find(moved); users != m_currentFunction->users.end())
+                        pendingUsers.insert(pendingUsers.end(), users->second.begin(), users->second.end());
+                }
+            }
+        }
+        if (hoist) {
             nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(name)));
+            declaredInBlock.insert(name);
             m_definedRegisters.insert(reg);
         }
     }
@@ -253,7 +345,8 @@ ASTLifter::SharedTailRegion(uint32_t start, uint32_t stop, size_t maxInstruction
     while (!pending.empty()) {
         const uint32_t id = pending.back();
         pending.pop_back();
-        if (id == stop || id == loopExit)
+        // the enclosing loop's latch leaves the body: it bounds a copied tail like the loop exit does
+        if (id == stop || id == loopExit || IsInnermostLoopLatch(id))
             continue;
         if (id >= blocks.size())
             return std::nullopt;
@@ -387,6 +480,91 @@ bool ASTLifter::IsInnermostLoopLatch(uint32_t blockId) const {
     if (latch.loopHeader.has_value() && *latch.loopHeader < blocks.size())
         return blocks[*latch.loopHeader].loopExit == loopExit;
     return false;
+}
+
+void ASTLifter::BuildPostDominators() {
+    m_postDominators.clear();
+    m_postDominatorsBuilt = true;
+    if (!m_currentFunction)
+        return;
+    const auto &blocks = m_currentFunction->basicBlocks;
+    if (blocks.empty())
+        return;
+    const int32_t virtualExit = static_cast<int32_t>(blocks.size());
+    AnalyzedFunction reversed;
+    BasicBlock exitBlock;
+    exitBlock.dwBlockId = static_cast<uint32_t>(virtualExit);
+    reversed.basicBlocks.push_back(exitBlock);
+    // derive the reverse edges from the successor lists: `predecessors` need not be populated here
+    std::vector<std::vector<uint32_t>> reverseEdges(blocks.size());
+    for (size_t i = 0; i < blocks.size(); ++i)
+        for (const uint32_t succ : blocks[i].successors)
+            if (succ < blocks.size())
+                reverseEdges[succ].push_back(blocks[i].dwBlockId);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        BasicBlock copy;
+        copy.dwBlockId = blocks[i].dwBlockId;
+        // dominators of the reversed graph are post-dominators of the original
+        copy.successors = reverseEdges[i];
+        // the dominator walk reads predecessors to compute semidominators; reversed, those are the
+        // original successors
+        copy.predecessors = blocks[i].successors;
+        if (blocks[i].successors.empty() || blocks[i].bType == BlockType::Return)
+            copy.successors.push_back(static_cast<uint32_t>(virtualExit));
+        reversed.basicBlocks.push_back(std::move(copy));
+    }
+    // the virtual exit is the entry the dominator walk starts from
+    reversed.basicBlocks.front().successors.clear();
+    for (size_t i = 1; i < reversed.basicBlocks.size(); ++i)
+        if (std::ranges::find(reversed.basicBlocks[i].successors, static_cast<uint32_t>(virtualExit)) != reversed.basicBlocks[i].successors.end())
+            reversed.basicBlocks.front().successors.push_back(reversed.basicBlocks[i].dwBlockId);
+    const auto dominators = AnalyzeDenominators(reversed);
+
+    for (const auto &block : blocks) {
+        const auto it = dominators.find(static_cast<int32_t>(block.dwBlockId));
+        if (it == dominators.end())
+            continue;
+        const int32_t idom = it->second.idom;
+        if (idom >= 0 && idom != virtualExit)
+            m_postDominators[static_cast<int32_t>(block.dwBlockId)] = idom;
+    }
+}
+
+int32_t ASTLifter::NearestCommonPostDominator(uint32_t branchA, uint32_t branchB) {
+    if (!m_currentFunction)
+        return InvalidBlockId;
+    const auto &blocks = m_currentFunction->basicBlocks;
+    if (branchA >= blocks.size() || branchB >= blocks.size())
+        return InvalidBlockId;
+    if (!m_postDominatorsBuilt)
+        BuildPostDominators();
+    if (m_postDominators.empty())
+        return InvalidBlockId;
+    boost::unordered_flat_set<uint32_t> ancestors;
+    for (int32_t cursor = static_cast<int32_t>(branchA), hops = 0; cursor >= 0 && hops < 65536; ++hops) {
+        ancestors.insert(static_cast<uint32_t>(cursor));
+        const auto it = m_postDominators.find(cursor);
+        if (it == m_postDominators.end() || it->second == cursor)
+            break;
+        cursor = it->second;
+    }
+    for (int32_t cursor = static_cast<int32_t>(branchB), hops = 0; cursor >= 0 && hops < 65536; ++hops) {
+        const uint32_t id = static_cast<uint32_t>(cursor);
+        if (id != branchA && id != branchB && ancestors.contains(id) && id < blocks.size()) {
+            const auto type = blocks[id].bType;
+            // a loop boundary or an early exit is reached by both arms without being their join;
+            // keep walking outward to a real join instead of giving up on the pair
+            const bool boundary = type == BlockType::LoopHeader || type == BlockType::LoopLatch || type == BlockType::Continue || type == BlockType::Break ||
+                                  type == BlockType::Return || IsInnermostLoopLatch(id) || (!m_loopExitStack.empty() && id == m_loopExitStack.back());
+            if (!boundary)
+                return static_cast<int32_t>(id);
+        }
+        const auto it = m_postDominators.find(cursor);
+        if (it == m_postDominators.end() || it->second == cursor)
+            break;
+        cursor = it->second;
+    }
+    return InvalidBlockId;
 }
 
 int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJumpsExit) {
@@ -664,8 +842,9 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
 }
 
 std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId, bool build) {
-    if (auto guard = DetectGuardRegion(headerId, build))
+    if (auto guard = DetectGuardRegion(headerId, build)) {
         return guard;
+    }
     const auto &blocks = m_currentFunction->basicBlocks;
     if (headerId >= blocks.size())
         return std::nullopt;
@@ -676,6 +855,101 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
     // The shared OR target is the head's jump-to-true edge. Every link of the
     // chain must reach this same block.
     const uint32_t body = head.ifStatementTrue.value();
+    // A block whose phi output is read later merges a value, not just control flow: walking past it
+    // would drop that value (its stores and the branch that produced them) and hand the rest to the
+    // wrong arm. Only a block that carries no observable merge is a pure control-flow trampoline.
+    const auto carriesMergedValue = [&](uint32_t id) {
+        if (id >= blocks.size())
+            return true;
+        for (const auto &phi : blocks[id].phiNodes) {
+            if (phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register)
+                continue;
+            const SSARef merged{static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion};
+            const auto users = m_currentFunction->users.find(merged);
+            if (users != m_currentFunction->users.end() && !users->second.empty())
+                return true;
+        }
+        return false;
+    };
+    // Trampolines only move control: unconditional jumps and constant boolean loads that
+    // skip forward. Shuffled layouts put short-circuit operands behind such blocks.
+    const auto isTrampoline = [&](uint32_t id) {
+        if (id >= blocks.size())
+            return false;
+        const auto &b = blocks[id];
+        if (b.bType == BlockType::IfHeader || b.successors.size() != 1)
+            return false;
+        if (carriesMergedValue(id))
+            return false;
+        for (const LiftedInstruction *inst = b.lpHead; inst && inst <= b.lpTail; ++inst)
+            if (inst->operation != LiftedOperation::NOP && inst->operation != LiftedOperation::JUMP && inst->operation != LiftedOperation::LOADNJUMP &&
+                inst->operation != LiftedOperation::PHI)
+                return false;
+        return true;
+    };
+    // A test on a boolean constant always takes one edge.
+    const auto constantTaken = [&](uint32_t id, uint32_t &target, bool requireFalse) {
+        if (id >= blocks.size())
+            return false;
+        const auto &b = blocks[id];
+        if (b.bType != BlockType::IfHeader || !b.lpTail || !b.ifStatementTrue.has_value() || !b.ifStatementFalse.has_value())
+            return false;
+        if ((b.lpTail->operation != LiftedOperation::JUMPIF && b.lpTail->operation != LiftedOperation::JUMPIFNOT) || b.lpTail->operands.empty() ||
+            b.lpTail->operands[0].type != LiftedOperandType::Register)
+            return false;
+        const auto *definition = m_currentFunction->GetDefinition(b.lpTail->operands[0]);
+        if (!definition || definition->operands.size() < 2 ||
+            (definition->operation != LiftedOperation::LOAD && definition->operation != LiftedOperation::LOADNJUMP))
+            return false;
+        // Skipping the block as a chain link is only sound when the block does nothing but load the
+        // tested constant and branch: a value diamond's join can carry stores of its own, and walking
+        // past it drops them (and hands the rest of the block to the wrong arm).
+        for (const LiftedInstruction *inst = b.lpHead; inst && inst < b.lpTail; ++inst) {
+            if (inst->operation == LiftedOperation::NOP || inst->operation == LiftedOperation::PHI || inst == definition)
+                continue;
+            return false;
+        }
+        // The loaded constant is the short-circuit value itself when a phi merges it; skipping the
+        // block would drop the value the expression produces, not just a control-flow detour.
+        if (m_currentFunction->IsConsumedByPhi(b.lpTail->operands[0]))
+            return false;
+        const auto &source = definition->operands[1];
+        bool value = false;
+        if (source.type == LiftedOperandType::ImmediateBool) {
+            value = source.value.imm.b;
+        } else if (source.type == LiftedOperandType::ImmediateConstant) {
+            const auto &constant = ConstantAt(source.value.imm.k);
+            if (constant.kType != LUA_TBOOLEAN)
+                return false;
+            value = std::get<bool>(constant.constantData);
+        } else {
+            return false;
+        }
+        if (requireFalse && value)
+            return false;
+        const bool taken = b.lpTail->operation == LiftedOperation::JUMPIF ? value : !value;
+        target = taken ? b.ifStatementTrue.value() : b.ifStatementFalse.value();
+        return true;
+    };
+    const auto advanceTrampolines = [&](uint32_t start, bool requireFalseConstant, std::set<uint32_t> &skipped, bool &sawConstant) {
+        uint32_t next = start;
+        for (int hops = 0; hops < 64 && next < blocks.size(); ++hops) {
+            uint32_t taken;
+            if (isTrampoline(next)) {
+                skipped.insert(next);
+                next = blocks[next].successors.front();
+                continue;
+            }
+            if (constantTaken(next, taken, requireFalseConstant)) {
+                skipped.insert(next);
+                sawConstant = true;
+                next = taken;
+                continue;
+            }
+            break;
+        }
+        return next < blocks.size() ? next : InvalidBlockId;
+    };
     const auto truthyClosure = [&](uint32_t id) -> const LiftedInstruction * {
         if (id >= blocks.size())
             return nullptr;
@@ -709,9 +983,25 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
         return true;
     };
 
-    // Structural walk first (no condition lifting): follow the run while each link
-    // shares `body`. A true edge hitting body continues through the false edge; the
-    // final false edge must hit body, distinguishing OR dispatch from value folding.
+    // `a or (false and b)` is just `a`: the false edge runs through the constant-false test,
+    // which always reaches the statement's continuation. Return the single-term form.
+    if (blocks[body].bType != BlockType::IfHeader) {
+        std::set<uint32_t> skipped;
+        bool sawConstant = false;
+        const uint32_t next = advanceTrampolines(head.ifStatementFalse.value(), true, skipped, sawConstant);
+        if (sawConstant && next != InvalidBlockId && next != body && !isLink(next)) {
+            OrChainInfo info;
+            info.bodyIdx = body;
+            info.elseIdx = next;
+            info.chainBlocks = {headerId};
+            if (!build)
+                return info;
+            info.condition = LiftCondition(head.lpTail);
+            return info;
+        }
+    }
+
+    // Structural walk (no condition lifting): follow the run while each link shares `body`.
     struct Link {
         uint32_t blockId;
         bool invert;
@@ -761,6 +1051,26 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
 
     if (!complete || links.size() < 2 || elseIdx == InvalidBlockId)
         return std::nullopt;
+    // The then-arm must be a statement arm, not a short-circuit link of a materialised value. `x and y`
+    // stores the value in a register and tests it, and the join of that test (an immediate successor)
+    // merges the tested value on the edge that keeps it. Such a block computes the value the enclosing
+    // expression produces; lifting it as a guard would drop that value and hand the rest of the body to
+    // the wrong edge. A real arm's test is a plain condition, never merged at its own join.
+    if (blocks[body].lpTail &&
+        (blocks[body].lpTail->operation == LiftedOperation::JUMPIF || blocks[body].lpTail->operation == LiftedOperation::JUMPIFNOT) &&
+        !blocks[body].lpTail->operands.empty() && blocks[body].lpTail->operands[0].type == LiftedOperandType::Register) {
+        const auto &tested = blocks[body].lpTail->operands[0];
+        for (const uint32_t successor : blocks[body].successors) {
+            if (successor >= blocks.size() || successor == elseIdx)
+                continue;
+            for (const auto &phi : blocks[successor].phiNodes) {
+                for (size_t i = 1; i < phi.operands.size(); ++i)
+                    if (phi.operands[i].type == LiftedOperandType::Register && phi.operands[i].value.reg == tested.value.reg &&
+                        phi.operands[i].ssaVersion == tested.ssaVersion)
+                        return std::nullopt;
+            }
+        }
+    }
     if (!invertedFinal && !truthyFinal) {
         // Every link jumps to `body`: an `and` guard, read as `not a or not b`. Only when `body` is a real
         // arm that joins `elseIdx` later; if `body` is itself the join, this is a folded `x = a and b` value.

@@ -83,6 +83,10 @@ class ClassMethodRewriter : public ASTRewriter {
                     continue;
                 sourceIndex = found->first;
                 fn = found->second;
+                // A closure that reaches itself through the local's name needs that binding: splicing
+                // the declaration away would turn the recursive call into a global lookup.
+                if (fn && fn->capturedNames.contains(sourceName))
+                    continue;
                 // Bail out if the same identifier is read again after this
                 // assignment; we can't safely splice the only definition.
                 if (IsIdentifierReadAfter(stmts, removed, i, sourceName))
@@ -104,10 +108,10 @@ class ClassMethodRewriter : public ASTRewriter {
             // also becomes a colon method with `self`. A free function (first param used otherwise) stays
             // dot syntax with its parameters intact. The `:`/`.` definition style is pure sugar, so the
             // conversion is semantically identical and recompilable regardless of call sites.
-            bool useColon = isClass;
-            if (!useColon && isModule && fn->argumentCount >= 1) {
+            bool useColon = false;
+            if ((isClass || isModule) && fn->argumentCount >= 1) {
                 const std::string firstArgName = ExtractArgName(fn->argumentsNames, 0);
-                if (!firstArgName.empty() && FirstParamIsReceiver(fn->lpFunctionBody, firstArgName))
+                if (!firstArgName.empty() && FirstParamIsReceiver(fn->lpFunctionBody, firstArgName) && ColonConversionIsSafe(fn, firstArgName))
                     useColon = true;
             }
 
@@ -501,16 +505,29 @@ class ClassMethodRewriter : public ASTRewriter {
             return;
         }
         if (auto fnum = std::dynamic_pointer_cast<ForNumericNode>(stmt)) {
+            RenameIdentifiersInExpression(fnum->startVariable, from, to);
+            RenameIdentifiersInExpression(fnum->maxIncreased, from, to);
+            RenameIdentifiersInExpression(fnum->increaseBy, from, to);
             RenameIdentifiersInBlock(fnum->lpLoopBody, from, to);
             return;
         }
         if (auto fgen = std::dynamic_pointer_cast<ForGeneralNode>(stmt)) {
+            RenameIdentifiersInExpression(fgen->generator, from, to);
             RenameIdentifiersInBlock(fgen->body, from, to);
+            return;
+        }
+        if (auto blk = std::dynamic_pointer_cast<BlockStatementNode>(stmt)) {
+            RenameIdentifiersInBlock(blk, from, to);
             return;
         }
         if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt)) {
             RenameIdentifiersInExpression(asn->left, from, to);
             RenameIdentifiersInExpression(asn->right, from, to);
+            return;
+        }
+        if (auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(stmt)) {
+            RenameIdentifiersInExpression(compound->left, from, to);
+            RenameIdentifiersInExpression(compound->right, from, to);
             return;
         }
         if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
@@ -561,7 +578,8 @@ class ClassMethodRewriter : public ASTRewriter {
             return;
         }
         if (auto bin = std::dynamic_pointer_cast<BinaryExpressionNode>(expr)) {
-            RenameIdentifiersInExpression(bin->left, from, to);
+            if (bin->op != "=")
+                RenameIdentifiersInExpression(bin->left, from, to);
             RenameIdentifiersInExpression(bin->right, from, to);
             return;
         }
@@ -602,6 +620,86 @@ class ClassMethodRewriter : public ASTRewriter {
         return id && id->identifier && id->identifier->name == name;
     }
 
+    // Rewriting `name` to `self` below is a textual rename, so it is only sound while the function binds
+    // `name` once (the receiver) and binds nothing called `self`: any other binding spelled the same way
+    // would have its uses redirected to the receiver. The lifter can hand a parameter the name of another
+    // binding -- an inlined callee's parameter reuses the caller's argument register and keeps its own
+    // debug name -- so the conversion has to prove the rename cannot touch a second binding.
+    static bool ColonConversionIsSafe(const std::shared_ptr<FunctionDeclarationNode> &fn, const std::string &receiverName) {
+        // `self` -> `self` rewrites nothing, so every binding keeps its meaning
+        if (receiverName == "self")
+            return true;
+        // The rename does not enter a closure that takes the renamed name itself, so only bindings the
+        // rename can reach have to be counted; the target name `self` is counted everywhere.
+        return !NameBoundElsewhere(fn, receiverName, false) && !NameBoundElsewhere(fn, "self", true);
+    }
+
+    // True if `name` is bound anywhere inside `fn` other than its first parameter. `nestedParameters`
+    // also counts a closure's own parameters, which a rename into that closure would capture.
+    static bool NameBoundElsewhere(const std::shared_ptr<FunctionDeclarationNode> &fn, const std::string &name, bool nestedParameters) {
+        for (const auto &[index, arg] : fn->argumentsNames)
+            if (index != 0 && arg && IsIdent(arg->argumentName, name))
+                return true;
+        return BlockBindsName(fn->lpFunctionBody, name, nestedParameters);
+    }
+
+    static bool BlockBindsName(const std::shared_ptr<BlockStatementNode> &block, const std::string &name, bool nestedParameters) {
+        if (!block)
+            return false;
+        for (const auto &stmt : block->body)
+            if (StatementBindsName(stmt, name, nestedParameters))
+                return true;
+        return false;
+    }
+
+    static bool StatementBindsName(const std::shared_ptr<Statement> &stmt, const std::string &name, bool nestedParameters) {
+        if (!stmt)
+            return false;
+        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt); decl && IsIdent(decl->identifier, name))
+            return true;
+        if (auto fnum = std::dynamic_pointer_cast<ForNumericNode>(stmt); fnum && IsIdent(fnum->loopVariable, name))
+            return true;
+        if (auto fgen = std::dynamic_pointer_cast<ForGeneralNode>(stmt))
+            for (const auto &loopVariable : fgen->loopVariables)
+                if (IsIdent(loopVariable, name))
+                    return true;
+        if (auto nested = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt)) {
+            if (nested->bIsLocalDeclaration && nested->functionName == name)
+                return true;
+            // a closure taking `name` is skipped by the rename itself, unless its own parameter is the
+            // captured one
+            if (HasArgNamed(nested->argumentsNames, name))
+                return nestedParameters;
+            if (BlockBindsName(nested->lpFunctionBody, name, nestedParameters))
+                return true;
+            return false;
+        }
+        bool found = false;
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expression) {
+            found = found || ExpressionBindsName(expression, name, nestedParameters);
+        });
+        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                found = found || StatementBindsName(child, name, nestedParameters);
+        });
+        return found;
+    }
+
+    static bool ExpressionBindsName(const std::shared_ptr<Expression> &expression, const std::string &name, bool nestedParameters) {
+        if (!expression)
+            return false;
+        if (auto nested = std::dynamic_pointer_cast<FunctionDeclarationNode>(expression)) {
+            if (HasArgNamed(nested->argumentsNames, name))
+                return nestedParameters;
+            return BlockBindsName(nested->lpFunctionBody, name, nestedParameters);
+        }
+        bool found = false;
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
+            found = found || ExpressionBindsName(child, name, nestedParameters);
+        });
+        return found;
+    }
+
     static bool ExprUsesAsReceiver(const std::shared_ptr<Expression> &expr, const std::string &name) {
         if (!expr)
             return false;
@@ -635,6 +733,8 @@ class ClassMethodRewriter : public ASTRewriter {
         }
         if (auto bin = std::dynamic_pointer_cast<BinaryExpressionNode>(expr))
             return ExprUsesAsReceiver(bin->left, name) || ExprUsesAsReceiver(bin->right, name);
+        if (auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(expr))
+            return ExprUsesAsReceiver(compound->left, name) || ExprUsesAsReceiver(compound->right, name);
         if (auto un = std::dynamic_pointer_cast<UnaryExpressionNode>(expr))
             return ExprUsesAsReceiver(un->operand, name);
         if (auto tbl = AsLiteral<TableLiteralNode>(expr)) {
@@ -666,15 +766,22 @@ class ClassMethodRewriter : public ASTRewriter {
         if (auto r = std::dynamic_pointer_cast<RepeatStatementNode>(stmt))
             return ExprUsesAsReceiver(r->condition, name) || BlockUsesAsReceiver(r->body, name);
         if (auto fnum = std::dynamic_pointer_cast<ForNumericNode>(stmt))
-            return BlockUsesAsReceiver(fnum->lpLoopBody, name);
+            return ExprUsesAsReceiver(fnum->startVariable, name) || ExprUsesAsReceiver(fnum->maxIncreased, name) ||
+                   ExprUsesAsReceiver(fnum->increaseBy, name) || BlockUsesAsReceiver(fnum->lpLoopBody, name);
         if (auto fgen = std::dynamic_pointer_cast<ForGeneralNode>(stmt))
             return ExprUsesAsReceiver(fgen->generator, name) || BlockUsesAsReceiver(fgen->body, name);
         if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt))
             return ExprUsesAsReceiver(asn->left, name) || ExprUsesAsReceiver(asn->right, name);
+        // `self.field += n` is the commonest method body of all: the receiver lives in a compound
+        // assignment, not a plain one.
+        if (auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(stmt))
+            return ExprUsesAsReceiver(compound->left, name) || ExprUsesAsReceiver(compound->right, name);
         if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt))
             return ExprUsesAsReceiver(decl->value, name);
         if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt))
             return ExprUsesAsReceiver(es->expression, name);
+        if (auto blk = std::dynamic_pointer_cast<BlockStatementNode>(stmt))
+            return BlockUsesAsReceiver(blk, name);
         if (auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(stmt)) {
             for (const auto &v : ret->returnValues)
                 if (ExprUsesAsReceiver(v, name))

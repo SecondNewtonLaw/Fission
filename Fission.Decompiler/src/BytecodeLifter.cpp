@@ -382,6 +382,12 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             auto &k0 = function->constants.at(instr.operands[1].value.imm.k);
 
             switch (k0.kType) {
+            case LUA_TNIL:
+                finalComment << "INFO: Loading Constant 'nil'.";
+                break;
+            case LUA_TBOOLEAN:
+                finalComment << "INFO: Loading Constant '" << (std::get<bool>(k0.constantData) ? "true" : "false") << "'.";
+                break;
             case LUA_TSTRING:
                 finalComment << "INFO: Loading Constant '" << std::get<std::string>(k0.constantData) << "'.";
                 break;
@@ -1731,23 +1737,38 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
 LiftedFunction BytecodeLifter::LiftDeserializedBytecode(const DeserializedBytecode &bytecode) {
     struct Frame {
         LiftedFunction lifted;
+        // Child protos this frame still has to lift.
+        std::vector<const DeserializedFunction *> children;
         size_t nextChild;
     };
     std::vector<Frame> stack;
     std::unordered_set<const DeserializedFunction *> onPath;
+    // Every proto is lifted once: the O2 inliner leaves the subfunction graph a DAG, so the same proto
+    // appears in several closure sites (and, because inlining copies code, under several parents). A
+    // child's lifted code depends only on the proto itself, and a NEWCLOSURE/DUPCLOSURE resolves its
+    // target by bytecode id (see ASTLifter), so re-lifting a proto per reference only multiplies
+    // identical copies - exponentially on that DAG. Lift each proto under the parent that reaches it
+    // first and leave later references to resolve it by id.
+    std::unordered_set<const DeserializedFunction *> lifted;
     const auto push = [&](const DeserializedFunction *function, bool bIsMain) {
         if (!onPath.insert(function).second)
             throw Fission::DecompilerError("malformed bytecode: function references itself (cycle). Cowardly refusing to decompile!");
-        stack.push_back({LiftFunctionBytecodeInternal(function, bIsMain), 0});
+        lifted.insert(function);
+        std::vector<const DeserializedFunction *> children;
+        children.reserve(function->subfunctions.size());
+        std::unordered_set<const DeserializedFunction *> queued;
+        for (const auto *child : function->subfunctions)
+            if (child != nullptr && !lifted.contains(child) && queued.insert(child).second)
+                children.push_back(child);
+        stack.push_back({LiftFunctionBytecodeInternal(function, bIsMain), std::move(children), 0});
     };
 
     push(bytecode.lpMainFunction, true);
     for (;;) {
         Fission::CheckDecompileDeadline();
         auto &top = stack.back();
-        const auto &children = top.lifted.lpDeserialized->subfunctions;
-        if (top.nextChild < children.size()) {
-            push(children[top.nextChild++], false);
+        if (top.nextChild < top.children.size()) {
+            push(top.children[top.nextChild++], false);
             continue;
         }
         LiftedFunction done = std::move(top.lifted);
