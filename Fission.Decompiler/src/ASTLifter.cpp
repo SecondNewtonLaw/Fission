@@ -374,6 +374,9 @@ static thread_local int t_flushDepth = 0;
 // Set only for the retry after a closure-nesting refusal: sharing closure bodies rewrites every
 // emission, so ordinary programs keep the normal path.
 static thread_local bool t_forcedLambdaLift = false;
+// The retry shares bodies, so it must stay linear. A shape the sharing cannot handle would otherwise
+// unfold exponentially until the process is killed; fail fast instead and keep the bounded refusal.
+static thread_local long long t_forcedBodyCount = 0;
 
 // Captures are passed to the lifted body in a table so that writes inside the body reach the caller's
 // variable: every reference to a captured name becomes __box[k]. Registered per deferred body and
@@ -541,11 +544,13 @@ static void RunPendingChildLift(size_t index) {
     child.SetDebugNotes(item.debugNotes);
     child.SetInlineSources(item.inlineSources);
     const auto rewrite = t_lambdaBoxRewrite.find(item.body.get());
-    const auto previousBoxNames = t_currentBoxNames;
+    struct BoxNameScope {
+        std::vector<std::string> previous;
+        ~BoxNameScope() { t_currentBoxNames = std::move(previous); }
+    } boxNameScope{t_currentBoxNames};
     if (rewrite != t_lambdaBoxRewrite.end())
         t_currentBoxNames = rewrite->second;
     item.body->body = child.LiftBody(*item.function).statements;
-    t_currentBoxNames = previousBoxNames;
     if (rewrite != t_lambdaBoxRewrite.end()) {
         for (const auto &statement : item.body->body)
             RewriteBoxedStatement(statement, rewrite->second);
@@ -649,6 +654,10 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
     t_lambdaImpl.clear();
     t_lambdaImplNames.clear();
     t_lambdaImplDecls.clear();
+    t_lambdaBoxRewrite.clear();
+    t_currentBoxNames.clear();
+    t_generatedForwarders.clear();
+    t_forcedBodyCount = 0;
     t_pendingChildLifts = &pending;
     g_pendingClones = &clones;
     t_liftedFunctionsByBytecodeId = &liftedFunctions;
@@ -737,8 +746,24 @@ bool ASTLifter::TryLambdaLiftClosure(
     std::vector<std::string> siteCaptureNames;
     for (const auto &[name, mode] : captures)
         siteCaptureNames.push_back(name);
-    if (!t_currentBoxNames.empty() && t_currentBoxNames != siteCaptureNames)
+    // A captured register name is a local of an enclosing function. The site-box path cannot write a
+    // value back into such a local from a hoisted forwarder without shadowing it, so those keep the
+    // bounded refusal; only upvalue-style captures (where the write-back is a real upvalue store) are
+    // lifted.
+    const auto isRegisterCaptureName = [](const std::string &name) {
+        if (name.size() < 2 || name[0] != 'v')
+            return false;
+        for (size_t i = 1; i < name.size(); ++i)
+            if ((name[i] < '0' || name[i] > '9') && name[i] != '_')
+                return false;
+        return true;
+    };
+    if (std::ranges::any_of(siteCaptureNames, isRegisterCaptureName))
         return false;
+
+    if (!t_currentBoxNames.empty() && t_currentBoxNames != siteCaptureNames) {
+        return false;
+    }
 
     const uint32_t id = proto.bytecodeId;
     std::string implName;
@@ -906,6 +931,8 @@ bool ASTLifter::TryLambdaLiftClosure(
 
 ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
     LiftNestingScope nestingScope;
+    if (t_forcedLambdaLift && ++t_forcedBodyCount > 50000)
+        throw Fission::DecompilerError("malformed bytecode: closure sharing did not converge");
     static_cast<ASTLifterFunctionState &>(*this) = {};
     this->m_currentFunction = &analyzedFunction;
     // A shared value tail is legitimately lifted more than once, and each copy deep-clones the
