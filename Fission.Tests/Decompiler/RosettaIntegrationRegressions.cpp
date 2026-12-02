@@ -1197,3 +1197,27 @@ print(${NAME}(4, 5, 6))
         }
     }
 }
+
+TEST_CASE("Integration: a deep chain over an upvalue is recovered instead of refused", "[Decompiler][Closures][Nesting][Integration][Rosetta]") {
+    // A legitimately deep lexical chain whose capture is an upvalue of the enclosing function. The
+    // shipped guard refuses it; the retry has to share the proto bodies so the unfolding stays linear
+    // and every level still writes the same cell.
+    constexpr int kDepth = 40;
+    std::string source = "local function outer(root)\n    local function chain()\n";
+    for (int level = 0; level < kDepth; ++level) {
+        const std::string pad(static_cast<size_t>(4 * (level + 2)), ' ');
+        source += pad + "local function c" + std::to_string(level) + "()\n";
+        source += pad + "    root += 1\n";
+    }
+    const std::string innermostPad(static_cast<size_t>(4 * (kDepth + 1)), ' ');
+    source += innermostPad + "    return root + " + std::to_string(kDepth) + "\n";
+    source += innermostPad + "end\n";
+    for (int level = kDepth - 2; level >= 0; --level) {
+        const std::string pad(static_cast<size_t>(4 * (level + 2)), ' ');
+        source += pad + "    return c" + std::to_string(level + 1) + "() + 1\n";
+        source += pad + "end\n";
+    }
+    source += "        return c0()\n    end\n    return chain(), chain(), root\nend\nprint(outer(1))\n";
+
+    integration_test::CheckWithFlags(source, kProductionFlags, {0, 1, 2}, {1, 2});
+}
