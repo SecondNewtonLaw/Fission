@@ -734,6 +734,12 @@ bool ASTLifter::TryLambdaLiftClosure(
         if (mode == 0 || !IsValidLuauIdent(name))
             return false;
     }
+    std::vector<std::string> siteCaptureNames;
+    for (const auto &[name, mode] : captures)
+        siteCaptureNames.push_back(name);
+    if (!t_currentBoxNames.empty() && t_currentBoxNames != siteCaptureNames)
+        return false;
+
     const uint32_t id = proto.bytecodeId;
     std::string implName;
     if (const auto existing = t_lambdaImpl.find(id); existing != t_lambdaImpl.end()) {
