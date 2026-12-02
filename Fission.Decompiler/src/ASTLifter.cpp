@@ -5142,7 +5142,11 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     lastUsed = ref.regIndex;
             std::erase_if(defs, [&](const SSARef &ref) { return ref.regIndex > lastUsed; });
             const auto defined = std::ranges::count_if(defs, [&](const SSARef &ref) { return m_definedRegisters.contains(ref.regIndex); });
-            if (defs.size() > 1 && (defined == 0 || defined == static_cast<std::ptrdiff_t>(defs.size()))) {
+            // A register reused from an earlier lifetime is already in m_definedRegisters, but a debug
+            // local that starts at this instruction proves the source declared fresh names here.
+            const bool debugDeclares =
+                std::ranges::any_of(defs, [&](const SSARef &ref) { return BeginsDebugLocal(inst, ref.regIndex); });
+            if (defs.size() > 1 && (defined == 0 || defined == static_cast<std::ptrdiff_t>(defs.size()) || debugDeclares)) {
                 std::vector<std::shared_ptr<Expression>> targets;
                 for (const auto &ref : defs)
                     targets.push_back(
@@ -5154,7 +5158,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     Fission::MakeShared<VarArgExpression>(), std::vector<std::shared_ptr<Expression>>{}, targets, false, false
                 );
                 spread->bSpreadsVarArgs = true;
-                spread->bIsLocalDeclaration = defined == 0;
+                spread->bIsLocalDeclaration = defined == 0 || debugDeclares;
                 statements.push_back(Fission::MakeShared<ExpressionStatementNode>(spread));
                 m_emission.MarkEmitted(inst.instructionIndex);
                 break;
