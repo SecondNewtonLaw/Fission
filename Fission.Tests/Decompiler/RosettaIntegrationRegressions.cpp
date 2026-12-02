@@ -1221,3 +1221,40 @@ TEST_CASE("Integration: a deep chain over an upvalue is recovered instead of ref
 
     integration_test::CheckWithFlags(source, kProductionFlags, {0, 1, 2}, {1, 2});
 }
+
+TEST_CASE("Integration: a deep register-local chain never miscompiles", "[Decompiler][Closures][Nesting][Integration][Rosetta]") {
+    // The same chain shape, but the captured variable is a register-named local of the chunk. The
+    // hoisted forwarders cannot write such a local back without shadowing it, so the current,
+    // documented behaviour is a bounded refusal. If the decompiler ever claims success here, the
+    // result must still be congruent: a silent stale value is the failure being guarded against.
+    constexpr int kDepth = 40;
+    std::string source = "local root = 1\nlocal function chain()\n";
+    for (int level = 0; level < kDepth; ++level) {
+        const std::string pad(static_cast<size_t>(4 * (level + 1)), ' ');
+        source += pad + "local function c" + std::to_string(level) + "()\n";
+        source += pad + "    root += 1\n";
+    }
+    const std::string innermostPad(static_cast<size_t>(4 * kDepth), ' ');
+    source += innermostPad + "    return root + " + std::to_string(kDepth) + "\n";
+    source += innermostPad + "end\n";
+    for (int level = kDepth - 2; level >= 0; --level) {
+        const std::string pad(static_cast<size_t>(4 * (level + 1)), ' ');
+        source += pad + "    return c" + std::to_string(level + 1) + "() + 1\n";
+        source += pad + "end\n";
+    }
+    source += "    return c0()\nend\nprint(chain(), chain(), root)\n";
+
+    fuzz::EnableLuauFlags();
+    for (int optimization : {2}) {
+        for (int debug : {1, 2}) {
+            const Luau::CompileOptions options{optimization, debug};
+            const auto bytecode = Luau::compile(source, options);
+            REQUIRE_FALSE(bytecode.empty());
+            Decompiler decompiler;
+            const auto result = decompiler.DecompileVanillaBytecode(bytecode, static_cast<DecompilerFlags>(0));
+            if (result.resultCode != DecompileResult::Success)
+                continue; // bounded refusal: the accepted outcome for this shape
+            integration_test::CheckOutput(bytecode, result.decompilationOutput, options);
+        }
+    }
+}
