@@ -1550,6 +1550,21 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             for (int suffix = 2; captureNameOwners.contains(name) && !captureNameRoots[name].contains(VariableOf(ref)); ++suffix)
                                 name = std::format("{}_{}", base, suffix);
                         }
+                        // Shadowing scopes reuse debug names. A capture name that collides with a
+                        // live local of another register would make the closure read that outer
+                        // binding, so suffix it the same way the per-local naming pass does.
+                        const auto &captureLocals = analyzedFunction.lpLiftedFunction->lpDeserialized->locvars;
+                        const auto collidesWithLiveLocal = [&](const std::string &candidate) {
+                            return std::ranges::any_of(captureLocals, [&](const LuauLocalVar &local) {
+                                return local.reg != reg && analyzedFunction.DebugLocalName(local.varname) == candidate &&
+                                       local.startpc <= inst.instructionIndex && inst.instructionIndex < local.endpc;
+                            });
+                        };
+                        if (collidesWithLiveLocal(name)) {
+                            const std::string base = name;
+                            for (int suffix = 2; collidesWithLiveLocal(name) || captureNameOwners.contains(name); ++suffix)
+                                name = std::format("{}_{}", base, suffix);
+                        }
                         captureNameOwners.try_emplace(name, ref);
                         captureNameRoots[name].insert(VariableOf(ref));
                         if (mode == 1)
