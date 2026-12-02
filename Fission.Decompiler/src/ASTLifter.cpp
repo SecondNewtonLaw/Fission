@@ -374,6 +374,10 @@ static thread_local int t_flushDepth = 0;
 // Set only for the retry after a closure-nesting refusal: sharing closure bodies rewrites every
 // emission, so ordinary programs keep the normal path.
 static thread_local bool t_forcedLambdaLift = false;
+// Register-named captures made authoritative: their declaration is rewritten to a one-element table
+// and every later read becomes a member access, so a hoisted forwarder can share the cell without a
+// shadowing write-back.
+static thread_local std::unordered_set<std::string> t_authoritativeBoxNames;
 // The retry shares bodies, so it must stay linear. A shape the sharing cannot handle would otherwise
 // unfold exponentially until the process is killed; fail fast instead and keep the bounded refusal.
 static thread_local long long t_forcedBodyCount = 0;
@@ -536,6 +540,183 @@ static void RewriteBoxedStatement(const std::shared_ptr<Statement> &stmt, const 
     }
 }
 
+static std::shared_ptr<Expression> BoxedNameMember(const std::string &name) {
+    auto member = Fission::MakeShared<MemberExpressionNode>(Fission::MakeShared<NumberLiteralNode>(1));
+    member->table = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name));
+    return member;
+}
+
+static void BoxNameExpression(const std::shared_ptr<Expression> &expr, const std::string &name);
+
+static void BoxNameExpressionRef(std::shared_ptr<Expression> &expr, const std::string &name) {
+    if (!expr)
+        return;
+    if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr); id && id->identifier) {
+        if (id->identifier->name == name)
+            expr = BoxedNameMember(name);
+        return;
+    }
+    BoxNameExpression(expr, name);
+}
+
+static void BoxNameExpression(const std::shared_ptr<Expression> &expr, const std::string &name) {
+    if (!expr)
+        return;
+    switch (expr->nodeKind) {
+    case ASTNodeKind::BinaryExpression: {
+        const auto bin = std::static_pointer_cast<BinaryExpressionNode>(expr);
+        BoxNameExpressionRef(bin->left, name);
+        BoxNameExpressionRef(bin->right, name);
+        break;
+    }
+    case ASTNodeKind::UnaryExpression:
+        BoxNameExpressionRef(std::static_pointer_cast<UnaryExpressionNode>(expr)->operand, name);
+        break;
+    case ASTNodeKind::CallExpression: {
+        const auto call = std::static_pointer_cast<CallExpressionNode>(expr);
+        BoxNameExpressionRef(call->callee, name);
+        for (auto &argument : call->arguments)
+            BoxNameExpressionRef(argument, name);
+        break;
+    }
+    case ASTNodeKind::MethodCallExpression: {
+        const auto call = std::static_pointer_cast<NameCallExpressionNode>(expr);
+        BoxNameExpressionRef(call->calledOn, name);
+        for (auto &argument : call->arguments)
+            BoxNameExpressionRef(argument, name);
+        break;
+    }
+    case ASTNodeKind::MemberExpression: {
+        const auto member = std::static_pointer_cast<MemberExpressionNode>(expr);
+        BoxNameExpressionRef(member->table, name);
+        BoxNameExpressionRef(member->key, name);
+        break;
+    }
+    case ASTNodeKind::LiteralValue: {
+        if (const auto table = std::dynamic_pointer_cast<TableLiteralNode>(expr))
+            for (auto &element : table->expressions)
+                BoxNameExpressionRef(element, name);
+        break;
+    }
+    case ASTNodeKind::FunctionDeclarationNode: {
+        const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
+        if (fn->lpFunctionBody && !t_generatedForwarders.contains(fn->lpFunctionBody.get()))
+            for (const auto &child : fn->lpFunctionBody->body)
+                (void)child; // statement rewrite handles declarations; expressions cannot
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void BoxNameStatement(const std::shared_ptr<Statement> &stmt, const std::string &name);
+
+static void BoxNameFunctionBody(const std::shared_ptr<FunctionDeclarationNode> &fn, const std::string &name) {
+    if (!fn || !fn->lpFunctionBody || t_generatedForwarders.contains(fn->lpFunctionBody.get()))
+        return;
+    for (const auto &child : fn->lpFunctionBody->body)
+        BoxNameStatement(child, name);
+}
+
+static void BoxNameStatement(const std::shared_ptr<Statement> &stmt, const std::string &name) {
+    if (!stmt)
+        return;
+    switch (stmt->nodeKind) {
+    case ASTNodeKind::VariableDeclaration: {
+        const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(stmt);
+        BoxNameExpressionRef(declaration->value, name);
+        break;
+    }
+    case ASTNodeKind::AssignmentStatement: {
+        const auto assignment = std::static_pointer_cast<AssignmentStatementNode>(stmt);
+        BoxNameExpressionRef(assignment->left, name);
+        BoxNameExpressionRef(assignment->right, name);
+        break;
+    }
+    case ASTNodeKind::CompoundAssignment: {
+        const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(stmt);
+        BoxNameExpressionRef(compound->left, name);
+        BoxNameExpressionRef(compound->right, name);
+        break;
+    }
+    case ASTNodeKind::ExpressionStatement:
+        BoxNameExpressionRef(std::static_pointer_cast<ExpressionStatementNode>(stmt)->expression, name);
+        break;
+    case ASTNodeKind::ReturnExpression: {
+        const auto ret = std::static_pointer_cast<ReturnStatementNode>(stmt);
+        for (auto &value : ret->returnValues)
+            BoxNameExpressionRef(value, name);
+        break;
+    }
+    case ASTNodeKind::IfStatement: {
+        const auto branch = std::static_pointer_cast<IfStatementNode>(stmt);
+        BoxNameExpressionRef(branch->condition, name);
+        if (branch->thenBranch)
+            for (const auto &child : branch->thenBranch->body)
+                BoxNameStatement(child, name);
+        if (branch->elseBranch)
+            for (const auto &child : branch->elseBranch->body)
+                BoxNameStatement(child, name);
+        break;
+    }
+    case ASTNodeKind::WhileStatement: {
+        const auto loop = std::static_pointer_cast<WhileStatementNode>(stmt);
+        BoxNameExpressionRef(loop->condition, name);
+        if (loop->body)
+            for (const auto &child : loop->body->body)
+                BoxNameStatement(child, name);
+        break;
+    }
+    case ASTNodeKind::RepeatStatement: {
+        const auto loop = std::static_pointer_cast<RepeatStatementNode>(stmt);
+        BoxNameExpressionRef(loop->condition, name);
+        if (loop->body)
+            for (const auto &child : loop->body->body)
+                BoxNameStatement(child, name);
+        break;
+    }
+    case ASTNodeKind::BlockStatement:
+        for (const auto &child : std::static_pointer_cast<BlockStatementNode>(stmt)->body)
+            BoxNameStatement(child, name);
+        break;
+    case ASTNodeKind::FunctionDeclarationNode:
+        BoxNameFunctionBody(std::static_pointer_cast<FunctionDeclarationNode>(stmt), name);
+        break;
+    default:
+        break;
+    }
+}
+
+// Rewrites every declaration of `name` in the tree into a one-element table and turns the reads that
+// follow it in the same block into `name[1]`. Returns false when the name has no declaration, which
+// means the transform cannot be proven and the decompilation must keep its refusal.
+static bool BoxCapturedLocalInBlock(std::vector<std::shared_ptr<Statement>> &body, const std::string &name) {
+    for (size_t i = 0; i < body.size(); ++i) {
+        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(body[i]); declaration && declaration->identifier) {
+            const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
+            if (id && id->identifier && id->identifier->name == name) {
+                if (!declaration->value)
+                    return false;
+                declaration->value = Fission::MakeShared<TableLiteralNode>(std::vector<std::shared_ptr<Expression>>{declaration->value});
+                for (size_t j = i + 1; j < body.size(); ++j)
+                    BoxNameStatement(body[j], name);
+                return true;
+            }
+        }
+    }
+    for (auto &statement : body) {
+        bool found = false;
+        ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &child) {
+            if (!found)
+                found = BoxCapturedLocalInBlock(child, name);
+        });
+        if (found)
+            return true;
+    }
+    return false;
+}
+
 static void RunPendingChildLift(size_t index) {
     auto &pending = *t_pendingChildLifts;
     pending[index].done = true;
@@ -657,6 +838,7 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
     t_lambdaBoxRewrite.clear();
     t_currentBoxNames.clear();
     t_generatedForwarders.clear();
+    t_authoritativeBoxNames.clear();
     t_forcedBodyCount = 0;
     t_pendingChildLifts = &pending;
     g_pendingClones = &clones;
@@ -678,6 +860,9 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
         if (!pending[i].done)
             RunPendingChildLift(i);
     }
+    for (const auto &name : t_authoritativeBoxNames)
+        if (!BoxCapturedLocalInBlock(result.statements, name))
+            throw Fission::DecompilerError("malformed bytecode: captured local has no declaration");
     return result;
 }
 
@@ -758,10 +943,16 @@ bool ASTLifter::TryLambdaLiftClosure(
                 return false;
         return true;
     };
-    if (std::ranges::any_of(siteCaptureNames, isRegisterCaptureName))
-        return false;
+    // Register-named captures reach the site-box path. A single capture at plain scope is made
+    // authoritative below; multi-capture sites (e.g. a closure over many locals) keep the site-box
+    // behaviour they had, which lets the lift dedupe their bodies instead of unfolding them.
 
-    if (!t_currentBoxNames.empty() && t_currentBoxNames != siteCaptureNames) {
+    // A single captured upvalue inside a one-cell box is that cell, whatever name the decompiler gave
+    // it: the box holds exactly the parent's one upvalue. Sharing it positionally keeps the chain
+    // linear without guessing about locals.
+    const bool sharesByPosition = !t_currentBoxNames.empty() && t_currentBoxNames != siteCaptureNames && captures.size() == 1 &&
+                                  t_currentBoxNames.size() == 1 && captures.front().second == 2;
+    if (!t_currentBoxNames.empty() && t_currentBoxNames != siteCaptureNames && !sharesByPosition) {
         return false;
     }
 
@@ -831,7 +1022,7 @@ bool ASTLifter::TryLambdaLiftClosure(
         return int32_t(-1);
     };
     // Same captures as the body we are inside: hand the same table down, no copy and no write-back.
-    const bool sharesEnclosingBox = !t_currentBoxNames.empty() && t_currentBoxNames == forwardNames;
+    const bool sharesEnclosingBox = (!t_currentBoxNames.empty() && t_currentBoxNames == forwardNames) || sharesByPosition;
     // Captures that are plain register names are locals of the enclosing function. Writing them back
     // from inside the forwarder would make the declaration hoister introduce shadowing locals, so the
     // box is created once at the site and the forwarder only closes over it.
@@ -846,10 +1037,23 @@ bool ASTLifter::TryLambdaLiftClosure(
     bool localsOnly = !sharesEnclosingBox;
     for (const auto &name : forwardNames)
         localsOnly = localsOnly && isRegisterName(name);
+    // A single register-named capture can be made authoritative: the declaration becomes the cell and
+    // every later read goes through it, so the forwarder shares it without any write-back.
+    const bool authoritativeBox = t_forcedLambdaLift && !sharesEnclosingBox && forwardNames.size() == 1 && isRegisterName(forwardNames.front());
 
     auto forwardBody = Fission::MakeShared<BlockStatementNode>();
     t_generatedForwarders.insert(forwardBody.get());
-    if (sharesEnclosingBox) {
+    if (authoritativeBox) {
+        t_authoritativeBoxNames.insert(forwardNames.front());
+        std::vector<std::shared_ptr<Expression>> sharedArgs;
+        sharedArgs.push_back(identifier(forwardNames.front()));
+        sharedArgs.push_back(Fission::MakeShared<VarArgExpression>());
+        forwardBody->body.push_back(
+            Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{
+                Fission::MakeShared<CallExpressionNode>(identifier(implName), sharedArgs, std::vector<std::shared_ptr<Expression>>{}, true, false)
+            })
+        );
+    } else if (sharesEnclosingBox) {
         std::vector<std::shared_ptr<Expression>> sharedArgs;
         sharedArgs.push_back(identifier("__box"));
         sharedArgs.push_back(Fission::MakeShared<VarArgExpression>());
@@ -931,8 +1135,11 @@ bool ASTLifter::TryLambdaLiftClosure(
 
 ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
     LiftNestingScope nestingScope;
-    if (t_forcedLambdaLift && ++t_forcedBodyCount > 50000)
-        throw Fission::DecompilerError("malformed bytecode: closure sharing did not converge");
+    if (t_forcedLambdaLift) {
+        ++t_forcedBodyCount;
+        if (t_forcedBodyCount > 50000)
+            throw Fission::DecompilerError("malformed bytecode: closure sharing did not converge");
+    }
     static_cast<ASTLifterFunctionState &>(*this) = {};
     this->m_currentFunction = &analyzedFunction;
     // A shared value tail is legitimately lifted more than once, and each copy deep-clones the

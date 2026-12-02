@@ -1222,11 +1222,10 @@ TEST_CASE("Integration: a deep chain over an upvalue is recovered instead of ref
     integration_test::CheckWithFlags(source, kProductionFlags, {0, 1, 2}, {1, 2});
 }
 
-TEST_CASE("Integration: a deep register-local chain never miscompiles", "[Decompiler][Closures][Nesting][Integration][Rosetta]") {
+TEST_CASE("Integration: a deep register-local chain is recovered and congruent", "[Decompiler][Closures][Nesting][Integration][Rosetta]") {
     // The same chain shape, but the captured variable is a register-named local of the chunk. The
-    // hoisted forwarders cannot write such a local back without shadowing it, so the current,
-    // documented behaviour is a bounded refusal. If the decompiler ever claims success here, the
-    // result must still be congruent: a silent stale value is the failure being guarded against.
+    // retry makes the declaration authoritative (a one-element cell) and rewrites later reads through
+    // it, so the output must be congruent rather than a stale value.
     constexpr int kDepth = 40;
     std::string source = "local root = 1\nlocal function chain()\n";
     for (int level = 0; level < kDepth; ++level) {
@@ -1252,8 +1251,7 @@ TEST_CASE("Integration: a deep register-local chain never miscompiles", "[Decomp
             REQUIRE_FALSE(bytecode.empty());
             Decompiler decompiler;
             const auto result = decompiler.DecompileVanillaBytecode(bytecode, static_cast<DecompilerFlags>(0));
-            if (result.resultCode != DecompileResult::Success)
-                continue; // bounded refusal: the accepted outcome for this shape
+            REQUIRE(result.resultCode == DecompileResult::Success);
             integration_test::CheckOutput(bytecode, result.decompilationOutput, options);
         }
     }
