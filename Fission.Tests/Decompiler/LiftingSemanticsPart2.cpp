@@ -548,6 +548,11 @@ TEST_CASE("Lift: single-use closure passed as call argument is inlined", "[Decom
 
 TEST_CASE("Lift: FASTPCALL is decoded and protected calls remain source calls", "[Decompiler][FASTPCALL]") {
     EnableLuauFFlagsOnce();
+    // Class tests enable Luau's user-defined-class bytecode format process-wide; the compiler then
+    // emits version 100 instead of 14. This test decodes version 14, so force that format off.
+    for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
+        if (std::strcmp(flag->name, "DebugLuauUserDefinedClasses") == 0 || std::strcmp(flag->name, "DebugLuauUserDefinedClassesRuntime") == 0)
+            flag->value = false;
     Luau::CompileOptions opts{};
     opts.optimizationLevel = 1;
     opts.debugLevel = 2;

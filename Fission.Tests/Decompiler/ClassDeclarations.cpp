@@ -20,10 +20,8 @@
 namespace {
 
     void EnableLuauFFlagsOnce() {
-        static bool enabled = false;
-        if (enabled)
-            return;
-        enabled = true;
+        // Always enable: a decoding test elsewhere may force the class bytecode format off, and a
+        // one-shot guard would leave later class tests compiling in the wrong format.
         for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
             if (std::strncmp(flag->name, "Luau", 4) == 0 || std::strcmp(flag->name, "DebugLuauUserDefinedClasses") == 0 ||
                 std::strcmp(flag->name, "DebugLuauUserDefinedClassesRuntime") == 0)

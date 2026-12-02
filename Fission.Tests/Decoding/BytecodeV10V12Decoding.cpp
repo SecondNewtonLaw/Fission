@@ -214,7 +214,7 @@ TEST_CASE("Deser: v10 class-shape constant parses name, properties and methods e
     const int32_t cDot = bb.addConstantString(sref(sDot));
     Luau::BytecodeBuilder::ClassShape shape;
     shape.className = cName;
-    shape.propertyNames = {cX, cY};   // declaration order: x, y
+    shape.propertyNames = {cX, cY}; // declaration order: x, y
     shape.methodNames = {cNew, cInit, cAdd, cDot};
     (void)bb.addClassShape(std::move(shape));
     bb.emitAD(LOP_LOADN, 0, 42);
@@ -258,6 +258,11 @@ TEST_CASE("Deser: v10 class-shape constant parses name, properties and methods e
 // corrupted (or the parse would fail outright).
 TEST_CASE("Deser: v14 per-proto size prefix and INLINABLE cost varint resync correctly", "[BytecodeDecoder][V14]") {
     EnableLuauFFlagsOnce();
+    // Class tests enable Luau's user-defined-class bytecode format process-wide; the compiler then
+    // emits version 100 instead of 14. This test decodes version 14, so force that format off.
+    for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
+        if (std::strcmp(flag->name, "DebugLuauUserDefinedClasses") == 0 || std::strcmp(flag->name, "DebugLuauUserDefinedClassesRuntime") == 0)
+            flag->value = false;
 
     Luau::BytecodeBuilder bb{};
 
