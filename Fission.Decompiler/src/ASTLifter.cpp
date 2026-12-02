@@ -1903,6 +1903,20 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     overlaps = nextInBlock[i] < definitions.size() && definitions[nextInBlock[i]].second->instructionIndex < lastUse;
                 }
             }
+            // A temporary with several readers can have one of those readers deferred past the next
+            // definition of the register (the emitter may inline it into a later expression). Give the
+            // two lifetimes distinct names so the deferred read cannot pick up the later value.
+            // A nil write is emitted in place as a statement while a temporary's consumer can be
+            // deferred into a later block, so the deferred read would see the nil. Give the two
+            // lifetimes distinct names; unrelated value writes are left alone.
+            const auto *nextDefinition = definitions[i + 1].second;
+            const bool nextIsNilWrite = nextDefinition->operation == LiftedOperation::LOAD && nextDefinition->operands.size() > 1 &&
+                                        nextDefinition->operands[1].type == LiftedOperandType::ImmediateNil;
+            if (!overlaps && nextIsNilWrite && BlockOf(nextDefinition) == block) {
+                const auto users = analyzedFunction.users.find(ref);
+                if (users != analyzedFunction.users.end() && !users->second.empty())
+                    overlaps = true;
+            }
             if (overlaps)
                 analyzedFunction.ssaOverrides[ref] = std::format("v{}_{}", reg, ref.version);
         }
@@ -5159,8 +5173,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             const auto defined = std::ranges::count_if(defs, [&](const SSARef &ref) { return m_definedRegisters.contains(ref.regIndex); });
             // A register reused from an earlier lifetime is already in m_definedRegisters, but a debug
             // local that starts at this instruction proves the source declared fresh names here.
-            const bool debugDeclares =
-                std::ranges::any_of(defs, [&](const SSARef &ref) { return BeginsDebugLocal(inst, ref.regIndex); });
+            const bool debugDeclares = std::ranges::any_of(defs, [&](const SSARef &ref) { return BeginsDebugLocal(inst, ref.regIndex); });
             if (defs.size() > 1 && (defined == 0 || defined == static_cast<std::ptrdiff_t>(defs.size()) || debugDeclares)) {
                 std::vector<std::shared_ptr<Expression>> targets;
                 for (const auto &ref : defs)
