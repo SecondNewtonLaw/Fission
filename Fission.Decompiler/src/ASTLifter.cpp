@@ -2735,6 +2735,18 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
 
                 // coalesce `if a or b or c then BODY else ELSE` before merge analysis: as nested ifs,
                 // FindMergeBlock mistakes the shared BODY for the merge and clobbers sibling branches.
+                const auto booleanConstantTest = [&] {
+                    if (!block.lpTail || (block.lpTail->operation != LiftedOperation::JUMPIF && block.lpTail->operation != LiftedOperation::JUMPIFNOT) ||
+                        block.lpTail->operands.empty() || block.lpTail->operands[0].type != LiftedOperandType::Register)
+                        return false;
+                    const auto *definition = m_currentFunction->GetDefinition(block.lpTail->operands[0]);
+                    if (!definition || definition->operands.size() < 2 ||
+                        (definition->operation != LiftedOperation::LOAD && definition->operation != LiftedOperation::LOADNJUMP))
+                        return false;
+                    const auto &source = definition->operands[1];
+                    return source.type == LiftedOperandType::ImmediateBool ||
+                           (source.type == LiftedOperandType::ImmediateConstant && ConstantAt(source.value.imm.k).kType == LUA_TBOOLEAN);
+                }();
                 if (auto orChain = DetectOrChain(currentBlockId, false); orChain && std::ranges::none_of(orChain->chainBlocks, [&](uint32_t id) {
                                                                              return id != currentBlockId && (id == stopBlockId || visited.contains(id));
                                                                          })) {
@@ -2757,7 +2769,10 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 // instead. Real dead branches (`if not true then print("dead")`) converge at a join
                 // or hold a call in the first dead block, and value expressions (`true and x`) feed
                 // a phi, so none of them are folded.
-                if (mergeIdx == InvalidBlockId && m_loopExitStack.empty() && block.lpTail && !block.lpTail->operands.empty()) {
+                // A loop header's own conditional drives the iteration: following its constant edge
+                // would skip the loop body or exit, so only a plain `if` inside a loop is folded.
+                const bool loopConstantTest = booleanConstantTest && !m_loopExitStack.empty() && block.bType != BlockType::LoopHeader;
+                if ((mergeIdx == InvalidBlockId && m_loopExitStack.empty() || loopConstantTest) && block.lpTail && !block.lpTail->operands.empty()) {
                     const auto sharesEnclosingLoop = [&](uint32_t blockId) {
                         if (blockId >= m_loopsOfBlock.size() || currentBlockId >= m_loopsOfBlock.size())
                             return false;
@@ -2866,9 +2881,37 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     if ((block.lpTail->operation == LiftedOperation::JUMPIF || block.lpTail->operation == LiftedOperation::JUMPIFNOT) &&
                         !block.lpTail->operands.empty())
                         valueFeedsPhi = m_currentFunction->IsConsumedByPhi(block.lpTail->operands[0]);
-                    if (taken.has_value() && !valueFeedsPhi) {
-                        const uint32_t liveIdx = *taken ? trueIdx : falseIdx;
-                        const uint32_t deadIdx = *taken ? falseIdx : trueIdx;
+                    // A coalesced or-chain replaced the head's arm edges with the chain's body/else;
+                    // the head's constant value no longer describes those edges, so following the
+                    // "taken" edge here would jump into the middle of the lifted chain (dropping the
+                    // terms before the body). Only fold a plain test's own edges.
+                    const uint32_t liveCandidate = taken.value_or(false) ? trueIdx : falseIdx;
+                    const uint32_t deadCandidate = taken.value_or(false) ? falseIdx : trueIdx;
+                    // A constant test inside a loop is only followed when the dead block's values stay
+                    // inside it. Skipping a block that defines a value used later drops the statement
+                    // or declaration that introduced it, so later uses bind a global instead of the
+                    // local (nasty1125 leaked `upv... = 0.0025`).
+                    const auto blockDefinesEscapingValue = [&](uint32_t id) {
+                        if (id >= m_currentFunction->basicBlocks.size())
+                            return false;
+                        const auto &candidate = m_currentFunction->basicBlocks[id];
+                        for (const LiftedInstruction *instruction = candidate.lpHead; instruction && instruction <= candidate.lpTail; ++instruction) {
+                            if (instruction->operands.empty() || instruction->operands[0].type != LiftedOperandType::Register)
+                                continue;
+                            const auto &defined = instruction->operands[0];
+                            const auto users = m_currentFunction->users.find(SSARef{static_cast<uint8_t>(defined.value.reg), defined.ssaVersion});
+                            if (users == m_currentFunction->users.end())
+                                continue;
+                            for (const LiftedInstruction *user : users->second)
+                                if (user < candidate.lpHead || user > candidate.lpTail)
+                                    return true;
+                        }
+                        return false;
+                    };
+                    const bool loopDeadEscapes = taken.has_value() && loopConstantTest && blockDefinesEscapingValue(deadCandidate);
+                    if (taken.has_value() && !valueFeedsPhi && !compoundTest && !loopDeadEscapes) {
+                        const uint32_t liveIdx = liveCandidate;
+                        const uint32_t deadIdx = deadCandidate;
                         bool deadIsJunk = deadIdx < m_currentFunction->basicBlocks.size();
                         if (deadIsJunk) {
                             const auto &deadBlock = m_currentFunction->basicBlocks[deadIdx];
@@ -2888,6 +2931,78 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                         instruction->operation == LiftedOperation::JUMPIF || instruction->operation == LiftedOperation::JUMPIFNOT)
                                         break;
                                 }
+                        }
+                        // A dead arm may be a chain of compile-time tests that always falls back onto
+                        // the live edge. The dead edge never runs, so follow the live edge.
+                        if (!deadIsJunk && deadIdx < m_currentFunction->basicBlocks.size()) {
+                            // Only a dead edge that is the live edge's own sibling successor is safe to
+                            // skip: the live block always lifts that successor, so no code (and no
+                            // declaration) is lost. A merely reachable target can be entered by the
+                            // walk along another path, so skipping it drops the statements that path
+                            // introduced (nasty1125/1183/1597 leaked globals this way).
+                            if (booleanConstantTest) {
+                                const auto &liveBlock = m_currentFunction->basicBlocks[liveIdx];
+                                deadIsJunk = std::ranges::find(liveBlock.successors, deadIdx) != liveBlock.successors.end();
+                            }
+                            if (!deadIsJunk) {
+                                const auto &deadBlock = m_currentFunction->basicBlocks[deadIdx];
+                                if (deadBlock.bType == BlockType::IfHeader && deadBlock.lpTail && deadBlock.ifStatementTrue.has_value() &&
+                                    deadBlock.ifStatementFalse.has_value() && !deadBlock.lpTail->operands.empty()) {
+                                    bool bodyPure = true;
+                                    for (const LiftedInstruction *instruction = deadBlock.lpHead; instruction && instruction < deadBlock.lpTail; ++instruction)
+                                        if (instruction->operation != LiftedOperation::NOP && instruction->operation != LiftedOperation::PHI &&
+                                            instruction->operation != LiftedOperation::LOAD && instruction->operation != LiftedOperation::LOADNJUMP) {
+                                            bodyPure = false;
+                                            break;
+                                        }
+                                    if (bodyPure) {
+                                        const auto *definition = m_currentFunction->GetDefinition(deadBlock.lpTail->operands[0]);
+                                        std::optional<bool> deadValue;
+                                        if (definition && definition->operands.size() >= 2 &&
+                                            (definition->operation == LiftedOperation::LOAD || definition->operation == LiftedOperation::LOADNJUMP)) {
+                                            const auto &source = definition->operands[1];
+                                            if (source.type == LiftedOperandType::ImmediateBool)
+                                                deadValue = source.value.imm.b;
+                                            else if (source.type == LiftedOperandType::ImmediateInteger)
+                                                deadValue = true; // any number is truthy in Lua
+                                            else if (source.type == LiftedOperandType::ImmediateConstant) {
+                                                const auto &constant = ConstantAt(source.value.imm.k);
+                                                deadValue =
+                                                    !(constant.kType == LUA_TNIL || (constant.kType == LUA_TBOOLEAN && !std::get<bool>(constant.constantData)));
+                                            }
+                                        }
+                                        if (deadValue) {
+                                            const bool deadTaken = deadBlock.lpTail->operation == LiftedOperation::JUMPIF ? *deadValue : !*deadValue;
+                                            const uint32_t deadLive = deadTaken ? deadBlock.ifStatementTrue.value() : deadBlock.ifStatementFalse.value();
+                                            // The dead chain's live target must be lifted from the live edge:
+                                            // either it is that edge's sibling successor, or it is the next
+                                            // constant test of the same compile-time chain.
+                                            const auto &liveBlock = m_currentFunction->basicBlocks[liveIdx];
+                                            const bool directTarget = std::ranges::find(liveBlock.successors, deadLive) != liveBlock.successors.end();
+                                            bool chainContinues = false;
+                                            if (deadLive < m_currentFunction->basicBlocks.size()) {
+                                                const auto &next = m_currentFunction->basicBlocks[deadLive];
+                                                if (next.lpTail &&
+                                                    (next.lpTail->operation == LiftedOperation::JUMPIF ||
+                                                     next.lpTail->operation == LiftedOperation::JUMPIFNOT) &&
+                                                    !next.lpTail->operands.empty() && next.lpTail->operands[0].type == LiftedOperandType::Register) {
+                                                    const auto *nextDefinition = m_currentFunction->GetDefinition(next.lpTail->operands[0]);
+                                                    if (nextDefinition && nextDefinition->operands.size() >= 2 &&
+                                                        (nextDefinition->operation == LiftedOperation::LOAD ||
+                                                         nextDefinition->operation == LiftedOperation::LOADNJUMP)) {
+                                                        const auto &nextSource = nextDefinition->operands[1];
+                                                        chainContinues = nextSource.type == LiftedOperandType::ImmediateBool ||
+                                                                         (nextSource.type == LiftedOperandType::ImmediateConstant &&
+                                                                          ConstantAt(nextSource.value.imm.k).kType == LUA_TBOOLEAN);
+                                                    }
+                                                }
+                                            }
+                                            deadIsJunk = (directTarget || chainContinues || deadLive == liveIdx) &&
+                                                         !m_currentFunction->IsConsumedByPhi(deadBlock.lpTail->operands[0]);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if (deadIsJunk) {
                             nextBlockId = liveIdx;
