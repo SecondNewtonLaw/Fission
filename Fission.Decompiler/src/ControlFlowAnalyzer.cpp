@@ -1206,7 +1206,28 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                         break;
                     }
 
-                    if (conditionalLatch && successor.bTerminator == BlockTerminator::Conditional)
+                    // A header arm that returns is evidence against a repeat only when the latch can be
+                    // the loop test. `repeat <body> until <constant>` folds to the body plus a fixed
+                    // exit: the latch only loads the constant and branches, so it cannot be a while
+                    // test, and the header's conditional is the body's own guard. Rejecting that turns
+                    // the repeat into a `while` whose condition is the guard.
+                    const bool latchTestsConstant = [&] {
+                        if (!conditionalLatch || !conditionalLatch->lpTail)
+                            return false;
+                        const auto *tail = conditionalLatch->lpTail;
+                        if ((tail->operation != LiftedOperation::JUMPIF && tail->operation != LiftedOperation::JUMPIFNOT) || tail->operands.empty() ||
+                            tail->operands[0].type != LiftedOperandType::Register)
+                            return false;
+                        for (const LiftedInstruction *inst = conditionalLatch->lpHead; inst && inst < tail; ++inst) {
+                            if (inst->operation == LiftedOperation::NOP || inst->operation == LiftedOperation::PHI)
+                                continue;
+                            return inst->operation == LiftedOperation::LOAD && inst->operands.size() >= 2 &&
+                                   inst->operands[0].type == LiftedOperandType::Register && inst->operands[0].value.reg == tail->operands[0].value.reg &&
+                                   inst->operands[1].type == LiftedOperandType::ImmediateBool;
+                        }
+                        return false;
+                    }();
+                    if (conditionalLatch && successor.bTerminator == BlockTerminator::Conditional && !latchTestsConstant)
                         for (const uint32_t headerSucc : successor.successors) {
                             if (headerSucc == conditionalExit)
                                 continue;
