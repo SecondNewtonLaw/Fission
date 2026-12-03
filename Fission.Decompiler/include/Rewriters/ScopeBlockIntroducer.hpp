@@ -101,6 +101,9 @@ class ScopeBlockIntroducer {
         });
     }
 
+    // Scope every nested list, not just function bodies: an inlined region can put hundreds of
+    // temporaries in one branch body, and Luau rejects a function with more than 200 locals in
+    // scope. Each child block is its own lifetime window.
     static void RecurseFunctionBodies(const std::shared_ptr<Statement> &stmt) {
         if (!stmt)
             return;
@@ -110,12 +113,19 @@ class ScopeBlockIntroducer {
                 return;
             ScopeDeclarations(fn->lpFunctionBody->body);
         });
-        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->lpFunctionBody)
+        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->lpFunctionBody) {
             ScopeDeclarations(fn->lpFunctionBody->body);
-        ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
-            for (const auto &child : body)
+            return;
+        }
+        // A repeat body is not a closed scope: its `until` condition is evaluated inside it and may
+        // read a body local. ProcessList gets those condition refs as live-out; the interval pass
+        // does not, so scoping the list here would hide the binding from the condition.
+        if (const auto repeat = std::dynamic_pointer_cast<RepeatStatementNode>(stmt); repeat && repeat->body) {
+            for (const auto &child : repeat->body->body)
                 RecurseFunctionBodies(child);
-        });
+            return;
+        }
+        ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) { ScopeDeclarations(body); });
     }
 
     // Module-level constructs (`export ...`, class declarations) must stay in the list they belong to:
