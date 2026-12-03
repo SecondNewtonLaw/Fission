@@ -39,9 +39,9 @@ static bool Recompiles(const std::string &source, std::string *errorOut) {
 TEST_CASE("Regress fuzz: multiline string at start of computed table key recompiles", "[Decompiler][FuzzRegress][Source]") {
     EnableLuauFFlagsOnce();
     const std::string sources[] = {
-        "local t = { [ [[a\nb]] / 136i] = 1 }\nreturn t\n",
+        "local t = { [ [[a\nb]] / 136] = 1 }\nreturn t\n",
         R"LUA(local v0 = table()
-local v1 = (not 70i).y.x
+local v1 = (not 70).y.x
 local v2 = function()
     return false
 end
@@ -50,11 +50,11 @@ next(v1())
 local v4 = not function()
     return ({ ["y"] = 183 } or "value")
 end
-tostring({  }, (39i)[false])
+tostring({  }, (39)[false])
 local v5 = "hello"
 local v6 = {  }
 v6[ [[a
-b]] / 136i] = nil // "\n"
+b]] / 136] = nil // "\n"
 return nil, nil
 )LUA"
     };
@@ -208,7 +208,7 @@ TEST_CASE("Regress fuzz: materialized calls are not evaluated again", "[Decompil
 
     check("repeat obj(129.25) until math.field[t(true)]\n", 1);
     check(
-        R"LUA(local v0 = ipairs({ not nil, print(116i, 166i), "\n", 18i .. self })
+        R"LUA(local v0 = ipairs({ not nil, print(116, 166), "\n", 18 .. self })
 v0["value"] -= (not function()
     return 145.125, select
 end)
@@ -237,16 +237,16 @@ TEST_CASE("Regress fuzz: expression evaluation preserves first error", "[Decompi
         CHECK(decompiled.trace == original.trace);
     };
 
-    check("return tostring(next.x, -(147i))\n", "error: attempt to index function with 'x'\n");
+    check("return tostring(next.x, -(147))\n", "error: attempt to index function with 'x'\n");
     check("return ({ true, - -false })[if string then (nil <= math).y else 0]\n", "error: attempt to perform arithmetic (unm) on boolean\n");
     check(
         R"LUA(
 local v0 = if function()
     return (false)["end"][string.value]
-end then tostring(next.x, -(147i)) else true
+end then tostring(next.x, -(147)) else true
 v0[(if false then "" else true)] = math
 local v1 = {
-    ["end"] = (if nil then 57i else "") and nil * nil,
+    ["end"] = (if nil then 57 else "") and nil * nil,
     ["field"] = (-"hello").x,
     ["\n"] = v0,
     -"x",
@@ -267,7 +267,7 @@ TEST_CASE("Regress fuzz: table constructor preserves array-before-field error", 
 local v0 = {
     ["x"] = [[a
 b]],
-    self[-64i],
+    self[-64],
     (pairs > "key").y,
 }
 v0()
@@ -285,7 +285,7 @@ return ("x\n]")[(nil).x]
     const auto original = fuzz::RunLuauTrace(Luau::compile(source), Luau::compile(""));
     const auto decompiled = fuzz::RunLuauTrace(Luau::compile(result.decompilationOutput), Luau::compile(""));
     INFO("original: " << original.trace << " decompiled: " << decompiled.trace);
-    CHECK(original.trace == "error: attempt to index nil with integer\n");
+    CHECK(original.trace == "error: attempt to index nil with number\n");
     CHECK(decompiled.status == original.status);
     CHECK(decompiled.trace == original.trace);
 }

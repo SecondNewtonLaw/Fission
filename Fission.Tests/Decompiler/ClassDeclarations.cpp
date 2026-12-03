@@ -279,9 +279,8 @@ TEST_CASE("Class: ordinary table member remains callable", "[Decompiler][Class][
 // A LOADKX of a class-shape constant plus its NEWCLASSMEMBER methods must reconstruct a full
 // `class Name ... end` declaration: the class name, its declared `public` properties, and each method.
 TEST_CASE("Class: legacy class shape reconstructs an executable declaration", "[Decompiler][Class]") {
-    const auto out = DecompileVanillaOrFail(
-        BuildClassDeclarationBytecode(), "local C=__integration_subject(); local a=C.new({legs=4}); print(a.legs,select('#',a:speak()))"
-    );
+    const auto out =
+        DecompileVanillaOrFail(BuildClassDeclarationBytecode(), "local C=__integration_subject(); local a=C {legs=4}; print(a.legs,select('#',a:speak()))");
 
     INFO("decompile:\n" << out);
     CHECK(ContainsRegex(out, std::regex(R"(class\s+Animal)")));
@@ -294,7 +293,7 @@ TEST_CASE("Class: legacy class shape reconstructs an executable declaration", "[
 // class body; none dropped and none leaked back out as a top-level `local function` (the earlier defect).
 TEST_CASE("Class: all properties and methods are reconstructed in order", "[Decompiler][Class]") {
     const auto out = DecompileVanillaOrFail(
-        BuildMultiMemberClassBytecode(), "local C=__integration_subject(); local a=C.new({legs=4,name='cat'}); "
+        BuildMultiMemberClassBytecode(), "local C=__integration_subject(); local a=C {legs=4,name='cat'}; "
                                          "print(a.legs,a.name,select('#',a:speak()),select('#',a:walk()))"
     );
 
@@ -321,7 +320,7 @@ TEST_CASE("Class: all properties and methods are reconstructed in order", "[Deco
 // `public` line and no methods.
 TEST_CASE("Class: properties-only class reconstructs with no methods", "[Decompiler][Class]") {
     const auto out = DecompileVanillaOrFail(
-        BuildPropertiesOnlyClassBytecode(), "local C=__integration_subject(); local a=C.new({host='localhost',port=80}); print(a.host,a.port)"
+        BuildPropertiesOnlyClassBytecode(), "local C=__integration_subject(); local a=C {host='localhost',port=80}; print(a.host,a.port)"
     );
 
     INFO("decompile:\n" << out);
@@ -337,7 +336,7 @@ TEST_CASE("Class: properties-only class reconstructs with no methods", "[Decompi
 // the raw register name.
 TEST_CASE("Class: method receiver is `self` in both the signature and the body", "[Decompiler][Class]") {
     const auto out = DecompileVanillaOrFail(
-        BuildClassMethodSelfBodyBytecode(), "local C=__integration_subject(); local a=C.new({value=7}); print(a:get()); a.value=9; print(a:get())"
+        BuildClassMethodSelfBodyBytecode(), "local C=__integration_subject(); local a=C {value=7}; print(a:get()); a.value=9; print(a:get())"
     );
 
     INFO("decompile:\n" << out);
@@ -350,7 +349,7 @@ TEST_CASE("Class: method receiver is `self` in both the signature and the body",
 
 TEST_CASE("Class: NEWCLASS opcode decompiles compiler-emitted classes", "[Decompiler][Class]") {
     const auto out = DecompileVanillaOrFail(
-        BuildNewClassBytecode(), "local m=__integration_subject(); local a=m.Cat.new({species='cat',breed='tabby'}); print(a:live(),a:describe())"
+        BuildNewClassBytecode(), "local m=__integration_subject(); local a=m.Cat {species='cat',breed='tabby'}; print(a:live(),a:describe())"
     );
     INFO("decompile:\n" << out);
     CHECK(ContainsRegex(out, std::regex(R"(open\s+class\s+Animal)")));
@@ -390,31 +389,31 @@ TEST_CASE("Class: NEWCLASS preserves table exports and captured values", "[Decom
     }
     SECTION("mixed module exports") {
         source = "export class C function get(self) return 7 end end export local answer = 42";
-        driver = "local m=__integration_subject(); print(m.answer,m.C.new({}):get())";
+        driver = "local m=__integration_subject(); print(m.answer,(m.C {}):get())";
         expected = "42\t7\n";
     }
     SECTION("multiple classes and value exports") {
         source = "export class C function get(self) return 7 end end export class D function get(self) return 9 end end export local answer = 42";
-        driver = "local m=__integration_subject(); print(m.answer,m.C.new({}):get(),m.D.new({}):get(),m.C~=m.D)";
+        driver = "local m=__integration_subject(); print(m.answer,(m.C {}):get(),(m.D {}):get(),m.C~=m.D)";
         expected = "42\t7\t9\ttrue\n";
     }
     SECTION("method captures table") {
-        source = "local state = {} class C function get(self) return state end end return C.new({}):get()";
+        source = "local state = {} class C function get(self) return state end end return (C {}):get()";
         expected = "return: {}\n";
     }
     SECTION("method preserves captured identity and mutation") {
         source = "local state = {n = 1} class C function get(self) return state end end "
-                 "state.n = 42 local value = C.new({}):get() return value == state, value.n";
+                 "state.n = 42 local value = (C {}):get() return value == state, value.n";
         expected = "return: true\t42\n";
     }
     SECTION("method retains binding before local shadow") {
         source = "local state = {} class C function get(self) return state end end "
-                 "local state = {} return C.new({}):get() == state";
+                 "local state = {} return (C {}):get() == state";
         expected = "return: false\n";
     }
     SECTION("method observes reassigned captured binding") {
         source = "local state = {} class C function get(self) return state end end "
-                 "local previous = state state = {} return C.new({}):get() == state, C.new({}):get() == previous";
+                 "local previous = state state = {} return (C {}):get() == state, (C {}):get() == previous";
         expected = "return: true\tfalse\n";
     }
     SECTION("ordinary class table and unrelated frozen return") {
@@ -423,7 +422,7 @@ TEST_CASE("Class: NEWCLASS preserves table exports and captured values", "[Decom
     }
     SECTION("superclass read through table") {
         source = "open class Base function get(self) return 42 end end local t = {Base = Base} "
-                 "class Child extends t.Base end return Child.new({}):get()";
+                 "class Child extends t.Base end return (Child {}):get()";
         expected = "return: 42\n";
     }
     const Luau::CompileOptions options{optimization, debug};
@@ -458,7 +457,7 @@ TEST_CASE("Class: reused decompiler does not retain previous class registrations
     CHECK(Recompiles(second.decompilationOutput));
     integration_test::CheckOutput(
         BuildClassDeclarationBytecode(), first.decompilationOutput, Luau::CompileOptions{1, 2}, "",
-        "local C=__integration_subject(); local a=C.new({legs=4}); print(a.legs,select('#',a:speak()))"
+        "local C=__integration_subject(); local a=C {legs=4}; print(a.legs,select('#',a:speak()))"
     );
     integration_test::CheckOutput(
         BuildClassMemberBytecode(), second.decompilationOutput, Luau::CompileOptions{1, 2}, "", "print(__integration_subject().greet())"
@@ -484,6 +483,6 @@ TEST_CASE("Class: class node serializes to well-formed AST JSON", "[Decompiler][
     CHECK(Contains(json, R"("kind":"FunctionDeclaration")"));
     integration_test::CheckOutput(
         BuildClassDeclarationBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "",
-        "local C=__integration_subject(); local a=C.new({legs=4}); print(a.legs,select('#',a:speak()))"
+        "local C=__integration_subject(); local a=C {legs=4}; print(a.legs,select('#',a:speak()))"
     );
 }

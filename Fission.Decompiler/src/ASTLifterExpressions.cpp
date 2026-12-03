@@ -53,8 +53,6 @@ std::shared_ptr<Expression> ASTLifter::ConstantLiteral(int32_t index) const {
         return Fission::MakeShared<BooleanLiteralNode>(std::get<bool>(k.constantData));
     case LUA_TNUMBER:
         return Fission::MakeShared<NumberLiteralNode>(std::get<double>(k.constantData));
-    case LUA_TINTEGER:
-        return Fission::MakeShared<IntegerLiteralNode>(std::get<int64_t>(k.constantData));
     case LUA_TSTRING:
         return Fission::MakeShared<StringLiteralNode>(std::get<std::string>(k.constantData));
     case LUA_TVECTOR:

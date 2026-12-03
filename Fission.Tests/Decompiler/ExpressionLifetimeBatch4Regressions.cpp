@@ -49,27 +49,27 @@ namespace ExpressionLifetimeBatch4Regressions {
 TEST_CASE("Batch 4 table folding keeps self references after declaration", "[Decompiler][ExpressionLifetime][Batch4]") {
     const std::vector<std::pair<std::string, std::string>> cases{
         {"t3_6", R"LUA(local v0 = {  }
-v0[{ nil, 948, if 108i then v0 else nil }] = nil
-ipairs[(-(109i)).field] = { "value" }
+v0[{ nil, 948, if 108 then v0 else nil }] = nil
+ipairs[(-(109)).field] = { "value" }
 local v1 = if true then ({  })["hello"]["a-b"] else v0()
 local v2 = {
     "a-b",
     function()
-        return -4i
+        return -4
     end,
     ["a-b"] = {  },
 }
-return { ["\n"] = 503, ["y"] = "key", ["end"] = 22i }
+return { ["\n"] = 503, ["y"] = "key", ["end"] = 22 }
 )LUA"},
         {"t5_3", R"LUA(local v0 = { {  } }
-v0[nil] = { v0, 188i, -27i }
+v0[nil] = { v0, 188, -27 }
 local v1 = nil
 local v2 = function()
     return (if 659 then v0 else -836)[{  }]
 end
-tostring[(if (if nil then 108i else [[a
+tostring[(if (if nil then 108 else [[a
 b]]).x then 118.42857142857143 else true)] = 0
-local v3 = (v1 * 65i)[function()
+local v3 = (v1 * 65)[function()
     return 984
 end].y.y
 return t(3.4285714285714284), nil
@@ -86,13 +86,13 @@ return t(3.4285714285714284), nil
 
 TEST_CASE("Table folding preserves observable self reference identity", "[Decompiler][ExpressionLifetime][Batch4]") {
     const std::string source = R"LUA(local outer = { 1 }
-outer[2] = { outer, 188i, -27i }
+outer[2] = { outer, 188, -27 }
 return outer[2][1] == outer, outer[2][2]
 )LUA";
     ExpressionLifetimeBatch4Regressions::CheckSemanticParity(source);
     const auto original = fuzz::RunLuauTrace(Luau::compile(source, ExpressionLifetimeBatch4Regressions::kOptions), Luau::compile(""));
     REQUIRE(original.status == fuzz::SemTrace::Status::Ok);
-    CHECK(original.trace == "return: true\ti64(188)\n");
+    CHECK(original.trace == "return: true\t188\n");
 }
 
 TEST_CASE("Repeat conditions preserve materialized operands across later definitions", "[Decompiler][ExpressionLifetime][RepeatCondition]") {

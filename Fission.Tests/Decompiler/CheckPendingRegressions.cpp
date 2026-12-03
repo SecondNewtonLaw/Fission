@@ -112,15 +112,21 @@ TEST_CASE("Check pending P2: loop tails shared with a nested break arm survive a
 
 TEST_CASE("Check pending P3: move-elided inline arguments do not redeclare loop-carried locals", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = GENERATE(
-        std::string("local out = {}\nlocal function L(s) out[#out + 1] = s end\n"
-                    "local function f(b) local x = 1 if b then x = x + 10 end while x > 5 do x -= 4 L(x) end return x end\n"
-                    "print(f(true), f(false), table.concat(out, ','))"),
-        std::string("local out = {}\nlocal function L(s) out[#out + 1] = s end\n"
-                    "local function f(c) local x = c + 0 repeat x -= 4 L(x) until x <= 5 return x end\n"
-                    "print(f(11), f(1), #out)"),
-        std::string("local out = {}\nlocal function L(s) out[#out + 1] = s end\n"
-                    "local function f(c) local x = c + 0 while x > 5 do x -= 4 L(x) L(x) end return x end\n"
-                    "print(f(11), f(1), #out)")
+        std::string(
+            "local out = {}\nlocal function L(s) out[#out + 1] = s end\n"
+            "local function f(b) local x = 1 if b then x = x + 10 end while x > 5 do x -= 4 L(x) end return x end\n"
+            "print(f(true), f(false), table.concat(out, ','))"
+        ),
+        std::string(
+            "local out = {}\nlocal function L(s) out[#out + 1] = s end\n"
+            "local function f(c) local x = c + 0 repeat x -= 4 L(x) until x <= 5 return x end\n"
+            "print(f(11), f(1), #out)"
+        ),
+        std::string(
+            "local out = {}\nlocal function L(s) out[#out + 1] = s end\n"
+            "local function f(c) local x = c + 0 while x > 5 do x -= 4 L(x) L(x) end return x end\n"
+            "print(f(11), f(1), #out)"
+        )
     );
     CheckTraceWith(source, 2, 2);
 }
@@ -139,12 +145,16 @@ TEST_CASE("Check pending P5: prefixed generated names stay local", "[Decompiler]
     const int optimization = GENERATE(0, 1, 2);
     const int debug = GENERATE(0, 2);
     const std::string source = GENERATE(
-        std::string("v0, v1, v2 = 1, 2, 3\nlocal function g(x) local y = x .. '!' return y end\nprint(g('a'), v0, v1, v2)\n"
-                    "do local m = { 1 } end\nprint(type(rawget(_G, '_v0')), type(rawget(_G, '_v1')), type(rawget(_G, '_v2')))"),
-        std::string("v0, v1, v2, v3, v4, v5, v6 = 'g0', 'g1', 'g2', 'g3', 'g4', 'g5', 'g6'\n"
-                    "local function f(x) local a = x .. '!' local b = a .. '?' print(v0, v1, v2, v3, v4, v5, v6) return b end\nprint(f('p'))\n"
-                    "do local math = { floor = function() return 'shadow' end } end\n"
-                    "print(math.floor(1.5), type(rawget(_G, '_v1')), type(rawget(_G, '_v2')), type(rawget(_G, '_v3')))")
+        std::string(
+            "v0, v1, v2 = 1, 2, 3\nlocal function g(x) local y = x .. '!' return y end\nprint(g('a'), v0, v1, v2)\n"
+            "do local m = { 1 } end\nprint(type(rawget(_G, '_v0')), type(rawget(_G, '_v1')), type(rawget(_G, '_v2')))"
+        ),
+        std::string(
+            "v0, v1, v2, v3, v4, v5, v6 = 'g0', 'g1', 'g2', 'g3', 'g4', 'g5', 'g6'\n"
+            "local function f(x) local a = x .. '!' local b = a .. '?' print(v0, v1, v2, v3, v4, v5, v6) return b end\nprint(f('p'))\n"
+            "do local math = { floor = function() return 'shadow' end } end\n"
+            "print(math.floor(1.5), type(rawget(_G, '_v1')), type(rawget(_G, '_v2')), type(rawget(_G, '_v3')))"
+        )
     );
     CheckTraceWith(source, optimization, debug);
 }
@@ -153,7 +163,9 @@ TEST_CASE("Check pending P6: IR constant propagation keeps closure-written local
     const int optimization = GENERATE(0, 1, 2);
     const std::string source = GENERATE(
         std::string("local a = 0\nlocal function set() a = 5 end\nset()\nprint(a)"),
-        std::string("local function upv() local a = 1 local function set(v) a = v end local function get() return a end set(5) return get(), a end\nprint(upv())"),
+        std::string(
+            "local function upv() local a = 1 local function set(v) a = v end local function get() return a end set(5) return get(), a end\nprint(upv())"
+        ),
         std::string("local cnt = 0\nlocal fs = {}\nfor i = 1, 3 do fs[i] = function() cnt += i return cnt end end\nprint(fs[1](), fs[2](), fs[3](), cnt)")
     );
     CheckTraceWith(source, optimization, 1, DecompilerFlags::OptimizeIR);
@@ -171,9 +183,9 @@ TEST_CASE("Check pending P7: class self and forward references survive decompila
     const int optimization = GENERATE(0, 1, 2);
     const int debug = GENERATE(0, 2);
     const std::string source = GENERATE(
-        std::string("class C function make(self) return C.new({}) end function tag(self) return 'c' end end return C.new({}):make():tag()"),
-        std::string("class C function make(self) return C end end return C.new({}):make() == C"),
-        std::string("class A function f(self) return B end end class B function g(self) return 'b' end end return A.new({}):f().new({}):g()")
+        std::string("class C function make(self) return C end function tag(self) return 'c' end end return (C {}):make():tag()"),
+        std::string("class C function make(self) return C end end return (C {}):make() == C"),
+        std::string("class A function f(self) return B end end class B function g(self) return 'b' end end local b = (A {}):f() return (b {}):g()")
     );
     CheckTraceWith(source, optimization, debug);
     for (auto [flag, value] : saved)
@@ -184,13 +196,17 @@ TEST_CASE("Check pending P8: automatic names do not shadow globals read in scope
     const int optimization = GENERATE(0, 1, 2);
     const int debug = GENERATE(0, 2);
     const std::string source = GENERATE(
-        std::string("local folder = { FindFirstChild = function(self, c) return { Name = c } end, WaitForChild = function(self, c) return { Name = c } end }\n"
-                    "script = { Name = 'real-script' }\nworkspace = { Name = 'real-ws' }\n"
-                    "local function f() local a = folder:FindFirstChild('script') local b = folder:WaitForChild('print') local c = folder:FindFirstChild('workspace') "
-                    "print(a.Name, b.Name, c.Name, script.Name, workspace.Name) end\nf()\n"
-                    "local function h() local s = folder:FindFirstChild('tostring') return s.Name, tostring(1) end\nprint(h())"),
-        std::string("local services = {}\ngame = { GetService = function(self, n) services[n] = services[n] or { Name = n } return services[n] end }\n"
-                    "Players = 'GLOBAL-Players'\nlocal function f() local p = game:GetService('Players') return p.Name, Players end\nprint(f())")
+        std::string(
+            "local folder = { FindFirstChild = function(self, c) return { Name = c } end, WaitForChild = function(self, c) return { Name = c } end }\n"
+            "script = { Name = 'real-script' }\nworkspace = { Name = 'real-ws' }\n"
+            "local function f() local a = folder:FindFirstChild('script') local b = folder:WaitForChild('print') local c = folder:FindFirstChild('workspace') "
+            "print(a.Name, b.Name, c.Name, script.Name, workspace.Name) end\nf()\n"
+            "local function h() local s = folder:FindFirstChild('tostring') return s.Name, tostring(1) end\nprint(h())"
+        ),
+        std::string(
+            "local services = {}\ngame = { GetService = function(self, n) services[n] = services[n] or { Name = n } return services[n] end }\n"
+            "Players = 'GLOBAL-Players'\nlocal function f() local p = game:GetService('Players') return p.Name, Players end\nprint(f())"
+        )
     );
     CheckTraceWith(source, optimization, debug, DecompilerFlags::AutoNameVariables | DecompilerFlags::InferRobloxTypes | DecompilerFlags::InferTypes);
 }
@@ -455,7 +471,7 @@ print(v1, v3))LUA";
 
 TEST_CASE("Naming: a populated constructor declares its local after its register held a temporary", "[Decompiler][CheckPending][Naming]") {
     const std::string source = R"LUA(local a = function()
-    return (true)[163i]
+    return (true)[163]
 end
 a[{ ["\n"] = print, if 135 then nil else nil }] = a(nil)[string("key")] > (function()
     return true
@@ -464,7 +480,7 @@ local b = {
     { ["x\n]"] = 56.857142857142854 },
     (nil)[false],
     ("key").x,
-    { 25i, ["x\n]"] = 233, "x" },
+    { 25, ["x\n]"] = 233, "x" },
 }
 return b, b)LUA";
     for (int optimization = 0; optimization <= 2; optimization++) {
@@ -513,14 +529,16 @@ print(v0 == a))LUA";
             CheckTraceWith(source, optimization, debug);
 }
 
-TEST_CASE("Fuzz: an inlined constructor value is not delayed past a nil-key store","[Decompiler][CheckPending][EvaluationOrder]") {
-    CheckTraceWith(R"LUA(local mt = setmetatable({}, { __add = function() print("add") return 1 end })
+TEST_CASE("Fuzz: an inlined constructor value is not delayed past a nil-key store", "[Decompiler][CheckPending][EvaluationOrder]") {
+    CheckTraceWith(
+        R"LUA(local mt = setmetatable({}, { __add = function() print("add") return 1 end })
 print(pcall(function()
     local inner = { field = mt + 1 }
     local outer = { [nil] = "value", inner }
     return outer
 end)))LUA",
-                   2, 1);
+        2, 1
+    );
 }
 
 TEST_CASE("Naturalness: a record constructor mixing constant and computed fields stays one constructor", "[Decompiler][CheckPending][Naturalness]") {
@@ -599,32 +617,6 @@ print(f(true, "x")(), f(false, "y")()))LUA";
             CheckTraceWith(source, optimization, debug);
 }
 
-TEST_CASE("Check pending: the most negative integer constant renders as valid source", "[Decompiler][CheckPending][Semantics]") {
-    lifting_semantics_test::EnableLuauFFlagsOnce();
-    Luau::BytecodeBuilder builder{};
-    const uint32_t main = builder.beginFunction(0, false);
-    const int32_t constant = builder.addConstantInteger(std::numeric_limits<int64_t>::min());
-    REQUIRE(constant >= 0);
-    builder.emitAD(LOP_LOADK, 0, static_cast<int16_t>(constant));
-    builder.emitABC(LOP_RETURN, 0, 2, 0);
-    builder.endFunction(1, 0);
-    builder.setMainFunction(main);
-    builder.finalize();
-    const auto bytecode = builder.getBytecode();
-    const auto output = lifting_semantics_test::DecompileVanillaOrFail(bytecode);
-    INFO(output);
-    const auto compiled = Luau::compile(output);
-    REQUIRE_FALSE(compiled.empty());
-    REQUIRE(compiled.front() != '\0');
-    const auto prelude = Luau::compile("");
-    const auto original = fuzz::RunLuauTrace(bytecode, prelude);
-    const auto reconstructed = fuzz::RunLuauTrace(compiled, prelude);
-    INFO("original: " << original.trace << "reconstructed: " << reconstructed.trace);
-    REQUIRE(original.status == fuzz::SemTrace::Status::Ok);
-    CHECK(reconstructed.status == original.status);
-    CHECK(reconstructed.trace == original.trace);
-}
-
 TEST_CASE("Check pending N9: debug level 2 names locals and parameters from debug info", "[Decompiler][CheckPending][Naming][Semantics]") {
     const std::string source = R"LUA(local function pick(first, second, third)
     local value
@@ -688,9 +680,11 @@ TEST_CASE("Check pending N6: export table reconstructs value and function declar
 TEST_CASE("Check pending N6: deferred export stores and ordinary frozen tables", "[Decompiler][CheckPending][Export]") {
     const int optimization = GENERATE(0, 1, 2);
     const int debug = GENERATE(0, 2);
-    const auto exported = DecompileWith("local function make() return 7 end\nexport local value = make()\n"
-                                        "export function get() return value end\nvalue = get() + 1", optimization, debug,
-                                        static_cast<DecompilerFlags>(0));
+    const auto exported = DecompileWith(
+        "local function make() return 7 end\nexport local value = make()\n"
+        "export function get() return value end\nvalue = get() + 1",
+        optimization, debug, static_cast<DecompilerFlags>(0)
+    );
     INFO(exported);
     CHECK(lifting_semantics_test::Contains(exported, "export local value"));
     CHECK(lifting_semantics_test::Contains(exported, "export function get("));
@@ -699,16 +693,14 @@ TEST_CASE("Check pending N6: deferred export stores and ordinary frozen tables",
     REQUIRE_FALSE(compiled.empty());
     CHECK(compiled.front() != '\0');
 
-    const auto ordinary = DecompileWith("local t = {answer = 42}\nreturn table.freeze(t)", optimization, debug,
-                                        static_cast<DecompilerFlags>(0));
+    const auto ordinary = DecompileWith("local t = {answer = 42}\nreturn table.freeze(t)", optimization, debug, static_cast<DecompilerFlags>(0));
     INFO(ordinary);
     CHECK(lifting_semantics_test::Contains(ordinary, "table.freeze"));
     CHECK_FALSE(lifting_semantics_test::Contains(ordinary, "export local"));
 }
 
 TEST_CASE("Check pending N6: generated parameter shadow keeps export table form", "[Decompiler][CheckPending][Export]") {
-    const auto output = DecompileWith("export local arg0 = 5\nexport function f(value) return arg0 + value end", 0, 0,
-                                      static_cast<DecompilerFlags>(0));
+    const auto output = DecompileWith("export local arg0 = 5\nexport function f(value) return arg0 + value end", 0, 0, static_cast<DecompilerFlags>(0));
     INFO(output);
     CHECK(lifting_semantics_test::Contains(output, "table.freeze"));
     const auto compiled = Luau::compile(output, Luau::CompileOptions{0, 0});

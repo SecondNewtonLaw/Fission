@@ -144,8 +144,6 @@ static std::optional<std::string> ConstantKey(const LuauConstant &constant) {
         return std::format("b{}", std::get<bool>(constant.constantData));
     case LUA_TNUMBER:
         return std::format("n{}", std::get<double>(constant.constantData));
-    case LUA_TINTEGER:
-        return std::format("i{}", std::get<int64_t>(constant.constantData));
     case LUA_TSTRING:
         return "s" + std::get<std::string>(constant.constantData);
     default:

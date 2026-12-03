@@ -93,9 +93,6 @@ namespace fuzz {
                 SerializeString(s, len, out);
                 break;
             }
-            case LUA_TINTEGER:
-                out += "i64(" + std::to_string(lua_tointeger64(L, idx, nullptr)) + ')';
-                break;
             case LUA_TBUFFER: {
                 auto *budget = static_cast<RunBudget *>(lua_callbacks(L)->userdata);
                 if (budget && !budget->seenObjects.insert(lua_topointer(L, idx)).second)
@@ -196,8 +193,6 @@ namespace fuzz {
             lua_pushboolean(L, false);
             apply();
             lua_pushnumber(L, 0);
-            apply();
-            lua_pushinteger64(L, 0);
             apply();
             lua_pushcfunction(L, SetPrimitiveMetatable, nullptr);
             apply();

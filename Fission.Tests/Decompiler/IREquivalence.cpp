@@ -177,7 +177,7 @@ namespace {
         const int32_t cEnd = bb.addConstantString(sref(sEnd));
         const int32_t cN = withExtraField ? bb.addConstantString(sref(sN)) : -1;
         const int32_t cNum = bb.addConstantNumber(20.5);
-        const int32_t c383 = withExtraField ? bb.addConstantInteger(383) : -1;
+        const int32_t c383 = withExtraField ? bb.addConstantNumber(383.0) : -1;
 
         bb.beginFunction(0, /*isvararg*/ true);
         bb.emitABC(LOP_PREPVARARGS, 0, 0, 0);

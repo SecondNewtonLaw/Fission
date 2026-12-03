@@ -370,7 +370,27 @@ class SourceGenerator : public Visitor {
     }
 
     // Emit Luau class syntax.
+    // `extends` accepts a class-reference expression (a name, with member/index suffixes), not an
+    // arbitrary expression. Anything else is bound to a local first.
+    static bool IsClassReference(const std::shared_ptr<Expression> &expression) {
+        if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression); id && id->identifier)
+            return true;
+        if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expression))
+            return IsClassReference(member->table);
+        if (const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(expression))
+            return IsClassReference(index->left);
+        return false;
+    }
+
     void Visit(ClassDeclarationNode *lpNode) override {
+        std::string superName;
+        if (lpNode->superclass && !IsClassReference(lpNode->superclass)) {
+            superName = std::format("__fission_super_{}", m_superTempCounter++);
+            buffer << this->GetIndentation() << "local " << superName << " = ";
+            if (lpNode->superclass)
+                EmitPrefix(lpNode->superclass);
+            this->NextLine();
+        }
         buffer << this->GetIndentation();
         if (lpNode->bExported)
             buffer << "export ";
@@ -379,7 +399,11 @@ class SourceGenerator : public Visitor {
         buffer << "class " << lpNode->className;
         if (lpNode->superclass) {
             buffer << " extends ";
-            EmitPrefix(lpNode->superclass);
+            if (!superName.empty()) {
+                buffer << superName;
+            } else {
+                EmitPrefix(lpNode->superclass);
+            }
         }
         this->NextLine();
 
@@ -401,6 +425,7 @@ class SourceGenerator : public Visitor {
     bool bOmitInformationalComments = false;
     // Roblox compiles `Vector3.new` to vector constants; stock Luau only has `vector.create`.
     std::string vectorConstructor = "Vector3.new";
+    int m_superTempCounter = 0;
 
     void Visit(CommentNode *lpNode) override {
 
@@ -1159,15 +1184,11 @@ class SourceGenerator : public Visitor {
         lpNode->right->Accept(this);
     }
     void Visit(IntegerLiteralNode *lpNode) override {
-        const bool isMin = lpNode->value == std::numeric_limits<int64_t>::min();
-        const bool wrap = lpNode->bUseParenthesis || (lpNode->value < 0 && !isMin && kUnaryPrec < m_minPrecedence);
+        // The experimental integer type is gone; integral values are ordinary numbers now.
+        const bool wrap = lpNode->bUseParenthesis || (lpNode->value < 0 && kUnaryPrec < m_minPrecedence);
         if (wrap)
             buffer << "(";
-        // 2^63 has no literal; -2^63 is exact as a number
-        if (isMin)
-            buffer << "integer.create(-9223372036854775808)";
-        else
-            buffer << std::format("{}i", lpNode->value);
+        buffer << std::format("{}", lpNode->value);
         if (wrap)
             buffer << ")";
     }

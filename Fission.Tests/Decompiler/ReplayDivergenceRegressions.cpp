@@ -161,7 +161,7 @@ end
 local v2 = ({ f1, [nil] = 228.25 } < (not f1:run(v0)))
 return { nil, 23.75 }, string:method("key"))LUA",
         R"LUA(local v0 = {}
-local v1 = v0[true][(true)[20i]]
+local v1 = v0[true][(true)[20]]
 v0[-{}] = (if false then true else v1).x
 return -obj)LUA",
     };
@@ -1187,7 +1187,7 @@ TEST_CASE("Replay: values and effects keep their evaluation count and order", "[
                 replay_divergence::CheckSemanticParity(source, optimization, debug);
 
     // an effect skipped for a later store stays ahead when that store does not fold; every fixture raises, after the trace
-    const std::string carried = "local v0 = { tostring }\nlocal v1 = game.value\nv0[-pairs(1)] = \"h\"\ntostring[(19i).field] = 22\n"
+    const std::string carried = "local v0 = { tostring }\nlocal v1 = game.value\nv0[-pairs(1)] = \"h\"\ntostring[(19).field] = 22\n"
                                 "local v3 = string(print())\nv0[451] = v3(v1)";
     const replay_divergence::CompileLevels levels(2, 2);
     const Luau::CompileOptions options{2, 2};

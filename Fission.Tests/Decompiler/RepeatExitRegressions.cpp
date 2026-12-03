@@ -256,7 +256,7 @@ v0["x"](..., (not false));
 return string;)LUA"},
         {"batch-3/t2_2",
          R"LUA(local v0 = function()
-    return (true)[163i]
+    return (true)[163]
 end
 v0[{ ["\n"] = print, if 135 then nil else nil }] = v0(nil)[string("key")] > (function()
     return true
@@ -265,27 +265,27 @@ local v1 = {
     { ["x\n]"] = 56.857142857142854 },
     (nil)[false],
     ("key").x,
-    { 25i, ["x\n]"] = 233, "x" },
+    { 25, ["x\n]"] = 233, "x" },
 }
-local v2 = if (nil)["a-b"] then { if game then v0 else nil, (93i)[true], ["x\n]"] = table["a-b"], false } else function()
+local v2 = if (nil)["a-b"] then { if game then v0 else nil, (93)[true], ["x\n]"] = table["a-b"], false } else function()
     return true
 end
 local v3 = - -function()
     return "\n"
 end
-game(89i, {
+game(89, {
     "x" < nil,
     ["field"] = v2,
     function()
-        return 34i
+        return 34
     end,
 })
 local v4 = v2(- -obj)
 local v5 = select()
-v2[{ 81i - true, (0.14285714285714285)[118i], ["data"] = v1(false, 152i) }] = function()
+v2[{ 81 - true, (0.14285714285714285)[118], ["data"] = v1(false, 152) }] = function()
     return - -51.285714285714285
 end ~= 73.28571428571429
-return (54)[(11i)["a-b"]])LUA"}
+return (54)[(11)["a-b"]])LUA"}
     };
 
     constexpr Sample kStructuralSemanticSamples[] = {

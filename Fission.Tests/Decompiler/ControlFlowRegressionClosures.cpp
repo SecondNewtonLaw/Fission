@@ -197,31 +197,6 @@ TEST_CASE("Regress: nested REF upvalue capture aliases instead of redefining", "
     );
 }
 
-TEST_CASE("Constants: integer constant decompiles with the `i` suffix", "[Decompiler][Constants]") {
-    EnableLuauFFlagsOnce();
-    Decompiler decompiler{};
-    static const char *const knownLibraries[] = {"Integers", nullptr};
-    Luau::CompileOptions opts{};
-    opts.optimizationLevel = 2; // library-K folding needs O2
-    opts.debugLevel = 1;
-    opts.librariesWithKnownMembers = knownLibraries; // enables the member-constant fold for `Integers`
-    opts.libraryMemberConstantCb = [](const char *library, const char *member, Luau::CompileConstant *constant) {
-        if (std::strcmp(library, "Integers") == 0 && std::strcmp(member, "Big") == 0)
-            Luau::setCompileConstantInteger64(constant, 82199292);
-    };
-    const std::string source = R"(
-        return function()
-            return Integers.Big
-        end
-    )";
-    const auto result = decompiler.DecompileTestCode(source, static_cast<DecompilerFlags>(0), opts);
-    REQUIRE(result.resultCode == DecompileResult::Success);
-    const auto out = std::move(result.decompilationOutput);
-    INFO("decompile:\n" << out);
-    CHECK(Contains(out, "82199292i"));
-    integration_test::CheckSource(source, out, opts, "print(__integration_subject()())");
-}
-
 TEST_CASE("Constants: vector constants emit in expr and table positions, not silent nil", "[Decompiler][Constants]") {
     EnableLuauFFlagsOnce();
     Decompiler decompiler{};

@@ -161,7 +161,7 @@ TEST_CASE("If-expression reads keep their producer in scope", "[Fuzz][ForwardRef
     CheckNoIntroducedGeneratedGlobals(R"LUA(
 local v0 = game.field
 local v1 = if pairs(nil) / 187 then nil else false
-v1[game] = game(181i)
+v1[game] = game(181)
 return v1, (5.571428571428571)[false] >= pairs
 )LUA");
 }
@@ -336,7 +336,7 @@ return (if next then ("key") else (if f0 then t else string)), tonumber[true];
 TEST_CASE("SETLIST closures remain declared before table elements", "[Decompiler][FuzzRegress][ForwardRef]") {
     CheckNoIntroducedGeneratedGlobals(R"LUA(
 local v0 = nil
-local v1 = v0(151i, nil)
+local v1 = v0(151, nil)
 local v2 = #{
     function()
         return 27.714285714285715
@@ -352,7 +352,7 @@ end
 local v5 = function()
     return "\n"
 end
-tostring(not 137, { { 420, ["a\nb"] = 189i, nil }, 19.714285714285715, -6i, 125 })
+tostring(not 137, { { 420, ["a\nb"] = 189, nil }, 19.714285714285715, -6, 125 })
 return true
 )LUA");
 }
@@ -464,15 +464,15 @@ print(value.result)
 
 TEST_CASE("Reconstruction preserves first error across expression boundaries", "[Decompiler][Roundtrip][FuzzRegress]") {
     const std::string source = GENERATE(
-        "local value = {} value[value[\"a-b\"]] = (0)[0]", "local v0 = ({})[self(pairs, 129i)].value ~= (if (127i)[true] then true else nil).x",
+        "local value = {} value[value[\"a-b\"]] = (0)[0]", "local v0 = ({})[self(pairs, 129)].value ~= (if (127)[true] then true else nil).x",
         "local v0 = {true, \"\\n\"} string(nil, (0)[nil]) v0[nil] = \"\\nhello\"", "local v0 = -(-next(table, table)) while obj do end v0 *= #{true}",
-        "local v0 = {\"key\", 189i, \"key\"} v0({}) v0[next(true).value] = {\"\"}",
+        "local v0 = {\"key\", 189, \"key\"} v0({}) v0[next(true).value] = {\"\"}",
         "local function f0(p1) f0 += nil end repeat if f0(ipairs, nil) then end f0 = table:run() until obj()",
         "local v1 = {} v0[(nil)[\"a-b\"].y[(0).value]] = {false ^ v1}",
         "local function f0(p1) end f0 = (if -(-(function(p1,p2) end + f0)) then f0[f0](\"x\") else f0()[...] ) local function f3() return f0 end",
-        "local v0 = true local v1 = self(48.57142857142857 .. 31i).x v0[select(604).x[(nil).y]] = (nil)[v1(59.285714285714285)]",
-        "local v0 = -(if 44 then 28i else 116i) obj(v0)", "repeat for i = function() end, (if tostring then t.field else table:get(table)) do end until obj()",
-        "local v = not (3 ~= (true ~= -62i)) / 54 local function f() return (0)[0] end print(f()) v()",
+        "local v0 = true local v1 = self(48.57142857142857 .. 31).x v0[select(604).x[(nil).y]] = (nil)[v1(59.285714285714285)]",
+        "local v0 = -(if 44 then 28 else 116) obj(v0)", "repeat for i = function() end, (if tostring then t.field else table:get(table)) do end until obj()",
+        "local v = not (3 ~= (true ~= -62)) / 54 local function f() return (0)[0] end print(f()) v()",
         "(string[tonumber])[if print(true) then select else print]() for k,v in t() do end",
         "local function f() end local v = ({})[f:run(f)][{#next}] if v then print(next) end",
         R"LUA(local v0 = {
@@ -482,7 +482,7 @@ TEST_CASE("Reconstruction preserves first error across expression boundaries", "
     function() end,
 })LUA",
         R"LUA(local v0 = {
-    - -pairs(false, 100i),
+    - -pairs(false, 100),
     (0).value <= true,
     ["field"] = function() end,
     ["a-b"] = game,
@@ -495,7 +495,7 @@ return "hello", pairs())LUA",
         R"LUA(local v1 = -{ v0, ["x\n]"] = pairs, "hello", true }
 local v2 = if (not (0).x)[{ next, v1 }] then -v0() else {})LUA",
         R"LUA(local v0 = {
-    (65i)[27i].value,
+    (65)[27].value,
     false .. 0 < string("hello"),
     ["field"] = false,
 })LUA",

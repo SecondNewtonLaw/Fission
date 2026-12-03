@@ -183,7 +183,7 @@ CPMAddPackage(
 CPMAddPackage(
         NAME Luau
         GITHUB_REPOSITORY luau-lang/luau
-        GIT_TAG 0.738
+        GIT_TAG 0.748
 )
 
 if (USE_MIMALLOC)

@@ -31,6 +31,7 @@ struct LuauLocalVar {
 };
 
 typedef uint32_t Instruction;
+inline constexpr uint32_t InvalidConstructShape = 0xFFFFFFFFu;
 struct DeserializedFunction;
 
 struct LuauInstruction {
@@ -73,7 +74,6 @@ typedef double LuauNumber;
 typedef std::string LuauString;
 typedef bool LuauBoolean;
 typedef DeserializedFunction *LuauProto; // bytecode id?
-typedef int64_t LuauInteger;
 
 struct LuauVectorConstant {
     using Float = std::array<float, 4>;
@@ -95,11 +95,14 @@ struct LuauClassShape {
     std::string className{};
     std::vector<std::string> propertyNames{};
     std::vector<std::string> methodNames{};
+    // Private members are anonymous in the bytecode: they occupy slots but have no name ids.
+    uint8_t numPrivateInstanceProps = 0;
+    uint8_t numPrivateStaticProps = 0;
 };
 
 struct LuauConstant {
     lua_Type kType{};
-    std::variant<LuauTable, LuauString, LuauVectorConstant, LuauNumber, LuauBoolean, LuauProto, LuauInteger, LuauClassShape> constantData{};
+    std::variant<LuauTable, LuauString, LuauVectorConstant, LuauNumber, LuauBoolean, LuauProto, LuauClassShape> constantData{};
 
     LuauConstant() : kType(LUA_TNIL) {}
 
@@ -136,6 +139,8 @@ struct DeserializedFunction {
     std::size_t instructionOffset = 0;
     std::vector<LuauInstruction> instructions{};
     std::vector<LuauConstant> constants{};
+    // Feedback slot -> constant index of the CONSTRUCT table template (v11+, class bytecode).
+    std::vector<uint32_t> constructShapes{};
     std::vector<DeserializedFunction *> subfunctions{};
     std::uint32_t lineDefined;
     std::optional<std::string> debugName;
@@ -211,9 +216,6 @@ class Deserializer {
                 break;
             case LBC_TYPE_NUMBER:
                 typeName = "number";
-                break;
-            case LBC_TYPE_INTEGER:
-                typeName = "integer";
                 break;
             case LBC_TYPE_STRING:
                 typeName = "string";

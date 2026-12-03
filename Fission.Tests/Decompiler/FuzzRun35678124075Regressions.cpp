@@ -16,10 +16,10 @@ namespace {
 }
 
 TEST_CASE("Fuzz run 35678124075 preserves first-error evaluation order", "[Decompiler][FuzzRegress][Semantics]") {
-    const std::string source = R"LUA(local v0 = -{ 100i, false } and true
+    const std::string source = R"LUA(local v0 = -{ 100, false } and true
 local v1 = "a-b"
 local v2 = v1()
-local v3 = v1(({ 166i, ["y"] = v0, ["a-b"] = true }).field)
+local v3 = v1(({ 166, ["y"] = v0, ["a-b"] = true }).field)
 return "value")LUA";
     const std::string output = Decompile(source);
     const auto prelude = Luau::compile("", kOptions);

@@ -64,7 +64,7 @@ TEST_CASE("Self-referential constructor crash reproducer completes", "[Decompile
     CheckDecompileRecompiles(R"LUA(
 pairs()
 local v0 = { not false }
-v0[v0] = (-44i)[nil] % 944
+v0[v0] = (-44)[nil] % 944
 local v1 = function() return (-"x\n]")[nil] end
 local v2 = function() return { true } end
 v0[not true] = ("\nhello").y

@@ -173,27 +173,6 @@ TEST_CASE("Compiler audit: unused table with NaN key still raises", "[Decompiler
     CHECK(output.trace == original.trace);
 }
 
-TEST_CASE("Compiler audit: integer parameter type survives deserialization", "[Decompiler][CompilerAudit][Types]") {
-    lifting_semantics_test::EnableLuauFFlagsOnce();
-    Luau::CompileOptions options{};
-    options.typeInfoLevel = 1;
-    options.debugLevel = 2;
-    const auto bytecode = Luau::compile("return function(value: integer) return value end", options);
-    REQUIRE_FALSE(bytecode.empty());
-    REQUIRE(bytecode[0] != '\0');
-    Deserializer deserializer{};
-    const auto decoded = deserializer.Deserialize(bytecode);
-    REQUIRE(decoded.has_value());
-    REQUIRE(decoded->lpMainFunction->subfunctions.size() == 1);
-    auto *function = decoded->lpMainFunction->subfunctions[0];
-    REQUIRE(function != nullptr);
-    REQUIRE_FALSE(function->typeinfo.empty());
-    CHECK(Deserializer::TryGetTypeName(function, 0) == "integer");
-    const auto output = lifting_semantics_test::DecompileVanillaOrFail(bytecode);
-    CHECK(output.find(": integer") != std::string::npos);
-    CHECK(lifting_semantics_test::CompilesOk(output));
-}
-
 TEST_CASE("Compiler audit: global lookup stays before intervening call", "[Decompiler][CompilerAudit][Semantics]") {
     lifting_semantics_test::EnableLuauFFlagsOnce();
     const std::string prelude = R"LUA(local state = 0

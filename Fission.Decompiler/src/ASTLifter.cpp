@@ -2201,9 +2201,6 @@ std::shared_ptr<Expression> ASTLifter::LiftCondition(const LiftedInstruction *in
             case LUA_TNUMBER:
                 rhs = Fission::MakeShared<NumberLiteralNode>(std::get<double>(k.constantData));
                 break;
-            case LUA_TINTEGER:
-                rhs = Fission::MakeShared<IntegerLiteralNode>(std::get<int64_t>(k.constantData));
-                break;
             case LUA_TSTRING:
                 rhs = Fission::MakeShared<StringLiteralNode>(std::get<std::string>(k.constantData));
                 break;
@@ -2789,8 +2786,6 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                 const auto &value = ConstantAt(source.value.imm.k);
                                 if (value.kType == LUA_TNUMBER)
                                     return static_cast<double>(std::get<LuauNumber>(value.constantData));
-                                if (value.kType == LUA_TINTEGER)
-                                    return static_cast<double>(std::get<LuauInteger>(value.constantData));
                             }
                             return std::nullopt;
                         }
@@ -4034,8 +4029,6 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                         return Fission::MakeShared<BooleanLiteralNode>(std::get<bool>(k.constantData));
                                     case LUA_TNUMBER:
                                         return Fission::MakeShared<NumberLiteralNode>(std::get<double>(k.constantData));
-                                    case LUA_TINTEGER:
-                                        return Fission::MakeShared<IntegerLiteralNode>(std::get<int64_t>(k.constantData));
                                     case LUA_TSTRING:
                                         return Fission::MakeShared<StringLiteralNode>(std::get<std::string>(k.constantData));
                                     case LUA_TVECTOR:

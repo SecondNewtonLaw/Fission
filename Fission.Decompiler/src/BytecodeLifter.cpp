@@ -197,85 +197,18 @@ std::string GetLuauBuiltinName(LuauBuiltinFunction id) {
         return "math.isinf";
     case LBF_MATH_ISFINITE:
         return "math.isfinite";
-    case LBF_BUFFER_READINTEGER:
-        return "buffer.readinteger";
-    case LBF_BUFFER_WRITEINTEGER:
-        return "buffer.writeinteger";
-    case LBF_INTEGER_CREATE:
-        return "integer.create";
-    case LBF_INTEGER_TONUMBER:
-        return "integer.tonumber";
-    case LBF_INTEGER_NEG:
-        return "integer.neg";
-    case LBF_INTEGER_ADD:
-        return "integer.add";
-    case LBF_INTEGER_SUB:
-        return "integer.sub";
-    case LBF_INTEGER_MUL:
-        return "integer.mul";
-    case LBF_INTEGER_DIV:
-        return "integer.div";
-    case LBF_INTEGER_MIN:
-        return "integer.min";
-    case LBF_INTEGER_MAX:
-        return "integer.max";
-    case LBF_INTEGER_REM:
-        return "integer.rem";
-    case LBF_INTEGER_IDIV:
-        return "integer.idiv";
-    case LBF_INTEGER_UDIV:
-        return "integer.udiv";
-    case LBF_INTEGER_UREM:
-        return "integer.urem";
-    case LBF_INTEGER_MOD:
-        return "integer.mod";
-    case LBF_INTEGER_CLAMP:
-        return "integer.clamp";
-    case LBF_INTEGER_BAND:
-        return "integer.band";
-    case LBF_INTEGER_BOR:
-        return "integer.bor";
-    case LBF_INTEGER_BNOT:
-        return "integer.bnot";
-    case LBF_INTEGER_BXOR:
-        return "integer.bxor";
-    case LBF_INTEGER_LT:
-        return "integer.lt";
-    case LBF_INTEGER_LE:
-        return "integer.le";
-    case LBF_INTEGER_ULT:
-        return "integer.ult";
-    case LBF_INTEGER_ULE:
-        return "integer.ule";
-    case LBF_INTEGER_GT:
-        return "integer.gt";
-    case LBF_INTEGER_GE:
-        return "integer.ge";
-    case LBF_INTEGER_UGT:
-        return "integer.ugt";
-    case LBF_INTEGER_UGE:
-        return "integer.uge";
-    case LBF_INTEGER_LSHIFT:
-        return "integer.lshift";
-    case LBF_INTEGER_RSHIFT:
-        return "integer.rshift";
-    case LBF_INTEGER_ARSHIFT:
-        return "integer.arshift";
-    case LBF_INTEGER_LROTATE:
-        return "integer.lrotate";
-    case LBF_INTEGER_RROTATE:
-        return "integer.rrotate";
-    case LBF_INTEGER_EXTRACT:
-        return "integer.extract";
-    case LBF_INTEGER_BTEST:
-        return "integer.btest";
-    case LBF_INTEGER_COUNTRZ:
-        return "integer.countrz";
-    case LBF_INTEGER_COUNTLZ:
-        return "integer.countlz";
-    case LBF_INTEGER_BSWAP:
-        return "integer.bswap";
-
+    case LBF_BUFFER_READVECTORF32X2:
+        return "buffer.readvectorf32x2";
+    case LBF_BUFFER_READVECTORF32X3:
+        return "buffer.readvectorf32x3";
+    case LBF_BUFFER_READVECTORF32X4:
+        return "buffer.readvectorf32x4";
+    case LBF_BUFFER_WRITEVECTORF32X2:
+        return "buffer.writevectorf32x2";
+    case LBF_BUFFER_WRITEVECTORF32X3:
+        return "buffer.writevectorf32x3";
+    case LBF_BUFFER_WRITEVECTORF32X4:
+        return "buffer.writevectorf32x4";
     default:
         return std::format("Unknown_BFID_{}", static_cast<int>(id));
     }
@@ -393,9 +326,6 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 break;
             case LUA_TNUMBER:
                 finalComment << "INFO: Loading Constant '" << std::get<LuauNumber>(k0.constantData) << "'.";
-                break;
-            case LUA_TINTEGER:
-                finalComment << "INFO: Loading Constant '" << std::get<LuauInteger>(k0.constantData) << "i'.";
                 break;
             case LUA_TVECTOR: {
                 const auto &vec = std::get<LuauVectorConstant>(k0.constantData);
@@ -1509,6 +1439,37 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
         }
+        case LOP_CONSTRUCT: {
+            // V100 class construction: A = target/table register, B = class register, AUX = feedback
+            // slot whose value is the constant index of the constructor's table template. Lift it as
+            // that table (DUPTABLE), so the following CALL renders as `Class({ ...fields })`.
+            const uint32_t slot = ReadAuxWord(function, currentIndex);
+            if (slot >= function->constructShapes.size() || function->constructShapes[slot] == InvalidConstructShape ||
+                function->constructShapes[slot] >= function->constants.size())
+                throw Fission::DecompilerError("malformed CONSTRUCT: feedback slot has no table template");
+            auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::DUPTABLE);
+            instr.operands.resize(2);
+            instr.operands[0].type = LiftedOperandType::Register;
+            instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
+            instr.operands[1].type = LiftedOperandType::ImmediateConstant;
+            instr.operands[1].value.imm.k = static_cast<int32_t>(function->constructShapes[slot]);
+            instr.instructionRemarks = "INFO: Allocating class construction table.";
+            liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
+                "INFO: padding due to the original instruction requiring an auxiliary.";
+            break;
+        }
+        case LOP_FINCONSTRUCT: {
+            // V100: finishes the construction started by CONSTRUCT and falls through to the CALL that
+            // performs it. It has no source-level effect of its own.
+            liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
+                "INFO: Class construction finalized; the following call performs it.";
+            break;
+        }
+        case LOP_GETPRIVATEFIELD:
+        case LOP_SETPRIVATEFIELD:
+            // Private members are addressed by slot offset; their names are not serialized, so source
+            // reconstruction is not possible. Refuse instead of emitting an access with the wrong name.
+            throw Fission::DecompilerError("unsupported opcode: private field access");
         case LOP_CALLFB: {
             // V11. Identical call semantics to LOP_CALL (A = callee register, B = arg count + 1, C = result
             // count + 1); the AUX word carries a runtime feedback slot id that is irrelevant to

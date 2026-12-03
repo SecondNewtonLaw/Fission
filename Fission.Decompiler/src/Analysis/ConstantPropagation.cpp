@@ -40,7 +40,7 @@ namespace Fission::ConstantPropagationDetail {
         bool operator==(const ClosureValue &) const = default;
     };
 
-    using Constant = std::variant<std::monostate, bool, double, int64_t, StringValue, SymbolValue, TableValue, ClosureValue>;
+    using Constant = std::variant<std::monostate, bool, double, StringValue, SymbolValue, TableValue, ClosureValue>;
 
     enum class LatticeState { Unknown, Constant, Overdefined };
 
@@ -142,8 +142,6 @@ namespace Fission::ConstantPropagationDetail {
     static std::optional<std::string> FieldKey(const Constant &constant) {
         if (const auto *string = std::get_if<StringValue>(&constant))
             return "s:" + string->value;
-        if (const auto *integer = std::get_if<int64_t>(&constant))
-            return "n:" + std::to_string(*integer);
         if (const auto *number = std::get_if<double>(&constant); number && std::isfinite(*number) && std::trunc(*number) == *number)
             return "n:" + std::to_string(static_cast<int64_t>(*number));
         if (const auto *boolean = std::get_if<bool>(&constant))
@@ -165,8 +163,6 @@ namespace Fission::ConstantPropagationDetail {
             return Constant{std::get<bool>(value.constantData)};
         case LUA_TNUMBER:
             return Constant{std::get<double>(value.constantData)};
-        case LUA_TINTEGER:
-            return Constant{std::get<int64_t>(value.constantData)};
         case LUA_TSTRING:
             return Constant{StringValue{std::get<std::string>(value.constantData)}};
         default:
@@ -281,8 +277,6 @@ namespace Fission::ConstantPropagationDetail {
         double number = 0;
         if (const auto *floating = std::get_if<double>(&value.constant))
             number = *floating;
-        else if (const auto *integer = std::get_if<int64_t>(&value.constant))
-            number = static_cast<double>(*integer);
         else
             return std::nullopt;
         if (!std::isfinite(number) || std::trunc(number) != number || std::abs(number) > 9007199254740991.0)
@@ -792,9 +786,6 @@ namespace Fission::ConstantPropagationDetail {
             const auto *b = std::get_if<double>(&right);
             return b ? std::optional<bool>(*a == *b) : std::optional<bool>(false);
         }
-        if (std::holds_alternative<int64_t>(left) != std::holds_alternative<int64_t>(right) &&
-            (std::holds_alternative<int64_t>(left) || std::holds_alternative<int64_t>(right)))
-            return std::nullopt;
         if (left.index() != right.index())
             return false;
         return left == right;
@@ -886,9 +877,6 @@ namespace Fission::ConstantPropagationDetail {
             if (number) {
                 stored.kType = LUA_TNUMBER;
                 stored.constantData = *number;
-            } else if (const auto *integer = std::get_if<int64_t>(&constant)) {
-                stored.kType = LUA_TINTEGER;
-                stored.constantData = *integer;
             } else {
                 stored.kType = LUA_TSTRING;
                 stored.constantData = std::get<StringValue>(constant).value;

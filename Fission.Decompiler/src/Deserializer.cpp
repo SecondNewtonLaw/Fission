@@ -269,22 +269,21 @@ std::optional<DeserializedBytecode> Deserializer::Deserialize(const std::string 
                 break;
             }
 
-            case LBC_CONSTANT_INTEGER: {
-                bool isNegative = reader.Read<uint8_t>();
-                uint64_t magnitude = reader.ReadVariableInteger64();
-                function.constants[j].kType = LUA_TINTEGER;
-                function.constants[j].constantData = isNegative ? static_cast<int64_t>(~magnitude + 1) : static_cast<int64_t>(magnitude);
-                break;
-            }
-
             case LBC_CONSTANT_CLASS_SHAPE: {
-                // V10 stores class name, property names, and method names as earlier string constants.
+                // Class name, private member counts, then the public name ids as earlier string
+                // constants. The counts include the anonymous private slots, so the number of name
+                // ids that follow is (count - private).
                 LuauClassShape shape{};
                 const auto classNameId = reader.ReadVariableInteger32();
+                shape.numPrivateInstanceProps = reader.Read<uint8_t>();
+                shape.numPrivateStaticProps = reader.Read<uint8_t>();
                 const auto propCount = reader.ReadVariableInteger32();
                 const auto methodCount = reader.ReadVariableInteger32();
-                if (reader.HasFailed() || propCount > reader.Remaining() || methodCount > reader.Remaining())
+                if (reader.HasFailed() || propCount > reader.Remaining() || methodCount > reader.Remaining() || propCount < shape.numPrivateInstanceProps ||
+                    methodCount < shape.numPrivateStaticProps)
                     return std::nullopt;
+                const auto publicPropCount = propCount - shape.numPrivateInstanceProps;
+                const auto publicMethodCount = methodCount - shape.numPrivateStaticProps;
 
                 // Invalid name references remain empty.
                 const auto resolveName = [&](uint32_t cid) -> std::string {
@@ -297,11 +296,11 @@ std::optional<DeserializedBytecode> Deserializer::Deserialize(const std::string 
                 };
 
                 shape.className = resolveName(classNameId);
-                shape.propertyNames.reserve(propCount);
-                for (auto p = 0u; p < propCount; ++p)
+                shape.propertyNames.reserve(publicPropCount);
+                for (auto p = 0u; p < publicPropCount; ++p)
                     shape.propertyNames.emplace_back(resolveName(reader.ReadVariableInteger32()));
-                shape.methodNames.reserve(methodCount);
-                for (auto m = 0u; m < methodCount; ++m)
+                shape.methodNames.reserve(publicMethodCount);
+                for (auto m = 0u; m < publicMethodCount; ++m)
                     shape.methodNames.emplace_back(resolveName(reader.ReadVariableInteger32()));
                 if (reader.HasFailed())
                     return std::nullopt;
@@ -410,9 +409,12 @@ std::optional<DeserializedBytecode> Deserializer::Deserialize(const std::string 
             auto fbSize = reader.ReadVariableInteger32();
             if (reader.HasFailed() || fbSize > reader.Remaining())
                 return std::nullopt;
+            function.constructShapes.assign(fbSize, InvalidConstructShape);
             for (uint32_t j = 0; j < fbSize; ++j) {
-                (void)reader.Read<uint8_t>();
-                (void)reader.ReadVariableInteger32();
+                const auto kind = reader.Read<uint8_t>();
+                const auto value = reader.ReadVariableInteger32();
+                if (kind == LFT_CONSTRUCT)
+                    function.constructShapes[j] = value; // constant index of the table template
             }
         }
 
