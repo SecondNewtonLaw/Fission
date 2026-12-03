@@ -110,7 +110,14 @@ class ClassMethodRewriter : public ASTRewriter {
             // conversion is semantically identical and recompilable regardless of call sites.
             bool useColon = false;
             if ((isClass || isModule) && fn->argumentCount >= 1) {
-                const std::string firstArgName = ExtractArgName(fn->argumentsNames, 0);
+                std::string firstArgName = ExtractArgName(fn->argumentsNames, 0);
+                // A shared/hoisted declaration can be built before the receiver register is named
+                // `self`, so the body reads `self` while the parameter keeps its generated name.
+                // When that parameter is unused in the body, it is the receiver: treat it as
+                // `self` so the colon conversion binds the body's reference.
+                if (!firstArgName.empty() && firstArgName != "self" && !NameBoundElsewhere(fn, "self", true) &&
+                    BlockReadsIdentifier(fn->lpFunctionBody, "self") && !BlockReadsIdentifier(fn->lpFunctionBody, firstArgName))
+                    firstArgName = "self";
                 if (!firstArgName.empty() && FirstParamIsReceiver(fn->lpFunctionBody, firstArgName) && ColonConversionIsSafe(fn, firstArgName))
                     useColon = true;
             }
