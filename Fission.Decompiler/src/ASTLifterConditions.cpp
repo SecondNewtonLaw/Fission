@@ -835,6 +835,71 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
                     break;
                 }
         }
+        // Per-branch loop join: a block inside a loop body can only join arms that both enter
+        // the loop. When one arm reaches the loop's exit through ordinary flow without passing
+        // the header (it bypasses the body), the statement continues at the exit; a break arms
+        // that simply leave the region do not count as a bypass.
+        if (result >= 0 && static_cast<size_t>(result) < m_loopsOfBlock.size()) {
+            const uint32_t resultId = static_cast<uint32_t>(result);
+            const auto plainReaches = [&](uint32_t from, uint32_t to) {
+                if (from == to)
+                    return true;
+                boost::unordered_flat_set<uint32_t> seen;
+                std::vector<uint32_t> pending{from};
+                while (!pending.empty()) {
+                    const uint32_t id = pending.back();
+                    pending.pop_back();
+                    if (id == to)
+                        return true;
+                    if (id >= blocks.size() || !seen.insert(id).second)
+                        continue;
+                    for (const uint32_t succ : blocks[id].successors)
+                        pending.push_back(succ);
+                }
+                return false;
+            };
+            const auto bypassesBody = [&](uint32_t arm, uint32_t header, uint32_t exit) {
+                if (arm == header)
+                    return false;
+                boost::unordered_flat_set<uint32_t> seen;
+                std::vector<uint32_t> pending{arm};
+                while (!pending.empty()) {
+                    const uint32_t id = pending.back();
+                    pending.pop_back();
+                    if (id == header)
+                        continue; // this path enters the loop
+                    if (id == exit)
+                        return true; // reached the exit without entering the loop
+                    if (id >= blocks.size() || !seen.insert(id).second)
+                        continue;
+                    const auto &block = blocks[id];
+                    if (block.bType == BlockType::LoopHeader || block.bType == BlockType::LoopLatch)
+                        continue;
+                    for (const uint32_t succ : block.successors) {
+                        // a break/continue edge leaves the region; it is not a body bypass
+                        if (continuesLoop(block, succ) || (loopExit != InvalidBlockId && succ == loopExit))
+                            continue;
+                        pending.push_back(succ);
+                    }
+                }
+                return false;
+            };
+            for (const uint32_t loop : m_loopsOfBlock[resultId]) {
+                if (loop >= m_loops.size())
+                    continue;
+                const uint32_t header = m_loops[loop].header;
+                if (header == resultId || header >= blocks.size() || !blocks[header].loopExit)
+                    continue;
+                const uint32_t exit = *blocks[header].loopExit;
+                if (exit >= blocks.size() || exit == resultId)
+                    continue;
+                if (!bypassesBody(branchA, header, exit) && !bypassesBody(branchB, header, exit))
+                    continue;
+                if (plainReaches(branchA, exit) && plainReaches(branchB, exit))
+                    result = static_cast<int32_t>(exit);
+                break;
+            }
+        }
     }
 
     m_mergeCache.emplace(cacheKey, result);
