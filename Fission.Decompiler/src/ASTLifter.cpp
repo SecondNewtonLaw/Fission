@@ -4402,13 +4402,40 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         else
                             whileNode->condition = InvertCondition(LiftCondition(block.lpTail));
 
+                        // The recorded exit is the header's own arm, which may be a bare jump bridge
+                        // (`if <c> then break end` lowers the break to `JUMP continue`). The loop's real
+                        // continuation is where every exit path lands, so follow the bridge: a body exit
+                        // that jumps past it (the `until` test of a folded repeat) then still lifts as
+                        // `break`, and the continuation stays after the loop instead of inside an arm.
+                        uint32_t breakTarget = exitIdx;
+                        if (breakTarget != InvalidBlockId && breakTarget != currentBlockId) {
+                            for (int hops = 0; hops < 8; ++hops) {
+                                const auto &bridge = bb2[breakTarget];
+                                if (bridge.lpHead != bridge.lpTail || !bridge.lpTail || bridge.lpTail->operation != LiftedOperation::JUMP ||
+                                    bridge.successors.size() != 1)
+                                    break;
+                                const uint32_t next = bridge.successors.front();
+                                if (next == breakTarget || next == latchIdx || next < breakTarget || next >= bb2.size() || bb2[next].predecessors.size() < 2)
+                                    break;
+                                // Only when another exit path from this loop body reconverges on `next`:
+                                // a lone bridge jumps to the next statement of the enclosing region, and
+                                // following it would fold that statement into the loop's exit arm.
+                                const bool sharedWithBody = std::ranges::any_of(bb2[next].predecessors, [&](uint32_t pred) {
+                                    return pred != breakTarget && pred > currentBlockId && pred < latchIdx;
+                                });
+                                if (!sharedWithBody)
+                                    break;
+                                breakTarget = next;
+                            }
+                        }
+
                         if (bodyStart != InvalidBlockId) {
                             boost::unordered_flat_set<uint32_t> cloopVisited = visited;
                             cloopVisited.insert(latchIdx);
-                            cloopVisited.insert(exitIdx);
-                            const bool hasBreakTarget = (exitIdx != InvalidBlockId && exitIdx != latchIdx && exitIdx != bodyStart);
+                            cloopVisited.insert(breakTarget);
+                            const bool hasBreakTarget = (breakTarget != InvalidBlockId && breakTarget != latchIdx && breakTarget != bodyStart);
                             if (hasBreakTarget)
-                                m_loopExitStack.push_back(exitIdx);
+                                m_loopExitStack.push_back(breakTarget);
                             auto bodyStmts = co_await LiftControlFlow(bodyStart, latchIdx, cloopVisited);
                             if (hasBreakTarget)
                                 m_loopExitStack.pop_back();
@@ -4431,6 +4458,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         } else {
                             whileNode->body = CreateBlock(stmts);
                         }
+                        exitIdx = breakTarget;
                         nodes.push_back(whileNode);
                     }
                 } else if (
