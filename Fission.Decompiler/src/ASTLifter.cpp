@@ -2938,7 +2938,30 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
 
                 // An arm that is the enclosing region's end is empty; the join is that end. Return arms have no
                 // merge of their own, and a merge found past the stop would pull the enclosing join into this if.
-                if (stopBlockId != InvalidBlockId && !isReturnOnly(stopBlockId) && (trueIdx == stopBlockId || falseIdx == stopBlockId))
+                // The stop is not necessarily an end: when it is a glue block that only computes
+                // values and falls straight into the merge FindMergeBlock found, both arms still
+                // meet at that merge. Joining at the stop would lift the other arm past it and
+                // absorb the shared consumer into one arm.
+                const auto stopArmIsGlueIntoMerge = [&] {
+                    if (mergeIdx == InvalidBlockId || mergeIdx == stopBlockId || stopBlockId >= m_currentFunction->basicBlocks.size())
+                        return false;
+                    // Only when the glue falls into the other arm: that arm is then the real join of
+                    // both paths. A glue that jumps to a third block is the end of a loop body whose
+                    // join (if any) lies past it, and the stop stays the region end.
+                    if (mergeIdx != trueIdx && mergeIdx != falseIdx)
+                        return false;
+                    const auto &stopBlock = m_currentFunction->basicBlocks[stopBlockId];
+                    if (stopBlock.bType != BlockType::Standard || stopBlock.successors.size() != 1 || stopBlock.successors.front() != mergeIdx ||
+                        !stopBlock.lpHead || stopBlock.lpHead > stopBlock.lpTail)
+                        return false;
+                    for (const LiftedInstruction *instruction = stopBlock.lpHead; instruction && instruction <= stopBlock.lpTail; ++instruction)
+                        if (instruction->operation == LiftedOperation::CALL || instruction->operation == LiftedOperation::CALLFB ||
+                            instruction->operation == LiftedOperation::RETURN || CanOperationRaise(instruction->operation) || StaysAsStatement(instruction))
+                            return false;
+                    return true;
+                };
+                if (stopBlockId != InvalidBlockId && !isReturnOnly(stopBlockId) && (trueIdx == stopBlockId || falseIdx == stopBlockId) &&
+                    !stopArmIsGlueIntoMerge())
                     mergeIdx = stopBlockId;
                 // A returned value merge is still this test's join when the other arm computes into its phi.
                 if (stopBlockId != InvalidBlockId && isReturnOnly(stopBlockId) && !m_currentFunction->basicBlocks[stopBlockId].phiNodes.empty() &&
