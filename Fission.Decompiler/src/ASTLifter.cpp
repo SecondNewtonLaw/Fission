@@ -5334,6 +5334,16 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 break;
             const auto &versions = m_currentFunction->implicitUses.at(&inst);
             const int32_t aux = (inst.operands.size() > 3 && inst.operands[3].value.imm.n >= 1) ? inst.operands[3].value.imm.n : 1;
+            // A variadic SETLIST (`B == 0`: up to the top) spreads its final element's call results
+            // into consecutive slots. `t[i] = f()` keeps only the first result, silently dropping the
+            // rest (nasty1063 lost a -0.5 table entry). Copy the full result run instead:
+            //   local __r = table.pack(f()); table.move(__r, 1, __r.n, i, t)
+            const bool variadic = inst.operands.size() > 2 && inst.operands[2].value.imm.n == 0;
+            const auto globalTable = [&](const std::string &field) {
+                return Fission::MakeShared<MemberExpressionNode>(
+                    Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>("table")), field
+                );
+            };
             for (size_t k = 0; k < versions.size(); ++k) {
                 if (k == 0) {
                     LiftedOperand first{};
@@ -5344,6 +5354,33 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         continue;
                 }
                 auto elem = LiftSetListElement(inst, k, false);
+                const bool lastElement = k + 1 == versions.size();
+                const bool spreads = variadic && lastElement &&
+                                     (std::dynamic_pointer_cast<CallExpressionNode>(elem) || std::dynamic_pointer_cast<NameCallExpressionNode>(elem) ||
+                                      std::dynamic_pointer_cast<VarArgExpression>(elem));
+                if (spreads) {
+                    const std::string packed = freshKeyName(inst);
+                    auto packCall = Fission::MakeShared<CallExpressionNode>(
+                        globalTable("pack"), std::vector<std::shared_ptr<Expression>>{elem}, std::vector<std::shared_ptr<Expression>>{}, false, false
+                    );
+                    statements.push_back(
+                        Fission::MakeShared<VariableDeclarationNode>(
+                            Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(packed)), packCall
+                        )
+                    );
+                    auto packedRef = [&]() { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(packed)); };
+                    std::vector<std::shared_ptr<Expression>> moveArgs;
+                    moveArgs.push_back(packedRef());
+                    moveArgs.push_back(Fission::MakeShared<NumberLiteralNode>(1.0));
+                    moveArgs.push_back(Fission::MakeShared<MemberExpressionNode>(packedRef(), "n"));
+                    moveArgs.push_back(Fission::MakeShared<NumberLiteralNode>(static_cast<double>(aux + static_cast<int32_t>(k))));
+                    moveArgs.push_back(LiftExpression(inst.operands[0]));
+                    auto moveCall = Fission::MakeShared<CallExpressionNode>(
+                        globalTable("move"), std::move(moveArgs), std::vector<std::shared_ptr<Expression>>{}, false, false
+                    );
+                    statements.push_back(Fission::MakeShared<ExpressionStatementNode>(moveCall));
+                    continue;
+                }
                 auto idxExpr = Fission::MakeShared<IndexExpressionNode>(
                     LiftExpression(inst.operands[0]), Fission::MakeShared<NumberLiteralNode>(static_cast<double>(aux + static_cast<int32_t>(k)))
                 );
