@@ -1275,3 +1275,18 @@ print(items[1], #items))LUA";
 
     integration_test::CheckWithFlags(source, kProductionFlags, {0, 1, 2}, {1, 2});
 }
+
+TEST_CASE("Integration: a spread call keeps every value in a table constructor", "[Decompiler][Tables][Integration][Rosetta]") {
+    // A call in the final constructor position spreads all its results into consecutive slots. A
+    // lifted 't[i] = f()' store would keep only the first result; the tail values must survive.
+    const auto source = R"LUA(local function tail(...)
+    return ...
+end
+local function build()
+    local c = { [1.5] = "s", "a", (if true then -0 else 2.5e-3), { 1, "n" }, "b", tail(10, -0.5) }
+    return c[5], c[6], c[1], c[2.5 == 2.5 and 1.5], #c
+end
+print(build()))LUA";
+
+    integration_test::CheckWithFlags(source, kProductionFlags, {0, 1, 2}, {1, 2});
+}
