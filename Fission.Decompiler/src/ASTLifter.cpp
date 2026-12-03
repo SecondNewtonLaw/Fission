@@ -3058,6 +3058,16 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     }
                     return false;
                 };
+                // A join cannot be a while loop's latch reached by walking one arm's loop: the
+                // walk passes it every iteration, and the other arm only reaches it after entering
+                // the same body. A repeat-until latch is the body's own until test and stays a
+                // legitimate join. Treating a while latch as 'no merge' lets the flow/post-dominator
+                // fallbacks find the statement's real continuation (gen 1702's shared body).
+                if (mergeIdx != InvalidBlockId && mergeIdx != stopBlockId && mergeIdx < m_currentFunction->basicBlocks.size() &&
+                    m_currentFunction->basicBlocks[mergeIdx].bType == BlockType::LoopLatch &&
+                    (m_currentFunction->basicBlocks[mergeIdx].dwBlockFlags & static_cast<uint32_t>(LoopBlockFlags::RepeatUntilLoop)) == 0)
+                    mergeIdx = InvalidBlockId;
+
                 if (mergeIdx == InvalidBlockId && !armIsEarlyExit(trueIdx) && !armIsEarlyExit(falseIdx)) {
                     uint32_t armMerge = InvalidBlockId;
                     if (flowsWithinRegion(trueIdx, falseIdx)) {
