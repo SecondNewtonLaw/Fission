@@ -985,11 +985,30 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
 
     // `a or (false and b)` is just `a`: the false edge runs through the constant-false test,
     // which always reaches the statement's continuation. Return the single-term form.
+    // A body that only loads a boolean is the true arm of a materialised value (`(a and b)` stores
+    // the tested value); folding the false edge away would drop it, so that is a value diamond,
+    // not a statement guard.
+    const auto booleanValueArm = [&](uint32_t id) {
+        if (id >= blocks.size())
+            return false;
+        const auto &arm = blocks[id];
+        if (arm.bType != BlockType::Standard || !arm.lpHead || !arm.lpTail || arm.successors.size() != 1)
+            return false;
+        bool boolLoad = false;
+        for (const LiftedInstruction *inst = arm.lpHead; inst && inst <= arm.lpTail; ++inst) {
+            if (inst->operation == LiftedOperation::NOP)
+                continue;
+            if (inst->operation != LiftedOperation::LOAD && inst->operation != LiftedOperation::MOVE)
+                return false;
+            boolLoad |= inst->operation == LiftedOperation::LOAD && inst->operands.size() > 1 && inst->operands[1].type == LiftedOperandType::ImmediateBool;
+        }
+        return boolLoad;
+    };
     if (blocks[body].bType != BlockType::IfHeader) {
         std::set<uint32_t> skipped;
         bool sawConstant = false;
         const uint32_t next = advanceTrampolines(head.ifStatementFalse.value(), true, skipped, sawConstant);
-        if (sawConstant && next != InvalidBlockId && next != body && !isLink(next)) {
+        if (sawConstant && next != InvalidBlockId && next != body && !isLink(next) && !booleanValueArm(body)) {
             OrChainInfo info;
             info.bodyIdx = body;
             info.elseIdx = next;
@@ -1056,8 +1075,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
     // merges the tested value on the edge that keeps it. Such a block computes the value the enclosing
     // expression produces; lifting it as a guard would drop that value and hand the rest of the body to
     // the wrong edge. A real arm's test is a plain condition, never merged at its own join.
-    if (blocks[body].lpTail &&
-        (blocks[body].lpTail->operation == LiftedOperation::JUMPIF || blocks[body].lpTail->operation == LiftedOperation::JUMPIFNOT) &&
+    if (blocks[body].lpTail && (blocks[body].lpTail->operation == LiftedOperation::JUMPIF || blocks[body].lpTail->operation == LiftedOperation::JUMPIFNOT) &&
         !blocks[body].lpTail->operands.empty() && blocks[body].lpTail->operands[0].type == LiftedOperandType::Register) {
         const auto &tested = blocks[body].lpTail->operands[0];
         for (const uint32_t successor : blocks[body].successors) {
