@@ -3091,6 +3091,21 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     (m_currentFunction->basicBlocks[mergeIdx].dwBlockFlags & static_cast<uint32_t>(LoopBlockFlags::RepeatUntilLoop)) == 0)
                     mergeIdx = InvalidBlockId;
 
+                // The computed merge is the join only when every arm reaches it. When the merge is
+                // one arm and the other arm can reach the enclosing stop without passing it, the
+                // merge sits inside that arm's tail and the statement really joins at the stop;
+                // keeping the merge would lift the other arm past it and absorb the shared consumer.
+                // The stop arm itself is trivial (it already is the end), a continue/break arm
+                // leaves the region by design, and a loop latch/header as the stop is a
+                // back-edge target, so none of those count as a bypass.
+                if (stopBlockId != InvalidBlockId && mergeIdx != InvalidBlockId && mergeIdx != stopBlockId && (mergeIdx == trueIdx || mergeIdx == falseIdx)) {
+                    const uint32_t otherArm = mergeIdx == trueIdx ? falseIdx : trueIdx;
+                    const auto stopType = m_currentFunction->basicBlocks[stopBlockId].bType;
+                    if (otherArm != stopBlockId && stopType != BlockType::LoopLatch && stopType != BlockType::LoopHeader && !armIsEarlyExit(otherArm) &&
+                        CanReach(otherArm, stopBlockId, mergeIdx, {currentBlockId}))
+                        mergeIdx = stopBlockId;
+                }
+
                 if (mergeIdx == InvalidBlockId && !armIsEarlyExit(trueIdx) && !armIsEarlyExit(falseIdx)) {
                     uint32_t armMerge = InvalidBlockId;
                     if (flowsWithinRegion(trueIdx, falseIdx)) {
