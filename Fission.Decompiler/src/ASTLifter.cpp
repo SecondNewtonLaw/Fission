@@ -2570,6 +2570,12 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 constexpr uint32_t kMaxValueArmDuplications = 8192;
                 const bool duplicationBudgetLeft = m_clonedNodes < m_cloneNodeBudget;
                 const bool canDup = atEntryBlock && duplicationBudgetLeft && m_valueArmDuplications < kMaxValueArmDuplications;
+                // A nested arm can reach a shared pure value block mid-walk: the arm's entry was a
+                // jump bridge and the block was lifted by the sibling arm (the shared `or` value
+                // tail). Re-lifting a single pure load into this arm is a semantic no-op and gives
+                // that path the value it needs (`if c then x = n else x = 0 end`).
+                const bool canDupValueArm =
+                    (atEntryBlock || !m_liftingBlocks.empty()) && duplicationBudgetLeft && m_valueArmDuplications < kMaxValueArmDuplications;
                 // a sibling arm lifted this forward-entered block: it is a tail shared by exclusive paths, not a convergence
                 const auto &visitedBlock = m_currentFunction->basicBlocks[currentBlockId];
                 // a long tail is copied only when it rejoins this region's stop, never when it runs on to a return or out of a loop;
@@ -2594,7 +2600,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                                  return p < currentBlockId || (visitedBlock.bType == BlockType::LoopHeader && visitedBlock.loopLatch == p);
                                              }
                                          );
-                if (canDup && IsDuplicableValueArm(currentBlockId, stopBlockId)) {
+                if (canDupValueArm && IsDuplicableValueArm(currentBlockId, stopBlockId)) {
                     // single pure value block whose successor IS the merge: fall through and re-lift inline.
                     ++m_valueArmDuplications;
                 } else if ((canDup || (siblingTail && visitedBlock.bType == BlockType::IfHeader)) && IsDuplicablePureRegion(currentBlockId, stopBlockId)) {
