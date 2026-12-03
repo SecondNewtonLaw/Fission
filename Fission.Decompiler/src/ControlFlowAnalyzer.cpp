@@ -1227,7 +1227,23 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                         }
                         return false;
                     }();
-                    if (conditionalLatch && successor.bTerminator == BlockTerminator::Conditional && !latchTestsConstant)
+                    // A repeat that ends its enclosing loop body exits into that loop's latch (or
+                    // continue target) and guards its own early return: `repeat if c then return end
+                    // ... until d` is the last statement of the outer body. The header conditional is
+                    // then the body's guard, not a while test, so the return arm is no evidence
+                    // against the repeat.
+                    const bool guardThenLatchExitsEnclosingLoop = [&] {
+                        if (!conditionalLatch || conditionalExit >= blocks.size() || successor.successors.size() != 2)
+                            return false;
+                        const auto exitType = blocks[conditionalExit].bType;
+                        if (exitType != BlockType::LoopLatch && exitType != BlockType::Continue)
+                            return false;
+                        if (std::find(successor.successors.begin(), successor.successors.end(), conditionalLatch->dwBlockId) == successor.successors.end())
+                            return false;
+                        const uint32_t otherArm = successor.successors[0] == conditionalLatch->dwBlockId ? successor.successors[1] : successor.successors[0];
+                        return otherArm < blocks.size() && blocks[otherArm].bType == BlockType::Return;
+                    }();
+                    if (conditionalLatch && successor.bTerminator == BlockTerminator::Conditional && !latchTestsConstant && !guardThenLatchExitsEnclosingLoop)
                         for (const uint32_t headerSucc : successor.successors) {
                             if (headerSucc == conditionalExit)
                                 continue;
