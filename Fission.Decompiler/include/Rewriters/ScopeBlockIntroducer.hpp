@@ -299,6 +299,7 @@ class ScopeBlockIntroducer {
         std::vector<std::shared_ptr<Statement>> &stmts, std::unordered_set<std::string> &refsOut, const std::unordered_set<std::string> *liveOut = nullptr,
         std::unordered_set<std::string> *capturesOut = nullptr
     ) {
+        MergeSplitDeclarations(stmts);
         const size_t n = stmts.size();
         if (n == 0)
             return;
@@ -472,6 +473,64 @@ class ScopeBlockIntroducer {
         stmts = std::move(rebuilt);
 
         bubble();
+    }
+
+    // True when the expression holds a closure that captures `name`. Merging `local x` with the
+    // following `x = <rhs>` changes what such a closure sees: `local f = function() f() end` does
+    // not put `f` in scope for the body, while `local f; f = function() f() end` does.
+    static bool CapturesNameInClosure(const std::shared_ptr<Expression> &expr, const std::string &name) {
+        if (!expr)
+            return false;
+        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(expr)) {
+            if (fn->capturedNames.contains(name))
+                return true;
+            if (fn->lpFunctionBody)
+                for (const auto &child : fn->lpFunctionBody->body)
+                    if (StatementCapturesNameInClosure(child, name))
+                        return true;
+            return false;
+        }
+        bool found = false;
+        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { found |= CapturesNameInClosure(child, name); });
+        return found;
+    }
+
+    static bool StatementCapturesNameInClosure(const std::shared_ptr<Statement> &stmt, const std::string &name) {
+        if (!stmt)
+            return false;
+        bool found = false;
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { found |= CapturesNameInClosure(expr, name); });
+        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->capturedNames.contains(name))
+            return true;
+        ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                found |= StatementCapturesNameInClosure(child, name);
+        });
+        return found;
+    }
+
+    // `local X` immediately followed by `X = <rhs>` means "evaluate <rhs> against the binding that
+    // was in scope, then rebind X": the lifter separates the pair so a `local function` can capture
+    // the new binding. Leaving them apart lets a later scope wrap the declaration away from its
+    // assignment; the RHS then reads the fresh nil instead of the value it was lifted from.
+    static void MergeSplitDeclarations(std::vector<std::shared_ptr<Statement>> &body) {
+        for (size_t i = 0; i + 1 < body.size();) {
+            auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(body[i]);
+            auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(body[i + 1]);
+            if (declaration == nullptr || assignment == nullptr || declaration->value != nullptr || declaration->bConst) {
+                ++i;
+                continue;
+            }
+            const auto declared = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
+            const auto assigned = std::dynamic_pointer_cast<IdentifierExpressionNode>(assignment->left);
+            if (declared == nullptr || assigned == nullptr || !declared->identifier || !assigned->identifier ||
+                declared->identifier->name != assigned->identifier->name || CapturesNameInClosure(assignment->right, declared->identifier->name)) {
+                ++i;
+                continue;
+            }
+            declaration->value = assignment->right;
+            body.erase(body.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+        }
     }
 
     // Single local name a statement binds as a fresh local (the redefinition trigger), or "".
