@@ -3174,7 +3174,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 // following statements. Both halves are required: the arm computes the value it tests, and
                 // something past the merge still tests (an arm that merely flows into the continuation keeps
                 // the direct merge).
-                if ((mergeIdx == trueIdx || mergeIdx == falseIdx) && mergeIdx != InvalidBlockId && mergeIdx != stopBlockId) {
+                // Both edges lead to the same block: there is no separate arm whose value could be
+                // materialised, and invalidating the merge would make both arms lift that shared
+                // block (a duplicated declaration the later code cannot see). Keep the join.
+                const bool sameArm = trueIdx == falseIdx;
+                if ((mergeIdx == trueIdx || mergeIdx == falseIdx) && mergeIdx != InvalidBlockId && mergeIdx != stopBlockId && !sameArm) {
                     const uint32_t armId = mergeIdx == trueIdx ? falseIdx : trueIdx;
                     if (armId < m_currentFunction->basicBlocks.size()) {
                         const auto &armBlock = m_currentFunction->basicBlocks[armId];
