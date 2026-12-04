@@ -3339,16 +3339,25 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                 const uint32_t id = pending[index];
                                 if (id >= m_currentFunction->basicBlocks.size() || !seen.insert(id).second)
                                     continue;
+                                const bool beyondMerge = id > mergeIdx;
                                 for (const uint32_t succ : m_currentFunction->basicBlocks[id].successors) {
                                     if (succ <= id || succ == mergeIdx)
                                         continue; // a back-edge continues a loop; the merge ends the region
-                                    if (succ <= mergeIdx) {
-                                        pending.push_back(succ);
+                                    if (succ > mergeIdx) {
+                                        const auto type =
+                                            succ < m_currentFunction->basicBlocks.size() ? m_currentFunction->basicBlocks[succ].bType : BlockType::Dead;
+                                        // A test just past the merge means the arm did not join at the
+                                        // merge: it flows into that test's own join.
+                                        if (type == BlockType::IfHeader && succ != stopBlockId && succ != loopExit) {
+                                            escapes = true;
+                                            break;
+                                        }
+                                        // one hop past the merge only; deeper code is the continuation.
+                                        if (!beyondMerge && pending.size() < 4096)
+                                            pending.push_back(succ);
                                         continue;
                                     }
-                                    const auto type =
-                                        succ < m_currentFunction->basicBlocks.size() ? m_currentFunction->basicBlocks[succ].bType : BlockType::Dead;
-                                    escapes = type == BlockType::IfHeader && succ != stopBlockId && succ != loopExit;
+                                    pending.push_back(succ);
                                 }
                             }
                             if (escapes)
