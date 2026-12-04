@@ -202,7 +202,7 @@ class DeclarationHoister {
         const auto digitsAfter = [&](std::string_view prefix) {
             return s.size() > prefix.size() && s.starts_with(prefix) && s[prefix.size()] >= '0' && s[prefix.size()] <= '9';
         };
-        return IsRegisterName(s) || digitsAfter("upv") || digitsAfter("arg") || digitsAfter("upv_");
+        return IsRegisterName(s) || digitsAfter("captured") || digitsAfter("arg");
     }
 
     // A non-global identifier is a source binding even when its name is a real debug name rather than

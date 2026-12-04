@@ -1589,7 +1589,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             : definitionCounts()[reg] > static_cast<int>(capturedVersions.size())
                                 ? localName(
                                       std::format(
-                                          "upv{}_{}_{}", reg, cap.operands[1].ssaVersion, analyzedFunction.lpLiftedFunction->lpDeserialized->bytecodeId
+                                          "captured{}_{}_{}", reg, cap.operands[1].ssaVersion, analyzedFunction.lpLiftedFunction->lpDeserialized->bytecodeId
                                       ),
                                       reg
                                   )
@@ -1614,10 +1614,11 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                              (def->second->operation == LiftedOperation::NEWCLOSURE || def->second->operation == LiftedOperation::DUPCLOSURE);
                         if (!closure && definitionCounts()[ref.regIndex] > 1)
                             analyzedFunction.ssaOverrides.try_emplace(
-                                ref, localName(
-                                         std::format("upv{}_{}_{}", ref.regIndex, ref.version, analyzedFunction.lpLiftedFunction->lpDeserialized->bytecodeId),
-                                         ref.regIndex
-                                     )
+                                ref,
+                                localName(
+                                    std::format("captured{}_{}_{}", ref.regIndex, ref.version, analyzedFunction.lpLiftedFunction->lpDeserialized->bytecodeId),
+                                    ref.regIndex
+                                )
                             );
                     }
                 }
