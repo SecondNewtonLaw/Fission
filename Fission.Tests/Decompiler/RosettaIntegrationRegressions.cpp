@@ -939,6 +939,23 @@ TEST_CASE("Integration: a short-circuit and keeps the statement after its body",
     integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{1, 1}, "math.randomseed(0)");
 }
 
+TEST_CASE("Integration: OptimizeIR keeps a shuffled loop body after folding", "[Decompiler][OptimizeIR][Integration][Rosetta]") {
+    // The FORNLOOP latch precedes the body in this layout, so SSA can bind a body use to the pre-loop
+    // register. Constant propagation used to fold `i % 2 == 0` at i == 1 and delete the whole arm.
+    std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/shuffled_shortcircuit_and.luauc", std::ios::binary);
+    REQUIRE(input);
+    const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    REQUIRE_FALSE(bytecode.empty());
+
+    fuzz::EnableLuauFlags();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OptimizeIR);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK(result.decompilationOutput.find("if i % 2 == 0") != std::string::npos);
+    integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{1, 1}, "math.randomseed(0)");
+}
+
 TEST_CASE("Integration: shuffled numeric-for body reaches the grid assignment", "[Decompiler][HardTier][Loops][Integration][Rosetta]") {
     // Hard-tier O1g1+x2 bytecode for rosetta mutant mut1-56. The numeric-for body is a shared block
     // with the outer loop's latch, so it must lift as a branch instead of ending in a bare `break`.
