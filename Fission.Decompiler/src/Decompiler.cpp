@@ -727,21 +727,29 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     m_debugNotes.Add(FissionDebugStage::Pipeline, "SSA recorded {} root definitions", controlFlowAnalyzedFunction.definitionMap.size());
 
     const auto irOptimizationStart = std::chrono::steady_clock::now();
-    if ((flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR) {
-        while (Fission::ConstantPropagation{}.Run(controlFlowAnalyzedFunction).Changed()) {
-            controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
-            controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
-            controlFlowAnalyzer.PruneUnreachable(controlFlowAnalyzedFunction);
-            controlFlowAnalyzer.IdentifyStructures(controlFlowAnalyzedFunction);
-            ssaBuilder.Build(controlFlowAnalyzedFunction);
-        }
-    }
+    // Recover inlined call sites before any folding: the recovery matches the expanded body against the
+    // line table, which constant propagation is free to rewrite.
     if ((flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline && RecoverInlinedCalls(controlFlowAnalyzedFunction, *inlineSources)) {
         controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
         controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
         controlFlowAnalyzer.PruneUnreachable(controlFlowAnalyzedFunction);
         controlFlowAnalyzer.IdentifyStructures(controlFlowAnalyzedFunction);
         ssaBuilder.Build(controlFlowAnalyzedFunction);
+    }
+    // Fold, clean, and re-run the whole control-flow analysis until the graph stops changing. The
+    // bounded loop converges instead of trusting a single pass: each constant propagation rewrites
+    // instructions and repartitions the graph, which can expose another foldable branch or an empty
+    // forwarder. Hosts opt in with OptimizeIR.
+    if ((flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR) {
+        for (int round = 0; round < 16; ++round) {
+            if (!Fission::ConstantPropagation{}.Run(controlFlowAnalyzedFunction).Changed())
+                break;
+            controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
+            controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
+            controlFlowAnalyzer.PruneUnreachable(controlFlowAnalyzedFunction);
+            controlFlowAnalyzer.IdentifyStructures(controlFlowAnalyzedFunction);
+            ssaBuilder.Build(controlFlowAnalyzedFunction);
+        }
     }
     const auto irOptimizationEnd = std::chrono::steady_clock::now();
 

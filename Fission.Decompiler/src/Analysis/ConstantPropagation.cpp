@@ -1043,8 +1043,26 @@ namespace Fission::ConstantPropagationDetail {
             for (const auto &instruction : function.lpLiftedFunction->instructions)
                 if (instruction.operation == LiftedOperation::CAPTURE && instruction.operands.size() > 1 && instruction.operands[0].value.imm.n == 1)
                     referenceCaptured.insert(instruction.operands[1].value.reg);
+        // FORNLOOP/FORGLOOP update their registers implicitly. With a shuffled layout the SSA builder can
+        // miss the phi for a body block that precedes the loop latch (the body is entered through the
+        // FORNLOOP's true edge), leaving a body use bound to the value the register held before the
+        // loop. The AST lifter recovers the loop from the FORN opcodes, but a constant analysis that
+        // trusted the version would fold `i % 2 == 0` at i == 1 and delete the body. Treat every
+        // register a loop op writes as overdefined so the layout cannot make a loop-carried value look
+        // constant.
+        std::unordered_set<int32_t> loopWrittenRegisters;
+        if (function.lpLiftedFunction)
+            for (const auto &instruction : function.lpLiftedFunction->instructions) {
+                if (instruction.operation != LiftedOperation::FORNLOOP && instruction.operation != LiftedOperation::FORGLOOP)
+                    continue;
+                for (const auto &operand : instruction.operands)
+                    if (operand.type == LiftedOperandType::Register)
+                        for (int offset = 0; offset < 4; ++offset)
+                            loopWrittenRegisters.insert(static_cast<int32_t>(operand.value.reg) + offset);
+            }
         const auto defined = [&](const SSARef &reference, Value value) {
-            return referenceCaptured.contains(reference.regIndex) ? Value::Overdefined() : std::move(value);
+            return referenceCaptured.contains(reference.regIndex) || loopWrittenRegisters.contains(reference.regIndex) ? Value::Overdefined()
+                                                                                                                       : std::move(value);
         };
 
         std::unordered_set<uint32_t> executableBlocks{0};
