@@ -559,7 +559,10 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex);
 
             std::stringstream finalComment;
-            auto &k0 = function->constants.at(instr.operands[2].value.imm.k);
+            const long nameIndex = instr.operands[2].value.imm.k;
+            if (nameIndex < 0 || static_cast<size_t>(nameIndex) >= function->constants.size() || function->constants[nameIndex].kType != LUA_TSTRING)
+                throw Fission::DecompilerError("malformed bytecode: table field name is not a string constant");
+            auto &k0 = function->constants[nameIndex];
 
             if (k0.kType == LUA_TSTRING) {
                 finalComment << "INFO: Getting the index '" << std::get<std::string>(k0.constantData) << "' of a table at R"
@@ -585,7 +588,10 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex);
 
             std::stringstream finalComment;
-            auto &k0 = function->constants.at(instr.operands[2].value.imm.k);
+            const long nameIndex = instr.operands[2].value.imm.k;
+            if (nameIndex < 0 || static_cast<size_t>(nameIndex) >= function->constants.size() || function->constants[nameIndex].kType != LUA_TSTRING)
+                throw Fission::DecompilerError("malformed bytecode: table field name is not a string constant");
+            auto &k0 = function->constants[nameIndex];
 
             if (k0.kType == LUA_TSTRING) {
                 std::string additionalRemark = "";
@@ -993,6 +999,9 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
             instr.operands[1].type = LiftedOperandType::ImmediateConstant;
             instr.operands[1].value.imm.k = instruction.GetD();
+            if (instr.operands[1].value.imm.k < 0 || static_cast<size_t>(instr.operands[1].value.imm.k) >= function->constants.size() ||
+                function->constants[instr.operands[1].value.imm.k].kType != LUA_TTABLE)
+                throw Fission::DecompilerError("malformed bytecode: DUPTABLE template is not a table constant");
             break;
         }
         case LOP_SETLIST: {
@@ -1098,13 +1107,18 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
             instr.operands[1].type = LiftedOperandType::ImmediateConstant;
             instr.operands[1].value.imm.k = instruction.GetD();
+            if (instr.operands[1].value.imm.k < 0 || static_cast<size_t>(instr.operands[1].value.imm.k) >= function->constants.size() ||
+                !std::holds_alternative<LuauProto>(function->constants[instr.operands[1].value.imm.k].constantData))
+                throw Fission::DecompilerError("malformed bytecode: DUPCLOSURE constant is not a prototype");
+            const auto duplicatedProto = std::get<LuauProto>(function->constants[instr.operands[1].value.imm.k].constantData);
+            if (!duplicatedProto)
+                throw Fission::DecompilerError("malformed bytecode: DUPCLOSURE constant is not a prototype");
             instr.operands[2].type = LiftedOperandType::ImmediateInteger;
-            instr.operands[2].value.imm.n = std::get<LuauProto>(function->constants.at(instruction.GetD()).constantData)->bytecodeId; // Bytecode Identifier
+            instr.operands[2].value.imm.n = duplicatedProto->bytecodeId; // Bytecode Identifier
 
             instr.instructionRemarks = std::format(
                 "INFO: Attempt to create a duplicate of the closure at K{} (bytecode id of {}, with name '{}').", instruction.GetD(),
-                instr.operands[2].value.imm.n,
-                std::get<LuauProto>(function->constants.at(instruction.GetD()).constantData)->debugName.value_or("anonymous closure")
+                instr.operands[2].value.imm.n, duplicatedProto->debugName.value_or("anonymous closure")
             );
             break;
         }
@@ -1340,6 +1354,8 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
         }
 
         case LOP_CLOSEUPVALS: {
+            if (instruction.GetABCOperand(LuauInstruction::LuauOperand::A) > function->maxstacksize)
+                throw Fission::DecompilerError("malformed bytecode: CLOSEUPVALS register is outside the frame");
             auto &ins = liftedFunction.instructions.emplace_back(LiftedOperation::NOP);
             ins.instructionRemarks = std::format(
                 "WARNING: Op Code simplified, it was previously CLOSEUPVALS, but in decompilation, this doesn't really provide significant information. This "
@@ -1551,6 +1567,31 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
         }
 
         currentIndex += instruction.GetOpCodeSize();
+    }
+
+    // A NEWCLOSURE is followed by one CAPTURE per upvalue. The child's declared nups must match them;
+    // otherwise the extra upvalues have no cell and later stages index past the captured table.
+    for (size_t index = 0; index < liftedFunction.instructions.size(); ++index) {
+        const auto &instruction = liftedFunction.instructions[index];
+        if (instruction.operation != LiftedOperation::NEWCLOSURE || instruction.operands.size() < 2)
+            continue;
+        const long protoIndex = instruction.operands[1].value.imm.k;
+        if (protoIndex < 0 || static_cast<size_t>(protoIndex) >= function->subfunctions.size() || function->subfunctions[protoIndex] == nullptr)
+            throw Fission::DecompilerError("malformed bytecode: NEWCLOSURE proto index outside the child prototype table");
+        size_t captures = 0;
+        for (size_t next = index + 1; next < liftedFunction.instructions.size(); ++next) {
+            const auto operation = liftedFunction.instructions[next].operation;
+            if (operation == LiftedOperation::CAPTURE) {
+                ++captures;
+                continue;
+            }
+            // Skip the AUX padding the lifter emits for multi-word instructions.
+            if (operation == LiftedOperation::NOP)
+                continue;
+            break;
+        }
+        if (captures != function->subfunctions[protoIndex]->nups)
+            throw Fission::DecompilerError("malformed bytecode: NEWCLOSURE captures do not match the child prototype's upvalue count");
     }
 
     // every referenced register must address the stack; a register past maxstacksize (directly or via a
