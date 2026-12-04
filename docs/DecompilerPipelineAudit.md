@@ -46,7 +46,8 @@ one run per case, unless stated otherwise. `Score` is the benchmark's composite;
 | 6 | Constant propagation trusted SSA versions of loop-carried registers. On a shuffled layout where the body block precedes the FORNLOOP latch, the SSA builder can miss the body phi and bind a use to the pre-loop value; the pass folded `i % 2 == 0` at `i == 1` and deleted the body. | `shuffled_shortcircuit_and.luauc` lost the `then` arm with `--optimize-ir`. | Registers written implicitly by FORNLOOP/FORGLOOP are overdefined, so a layout cannot make a loop-carried value look constant. |
 | 7 | `IfExpressionFolder::SameOperand` only compared identifiers, so `c and x or function() ... end` kept two copies of the fallback closure (one extra prototype). | cobalt/quartz output had duplicated closure literals; recompiled cobalt had 37 protos vs the source's 35. | Equal closure literals compare by rendered source; the existing rewrite now fires. |
 | 8 | A multi-term boolean guard lowered to nested if-expressions was kept as a ternary tree instead of `and`/`or`. | `control-flow-logical-branching` correctness 0.497; the condition expanded into repeated ternaries. | Truthiness-context if-expressions with boolean arms fold to operators, and repeated suffixes factor (`if C then R else (Y and R)` == `(C or Y) and R`). Same-literal arms stay an if-expression because the test can throw. |
-| 9 | Newly added hostile cases reached unchecked DUPCLOSURE/DUPTABLE/field-name/CLOSEUPVALS/NEWCLOSURE-capture operands. | Six cases returned HTTP 500 or decompiled illegal input. | Validate the constant kind/range, the frame register, and that captures match the child's `nups`; all become clean 422 rejections. |
+| 9 | Newly added hostile cases reached unchecked DUPCLOSURE/DUPTABLE/field-name/CLOSEUPVALS/NEWCLOSURE-capture/CAPTURE operands. | Cases returned HTTP 500 or decompiled illegal input. | Validate the constant kind/range, the frame register, CAPTURE's mode/index, and that captures match the child's `nups`; all become clean 422 rejections. |
+| 10 | A control-flow target inside a multi-word instruction's AUX slot was lifted as an instruction boundary. | `control-flow-jump-into-aux` was accepted. | Record AUX slots before decoding and reject any jump target in one. |
 
 ### Open structural issues
 
@@ -72,6 +73,11 @@ one run per case, unless stated otherwise. `Score` is the benchmark's composite;
   the receiver from the wrong register window (`produce():method(produce())`
   instead of `object:method(produce())`), and dot-defined constructors are still
   turned into colon methods in some game cases.
+- **Top-level declaration hoisting.** `DeclarationHoister`/`ScopeBlockIntroducer`
+  can split one source local into an outer uninitialized declaration and an
+  inner `do`-scoped shadow (seen in
+  `real-scriptssrc-wake-up-beast-mode`), changing local lifetimes and therefore
+  the recompiled bytecode.
 - **Obfuscated VM cases** (`vm-*`, `real-zoop-rat-vm`) are still dominated by
   execution/behavior failures, which is a separate VM-semantics problem rather
   than CFA.
@@ -107,18 +113,20 @@ obtained by restarting the old server and running the remaining cases; it is the
 most favourable number for the old code, so the composite gain is at least
 +0.088.
 
-The corpus was extended during the audit (10 new red-team closure/table cases
-plus `normal/closures-static`; 197 -> 208 cases). Current corpus, server:
+The corpus was extended repeatedly during the audit (197 -> 212 cases). Current
+corpus, server:
 
 | Category | Score |
 | --- | ---: |
-| `normal` (116) | 0.7257 |
+| `normal` (118) | 0.7248 |
 | `obfuscated` (17) | 0.8216 |
-| `red_team` (75) | 0.9290 |
-| **Composite** | **0.8254** |
+| `red_team` (82) | 0.9350 |
+| **Composite** | **0.8272** |
 
-All ten new hostile cases are clean rejections (1.0 each). The 65 original
-red-team cases score 0.9181, matching the after column above.
+Safety is 1.000: no HTTP 500, no accepted-illegal input, no unparsable source,
+and no crash across the 212 cases. The only deliberately rejected roundtrip case
+is `real-fengine-invalid-debug-names` (0.2), whose shared string table makes its
+debug-name corruption indistinguishable from an invalid import path.
 
 Per-case gains from the condition and closure rewrites:
 
@@ -136,7 +144,7 @@ opt-in.
 
 ## Verification
 
-- `Fission.Tests`: 831 cases, 829 passed, 2 skipped, 52,377 assertions
+- `Fission.Tests`: 832 cases, 830 passed, 2 skipped, 52,484 assertions
   (includes a new `OptimizeIR` shuffled-loop regression).
 - `Samples/StressTests/run_all.ps1`: 23/23.
 - Robustness probe and corpus runs were made against a freshly linked
