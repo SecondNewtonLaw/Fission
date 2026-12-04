@@ -62,7 +62,7 @@ BuildInlineSourceMap(const DeserializedBytecode &bytecode, Fission::InstructionD
     }
     for (size_t index = 0; index < functions.size(); ++index)
         for (const auto *child : functions[index].subfunctions)
-            if (child >= functions.data() && child < functions.data() + functions.size())
+            if (child >= functions.data() && child < functions.data() + functions.size() && child != &functions[index])
                 map->sources[child - functions.data()].parent = static_cast<int32_t>(index);
 
     // a body owns the lines after its header up to its last statement; spans nest, so painting widest first leaves the innermost
@@ -98,7 +98,8 @@ void AssignInlineOrigins(LiftedFunction &function, const InlineSourceMap &map) {
     std::vector<bool> enclosing(sources.size(), false);
     for (int32_t index = 0; index < static_cast<int32_t>(sources.size()); ++index)
         if (sources[index].function == function.lpDeserialized)
-            for (int32_t at = index; at >= 0; at = sources[at].parent)
+            // A corrupt proto graph can make a proto its own ancestor; a cycle must not spin here.
+            for (int32_t at = index, steps = 0; at >= 0 && steps <= static_cast<int32_t>(sources.size()); at = sources[at].parent, ++steps)
                 enclosing[at] = true;
     const auto &byLine = map.innermostByLine;
     for (const auto &instruction : function.instructions) {
@@ -297,7 +298,8 @@ static std::optional<Recovery> RecoverRegion(
         if (!line || *line < 0 || static_cast<size_t>(*line) >= byLine.size() || byLine[*line] < 0 || byLine[*line] == source)
             continue;
         bool enclosing = false;
-        for (int32_t at = sources[source].parent; at >= 0 && !enclosing; at = sources[at].parent)
+        for (int32_t at = sources[source].parent, steps = 0; at >= 0 && !enclosing && steps <= static_cast<int32_t>(sources.size());
+             at = sources[at].parent, ++steps)
             enclosing = at == byLine[*line];
         if (!enclosing)
             return std::nullopt;
