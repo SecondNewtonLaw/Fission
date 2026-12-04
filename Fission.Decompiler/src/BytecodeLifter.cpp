@@ -1713,9 +1713,20 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             break;
         }
         case LiftedOperation::CAPTURE: {
-            // operand[0] = type (0=VAL, 1=REF, 2=UPVAL); only VAL/REF source is a register (UPVAL is an upvalue index).
-            if (inst.operands.size() >= 2 && inst.operands[0].value.imm.n != 2)
+            // operand[0] = type (0=VAL, 1=REF, 2=UPVAL); only VAL/REF source is a register (UPVAL is an
+            // index into the *parent's* upvalue array, not a stack slot).
+            if (inst.operands.size() < 2)
+                break;
+            const long mode = inst.operands[0].value.imm.n;
+            if (mode < 0 || mode > 2)
+                throw Fission::DecompilerError("malformed bytecode: CAPTURE has an unknown upvalue mode");
+            if (mode == 2) {
+                const long upvalue = inst.operands[1].value.reg;
+                if (upvalue < 0 || static_cast<uint32_t>(upvalue) >= function->nups)
+                    throw Fission::DecompilerError("malformed bytecode: CAPTURE upvalue index outside the parent's upvalue array");
+            } else {
                 requireReg(inst.operands[1].value.reg);
+            }
             break;
         }
         default:
