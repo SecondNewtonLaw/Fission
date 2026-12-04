@@ -332,8 +332,14 @@ class ASTLifter : private ASTLifterFunctionState {
 
     ControlFlowTask LiftControlFlow(uint32_t currentBlockId, uint32_t stopBlockId, boost::unordered_flat_set<uint32_t> &visited);
     std::string GetFunctionName(DeserializedFunction *lpDeserialized) {
-        if (lpDeserialized->debugName.has_value())
-            return std::format("{}", *lpDeserialized->debugName);
+        if (lpDeserialized->debugName.has_value()) {
+            // Debug names are attacker-controlled: a keyword or a name with spaces would produce
+            // source that does not parse.
+            const std::string &debugName = *lpDeserialized->debugName;
+            if (Fission::IsValidLuauIdentifier(debugName))
+                return debugName;
+            return Fission::SanitizeLuauIdentifier(debugName, "fn");
+        }
 
         if (this->m_dwLastFunctionIndex == 0)
             this->m_dwLastFunctionIndex = rand(); // randomize the starter value to prevent known value name duplication attacks.

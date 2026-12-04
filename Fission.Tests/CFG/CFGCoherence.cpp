@@ -819,5 +819,7 @@ TEST_CASE("CFG: reachable fallthrough is rejected through decompiler API", "[CFG
     builder.finalize();
     Decompiler decompiler;
     const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode());
-    CHECK(result.resultCode == DecompileResult::FailedToDecompile);
+    // Malformed control flow is a property of the input, so the boundary reports a rejected input
+    // rather than an internal decompiler failure.
+    CHECK(result.resultCode == DecompileResult::FailedToDeserialize);
 }

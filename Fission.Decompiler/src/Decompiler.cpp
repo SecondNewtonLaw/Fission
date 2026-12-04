@@ -633,7 +633,13 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
             }
         }
         DecompilationResult failure{};
-        failure.resultCode = DecompileResult::FailedToDecompile;
+        // A DecompilerError is the safety boundary declining malformed/unsupported input. That is a
+        // property of the input, not an internal failure, so hosts can distinguish a clean rejection
+        // (HTTP 4xx) from a genuine decompiler fault (HTTP 5xx). Keep the message; the server needs
+        // it to tell the client why the input was refused.
+        const bool malformedInput = dynamic_cast<const Fission::DecompilerError *>(&error) != nullptr;
+        failure.resultCode = malformedInput ? DecompileResult::FailedToDeserialize : DecompileResult::FailedToDecompile;
+        failure.errorMessage = error.what();
         m_debugNotes.Add(FissionDebugStage::Pipeline, "aborted: {}", error.what());
         failure.debugNotes = m_debugNotes.Render();
 #ifndef PRODUCTION_BUILD

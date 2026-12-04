@@ -9,6 +9,7 @@
 #include "BytecodeLifter.hpp"
 #include "Deserializer.hpp"
 #include "FissionDebugNotes.hpp"
+#include "LuauIdentifiers.hpp"
 
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <cctype>
@@ -241,10 +242,7 @@ struct AnalyzedFunction {
         return true;
     }
 
-    static bool IsIdentifier(const std::string &s) {
-        return !s.empty() && !std::isdigit(static_cast<unsigned char>(s[0])) &&
-               std::all_of(s.begin(), s.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; });
-    }
+    static bool IsIdentifier(const std::string &s) { return Fission::IsValidLuauIdentifier(s); }
 
     // `arg0`, `_arg1`: the generated parameter names.
     static bool IsParameterNameShaped(const std::string &s) {
@@ -258,9 +256,12 @@ struct AnalyzedFunction {
 
     // a lifted scope can outlive the source's, so a debug name a global also spells takes the same `_` as an automatic one
     std::string DebugLocalName(const std::string &s) const {
-        if (!IsGeneratedNameShaped(s))
-            return s;
-        std::string name = s;
+        // Debug names are attacker-controlled. A keyword or a name with spaces cannot be emitted as
+        // a binding, so sanitize it instead of producing unparsable source.
+        const std::string sanitized = IsIdentifier(s) ? s : Fission::SanitizeLuauIdentifier(s, "dbg");
+        if (!IsGeneratedNameShaped(sanitized))
+            return sanitized;
+        std::string name = sanitized;
         while (globalAutoNameCollisions.contains(name))
             name = "_" + name;
         return std::string(kReservedNamePrefix) + name;
@@ -506,21 +507,20 @@ class ControlFlowAnalyzer {
 
     void SetDebugFunction(const LiftedFunction *function) {
         if (m_debugNotes && m_debugNotes->Enabled())
-            m_debugFunction = std::format("F{} ({})", function->lpDeserialized ? static_cast<int>(function->lpDeserialized->bytecodeId) : -1,
-                                          function->name);
+            m_debugFunction = std::format("F{} ({})", function->lpDeserialized ? static_cast<int>(function->lpDeserialized->bytecodeId) : -1, function->name);
     }
 
     template <typename... Args> void Explain(BasicBlock &block, std::format_string<Args...> format, Args &&...args) const {
         if (!m_debugNotes || !m_debugNotes->Enabled())
             return;
-        m_debugNotes->AddBlock(FissionDebugStage::CFA, m_debugFunction, block.dwBlockId, block.analysisNotes,
-                               std::format(format, std::forward<Args>(args)...));
+        m_debugNotes->AddBlock(FissionDebugStage::CFA, m_debugFunction, block.dwBlockId, block.analysisNotes, std::format(format, std::forward<Args>(args)...));
     }
 
     template <typename... Args> void ExplainDetail(BasicBlock &block, std::format_string<Args...> format, Args &&...args) const {
         if (m_debugNotes && m_debugNotes->Enabled())
-            m_debugNotes->AddBlock(FissionDebugStage::CFA, m_debugFunction, block.dwBlockId, block.analysisNotes,
-                                   std::format(format, std::forward<Args>(args)...), false);
+            m_debugNotes->AddBlock(
+                FissionDebugStage::CFA, m_debugFunction, block.dwBlockId, block.analysisNotes, std::format(format, std::forward<Args>(args)...), false
+            );
     }
     bool IsTerminator(LiftedOperation operation);
 

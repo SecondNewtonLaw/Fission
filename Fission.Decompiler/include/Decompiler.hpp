@@ -26,8 +26,10 @@
 enum class DecompileResult : uint8_t {
     Success,
     FailedToReadFile,
+    // Malformed/hostile input is rejected at the boundary: the bytecode is invalid, not the
+    // decompiler. Hosts map this to a client error (HTTP 422) rather than an internal failure.
     FailedToDeserialize,
-    FailedToDecompile, // internal failure (malformed/hostile bytecode) caught by the safety boundary
+    FailedToDecompile, // internal failure caught by the safety boundary
 };
 
 enum class DecompilerFlags : uint16_t {

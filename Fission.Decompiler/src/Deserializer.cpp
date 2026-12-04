@@ -200,8 +200,11 @@ std::optional<DeserializedBytecode> Deserializer::Deserialize(const std::string 
             case LBC_CONSTANT_STRING: {
                 function.constants[j].kType = LUA_TSTRING;
                 auto str = result.ReadFromStringTable(reader.ReadVariableInteger32());
-                // Preserve an empty value for malformed string references.
-                function.constants[j].constantData = str.value_or(std::string{});
+                // A string constant must reference the string table. Silently substituting "" loses the
+                // distinction between an empty string and a corrupt index, so reject the blob instead.
+                if (!str.has_value())
+                    return std::nullopt;
+                function.constants[j].constantData = std::move(*str);
 
                 break;
             }

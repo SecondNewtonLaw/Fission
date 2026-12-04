@@ -684,7 +684,7 @@ TEST_CASE("Compiler audit: truncated AUX word is rejected as malformed bytecode"
     const std::string bytecode = SingleFunctionBytecode({static_cast<uint32_t>(LOP_GETGLOBAL) | (0u << 8)});
     Decompiler decompiler{};
     const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::FissionDebugNotes);
-    CHECK(result.resultCode == DecompileResult::FailedToDecompile);
+    CHECK(result.resultCode == DecompileResult::FailedToDeserialize);
     CHECK(result.debugNotes.find("missing its AUX word") != std::string::npos);
 }
 
@@ -700,7 +700,7 @@ TEST_CASE("Compiler audit: GETIMPORT with an empty AUX path is rejected instead 
     const std::string bytecode = SingleFunctionBytecode(instructions);
     Decompiler decompiler{};
     const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::FissionDebugNotes);
-    CHECK(result.resultCode == DecompileResult::FailedToDecompile);
+    CHECK(result.resultCode == DecompileResult::FailedToDeserialize);
     CHECK(result.debugNotes.find("GETIMPORT AUX encodes an empty import path") != std::string::npos);
 }
 

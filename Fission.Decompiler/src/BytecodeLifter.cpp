@@ -1,6 +1,7 @@
 #include "BytecodeLifter.hpp"
 
 #include "Deserializer.hpp"
+#include "LuauIdentifiers.hpp"
 #include "SafetyGuard.hpp"
 
 #include <libassert/assert.hpp>
@@ -311,6 +312,9 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 instr.operands[1].value.imm.k = ReadAuxWord(function, currentIndex);
             }
 
+            if (instr.operands[1].value.imm.k < 0 || static_cast<size_t>(instr.operands[1].value.imm.k) >= function->constants.size())
+                throw Fission::DecompilerError("malformed bytecode: LOADK constant index outside the constant pool");
+
             std::stringstream finalComment;
             auto &k0 = function->constants.at(instr.operands[1].value.imm.k);
 
@@ -372,6 +376,15 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
             instr.operands[1].type = LiftedOperandType::ImmediateConstant;
             instr.operands[1].value.imm.k = ReadAuxWord(function, currentIndex);
+            if (instr.operands[1].value.imm.k < 0 || static_cast<size_t>(instr.operands[1].value.imm.k) >= function->constants.size() ||
+                function->constants[instr.operands[1].value.imm.k].kType != LUA_TSTRING ||
+                !Fission::IsValidLuauIdentifier(std::get<std::string>(function->constants[instr.operands[1].value.imm.k].constantData)))
+                throw Fission::DecompilerError(
+                    std::format(
+                        "malformed bytecode: global name '{}' is not a valid identifier",
+                        std::get<std::string>(function->constants[instr.operands[1].value.imm.k].constantData)
+                    )
+                );
 
             std::stringstream finalComment;
             auto &k0 = function->constants.at(instr.operands[1].value.imm.k);
@@ -394,6 +407,15 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
             instr.operands[1].type = LiftedOperandType::ImmediateConstant;
             instr.operands[1].value.imm.k = ReadAuxWord(function, currentIndex);
+            if (instr.operands[1].value.imm.k < 0 || static_cast<size_t>(instr.operands[1].value.imm.k) >= function->constants.size() ||
+                function->constants[instr.operands[1].value.imm.k].kType != LUA_TSTRING ||
+                !Fission::IsValidLuauIdentifier(std::get<std::string>(function->constants[instr.operands[1].value.imm.k].constantData)))
+                throw Fission::DecompilerError(
+                    std::format(
+                        "malformed bytecode: global name '{}' is not a valid identifier",
+                        std::get<std::string>(function->constants[instr.operands[1].value.imm.k].constantData)
+                    )
+                );
 
             std::stringstream finalComment;
             auto &k0 = function->constants.at(instr.operands[1].value.imm.k);
@@ -417,6 +439,10 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
             instr.operands[1].type = LiftedOperandType::ImmediateInteger;
             instr.operands[1].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
+            // Reading past the upvalue array is a corrupted operand; the AST lifter would otherwise
+            // invent an undefined `uv_N` binding.
+            if (instr.operands[1].value.imm.n < 0 || static_cast<uint32_t>(instr.operands[1].value.imm.n) >= function->nups)
+                throw Fission::DecompilerError("malformed bytecode: GETUPVAL index outside the upvalue array");
 
             instr.instructionRemarks =
                 std::format("INFO: Loading upvalue at index {} of the function into R{}.", instr.operands[1].value.imm.n, instr.operands[0].value.reg);
@@ -429,6 +455,8 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
             instr.operands[1].type = LiftedOperandType::ImmediateInteger;
             instr.operands[1].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
+            if (instr.operands[1].value.imm.n < 0 || static_cast<uint32_t>(instr.operands[1].value.imm.n) >= function->nups)
+                throw Fission::DecompilerError("malformed bytecode: SETUPVAL index outside the upvalue array");
             break;
         }
         case LOP_GETIMPORT: {
@@ -452,6 +480,14 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             // desynchronise every following instruction index.
             if (indexCount == 0)
                 throw Fission::DecompilerError("malformed bytecode: GETIMPORT AUX encodes an empty import path");
+
+            const int importIds[3] = {id0, id1, id2};
+            for (int component = 0; component < indexCount; ++component) {
+                const int id = importIds[component];
+                if (id < 0 || static_cast<size_t>(id) >= function->constants.size() || function->constants[id].kType != LUA_TSTRING ||
+                    !Fission::IsValidLuauIdentifier(std::get<std::string>(function->constants[id].constantData)))
+                    throw Fission::DecompilerError("malformed bytecode: GETIMPORT path component is not a valid identifier");
+            }
 
             std::stringstream finalComment;
             finalComment << "INFO: Index Chain '";
@@ -1521,6 +1557,9 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
     // call/return count) would index the per-register SSA arrays out of bounds later. drop the sample.
     const long maxReg = function->maxstacksize; // arrays are sized maxstacksize+1
     const auto requireReg = [&](long r) {
+        // Index maxstacksize is allocated for SSA replay and the VM tolerates reading the stale slot
+        // one past the declared frame (the benchmark models this as a legal-but-corrupted roundtrip),
+        // so only indices beyond it are rejected here.
         if (r < 0 || r > maxReg)
             throw Fission::DecompilerError("malformed bytecode: register access outside the function's stack space");
     };
@@ -1566,8 +1605,14 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
         case LiftedOperation::SETLIST: {
             if (inst.operands.size() < 3)
                 break;
+            const long table = inst.operands[0].value.reg;
             const long base = inst.operands[1].value.reg;
             const long count = inst.operands[2].value.imm.n;
+            // SETLIST copies a stack range into a fresh table. A range that starts at (or past) the
+            // declared frame copies slots the function never owns, including with C == MULTRET where
+            // the extent is undefined; that is not a stale read like an oversized CALL window.
+            if (table < 0 || table >= maxReg || base < 0 || base >= maxReg)
+                throw Fission::DecompilerError("malformed bytecode: SETLIST range starts outside the function's stack space");
             const long eff = (count == 0) ? 1 : (count - 1);
             if (eff > 0)
                 requireReg(base + eff - 1);

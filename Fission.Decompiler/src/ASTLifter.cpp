@@ -5,6 +5,7 @@
 #include "ASTLifter.hpp"
 #include "ASTLifterShared.hpp"
 #include "FissionAllocator.hpp"
+#include "LuauIdentifiers.hpp"
 
 #include "AbstractSyntaxTree/Clone.hpp"
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
@@ -192,15 +193,9 @@ static int32_t SoleEntryVersion(const BasicBlock &header, const LiftedInstructio
     return entry;
 }
 
-// valid Luau ident (alnum + _, no leading digit). Roblox instance names may have spaces; reject those.
-static bool IsValidLuauIdent(const std::string &s) {
-    if (s.empty() || std::isdigit(static_cast<unsigned char>(s[0])))
-        return false;
-    for (char c : s)
-        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_')
-            return false;
-    return true;
-}
+// valid Luau ident (alnum + _, no leading digit, not a keyword). Roblox instance names may have
+// spaces; reject those.
+static bool IsValidLuauIdent(const std::string &s) { return Fission::IsValidLuauIdentifier(s); }
 
 static std::string DisambiguateClosureName(
     AnalyzedFunction &parent, const AnalyzedFunction &child, const std::unordered_set<std::string> &globalNames, const LiftedOperand &destination,
@@ -5710,6 +5705,10 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
         case LiftedOperation::DUPCLOSURE: {
             const auto &k = ConstantAt(inst.operands[1].value.imm.k);
             const auto duplicatedFunction = std::get<LuauProto>(k.constantData);
+            // A proto that names itself as its own child cannot be a real closure. Lifting it would
+            // re-enter this function forever; reject the sample instead.
+            if (duplicatedFunction == m_currentFunction->lpLiftedFunction->lpDeserialized)
+                throw Fission::DecompilerError("malformed bytecode: closure refers to its own prototype");
 
             AnalyzedFunction *targetFunc = FindChildFunction(*m_currentFunction, duplicatedFunction->bytecodeId);
             if (targetFunc) {
@@ -6028,6 +6027,10 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
         case LiftedOperation::NEWCLOSURE: {
             int protoIdx = inst.operands[1].value.imm.k;
             const auto proto = m_currentFunction->lpLiftedFunction->lpDeserialized->subfunctions[protoIdx];
+            // A self-referential child proto makes the pending-lift worklist re-lift this function
+            // forever. Real closures never create themselves this way, so reject it.
+            if (proto == m_currentFunction->lpLiftedFunction->lpDeserialized)
+                throw Fission::DecompilerError("malformed bytecode: closure refers to its own prototype");
 
             AnalyzedFunction *targetFunc = FindChildFunction(*m_currentFunction, proto->bytecodeId);
             if (targetFunc) {
