@@ -67,6 +67,29 @@ TEST_CASE("Source: while condition stays a conjunction instead of a leading brea
     integration_test::Check(kWhileGuardSource, kWhileGuardDriver);
 }
 
+TEST_CASE("Source: a multi-term guard keeps its and/or structure", "[Decompiler][Condition][Regression][Integration]") {
+    const std::string source = R"LUA(
+local function canActivate(state)
+    if state.health > 0 and state.mana >= 10 and (state.hasWeapon or state.hasSpell) and not state.stunned then
+        return true
+    end
+    return false
+end
+return canActivate
+)LUA";
+    const std::string driver = "local f=__integration_subject(); print(f({health=1,mana=10,hasWeapon=true,hasSpell=false,stunned=false}), "
+                               "f({health=0,mana=10,hasWeapon=true,hasSpell=false,stunned=false}), "
+                               "f({health=1,mana=9,hasWeapon=true,hasSpell=false,stunned=false}), "
+                               "f({health=1,mana=10,hasWeapon=false,hasSpell=true,stunned=false}), "
+                               "f({health=1,mana=10,hasWeapon=true,hasSpell=false,stunned=true}))";
+    const auto output = control_flow_regression::DecompileOrFail(source, 2, 2, driver);
+    INFO("rendered source:\n" << output);
+    // The OR must stay a condition, not become a nested `if hasWeapon ... else ...` ternary.
+    CHECK(control_flow_regression::Contains(output, "(state.hasWeapon or state.hasSpell)"));
+    CHECK_FALSE(control_flow_regression::Contains(output, "(if state.hasWeapon"));
+    integration_test::Check(source, driver);
+}
+
 TEST_CASE("Source: negations fold back to the positive condition", "[Decompiler][Condition][Regression][Integration]") {
     const auto output = control_flow_regression::DecompileOrFail(kNegationSource, 1, 2, kNegationDriver);
     INFO("rendered source:\n" << output);

@@ -45,6 +45,8 @@ one run per case, unless stated otherwise. `Score` is the benchmark's composite;
 | 5 | `OptimizeIR` was a single `while (ConstantPropagation.Changed())` with no bound and ran after `RecoverInline`; folding destroyed the line-table evidence recovery needs. | RecoverInline regressions when the pass ran first. | Recovery runs first, then fold -> repartition -> `OptimizeGraph` -> `PruneUnreachable` -> `IdentifyStructures` -> SSA, bounded to 16 rounds. |
 | 6 | Constant propagation trusted SSA versions of loop-carried registers. On a shuffled layout where the body block precedes the FORNLOOP latch, the SSA builder can miss the body phi and bind a use to the pre-loop value; the pass folded `i % 2 == 0` at `i == 1` and deleted the body. | `shuffled_shortcircuit_and.luauc` lost the `then` arm with `--optimize-ir`. | Registers written implicitly by FORNLOOP/FORGLOOP are overdefined, so a layout cannot make a loop-carried value look constant. |
 | 7 | `IfExpressionFolder::SameOperand` only compared identifiers, so `c and x or function() ... end` kept two copies of the fallback closure (one extra prototype). | cobalt/quartz output had duplicated closure literals; recompiled cobalt had 37 protos vs the source's 35. | Equal closure literals compare by rendered source; the existing rewrite now fires. |
+| 8 | A multi-term boolean guard lowered to nested if-expressions was kept as a ternary tree instead of `and`/`or`. | `control-flow-logical-branching` correctness 0.497; the condition expanded into repeated ternaries. | Truthiness-context if-expressions with boolean arms fold to operators, and repeated suffixes factor (`if C then R else (Y and R)` == `(C or Y) and R`). Same-literal arms stay an if-expression because the test can throw. |
+| 9 | Newly added hostile cases reached unchecked DUPCLOSURE/DUPTABLE/field-name/CLOSEUPVALS/NEWCLOSURE-capture operands. | Six cases returned HTTP 500 or decompiled illegal input. | Validate the constant kind/range, the frame register, and that captures match the child's `nups`; all become clean 422 rejections. |
 
 ### Open structural issues
 
@@ -105,12 +107,26 @@ obtained by restarting the old server and running the remaining cases; it is the
 most favourable number for the old code, so the composite gain is at least
 +0.088.
 
-Per-case, closure fallback dedup:
+The corpus was extended during the audit (10 new red-team closure/table cases
+plus `normal/closures-static`; 197 -> 208 cases). Current corpus, server:
+
+| Category | Score |
+| --- | ---: |
+| `normal` (116) | 0.7257 |
+| `obfuscated` (17) | 0.8216 |
+| `red_team` (75) | 0.9290 |
+| **Composite** | **0.8254** |
+
+All ten new hostile cases are clean rejections (1.0 each). The 65 original
+red-team cases score 0.9181, matching the after column above.
+
+Per-case gains from the condition and closure rewrites:
 
 | Case | Before | After |
 | --- | ---: | ---: |
 | `normal/real-cobalt-incoming-interceptor` | 0.222 correctness | 0.458 |
 | `normal/real-quartz-framework` | 0.222 | 0.502 |
+| `normal/control-flow-logical-branching` | 0.497 | 0.787 |
 
 `OptimizeIR` on reruns the fixpoint pipeline and folds dispatch-style chains
 (e.g. `local result = 16; if sel == 0 then result = advance(result, 0) ...`
