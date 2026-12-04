@@ -1197,8 +1197,14 @@ class SourceGenerator : public Visitor {
         m_sawVectorConstant = true;
         const auto emitComponent = [&](auto component) {
             const double value = static_cast<double>(component);
-            const uint64_t magnitude = std::bit_cast<uint64_t>(value) & 0x7fffffffffffffffULL;
-            if (magnitude >= 0x7ff0000000000000ULL) {
+            const uint64_t bits = std::bit_cast<uint64_t>(value);
+            const uint64_t magnitude = bits & 0x7fffffffffffffffULL;
+            if (magnitude > 0x7ff0000000000000ULL) {
+                // Luau folds `0 / 0` to the negative quiet NaN. A NaN constant with the sign bit
+                // clear needs a unary minus to recompile to the same bit pattern (and therefore the
+                // same vector constant).
+                buffer << ((bits >> 63) ? "(0 / 0)" : "-(0 / 0)");
+            } else if (magnitude == 0x7ff0000000000000ULL) {
                 NumberLiteralNode literal{value};
                 literal.Accept(this);
             } else {
@@ -1219,7 +1225,9 @@ class SourceGenerator : public Visitor {
                     buffer << ")";
                 };
 
-                if (!m_vectorConstructorAlias.empty()) {
+                // `Vector3.zero`/`xAxis`/... only exist in Roblox. In plain Luau (or under an alias)
+                // always emit the constructor so the source is valid.
+                if (!m_vectorConstructorAlias.empty() || vectorConstructor.rfind("Vector3.", 0) != 0) {
                     emitConstructor();
                     return;
                 }
