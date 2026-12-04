@@ -280,6 +280,10 @@ namespace {
         parsed = json::value{};
         g_Decompiler.SetDecompileBudget(effectiveTimeout);
 
+        // The request mode is the host environment, not the bytecode encoding: a vanilla host has no
+        // Roblox API names to derive from calls or `require` paths.
+        if (mode == "vanilla")
+            flags |= DecompilerFlags::VanillaEnvironment;
         DecompilationResult result;
         if (mode == "roblox")
             result = g_Decompiler.DecompileRobloxBytecode(*decoded, flags);

@@ -774,11 +774,17 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // The if-chain pass flattens `if c then break else rest end` into a leading guard, so loop guards
     // are only foldable once it has run. The earlier run normalizes conditions for its branch decisions.
     timeRewriter("Condition Folder 2", [&] { ConditionFolder{}.Run(liftedAST.statements); });
-    timeRewriter("Child Lookup Renamer", [&] { ChildLookupRenamer{}.Run(liftedAST.statements); });
-    timeRewriter("Require Renamer", [&] { RequireRenamer{}.Run(liftedAST.statements); });
-    timeRewriter("Getter Renamer", [&] { GetterRenamer{}.Run(liftedAST.statements); });
-    timeRewriter("Attribute Renamer", [&] { AttributeRenamer{}.Run(liftedAST.statements); });
-    timeRewriter("Property Renamer", [&] { PropertyRenamer{}.Run(liftedAST.statements); });
+    // Roblox-only naming: plain Luau has no `game:GetService`/`FindFirstChild`/attributes/properties
+    // contract, and a `require` result has no path-derived script name there. A host that runs vanilla
+    // programs asks for that with VanillaEnvironment; otherwise these renamers still apply (a vanilla
+    // encoder can carry a Roblox program, and embedded hosts may rely on the names).
+    if ((flags & DecompilerFlags::VanillaEnvironment) == static_cast<DecompilerFlags>(0)) {
+        timeRewriter("Child Lookup Renamer", [&] { ChildLookupRenamer{}.Run(liftedAST.statements); });
+        timeRewriter("Require Renamer", [&] { RequireRenamer{}.Run(liftedAST.statements); });
+        timeRewriter("Getter Renamer", [&] { GetterRenamer{}.Run(liftedAST.statements); });
+        timeRewriter("Attribute Renamer", [&] { AttributeRenamer{}.Run(liftedAST.statements); });
+        timeRewriter("Property Renamer", [&] { PropertyRenamer{}.Run(liftedAST.statements); });
+    }
     timeRewriter("Constructor Result Renamer", [&] { ConstructorResultRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Length Count Renamer", [&] { LengthCountRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Loop Variable Renamer", [&] { LoopVariableRenamer{}.Run(liftedAST.statements); });
@@ -815,7 +821,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto robloxPropagationStart = std::chrono::steady_clock::now();
     const auto inferRobloxTypes = (flags & DecompilerFlags::InferRobloxTypes) == DecompilerFlags::InferRobloxTypes;
     const auto autoNameVariables = (flags & DecompilerFlags::AutoNameVariables) == DecompilerFlags::AutoNameVariables;
-    if (inferRobloxTypes || autoNameVariables)
+    // Roblox type names and call-derived local names (RunService, Humanoid, ...) do not exist in a
+    // plain-Luau host; the server signals that with VanillaEnvironment.
+    const bool vanillaEnvironment = (flags & DecompilerFlags::VanillaEnvironment) == DecompilerFlags::VanillaEnvironment;
+    if (!vanillaEnvironment && (inferRobloxTypes || autoNameVariables))
         RobloxTypeInferer{}.Infer(liftedAST, inferRobloxTypes, autoNameVariables);
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
     ConstLocalMarker{}.Run(liftedAST.statements);
