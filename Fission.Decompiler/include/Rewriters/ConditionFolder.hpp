@@ -12,6 +12,7 @@
 #include "Rewriters/ASTRewriter.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 #include "SafetyGuard.hpp"
+#include "SourceGenerator/Generator.hpp"
 
 #include <memory>
 #include <optional>
@@ -202,6 +203,105 @@ class ConditionFolder : public ASTRewriter {
         }
     }
 
+    static std::optional<bool> BooleanValue(const std::shared_ptr<Expression> &expr) {
+        if (!expr || expr->nodeKind != ASTNodeKind::LiteralValue)
+            return std::nullopt;
+        const auto literal = std::static_pointer_cast<LiteralNode>(expr);
+        if (literal->literalKind != LiteralNodeKind::Boolean)
+            return std::nullopt;
+        return std::static_pointer_cast<BooleanLiteralNode>(expr)->value;
+    }
+
+    static std::string RenderExpression(const std::shared_ptr<Expression> &expr) {
+        SourceGenerator generator;
+        generator.bOmitInformationalComments = true;
+        if (expr)
+            expr->Accept(&generator);
+        return generator.buffer.str();
+    }
+
+    // Structural equality for the factoring rewrites below. Rendering keeps this independent of node
+    // identity (the lifter can build two equivalent copies of the same continuation).
+    static bool SameExpression(const std::shared_ptr<Expression> &a, const std::shared_ptr<Expression> &b) {
+        if (a == b)
+            return true;
+        if (!a || !b)
+            return false;
+        return RenderExpression(a) == RenderExpression(b);
+    }
+
+    static std::shared_ptr<BinaryExpressionNode> AsLogical(const std::shared_ptr<Expression> &expr, const char *op) {
+        const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expr);
+        return binary && binary->op == op ? binary : nullptr;
+    }
+
+    static std::shared_ptr<Expression> Boolean(bool value) { return Fission::MakeShared<BooleanLiteralNode>(value); }
+
+    static std::shared_ptr<Expression>
+    MakeIf(const std::shared_ptr<Expression> &condition, const std::shared_ptr<Expression> &thenExpr, const std::shared_ptr<Expression> &elseExpr) {
+        return Fission::MakeShared<IfExpressionNode>(condition, thenExpr, elseExpr);
+    }
+
+    // A multi-term boolean guard lowers to a ternary tree whose arms repeat the shared continuation:
+    //   if C then R else (Y and R)            == (C or Y) and R
+    //   if C then (X and R) else R            == (not C or X) and R
+    //   if C then (X and R) else (Y and R)    == (if C then X else Y) and R
+    // and the same shape with `or`. Each factor pulls the repeated suffix out, so a 9-term `and` chain
+    // with nested `or` groups renders as `and`/`or` instead of nested ternaries.
+    static std::shared_ptr<Expression> FactorCommonRight(const std::shared_ptr<IfExpressionNode> &iff) {
+        const auto thenAnd = AsLogical(iff->thenExpr, "and");
+        const auto elseAnd = AsLogical(iff->elseExpr, "and");
+        if (elseAnd && SameExpression(iff->thenExpr, elseAnd->right))
+            return Fission::MakeShared<BinaryExpressionNode>("and", MakeIf(iff->condition, Boolean(true), elseAnd->left), elseAnd->right);
+        if (thenAnd && SameExpression(thenAnd->right, iff->elseExpr))
+            return Fission::MakeShared<BinaryExpressionNode>("and", MakeIf(iff->condition, thenAnd->left, Boolean(true)), thenAnd->right);
+        if (thenAnd && elseAnd && SameExpression(thenAnd->right, elseAnd->right))
+            return Fission::MakeShared<BinaryExpressionNode>("and", MakeIf(iff->condition, thenAnd->left, elseAnd->left), thenAnd->right);
+
+        const auto thenOr = AsLogical(iff->thenExpr, "or");
+        const auto elseOr = AsLogical(iff->elseExpr, "or");
+        if (thenOr && SameExpression(thenOr->right, iff->elseExpr))
+            return Fission::MakeShared<BinaryExpressionNode>("or", MakeIf(iff->condition, thenOr->left, Boolean(false)), thenOr->right);
+        if (elseOr && SameExpression(iff->thenExpr, elseOr->right))
+            return Fission::MakeShared<BinaryExpressionNode>("or", MakeIf(iff->condition, Boolean(false), elseOr->left), elseOr->right);
+        if (thenOr && elseOr && SameExpression(thenOr->right, elseOr->right))
+            return Fission::MakeShared<BinaryExpressionNode>("or", MakeIf(iff->condition, thenOr->left, elseOr->left), thenOr->right);
+        return nullptr;
+    }
+
+    // A condition is only ever tested for truthiness, so an if-expression whose arms are boolean
+    // literals is exactly the short-circuit operator the compiler lowered:
+    //   if C then E else false  == C and E
+    //   if C then true else E   == C or E
+    //   if C then false else E  == not C and E
+    //   if C then E else true   == not C or E
+    // This is the inverse of the if-expression fold and turns the nested ternary that a multi-term
+    // boolean guard lowers into back into `and`/`or`.
+    static std::shared_ptr<Expression> FoldBooleanIf(const std::shared_ptr<IfExpressionNode> &iff) {
+        const auto thenValue = BooleanValue(iff->thenExpr);
+        const auto elseValue = BooleanValue(iff->elseExpr);
+        if (!thenValue && !elseValue)
+            return nullptr;
+        if (thenValue && elseValue) {
+            // `if C then false else false` is only `false` if evaluating C is free of side effects and
+            // throws. A comparison such as `tostring > ""` can raise, so keep the test.
+            if (*thenValue == *elseValue)
+                return nullptr;
+            return *thenValue ? iff->condition : PushNegation(iff->condition, true);
+        }
+        // The non-boolean arm is a value, not a condition. Rewriting `if b then nil else true` to
+        // `not b or nil` keeps truthiness but loses the value the source produced; only fold arms that
+        // read something condition-shaped.
+        const auto &valueArm = thenValue ? iff->elseExpr : iff->thenExpr;
+        if (valueArm && valueArm->nodeKind == ASTNodeKind::LiteralValue)
+            return nullptr;
+        if (thenValue)
+            return *thenValue ? Fission::MakeShared<BinaryExpressionNode>("or", iff->condition, iff->elseExpr)
+                              : Fission::MakeShared<BinaryExpressionNode>("and", PushNegation(iff->condition, true), iff->elseExpr);
+        return *elseValue ? Fission::MakeShared<BinaryExpressionNode>("or", PushNegation(iff->condition, true), iff->thenExpr)
+                          : Fission::MakeShared<BinaryExpressionNode>("and", iff->condition, iff->thenExpr);
+    }
+
     // `true and X` / `false or X` evaluate to X; `false and X` / `true or X` never evaluate X, so the
     // literal itself is the result. Both directions keep side effects and values identical.
     static std::shared_ptr<Expression> FoldBooleanLiteralOperand(const std::shared_ptr<Expression> &expr) {
@@ -228,6 +328,18 @@ class ConditionFolder : public ASTRewriter {
         NormalizeChildren(expr, truthiness);
         // Only in conditions: value positions keep the source's short-circuit form (`true and t[""]`).
         if (truthiness) {
+            if (const auto iff = std::dynamic_pointer_cast<IfExpressionNode>(expr)) {
+                if (auto folded = FactorCommonRight(iff)) {
+                    expr = std::move(folded);
+                    NormalizeExpression(expr, truthiness);
+                    return;
+                }
+                if (auto folded = FoldBooleanIf(iff)) {
+                    expr = std::move(folded);
+                    NormalizeExpression(expr, truthiness);
+                    return;
+                }
+            }
             if (auto folded = FoldBooleanLiteralOperand(expr)) {
                 expr = std::move(folded);
                 NormalizeExpression(expr, truthiness);
