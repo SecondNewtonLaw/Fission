@@ -243,6 +243,20 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
 
     liftedFunction.instructions.reserve(function->instructions.size()); // on average, 1 Fission IR instruction = 1 Luau bytecode instruction
 
+    // AUX words are part of the preceding instruction. A jump into one executes half an instruction on
+    // the real VM, so it is malformed; record them before the decode loop.
+    std::unordered_set<size_t> auxiliaryWords;
+    for (size_t pc = 0; pc < function->instructions.size();) {
+        const LuauInstruction raw{lpDecoder->DecodeInstruction(function->instructions[pc].instruction)};
+        const size_t size = raw.GetOpCodeSize();
+        // A truncated tail is reported by the lift loop with its own diagnostic; stop scanning here.
+        if (size == 0 || pc + size > function->instructions.size())
+            break;
+        for (size_t aux = 1; aux < size; ++aux)
+            auxiliaryWords.insert(pc + aux);
+        pc += size;
+    }
+
     for (size_t currentIndex = 0; currentIndex < function->instructions.size();) {
         Fission::CheckDecompileDeadline();
         const auto &instruction = LuauInstruction{lpDecoder->DecodeInstruction(function->instructions.at(currentIndex).instruction)};
@@ -259,6 +273,8 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                     "flow "
                     "analysis would fail. Refusing to decompile."
                 );
+            if (jumpTarget != -1 && auxiliaryWords.contains(static_cast<size_t>(jumpTarget)))
+                throw Fission::DecompilerError("malformed bytecode: jump target lands in an auxiliary word");
         }
 
         switch (opCode) {
