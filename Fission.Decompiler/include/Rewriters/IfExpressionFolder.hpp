@@ -6,6 +6,7 @@
 #include "FissionAllocator.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 #include "SafetyGuard.hpp"
+#include "SourceGenerator/Generator.hpp"
 
 #include <algorithm>
 #include <memory>
@@ -172,10 +173,32 @@ class IfExpressionFolder {
         return Fission::MakeShared<IfExpressionNode>(ifStmt->condition, tv, elseExpr);
     }
 
+    static std::string RenderExpression(const std::shared_ptr<Expression> &expr) {
+        SourceGenerator generator;
+        // The function-info banner is informational: two otherwise identical closures must compare equal.
+        generator.bOmitInformationalComments = true;
+        if (expr)
+            expr->Accept(&generator);
+        return generator.buffer.str();
+    }
+
+    // Operands are the same when they are the same node or spell the same pure expression. Besides
+    // identifiers this covers equal closure literals: `if c then x or function() ... end else
+    // function() ... end` is the lowering of `c and x or function() ... end`, and keeping both copies
+    // creates an extra prototype that the source never had. Evaluating a closure literal has no
+    // effect, so collapsing the duplicate is safe.
     static bool SameOperand(const std::shared_ptr<Expression> &a, const std::shared_ptr<Expression> &b) {
+        if (a == b)
+            return true;
         const auto ia = std::dynamic_pointer_cast<IdentifierExpressionNode>(a);
         const auto ib = std::dynamic_pointer_cast<IdentifierExpressionNode>(b);
-        return ia && ib && ia->identifier && ib->identifier && ia->identifier->name == ib->identifier->name;
+        if (ia || ib)
+            return ia && ib && ia->identifier && ib->identifier && ia->identifier->name == ib->identifier->name;
+        const auto fa = std::dynamic_pointer_cast<FunctionDeclarationNode>(a);
+        const auto fb = std::dynamic_pointer_cast<FunctionDeclarationNode>(b);
+        if (fa || fb)
+            return fa && fb && RenderExpression(a) == RenderExpression(b);
+        return false;
     }
 
     static std::shared_ptr<BinaryExpressionNode> AsLogical(const std::shared_ptr<Expression> &expr, const char *op) {
