@@ -12,9 +12,13 @@
 
 class ScopeBlockFlattener {
   public:
-    void Run(std::vector<std::shared_ptr<Statement>> &statements) { Process(statements, nullptr); }
+    void Run(std::vector<std::shared_ptr<Statement>> &statements, bool preserveInlinedRegions = true) {
+        m_preserveInlinedRegions = preserveInlinedRegions;
+        Process(statements, nullptr);
+    }
 
   private:
+    bool m_preserveInlinedRegions = true;
     static std::string DeclaredName(const std::shared_ptr<Statement> &statement) {
         if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement)) {
             if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier); identifier && identifier->identifier)
@@ -38,7 +42,7 @@ class ScopeBlockFlattener {
             collect(call->rets);
     }
 
-    static bool CanFlatten(
+    bool CanFlatten(
         const std::shared_ptr<BlockStatementNode> &block, const std::vector<std::shared_ptr<Statement>> &parent, size_t index,
         const std::shared_ptr<Expression> &tailExpr
     ) {
@@ -46,7 +50,7 @@ class ScopeBlockFlattener {
             return false;
         for (const auto &statement : block->body) {
             const auto comment = std::dynamic_pointer_cast<CommentNode>(statement);
-            if (comment && comment->comment.find("inlined call") != std::string::npos)
+            if (m_preserveInlinedRegions && comment && comment->comment.find("inlined call") != std::string::npos)
                 return false;
         }
         std::vector<std::string> declared;
@@ -78,7 +82,7 @@ class ScopeBlockFlattener {
         return true;
     }
 
-    static void Process(std::vector<std::shared_ptr<Statement>> &statements, const std::shared_ptr<Expression> &tailExpr) {
+    void Process(std::vector<std::shared_ptr<Statement>> &statements, const std::shared_ptr<Expression> &tailExpr) {
         std::function<void(const std::shared_ptr<Expression> &)> processExpression;
         processExpression = [&](const std::shared_ptr<Expression> &expression) {
             if (!expression)

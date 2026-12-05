@@ -979,7 +979,11 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Scope blocks run last against final statement lifetimes.
     timeRewriter("Scope Block Introducer", [&] { ScopeBlockIntroducer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 3", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
-    timeRewriter("Scope Block Flattener", [&] { ScopeBlockFlattener{}.Run(liftedAST.statements); });
+    timeRewriter("Scope Block Flattener", [&] {
+        ScopeBlockFlattener{}.Run(
+            liftedAST.statements, (flags & DecompilerFlags::OmitFissionComments) == static_cast<DecompilerFlags>(0) || !vanillaEnvironment
+        );
+    });
     if (vanillaEnvironment)
         timeRewriter("If-Expression To Logical", [&] { IfExpressionToLogical{}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
