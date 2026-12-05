@@ -327,7 +327,7 @@ class DeclarationHoister {
         case ASTNodeKind::MethodCallExpression: {
             auto c = std::static_pointer_cast<NameCallExpressionNode>(e);
             CollectExpr(c->calledOn, scopeId);
-            CollectExpr(c->callWhat, scopeId);
+            // callWhat is the method name, not a variable reference.
             for (const auto &a : c->arguments)
                 CollectExpr(a, scopeId);
             for (const auto &r : c->rets)
@@ -415,7 +415,7 @@ class DeclarationHoister {
                         continue;
                     const auto &name = id->identifier->name;
                     if (local) {
-                        RecordDecl(name, scopeId);
+                        RecordDecl(name, scopeId, /*nonGlobal*/ true);
                         RecordTrackedAccess(name, scopeId);
                     } else if (IsTrackedBinding(name)) {
                         m_bareAssigned.insert(name);
@@ -1085,7 +1085,7 @@ class DeclarationHoister {
         case ASTNodeKind::MethodCallExpression: {
             auto c = std::static_pointer_cast<NameCallExpressionNode>(e);
             CollectExprMentions(c->calledOn, out);
-            CollectExprMentions(c->callWhat, out);
+            // callWhat is the method name, not a variable reference.
             for (const auto &a : c->arguments)
                 CollectExprMentions(a, out);
             for (const auto &r : c->rets)

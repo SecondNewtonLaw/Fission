@@ -673,7 +673,14 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
                        tail->operands[0].type == LiftedOperandType::Register && tail->operands[0].value.reg == phi.operands[0].value.reg;
             });
         };
-        if (block.lpTail->operands.size() > 1 && block.lpTail->operands[1].value.imm.n == 1 && std::ranges::any_of(block.phiNodes, testsMergedValue))
+        if (block.lpTail->operands.size() > 1 && block.lpTail->operands[1].value.imm.n == 1 &&
+            std::all_of(
+                block.lpHead, block.lpTail,
+                [](const LiftedInstruction &instruction) {
+                    return instruction.operation == LiftedOperation::RETURN || instruction.operation == LiftedOperation::NOP;
+                }
+            ) &&
+            std::ranges::any_of(block.phiNodes, testsMergedValue))
             return true;
         return std::all_of(block.lpHead, block.lpTail + 1, [](const LiftedInstruction &instruction) {
             return instruction.operation == LiftedOperation::RETURN || instruction.operation == LiftedOperation::NOP;

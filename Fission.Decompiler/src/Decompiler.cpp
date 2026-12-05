@@ -60,6 +60,45 @@
 #include <pthread.h>
 #endif
 
+// A vanilla host cannot resolve Roblox globals, so their presence is what separates a Roblox
+// program carried in plain bytecode from stock Luau. Used to keep Roblox-only naming off chunks
+// like a bare `require` smoke test while still naming real game scripts.
+static bool ProgramUsesRobloxGlobals(const LiftedFunction &function) {
+    static constexpr std::string_view kGlobals[] = {
+        "game",           "workspace",     "Instance",           "Enum",      "CFrame", "Vector3", "Vector2", "Color3",
+        "UDim",           "UDim2",         "BrickColor",         "TweenInfo", "Ray",    "Region3", "Rect",    "NumberRange",
+        "NumberSequence", "ColorSequence", "PhysicalProperties",
+    };
+    const auto isRobloxGlobal = [](std::string_view name) {
+        return std::ranges::any_of(kGlobals, [name](std::string_view candidate) { return candidate == name; });
+    };
+    const auto constantName = [](const LiftedFunction &owner, int32_t index) -> std::string_view {
+        if (index < 0 || owner.lpDeserialized == nullptr || static_cast<size_t>(index) >= owner.lpDeserialized->constants.size())
+            return {};
+        const auto &constant = owner.lpDeserialized->constants[index];
+        if (constant.kType != LUA_TSTRING)
+            return {};
+        return std::get<std::string>(constant.constantData);
+    };
+
+    for (const auto &instruction : function.instructions) {
+        if (instruction.operation == LiftedOperation::GETGLOBAL && instruction.operands.size() >= 2 &&
+            instruction.operands[1].type == LiftedOperandType::ImmediateConstant) {
+            if (isRobloxGlobal(constantName(function, instruction.operands[1].value.imm.k)))
+                return true;
+        } else if (
+            instruction.operation == LiftedOperation::GETIMPORT && instruction.operands.size() >= 3 &&
+            instruction.operands[2].type == LiftedOperandType::ImmediateAux
+        ) {
+            const auto aux = instruction.operands[2].value.imm.u;
+            const int count = static_cast<int>(aux >> 30);
+            if (count >= 1 && isRobloxGlobal(constantName(function, static_cast<int>((aux >> 20) & 1023))))
+                return true;
+        }
+    }
+    return std::ranges::any_of(function.subfunctions, [&](const LiftedFunction &subfunction) { return ProgramUsesRobloxGlobals(subfunction); });
+}
+
 std::string GetIndentation(int indentationLevel) {
     std::string indent(indentationLevel, ' ');
     return indent;
@@ -791,8 +830,11 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Roblox-only naming: plain Luau has no `game:GetService`/`FindFirstChild`/attributes/properties
     // contract, and a `require` result has no path-derived script name there. A host that runs vanilla
     // programs asks for that with VanillaEnvironment; otherwise these renamers still apply (a vanilla
-    // encoder can carry a Roblox program, and embedded hosts may rely on the names).
-    if ((flags & DecompilerFlags::VanillaEnvironment) == static_cast<DecompilerFlags>(0)) {
+    // encoder can carry a Roblox program, and embedded hosts may rely on the names). A Roblox program
+    // in plain bytecode still has Roblox globals, so it keeps the source-derived names.
+    const bool vanillaEnvironment = (flags & DecompilerFlags::VanillaEnvironment) == DecompilerFlags::VanillaEnvironment;
+    const bool robloxProgram = !vanillaEnvironment || ProgramUsesRobloxGlobals(liftedBytecode);
+    if (robloxProgram) {
         timeRewriter("Child Lookup Renamer", [&] { ChildLookupRenamer{}.Run(liftedAST.statements); });
         timeRewriter("Require Renamer", [&] { RequireRenamer{}.Run(liftedAST.statements); });
         timeRewriter("Getter Renamer", [&] { GetterRenamer{}.Run(liftedAST.statements); });
@@ -836,9 +878,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto inferRobloxTypes = (flags & DecompilerFlags::InferRobloxTypes) == DecompilerFlags::InferRobloxTypes;
     const auto autoNameVariables = (flags & DecompilerFlags::AutoNameVariables) == DecompilerFlags::AutoNameVariables;
     // Roblox type names and call-derived local names (RunService, Humanoid, ...) do not exist in a
-    // plain-Luau host; the server signals that with VanillaEnvironment.
-    const bool vanillaEnvironment = (flags & DecompilerFlags::VanillaEnvironment) == DecompilerFlags::VanillaEnvironment;
-    if (!vanillaEnvironment && (inferRobloxTypes || autoNameVariables))
+    // plain-Luau host; the server signals that with VanillaEnvironment, except for programs that
+    // actually use Roblox globals.
+    if (robloxProgram && (inferRobloxTypes || autoNameVariables))
         RobloxTypeInferer{}.Infer(liftedAST, inferRobloxTypes, autoNameVariables);
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
     ConstLocalMarker{}.Run(liftedAST.statements);
