@@ -99,6 +99,88 @@ static bool ProgramUsesRobloxGlobals(const LiftedFunction &function) {
     return std::ranges::any_of(function.subfunctions, [&](const LiftedFunction &subfunction) { return ProgramUsesRobloxGlobals(subfunction); });
 }
 
+// True when the chunk declares or binds `name`, which would shadow a library table the generated
+// source reads. Reads of the library are not declarations.
+static bool StatementsDeclareName(const std::vector<std::shared_ptr<Statement>> &body, std::string_view name);
+
+static bool IdentifierNamed(const std::shared_ptr<Expression> &expression, std::string_view name) {
+    const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression);
+    return identifier && identifier->identifier && identifier->identifier->name == name;
+}
+
+static bool ExpressionDeclaresName(const std::shared_ptr<Expression> &expression, std::string_view name) {
+    if (!expression)
+        return false;
+    if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+        const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
+        if (function->functionName == name)
+            return true;
+        for (const auto &argument : function->argumentsNames | std::views::values)
+            if (argument && IdentifierNamed(argument->argumentName, name))
+                return true;
+        return function->lpFunctionBody && StatementsDeclareName(function->lpFunctionBody->body, name);
+    }
+    bool found = false;
+    ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { found = found || ExpressionDeclaresName(child, name); });
+    return found;
+}
+
+static bool StatementsDeclareName(const std::vector<std::shared_ptr<Statement>> &body, std::string_view name) {
+    for (const auto &statement : body) {
+        if (!statement)
+            continue;
+        switch (statement->nodeKind) {
+        case ASTNodeKind::VariableDeclaration: {
+            const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(statement);
+            if (IdentifierNamed(declaration->identifier, name) || ExpressionDeclaresName(declaration->value, name))
+                return true;
+            continue;
+        }
+        case ASTNodeKind::FunctionDeclarationNode: {
+            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
+            if (function->functionName == name)
+                return true;
+            for (const auto &argument : function->argumentsNames | std::views::values)
+                if (argument && IdentifierNamed(argument->argumentName, name))
+                    return true;
+            if (function->lpFunctionBody && StatementsDeclareName(function->lpFunctionBody->body, name))
+                return true;
+            continue;
+        }
+        case ASTNodeKind::ForNumeric: {
+            const auto loop = std::static_pointer_cast<ForNumericNode>(statement);
+            if (IdentifierNamed(loop->loopVariable, name) || ExpressionDeclaresName(loop->startVariable, name) ||
+                ExpressionDeclaresName(loop->increaseBy, name) || ExpressionDeclaresName(loop->maxIncreased, name))
+                return true;
+            if (loop->lpLoopBody && StatementsDeclareName(loop->lpLoopBody->body, name))
+                return true;
+            continue;
+        }
+        case ASTNodeKind::ForGeneral: {
+            const auto loop = std::static_pointer_cast<ForGeneralNode>(statement);
+            if (std::ranges::any_of(loop->loopVariables, [&](const std::shared_ptr<Expression> &binding) { return IdentifierNamed(binding, name); }) ||
+                ExpressionDeclaresName(loop->generator, name) || ExpressionDeclaresName(loop->state, name) || ExpressionDeclaresName(loop->index, name))
+                return true;
+            if (loop->body && StatementsDeclareName(loop->body->body, name))
+                return true;
+            continue;
+        }
+        default:
+            break;
+        }
+        bool found = false;
+        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) {
+            found = found || ExpressionDeclaresName(expression, name);
+        });
+        if (found)
+            return true;
+        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &child) { found = found || StatementsDeclareName(child, name); });
+        if (found)
+            return true;
+    }
+    return false;
+}
+
 std::string GetIndentation(int indentationLevel) {
     std::string indent(indentationLevel, ' ');
     return indent;
@@ -891,6 +973,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
 
     sourceGenerator.bOmitInformationalComments = (flags & DecompilerFlags::OmitFissionComments) == DecompilerFlags::OmitFissionComments;
     sourceGenerator.vectorConstructor = dynamic_cast<Fission::RobloxClientDecoder *>(decoder) ? "Vector3.new" : "vector.create";
+    sourceGenerator.m_bUseMathHugeForInfinity = !StatementsDeclareName(liftedAST.statements, "math");
     const auto sgenStart = std::chrono::steady_clock::now();
     auto generator = sourceGenerator.GenerateSource(&root);
     if (sourceGenerator.SawVectorConstant()) {

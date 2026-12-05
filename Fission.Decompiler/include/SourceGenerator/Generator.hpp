@@ -425,6 +425,8 @@ class SourceGenerator : public Visitor {
     bool bOmitInformationalComments = false;
     // Roblox compiles `Vector3.new` to vector constants; stock Luau only has `vector.create`.
     std::string vectorConstructor = "Vector3.new";
+    // `math.huge` reads the library table, so it is only emitted when the chunk does not bind `math`.
+    bool m_bUseMathHugeForInfinity = false;
     int m_superTempCounter = 0;
 
     void Visit(CommentNode *lpNode) override {
@@ -1205,8 +1207,12 @@ class SourceGenerator : public Visitor {
                 // same vector constant).
                 buffer << ((bits >> 63) ? "(0 / 0)" : "-(0 / 0)");
             } else if (magnitude == 0x7ff0000000000000ULL) {
-                NumberLiteralNode literal{value};
-                literal.Accept(this);
+                if (m_bUseMathHugeForInfinity)
+                    buffer << ((bits >> 63) ? "-math.huge" : "math.huge");
+                else {
+                    NumberLiteralNode literal{value};
+                    literal.Accept(this);
+                }
             } else {
                 buffer << std::format("{}", component);
             }
