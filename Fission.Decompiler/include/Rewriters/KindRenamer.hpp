@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -15,15 +16,60 @@
 class KindRenamer {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        ScopeAwareRenamer::Run(statements, [](const std::vector<std::shared_ptr<Statement>> &scope) {
+        std::vector<std::vector<std::shared_ptr<Statement>> *> roots{&statements};
+        std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> seen{&statements};
+        CollectFunctionBodies(statements, roots, seen);
+        for (auto *body : roots)
+            RunRoot(*body);
+    }
+
+  private:
+    static void CollectFunctionBodies(
+        const std::vector<std::shared_ptr<Statement>> &statements, std::vector<std::vector<std::shared_ptr<Statement>> *> &roots,
+        std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> &seen
+    ) {
+        std::function<void(const std::shared_ptr<Expression> &)> collectExpression;
+        collectExpression = [&](const std::shared_ptr<Expression> &expression) {
+            if (!expression)
+                return;
+            if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
+                if (function->lpFunctionBody && seen.insert(&function->lpFunctionBody->body).second) {
+                    roots.push_back(&function->lpFunctionBody->body);
+                    CollectFunctionBodies(function->lpFunctionBody->body, roots, seen);
+                }
+                return;
+            }
+            ForEachSubExpression(expression, collectExpression);
+        };
+
+        for (const auto &statement : statements) {
+            if (!statement)
+                continue;
+            if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
+                if (function->lpFunctionBody && seen.insert(&function->lpFunctionBody->body).second) {
+                    roots.push_back(&function->lpFunctionBody->body);
+                    CollectFunctionBodies(function->lpFunctionBody->body, roots, seen);
+                }
+                continue;
+            }
+            ForEachStatementExpression(statement, collectExpression);
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectFunctionBodies(body, roots, seen); });
+        }
+    }
+
+    static void RunRoot(std::vector<std::shared_ptr<Statement>> &body) {
+        // Names already present in this function body; sibling functions may reuse them.
+        std::unordered_set<std::string> occupied;
+        for (const auto &statement : body)
+            ScopeAwareRenamer::CollectIdentifierNames(statement, occupied);
+        std::unordered_set<std::string> claimed;
+        ScopeAwareRenamer::Run(body, [&occupied, &claimed](const std::vector<std::shared_ptr<Statement>> &scope) {
             std::unordered_map<std::string, std::string> kinds;
             std::unordered_map<std::string, int> sources;
             for (const auto &statement : scope)
                 Collect(statement, kinds, sources);
-            std::unordered_set<std::string> occupied;
-            for (const auto &statement : scope)
-                ScopeAwareRenamer::CollectIdentifierNames(statement, occupied);
-            std::unordered_set<std::string> claimed;
             std::vector<std::pair<std::string, std::string>> candidates;
             for (const auto &[name, kind] : kinds) {
                 const std::vector<std::string> leaves = LeavesFor(kind == "mixed" ? "value" : kind);
