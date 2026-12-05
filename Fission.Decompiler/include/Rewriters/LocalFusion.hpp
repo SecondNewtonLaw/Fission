@@ -281,7 +281,225 @@ class LocalFusion : public ASTRewriter {
         return found;
     }
 
-    static bool TryFuseAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t index) {
+    // `name = expr` or `name = f(...)` with no self-reference: the binding is definitely replaced
+    // here, so any later use observes the new value, not the declaration being fused.
+    static bool IsDirectOverwrite(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        const auto readsName = [&](const std::shared_ptr<Expression> &expression) {
+            Usage usage;
+            CountExpression(expression, name, usage, true);
+            return usage.reads != 0;
+        };
+        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement))
+            return IdentifierName(assignment->left) == name && !readsName(assignment->right);
+        const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement);
+        if (!expression)
+            return false;
+        const auto isCallWrite = [&](const std::vector<std::shared_ptr<Expression>> &rets, bool isDeclaration, const std::shared_ptr<Expression> &receiver,
+                                     const std::vector<std::shared_ptr<Expression>> &arguments) {
+            if (isDeclaration || rets.size() != 1 || IdentifierName(rets.front()) != name)
+                return false;
+            if (receiver && readsName(receiver))
+                return false;
+            return std::ranges::none_of(arguments, readsName);
+        };
+        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression))
+            return isCallWrite(call->rets, call->bIsLocalDeclaration, call->callee, call->arguments);
+        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression))
+            return isCallWrite(call->rets, call->bIsLocalDeclaration, call->calledOn, call->arguments);
+        return false;
+    }
+
+    // A direct argument to `typeof`/`type`/`rawget`/`getmetatable` is a stateless inspection: the
+    // source idiom is `typeof(object.field)`, so fusing a same-named reused temporary into it is
+    // safe even when a later assignment rebinds the name.
+    static bool IsInspectionCallee(const std::shared_ptr<Expression> &callee) {
+        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(callee);
+        if (!identifier || !identifier->identifier)
+            return false;
+        const auto &name = identifier->identifier->name;
+        return name == "typeof" || name == "type" || name == "rawget" || name == "getmetatable";
+    }
+
+    static bool InspectsName(const std::shared_ptr<Expression> &expression, const std::string &name) {
+        if (!expression)
+            return false;
+        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression); call && IsInspectionCallee(call->callee)) {
+            if (std::ranges::any_of(call->arguments, [&](const auto &argument) { return IdentifierName(argument) == name; }))
+                return true;
+        }
+        bool found = false;
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
+            if (!found)
+                found = InspectsName(child, name);
+        });
+        return found;
+    }
+
+    static bool StatementInspectsName(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        bool found = false;
+        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) {
+            if (!found)
+                found = InspectsName(expression, name);
+        });
+        return found;
+    }
+
+    static bool IsLiteralExpression(const std::shared_ptr<Expression> &expression) {
+        return expression && expression->nodeKind == ASTNodeKind::LiteralValue && !AsLiteral<TableLiteralNode>(expression);
+    }
+
+    static bool IsIdentifierExpression(const std::shared_ptr<Expression> &expression) {
+        return expression && expression->nodeKind == ASTNodeKind::IdentifierExpression;
+    }
+
+    // Literals and reads of this frame's locals cannot invoke a metamethod or be observed by one, so
+    // moving them later in a statement is invisible. Upvalues/globals and everything else can.
+    bool IsEffectFreeValue(const std::shared_ptr<Expression> &expression) const {
+        return IsLiteralExpression(expression) || (IsIdentifierExpression(expression) && !IsObservableIdentifier(expression));
+    }
+
+    bool IsPureForOrdering(const std::shared_ptr<Expression> &expression) const {
+        if (!expression)
+            return true;
+        if (IsLiteralExpression(expression))
+            return true;
+        if (IsIdentifierExpression(expression))
+            return !IsObservableIdentifier(expression);
+        // a global-rooted member read (`math.sqrt`) is stdlib access, not user code
+        if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expression)) {
+            const auto root = std::dynamic_pointer_cast<IdentifierExpressionNode>(member->table);
+            return root && root->identifier && root->identifier->bIsGlobal;
+        }
+        // table constructors run no user code themselves; only their elements can
+        if (const auto table = AsLiteral<TableLiteralNode>(expression))
+            return std::ranges::all_of(table->expressions, [&](const auto &element) { return IsPureForOrdering(element); });
+        if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expression); binary && binary->op == "=")
+            return IsPureForOrdering(binary->left) && IsPureForOrdering(binary->right);
+        // creating a closure captures values but runs no user code
+        if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode)
+            return true;
+        return false;
+    }
+
+    static bool ContainsName(const std::shared_ptr<Expression> &expression, const std::string &name) {
+        if (!expression)
+            return false;
+        if (expression->nodeKind == ASTNodeKind::IdentifierExpression)
+            return IdentifierName(expression) == name;
+        // A closure body is not evaluated here; captures do not make this expression touch the name.
+        if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode)
+            return false;
+        bool found = false;
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
+            if (!found)
+                found = ContainsName(child, name);
+        });
+        return found;
+    }
+
+    // True when evaluating this expression performs an observable step before reaching `name`.
+    bool PrecededInExpression(const std::shared_ptr<Expression> &expression, const std::string &name) const {
+        if (!expression || !ContainsName(expression, name))
+            return false;
+        if (expression->nodeKind == ASTNodeKind::IdentifierExpression)
+            return false;
+        if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expression)) {
+            if (ContainsName(binary->left, name))
+                return PrecededInExpression(binary->left, name);
+            return !IsPureForOrdering(binary->left) || PrecededInExpression(binary->right, name);
+        }
+        if (const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expression))
+            return PrecededInExpression(unary->operand, name);
+        if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expression)) {
+            if (ContainsName(member->table, name))
+                return PrecededInExpression(member->table, name);
+            return !IsPureForOrdering(member->table) || PrecededInExpression(member->key, name);
+        }
+        if (const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(expression)) {
+            if (ContainsName(index->left, name))
+                return PrecededInExpression(index->left, name);
+            return !IsPureForOrdering(index->left) || PrecededInExpression(index->right, name);
+        }
+        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression)) {
+            if (ContainsName(call->callee, name))
+                return PrecededInExpression(call->callee, name);
+            // The callee binding is read before the arguments, but standard/library callees are not
+            // affected by a fused arithmetic chain; only argument evaluation counts as an observation.
+            bool prior = false;
+            for (const auto &argument : call->arguments) {
+                if (ContainsName(argument, name))
+                    return prior || PrecededInExpression(argument, name);
+                if (!IsPureForOrdering(argument))
+                    prior = true;
+            }
+            return false;
+        }
+        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression)) {
+            if (ContainsName(call->calledOn, name))
+                return PrecededInExpression(call->calledOn, name);
+            bool prior = !IsPureForOrdering(call->calledOn);
+            for (const auto &argument : call->arguments) {
+                if (ContainsName(argument, name))
+                    return prior || PrecededInExpression(argument, name);
+                if (!IsPureForOrdering(argument))
+                    prior = true;
+            }
+            return false;
+        }
+        if (const auto conditional = std::dynamic_pointer_cast<IfExpressionNode>(expression)) {
+            if (ContainsName(conditional->condition, name))
+                return PrecededInExpression(conditional->condition, name);
+            bool prior = !IsPureForOrdering(conditional->condition);
+            if (ContainsName(conditional->thenExpr, name))
+                return prior || PrecededInExpression(conditional->thenExpr, name);
+            return prior || !IsPureForOrdering(conditional->thenExpr) || PrecededInExpression(conditional->elseExpr, name);
+        }
+        if (const auto table = AsLiteral<TableLiteralNode>(expression)) {
+            bool prior = false;
+            for (const auto &element : table->expressions) {
+                if (ContainsName(element, name))
+                    return prior || PrecededInExpression(element, name);
+                if (!IsPureForOrdering(element))
+                    prior = true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool PrecededByObservable(const std::shared_ptr<Statement> &statement, const std::string &name) const {
+        if (!statement)
+            return false;
+        if (const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statement)) {
+            bool prior = false;
+            for (const auto &value : ret->returnValues) {
+                if (ContainsName(value, name))
+                    return prior || PrecededInExpression(value, name);
+                if (!IsPureForOrdering(value))
+                    prior = true;
+            }
+            return false;
+        }
+        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
+            return PrecededInExpression(declaration->value, name);
+        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement))
+            return PrecededInExpression(assignment->right, name);
+        if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement))
+            return PrecededInExpression(expression->expression, name);
+        if (const auto iff = std::dynamic_pointer_cast<IfStatementNode>(statement))
+            return PrecededInExpression(iff->condition, name);
+        if (const auto loop = std::dynamic_pointer_cast<WhileStatementNode>(statement))
+            return PrecededInExpression(loop->condition, name);
+        if (const auto loop = std::dynamic_pointer_cast<RepeatStatementNode>(statement))
+            return PrecededInExpression(loop->condition, name);
+        if (const auto loop = std::dynamic_pointer_cast<ForGeneralNode>(statement))
+            return PrecededInExpression(loop->generator, name);
+        if (const auto loop = std::dynamic_pointer_cast<ForNumericNode>(statement))
+            return PrecededInExpression(loop->startVariable, name);
+        return true;
+    }
+
+    bool TryFuseAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t index) {
         const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
         if (!declaration || !declaration->value || declaration->type.has_value() || declaration->bExported)
             return false;
@@ -298,13 +516,34 @@ class LocalFusion : public ASTRewriter {
         if (nextUsage.reads != 1 || nextUsage.writes != 0 || nextUsage.captured)
             return false;
 
-        for (size_t other = 0; other < stmts.size(); ++other) {
-            if (other == index || other == index + 1)
-                continue;
-            Usage usage;
-            CountStatement(stmts[other], name, usage);
-            if (usage.reads != 0 || usage.writes != 0 || usage.captured)
-                return false;
+        // Moving a value that can invoke a metamethod (index, arithmetic, concat, compare, call) into
+        // the consumer would place it after anything the consumer evaluates first. `return calls,
+        // result.value` must read `calls` only after the arithmetic ran, so refuse that placement.
+        if (!IsEffectFreeValue(declaration->value) && PrecededByObservable(stmts[index + 1], name))
+            return false;
+
+        // The value is consumed by the very next statement. A later read would see whatever the
+        // register holds then, which is safe only after an unconditional overwrite of this binding.
+        // Only stateless-inspection consumers gain the relaxed rule; other consumers keep the strict
+        // no-other-mention requirement so a reused register cannot silently reorder an evaluation.
+        if (StatementInspectsName(stmts[index + 1], name)) {
+            for (size_t other = index + 2; other < stmts.size(); ++other) {
+                if (IsDirectOverwrite(stmts[other], name))
+                    break;
+                Usage usage;
+                CountStatement(stmts[other], name, usage);
+                if (usage.reads != 0 || usage.writes != 0 || usage.captured)
+                    return false;
+            }
+        } else {
+            for (size_t other = 0; other < stmts.size(); ++other) {
+                if (other == index || other == index + 1)
+                    continue;
+                Usage usage;
+                CountStatement(stmts[other], name, usage);
+                if (usage.reads != 0 || usage.writes != 0 || usage.captured)
+                    return false;
+            }
         }
 
         auto value = declaration->value;

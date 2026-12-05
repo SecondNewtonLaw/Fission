@@ -5619,6 +5619,37 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // to a fixed count by the bytecode, so it needs `(f())` parens to not tail-spread on recompile.
             bool lastIsMultretSpread = false;
             const LiftedInstruction *lastRetDef = nullptr; // def of the last return value, for the IsMultretCall gate
+            bool earlierReadsUpvalueOrGlobal = false;
+            const auto metamethodCapable = [](LiftedOperation op) {
+                switch (op) {
+                case LiftedOperation::ADD:
+                case LiftedOperation::ADDK:
+                case LiftedOperation::SUB:
+                case LiftedOperation::SUBK:
+                case LiftedOperation::SUBRK:
+                case LiftedOperation::MUL:
+                case LiftedOperation::MULK:
+                case LiftedOperation::DIV:
+                case LiftedOperation::DIVK:
+                case LiftedOperation::DIVRK:
+                case LiftedOperation::IDIV:
+                case LiftedOperation::IDIVK:
+                case LiftedOperation::MOD:
+                case LiftedOperation::MODK:
+                case LiftedOperation::POW:
+                case LiftedOperation::POWK:
+                case LiftedOperation::CONCAT:
+                case LiftedOperation::LENGTH:
+                case LiftedOperation::MINUS:
+                case LiftedOperation::GETTABLE:
+                case LiftedOperation::GETTABLEKS:
+                case LiftedOperation::GETTABLEN:
+                case LiftedOperation::GETUDATAKS:
+                    return true;
+                default:
+                    return false;
+                }
+            };
             if (m_currentFunction->implicitUses.contains(&inst)) {
                 for (int32_t ver : m_currentFunction->implicitUses.at(&inst)) {
                     LiftedOperand op;
@@ -5641,9 +5672,30 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                             break;
                         }
                     }
-                    rets.push_back(LiftExpression(op));
-                    lastIsMultretSpread = false;
-                    lastRetDef = def;
+                    // An earlier return value that reads an upvalue/global can be observed by a
+                    // metamethod the later value invokes (`return calls, result.value`). Inlining the
+                    // later chain into this list would read `calls` before `__add` ran, so keep it as a
+                    // statement-local in front of the return instead.
+                    if (!rets.empty() && earlierReadsUpvalueOrGlobal && def && metamethodCapable(def->operation) &&
+                        !m_emission.Emitted(def->instructionIndex)) {
+                        const bool isNew = !m_definedRegisters.contains(op.value.reg);
+                        auto value = LiftExpression(op);
+                        auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(op)));
+                        statements.push_back(
+                            isNew ? Fission::MakeShared<VariableDeclarationNode>(target, value)
+                                  : std::shared_ptr<Statement>(Fission::MakeShared<AssignmentStatementNode>(target, value))
+                        );
+                        m_emission.MarkEmitted(def->instructionIndex);
+                        rets.push_back(target);
+                        lastIsMultretSpread = false;
+                        lastRetDef = def;
+                    } else {
+                        rets.push_back(LiftExpression(op));
+                        lastIsMultretSpread = false;
+                        lastRetDef = def;
+                    }
+                    if (def && (def->operation == LiftedOperation::GETUPVAL || def->operation == LiftedOperation::GETGLOBAL))
+                        earlierReadsUpvalueOrGlobal = true;
                 }
             }
 

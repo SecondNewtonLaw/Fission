@@ -969,6 +969,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Method reconstruction must precede dead-local elimination.
     timeRewriter("Class Method Rewriter", [&] { ClassMethodRewriter{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 2", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
+    // Hoister 2 promotes a reused register's first assignment back into a declaration; fuse that
+    // binding into its immediate consumer so register recycling does not leave `v = expr` steps.
+    timeRewriter("Local Fusion 2", [&] { LocalFusion{}.Run(liftedAST.statements); });
     timeRewriter("Dead Local Eliminator 1", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("Self-Assignment Eliminator", [&] { SelfAssignmentEliminator{}.Run(liftedAST.statements); });
     timeRewriter("If-Chain Simplifier", [&] { IfChainSimplifier{}.Run(liftedAST.statements); });
