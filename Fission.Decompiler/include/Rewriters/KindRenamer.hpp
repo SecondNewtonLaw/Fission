@@ -171,6 +171,29 @@ class KindRenamer {
             }
             return;
         }
+        if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement)) {
+            const std::shared_ptr<Expression> call = expression->expression;
+            const std::vector<std::shared_ptr<Expression>> *rets = nullptr;
+            if (const auto callNode = std::dynamic_pointer_cast<CallExpressionNode>(call); callNode && callNode->bIsLocalDeclaration)
+                rets = &callNode->rets;
+            else if (const auto callNode = std::dynamic_pointer_cast<NameCallExpressionNode>(call); callNode && callNode->bIsLocalDeclaration)
+                rets = &callNode->rets;
+            if (rets) {
+                for (size_t index = 0; index < rets->size(); ++index) {
+                    const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>((*rets)[index]);
+                    if (!identifier || !identifier->identifier || !IsAutoName(identifier->identifier->name))
+                        continue;
+                    ++sources[identifier->identifier->name];
+                    const std::string kind = index == 0 ? KindOf(call) : "value";
+                    auto &stored = kinds[identifier->identifier->name];
+                    if (stored.empty() || stored == kind)
+                        stored = kind;
+                    else
+                        stored = "mixed";
+                }
+            }
+            return;
+        }
         if (const auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(statement)) {
             if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(compound->left);
                 identifier && identifier->identifier && IsAutoName(identifier->identifier->name)) {
