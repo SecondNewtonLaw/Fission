@@ -1,0 +1,249 @@
+// Gives typed `argN` parameters a conventional name (boolean -> flag, number -> value, ...).
+#pragma once
+#include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Traversal.hpp"
+#include "Rewriters/ScopeAwareRenamer.hpp"
+
+#include <cctype>
+#include <memory>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+class ParameterRenamer {
+  public:
+    void Run(std::vector<std::shared_ptr<Statement>> &statements, bool inferUntyped = false) {
+        m_inferUntyped = inferUntyped;
+        ProcessStatements(statements);
+    }
+
+  private:
+    bool m_inferUntyped = false;
+    static bool IsGeneratedArgument(const std::string &name) {
+        if (name.size() < 4 || name.compare(0, 3, "arg") != 0 || !std::isdigit(static_cast<unsigned char>(name[3])))
+            return false;
+        for (size_t index = 4; index < name.size(); ++index)
+            if (name[index] != '_' && !std::isdigit(static_cast<unsigned char>(name[index])))
+                return false;
+        return true;
+    }
+
+    static std::string TypeName(const std::shared_ptr<Expression> &type) {
+        if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(type); identifier && identifier->identifier)
+            return identifier->identifier->name;
+        return {};
+    }
+
+    static std::vector<std::string> PreferredNames(const std::string &type) {
+        if (type == "boolean")
+            return {"flag", "enabled", "condition", "active", "state"};
+        if (type == "number")
+            return {"value", "amount", "count", "size", "index"};
+        if (type == "string")
+            return {"text", "message", "format"};
+        if (type == "table")
+            return {"data", "object", "source", "target"};
+        if (type == "any")
+            return {"value", "object", "data"};
+        return {};
+    }
+
+    struct UsageKind {
+        bool boolean = false;
+        bool table = false;
+        bool number = false;
+        bool string = false;
+    };
+
+    static bool IsNamed(const std::shared_ptr<Expression> &expression, const std::string &name) {
+        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression);
+        return identifier && identifier->identifier && identifier->identifier->name == name;
+    }
+
+    static void ScanExpression(const std::shared_ptr<Expression> &expression, const std::string &name, UsageKind &kind, bool condition = false) {
+        if (!expression)
+            return;
+        if (IsNamed(expression, name)) {
+            kind.boolean = kind.boolean || condition;
+            return;
+        }
+        switch (expression->nodeKind) {
+        case ASTNodeKind::MemberExpression: {
+            const auto member = std::static_pointer_cast<MemberExpressionNode>(expression);
+            kind.table = kind.table || IsNamed(member->table, name);
+            ScanExpression(member->table, name, kind);
+            ScanExpression(member->key, name, kind);
+            return;
+        }
+        case ASTNodeKind::IndexExpression: {
+            const auto index = std::static_pointer_cast<IndexExpressionNode>(expression);
+            kind.table = kind.table || IsNamed(index->left, name);
+            ScanExpression(index->left, name, kind);
+            ScanExpression(index->right, name, kind);
+            return;
+        }
+        case ASTNodeKind::MethodCallExpression: {
+            const auto call = std::static_pointer_cast<NameCallExpressionNode>(expression);
+            kind.table = kind.table || IsNamed(call->calledOn, name);
+            ScanExpression(call->calledOn, name, kind);
+            for (const auto &argument : call->arguments)
+                ScanExpression(argument, name, kind);
+            return;
+        }
+        case ASTNodeKind::CallExpression: {
+            const auto call = std::static_pointer_cast<CallExpressionNode>(expression);
+            const bool isIterator = IsNamed(call->callee, "pairs") || IsNamed(call->callee, "ipairs") || IsNamed(call->callee, "next");
+            ScanExpression(call->callee, name, kind);
+            for (const auto &argument : call->arguments) {
+                kind.table = kind.table || (isIterator && IsNamed(argument, name));
+                ScanExpression(argument, name, kind);
+            }
+            return;
+        }
+        case ASTNodeKind::UnaryExpression: {
+            const auto unary = std::static_pointer_cast<UnaryExpressionNode>(expression);
+            if (unary->op == "#")
+                kind.table = kind.table || IsNamed(unary->operand, name);
+            ScanExpression(unary->operand, name, kind, unary->op == "not " ? true : condition);
+            return;
+        }
+        case ASTNodeKind::BinaryExpression: {
+            const auto binary = std::static_pointer_cast<BinaryExpressionNode>(expression);
+            if (binary->op == "and" || binary->op == "or") {
+                ScanExpression(binary->left, name, kind, condition);
+                ScanExpression(binary->right, name, kind, condition);
+                return;
+            }
+            if (binary->op == "..") {
+                kind.string = kind.string || IsNamed(binary->left, name) || IsNamed(binary->right, name);
+            } else if (binary->op == "+" || binary->op == "-" || binary->op == "*" || binary->op == "/" || binary->op == "%" || binary->op == "^") {
+                kind.number = kind.number || IsNamed(binary->left, name) || IsNamed(binary->right, name);
+            }
+            ScanExpression(binary->left, name, kind);
+            ScanExpression(binary->right, name, kind);
+            return;
+        }
+        case ASTNodeKind::IfExpression: {
+            const auto conditional = std::static_pointer_cast<IfExpressionNode>(expression);
+            ScanExpression(conditional->condition, name, kind, true);
+            ScanExpression(conditional->thenExpr, name, kind);
+            ScanExpression(conditional->elseExpr, name, kind);
+            return;
+        }
+        case ASTNodeKind::LiteralValue: {
+            if (const auto table = AsLiteral<TableLiteralNode>(expression))
+                for (const auto &entry : table->expressions)
+                    ScanExpression(entry, name, kind);
+            return;
+        }
+        default:
+            return;
+        }
+    }
+
+    static void ScanStatement(const std::shared_ptr<Statement> &statement, const std::string &name, UsageKind &kind) {
+        if (!statement)
+            return;
+        if (statement->nodeKind == ASTNodeKind::IfStatement) {
+            const auto branch = std::static_pointer_cast<IfStatementNode>(statement);
+            ScanExpression(branch->condition, name, kind, true);
+        } else if (statement->nodeKind == ASTNodeKind::WhileStatement) {
+            ScanExpression(std::static_pointer_cast<WhileStatementNode>(statement)->condition, name, kind, true);
+        } else if (statement->nodeKind == ASTNodeKind::RepeatStatement) {
+            ScanExpression(std::static_pointer_cast<RepeatStatementNode>(statement)->condition, name, kind, true);
+        } else if (statement->nodeKind == ASTNodeKind::ForGeneral) {
+            const auto loop = std::static_pointer_cast<ForGeneralNode>(statement);
+            kind.table = kind.table || IsNamed(loop->generator, name);
+        } else if (statement->nodeKind == ASTNodeKind::ForNumeric) {
+            const auto loop = std::static_pointer_cast<ForNumericNode>(statement);
+            kind.number = kind.number || IsNamed(loop->startVariable, name) || IsNamed(loop->increaseBy, name) || IsNamed(loop->maxIncreased, name);
+        }
+        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { ScanExpression(expression, name, kind); });
+        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                ScanStatement(child, name, kind);
+        });
+    }
+
+    static std::string InferredType(const std::shared_ptr<FunctionDeclarationNode> &function, const std::string &name) {
+        UsageKind kind;
+        for (const auto &statement : function->lpFunctionBody->body)
+            ScanStatement(statement, name, kind);
+        if (kind.table)
+            return "table";
+        if (kind.boolean)
+            return "boolean";
+        if (kind.number)
+            return "number";
+        if (kind.string)
+            return "string";
+        return "any";
+    }
+
+    void RenameFunction(const std::shared_ptr<FunctionDeclarationNode> &function) {
+        if (!function || !function->lpFunctionBody || function->argumentsNames.empty())
+            return;
+        std::unordered_set<std::string> usedLeaves;
+        std::unordered_set<std::string> occupiedNames;
+        for (const auto &statement : function->lpFunctionBody->body)
+            ScopeAwareRenamer::CollectIdentifierNames(statement, occupiedNames);
+        std::vector<std::pair<std::string, std::string>> candidates;
+        for (const auto &[index, argument] : function->argumentsNames) {
+            if (!argument)
+                continue;
+            const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(argument->argumentName);
+            if (!identifier || !identifier->identifier || !IsGeneratedArgument(identifier->identifier->name))
+                continue;
+            std::string type = argument->type ? TypeName(*argument->type) : std::string{};
+            if (type.empty() && m_inferUntyped)
+                type = InferredType(function, identifier->identifier->name);
+            for (const std::string &leaf : PreferredNames(type)) {
+                if (usedLeaves.contains(leaf) || occupiedNames.contains(leaf))
+                    continue;
+                usedLeaves.insert(leaf);
+                candidates.emplace_back(identifier->identifier->name, leaf);
+                break;
+            }
+        }
+        if (candidates.empty())
+            return;
+        auto *body = &function->lpFunctionBody->body;
+        ScopeAwareRenamer::Run(
+            function->lpFunctionBody->body,
+            [body, candidates](const std::vector<std::shared_ptr<Statement>> &scope) {
+                return &scope == body ? candidates : std::vector<std::pair<std::string, std::string>>{};
+            },
+            /*includeParams=*/true, function
+        );
+    }
+
+    void ProcessExpression(const std::shared_ptr<Expression> &expression) {
+        if (!expression)
+            return;
+        if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
+            RenameFunction(function);
+            if (function->lpFunctionBody)
+                ProcessStatements(function->lpFunctionBody->body);
+            return;
+        }
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { ProcessExpression(child); });
+    }
+
+    void ProcessStatements(std::vector<std::shared_ptr<Statement>> &statements) {
+        for (const auto &statement : statements) {
+            if (!statement)
+                continue;
+            if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
+                RenameFunction(function);
+                if (function->lpFunctionBody)
+                    ProcessStatements(function->lpFunctionBody->body);
+                continue;
+            }
+            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { ProcessExpression(expression); });
+            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { ProcessStatements(body); });
+        }
+    }
+};

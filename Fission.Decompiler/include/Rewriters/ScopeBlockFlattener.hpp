@@ -1,0 +1,100 @@
+// Removes `do ... end` lifetime blocks whose declared names stay confined to the block.
+#pragma once
+#include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Traversal.hpp"
+#include "Rewriters/DeclarationHoister.hpp"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+class ScopeBlockFlattener {
+  public:
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) { Process(statements, nullptr); }
+
+  private:
+    static std::string DeclaredName(const std::shared_ptr<Statement> &statement) {
+        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement)) {
+            if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier); identifier && identifier->identifier)
+                return identifier->identifier->name;
+        }
+        return {};
+    }
+
+    static void CollectCallDeclarations(const std::shared_ptr<Statement> &statement, std::vector<std::string> &names) {
+        const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement);
+        if (!expression)
+            return;
+        const auto collect = [&](const std::vector<std::shared_ptr<Expression>> &rets) {
+            for (const auto &ret : rets)
+                if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(ret); identifier && identifier->identifier)
+                    names.push_back(identifier->identifier->name);
+        };
+        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+            collect(call->rets);
+        else if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+            collect(call->rets);
+    }
+
+    static bool CanFlatten(
+        const std::shared_ptr<BlockStatementNode> &block, const std::vector<std::shared_ptr<Statement>> &parent, size_t index,
+        const std::shared_ptr<Expression> &tailExpr
+    ) {
+        if (!block || !block->bEmitAsDoBlock)
+            return false;
+        std::vector<std::string> declared;
+        for (const auto &statement : block->body) {
+            if (statement && statement->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
+                if (function->bIsLocalDeclaration && !function->functionName.empty())
+                    declared.push_back(function->functionName);
+                continue;
+            }
+            const std::string name = DeclaredName(statement);
+            if (!name.empty())
+                declared.push_back(name);
+            CollectCallDeclarations(statement, declared);
+        }
+        if (declared.empty())
+            return true;
+        for (size_t other = 0; other < parent.size(); ++other) {
+            if (other == index || !parent[other])
+                continue;
+            for (const std::string &name : declared)
+                if (DeclarationHoister::Mentions(parent[other], name))
+                    return false;
+        }
+        if (tailExpr)
+            for (const std::string &name : declared)
+                if (DeclarationHoister::ExpressionMentions(tailExpr, name))
+                    return false;
+        return true;
+    }
+
+    static void Process(std::vector<std::shared_ptr<Statement>> &statements, const std::shared_ptr<Expression> &tailExpr) {
+        for (const auto &statement : statements) {
+            if (!statement)
+                continue;
+            if (statement->nodeKind == ASTNodeKind::RepeatStatement) {
+                // The until condition shares the body scope and is not part of this list.
+                if (const auto repeat = std::static_pointer_cast<RepeatStatementNode>(statement); repeat->body)
+                    Process(repeat->body->body, repeat->condition);
+                continue;
+            }
+            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { Process(body, nullptr); });
+        }
+
+        std::vector<std::shared_ptr<Statement>> flattened;
+        flattened.reserve(statements.size());
+        for (size_t index = 0; index < statements.size(); ++index) {
+            const auto block = std::dynamic_pointer_cast<BlockStatementNode>(statements[index]);
+            if (block && CanFlatten(block, statements, index, tailExpr)) {
+                for (auto &child : block->body)
+                    flattened.push_back(std::move(child));
+                continue;
+            }
+            flattened.push_back(std::move(statements[index]));
+        }
+        statements = std::move(flattened);
+    }
+};

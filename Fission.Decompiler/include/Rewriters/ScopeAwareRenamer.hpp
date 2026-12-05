@@ -25,10 +25,12 @@ class ScopeAwareRenamer {
     // in the argument list. Off by default so passes that name locals-after-a-store (reverse-field, global
     // assignment) never rewrite a caller-facing parameter; opt in only where naming the argument is wanted
     // (e.g. `obj:SetAttribute("Range", arg1)` -> `range`).
-    static void Run(std::vector<std::shared_ptr<Statement>> &root, const Detector &detect, bool includeParams = false) {
+    static void
+    Run(std::vector<std::shared_ptr<Statement>> &root, const Detector &detect, bool includeParams = false,
+        const std::shared_ptr<FunctionDeclarationNode> &enclosingFn = nullptr) {
         bool usedReady = false;
         std::unordered_set<std::string> usedNames; // computed lazily: only if some scope has candidates
-        ProcessScope(root, root, detect, usedNames, usedReady, includeParams, nullptr);
+        ProcessScope(root, root, detect, usedNames, usedReady, includeParams, enclosingFn);
     }
 
     static void PruneStaleRenameComments(std::vector<std::shared_ptr<Statement>> &root) { PruneStaleRenameCommentsInScope(root, nullptr); }

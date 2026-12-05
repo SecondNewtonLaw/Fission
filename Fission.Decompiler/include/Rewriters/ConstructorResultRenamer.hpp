@@ -4,6 +4,7 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <memory>
 #include <string>
@@ -23,6 +24,11 @@ class ConstructorResultRenamer {
 
   private:
     static bool IsAutoName(const std::string &s) {
+        if (s.size() > 8 && s.rfind("captured", 0) == 0 && std::isdigit(static_cast<unsigned char>(s[8]))) {
+            return std::all_of(s.begin() + 8, s.end(), [](const char character) {
+                return std::isalnum(static_cast<unsigned char>(character)) != 0 || character == '_';
+            });
+        }
         if (s.size() < 2 || s[0] != 'v' || !std::isdigit(static_cast<unsigned char>(s[1])))
             return false;
         size_t i = 1;

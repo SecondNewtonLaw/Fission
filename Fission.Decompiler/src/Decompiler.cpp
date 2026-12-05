@@ -21,14 +21,18 @@
 #include "Rewriters/IfChainSimplifier.hpp"
 #include "Rewriters/IfExpressionFolder.hpp"
 #include "Rewriters/InlineRegionMarker.hpp"
+#include "Rewriters/KindRenamer.hpp"
 #include "Rewriters/LengthCountRenamer.hpp"
 #include "Rewriters/LocalFusion.hpp"
 #include "Rewriters/LoopVariableRenamer.hpp"
+#include "Rewriters/NameFieldRenamer.hpp"
+#include "Rewriters/ParameterRenamer.hpp"
 #include "Rewriters/PcallResultRenamer.hpp"
 #include "Rewriters/PropertyRenamer.hpp"
 #include "Rewriters/RequireRenamer.hpp"
 #include "Rewriters/ReverseFieldRenamer.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
+#include "Rewriters/ScopeBlockFlattener.hpp"
 #include "Rewriters/ScopeBlockIntroducer.hpp"
 #include "Rewriters/SelfAssignmentEliminator.hpp"
 #include "Rewriters/ShortCircuitChainFolder.hpp"
@@ -925,7 +929,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         timeRewriter("Getter Renamer", [&] { GetterRenamer{}.Run(liftedAST.statements); });
         timeRewriter("Attribute Renamer", [&] { AttributeRenamer{}.Run(liftedAST.statements); });
         timeRewriter("Property Renamer", [&] { PropertyRenamer{}.Run(liftedAST.statements); });
+        timeRewriter("Name Field Renamer", [&] { NameFieldRenamer{}.Run(liftedAST.statements); });
     }
+    if (vanillaEnvironment && (flags & DecompilerFlags::AutoNameVariables) == DecompilerFlags::AutoNameVariables)
+        timeRewriter("Kind Renamer", [&] { KindRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Constructor Result Renamer", [&] { ConstructorResultRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Length Count Renamer", [&] { LengthCountRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Loop Variable Renamer", [&] { LoopVariableRenamer{}.Run(liftedAST.statements); });
@@ -946,6 +953,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Scope blocks run last against final statement lifetimes.
     timeRewriter("Scope Block Introducer", [&] { ScopeBlockIntroducer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 3", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
+    timeRewriter("Scope Block Flattener", [&] { ScopeBlockFlattener{}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "AST rewrites changed root statement count from {} to {}", statementsBeforeRewrite, liftedAST.statements.size()
@@ -967,6 +975,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // actually use Roblox globals.
     if (robloxProgram && (inferRobloxTypes || autoNameVariables))
         RobloxTypeInferer{}.Infer(liftedAST, inferRobloxTypes, autoNameVariables);
+    // Type annotations are attached above, so parameter types are readable here.
+    timeRewriter("Parameter Renamer", [&] { ParameterRenamer{}.Run(liftedAST.statements, vanillaEnvironment); });
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
     ConstLocalMarker{}.Run(liftedAST.statements);
     // ConstantConditionFolder{}.Run(liftedAST.statements);
