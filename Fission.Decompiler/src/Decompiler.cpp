@@ -22,6 +22,7 @@
 #include "Rewriters/IfExpressionFolder.hpp"
 #include "Rewriters/InlineRegionMarker.hpp"
 #include "Rewriters/LengthCountRenamer.hpp"
+#include "Rewriters/LocalFusion.hpp"
 #include "Rewriters/LoopVariableRenamer.hpp"
 #include "Rewriters/PcallResultRenamer.hpp"
 #include "Rewriters/PropertyRenamer.hpp"
@@ -895,6 +896,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Hoisting must run while names still identify registers and before later passes reshape scopes.
     timeRewriter("Pcall Result Renamer", [&] { PcallResultRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 1", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
+    // Fuse single-use generated temporaries before the short-circuit passes look for value diamonds.
+    timeRewriter("Local Fusion", [&] { LocalFusion{}.Run(liftedAST.statements); });
 
     timeRewriter("Short-Circuit Folder", [&] { ShortCircuitFolder{}.Run(liftedAST.statements); });
     // Conditions feed the loop and branch shape decisions below, so normalize them first.
