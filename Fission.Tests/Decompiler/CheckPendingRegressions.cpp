@@ -719,3 +719,36 @@ TEST_CASE("Check pending N6: sole export function precedes its table", "[Decompi
     REQUIRE_FALSE(compiled.empty());
     CHECK(compiled.front() != '\0');
 }
+
+TEST_CASE("Arithmetic: metatable-bearing division chains keep every operation", "[Decompiler][EvaluationOrder][Metatable]") {
+    // `(__idiv(obj, 2)) // 4` must stay two calls with the same operand order; merging the divisors
+    // would skip a user metamethod and change the trace.
+    const std::string source = R"LUA(local calls = {}
+local mt = {}
+mt.__idiv = function(a, b)
+    calls[#calls + 1] = "idiv:" .. typeof(a) .. ":" .. tostring(b)
+    return setmetatable({ tag = #calls }, mt)
+end
+mt.__div = function(a, b)
+    calls[#calls + 1] = "div:" .. typeof(a) .. ":" .. tostring(b)
+    return setmetatable({ tag = #calls }, mt)
+end
+local obj = setmetatable({}, mt)
+local half = obj // 2
+local quarter = half // 4
+local backward = 4 // half
+local third = half / 3
+print(#calls)
+for index = 1, #calls do print(calls[index]) end
+print(typeof(quarter), quarter.tag, typeof(backward), backward.tag, typeof(third), third.tag))LUA";
+    for (int optimization = 0; optimization <= 2; optimization++)
+        for (int debug = 0; debug <= 1; debug++)
+            CheckTraceWith(source, optimization, debug);
+
+    const auto output = DecompileWith(source, 1, 1, static_cast<DecompilerFlags>(0));
+    INFO(output);
+    CHECK(lifting_semantics_test::Contains(output, "// 2"));
+    CHECK(lifting_semantics_test::Contains(output, "// 4"));
+    CHECK(lifting_semantics_test::Contains(output, "4 //"));
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "// 8"));
+}
