@@ -26,11 +26,24 @@ class KindRenamer {
             std::unordered_set<std::string> claimed;
             std::vector<std::pair<std::string, std::string>> candidates;
             for (const auto &[name, kind] : kinds) {
-                for (const std::string &leaf : LeavesFor(kind == "mixed" ? "value" : kind)) {
+                const std::vector<std::string> leaves = LeavesFor(kind == "mixed" ? "value" : kind);
+                bool chosen = false;
+                for (const std::string &leaf : leaves) {
                     if (occupied.contains(leaf) || claimed.contains(leaf))
                         continue;
                     claimed.insert(leaf);
                     candidates.emplace_back(name, leaf);
+                    chosen = true;
+                    break;
+                }
+                if (chosen || leaves.empty())
+                    continue;
+                for (size_t suffix = 2; suffix < 1000; ++suffix) {
+                    const std::string candidate = leaves.front() + std::to_string(suffix);
+                    if (occupied.contains(candidate) || claimed.contains(candidate))
+                        continue;
+                    claimed.insert(candidate);
+                    candidates.emplace_back(name, candidate);
                     break;
                 }
             }

@@ -198,11 +198,24 @@ class ParameterRenamer {
             std::string type = argument->type ? TypeName(*argument->type) : std::string{};
             if (type.empty() && m_inferUntyped)
                 type = InferredType(function, identifier->identifier->name);
-            for (const std::string &leaf : PreferredNames(type)) {
+            const std::vector<std::string> leaves = PreferredNames(type);
+            bool chosen = false;
+            for (const std::string &leaf : leaves) {
                 if (usedLeaves.contains(leaf) || occupiedNames.contains(leaf))
                     continue;
                 usedLeaves.insert(leaf);
                 candidates.emplace_back(identifier->identifier->name, leaf);
+                chosen = true;
+                break;
+            }
+            if (chosen || leaves.empty())
+                continue;
+            for (size_t suffix = 2; suffix < 1000; ++suffix) {
+                const std::string candidate = leaves.front() + std::to_string(suffix);
+                if (usedLeaves.contains(candidate) || occupiedNames.contains(candidate))
+                    continue;
+                usedLeaves.insert(candidate);
+                candidates.emplace_back(identifier->identifier->name, candidate);
                 break;
             }
         }
