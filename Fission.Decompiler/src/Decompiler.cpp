@@ -20,6 +20,7 @@
 #include "Rewriters/GlobalAssignmentRenamer.hpp"
 #include "Rewriters/IfChainSimplifier.hpp"
 #include "Rewriters/IfExpressionFolder.hpp"
+#include "Rewriters/IfExpressionToLogical.hpp"
 #include "Rewriters/InlineRegionMarker.hpp"
 #include "Rewriters/KindRenamer.hpp"
 #include "Rewriters/LengthCountRenamer.hpp"
@@ -979,6 +980,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Scope Block Introducer", [&] { ScopeBlockIntroducer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 3", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
     timeRewriter("Scope Block Flattener", [&] { ScopeBlockFlattener{}.Run(liftedAST.statements); });
+    if (vanillaEnvironment)
+        timeRewriter("If-Expression To Logical", [&] { IfExpressionToLogical{}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "AST rewrites changed root statement count from {} to {}", statementsBeforeRewrite, liftedAST.statements.size()
