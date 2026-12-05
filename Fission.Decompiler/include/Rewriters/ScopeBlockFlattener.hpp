@@ -1,9 +1,11 @@
 // Removes `do ... end` lifetime blocks whose declared names stay confined to the block.
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -42,6 +44,11 @@ class ScopeBlockFlattener {
     ) {
         if (!block || !block->bEmitAsDoBlock)
             return false;
+        for (const auto &statement : block->body) {
+            const auto comment = std::dynamic_pointer_cast<CommentNode>(statement);
+            if (comment && comment->comment.find("inlined call") != std::string::npos)
+                return false;
+        }
         std::vector<std::string> declared;
         for (const auto &statement : block->body) {
             if (statement && statement->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
@@ -72,15 +79,35 @@ class ScopeBlockFlattener {
     }
 
     static void Process(std::vector<std::shared_ptr<Statement>> &statements, const std::shared_ptr<Expression> &tailExpr) {
+        std::function<void(const std::shared_ptr<Expression> &)> processExpression;
+        processExpression = [&](const std::shared_ptr<Expression> &expression) {
+            if (!expression)
+                return;
+            if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
+                if (function->lpFunctionBody)
+                    Process(function->lpFunctionBody->body, nullptr);
+                return;
+            }
+            ForEachSubExpression(expression, processExpression);
+        };
+
         for (const auto &statement : statements) {
             if (!statement)
                 continue;
+            if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
+                if (function->lpFunctionBody)
+                    Process(function->lpFunctionBody->body, nullptr);
+                continue;
+            }
             if (statement->nodeKind == ASTNodeKind::RepeatStatement) {
                 // The until condition shares the body scope and is not part of this list.
                 if (const auto repeat = std::static_pointer_cast<RepeatStatementNode>(statement); repeat->body)
                     Process(repeat->body->body, repeat->condition);
                 continue;
             }
+            ForEachStatementExpression(statement, processExpression);
             ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { Process(body, nullptr); });
         }
 
