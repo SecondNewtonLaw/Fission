@@ -4,6 +4,7 @@
 
 #include "ASTLifter.hpp"
 #include "ASTLifterShared.hpp"
+#include "AbstractSyntaxTree/Clone.hpp"
 #include "FissionAllocator.hpp"
 #include "FloatingPointClassify.hpp"
 #include "SafetyGuard.hpp"
@@ -92,15 +93,19 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
         return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(operand, false)));
     }
 
-    // a closure parked for its single argument use renders once; erasing it keeps a second use from duplicating the literal
+    // a closure parked for its single argument use renders once; later copies of the same block
+    // clone the parked literal instead of naming a declaration that was never emitted
     if (operand.type == LiftedOperandType::Register) {
         SSARef ref{static_cast<uint8_t>(operand.value.reg), operand.ssaVersion};
         auto it = m_inlineableClosures.find(ref);
         if (it != m_inlineableClosures.end()) {
             auto closureNode = it->second;
             m_inlineableClosures.erase(it);
+            m_renderedInlineClosures[ref] = closureNode;
             return closureNode;
         }
+        if (const auto rendered = m_renderedInlineClosures.find(ref); rendered != m_renderedInlineClosures.end())
+            return CloneExpression(rendered->second);
     }
 
     if (operand.type == LiftedOperandType::ImmediateNil)

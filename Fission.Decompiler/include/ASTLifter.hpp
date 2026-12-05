@@ -116,6 +116,9 @@ struct ASTLifterFunctionState {
 
     // Single-use call-argument closures, keyed by SSA reference.
     std::unordered_map<SSARef, std::shared_ptr<FunctionDeclarationNode>> m_inlineableClosures;
+    // Closures already rendered at their use site; a duplicated lift of the same block clones the
+    // parked node instead of emitting an unbound name.
+    std::unordered_map<SSARef, std::shared_ptr<FunctionDeclarationNode>> m_renderedInlineClosures;
     struct SharedClosure {
         size_t count = 0;
         bool sameCaptures = true;

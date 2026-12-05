@@ -145,10 +145,7 @@ static bool IsSingleUseCallArgument(AnalyzedFunction *func, int32_t reg, int32_t
     if (it == func->users.end() || it->second.size() != 1)
         return false;
     auto *user = it->second.front();
-    if (!user || user->operands.empty())
-        return false;
-    const int32_t userBlock = func->GetBlockId(user);
-    if (userBlock < 0 || func->basicBlocks[userBlock].predecessors.size() > 1)
+    if (!user || user->operands.empty() || func->GetBlockId(user) < 0)
         return false;
     switch (user->operation) {
     case LiftedOperation::CALL:
