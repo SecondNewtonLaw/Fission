@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -18,12 +19,21 @@ class KindRenamer {
             std::unordered_map<std::string, int> sources;
             for (const auto &statement : scope)
                 Collect(statement, kinds, sources);
+            std::unordered_set<std::string> occupied;
+            for (const auto &statement : scope)
+                ScopeAwareRenamer::CollectIdentifierNames(statement, occupied);
+            std::unordered_set<std::string> claimed;
             std::vector<std::pair<std::string, std::string>> candidates;
             for (const auto &[name, kind] : kinds) {
                 if (kind.empty() || kind == "mixed")
                     continue;
-                for (const std::string &leaf : LeavesFor(kind))
+                for (const std::string &leaf : LeavesFor(kind)) {
+                    if (occupied.contains(leaf) || claimed.contains(leaf))
+                        continue;
+                    claimed.insert(leaf);
                     candidates.emplace_back(name, leaf);
+                    break;
+                }
             }
             return candidates;
         });
