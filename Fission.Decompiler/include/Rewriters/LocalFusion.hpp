@@ -174,7 +174,9 @@ class LocalFusion : public ASTRewriter {
             CountExpression(loop->state, name, usage, true);
             CountExpression(loop->index, name, usage, true);
         }
-        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CountExpression(expression, name, usage, true); });
+        // the loop header expressions were counted above; counting them again would hide single-use reads
+        if (statement->nodeKind != ASTNodeKind::ForNumeric && statement->nodeKind != ASTNodeKind::ForGeneral)
+            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CountExpression(expression, name, usage, true); });
         ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
             for (const auto &child : body)
                 CountStatement(child, name, usage);
@@ -287,7 +289,8 @@ class LocalFusion : public ASTRewriter {
         if (!IsGeneratedTemp(name) || !IsMovableValue(declaration->value))
             return false;
         if (stmts[index + 1]->nodeKind == ASTNodeKind::CompoundAssignment || stmts[index + 1]->nodeKind == ASTNodeKind::FunctionDeclarationNode ||
-            IsLoopStatement(stmts[index + 1]))
+            stmts[index + 1]->nodeKind == ASTNodeKind::WhileStatement || stmts[index + 1]->nodeKind == ASTNodeKind::RepeatStatement ||
+            stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric)
             return false;
 
         Usage nextUsage;

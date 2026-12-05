@@ -4752,6 +4752,10 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         auto *genDef = genVer >= 0 ? m_currentFunction->GetDefinition(genCheck) : nullptr;
                         auto *stateDef = stateVer >= 0 ? m_currentFunction->GetDefinition(stateCheck) : nullptr;
                         auto *indexDef = indexVer >= 0 ? m_currentFunction->GetDefinition(indexCheck) : nullptr;
+                        const auto isNilLoad = [](const LiftedInstruction *definition) {
+                            return definition && definition->operation == LiftedOperation::LOAD && definition->operands.size() > 1 &&
+                                   definition->operands[1].type == LiftedOperandType::ImmediateNil;
+                        };
 
                         bool allFromSameCall =
                             (genDef && stateDef && indexDef && genDef == stateDef && stateDef == indexDef &&
@@ -4768,16 +4772,15 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             op.ssaVersion = genVer;
                             forNode->generator = LiftExpression(op, false);
 
+                            // The prep's nil state/control loads were consumed above (skipped, not declared),
+                            // so do not let LiftExpression resolve them as a recycled register's name.
                             op.value.reg = baseReg + 1;
                             op.ssaVersion = stateVer;
-                            forNode->state = LiftExpression(op, false);
+                            forNode->state = isNilLoad(stateDef) ? Fission::MakeShared<NilLiteralNode>() : LiftExpression(op, false);
 
                             op.value.reg = baseReg + 2;
                             op.ssaVersion = indexVer;
-                            forNode->index = LiftExpression(op, false);
-                            if (indexDef && indexDef->operation == LiftedOperation::LOAD && indexDef->operands.size() > 1 &&
-                                indexDef->operands[1].type == LiftedOperandType::ImmediateNil)
-                                forNode->index = Fission::MakeShared<NilLiteralNode>();
+                            forNode->index = isNilLoad(indexDef) ? Fission::MakeShared<NilLiteralNode>() : LiftExpression(op, false);
 
                             // `for k,v in t do` lowers to [t, nil, nil] (Luau pads to 3). the nil state/control
                             // aren't idiomatic/portable, so collapse to the single-generator form.
@@ -5255,6 +5258,30 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
         const OriginStamp stamp{statements, statements.size(), i};
         const auto &inst = m_currentFunction->lpLiftedFunction->instructions[i];
+
+        // `for x in expr` lowers to [expr, nil, nil]; the two nil registers are padding for the prep
+        // instruction, not user assignments. Skip their LOADs so they do not surface as `v = nil`
+        // statements through a recycled register. The loads may sit in the loop's preheader block, so
+        // identify them by the loop-prep consumer rather than by this block's terminator.
+        if (inst.operation == LiftedOperation::LOAD && inst.operands.size() > 1 && inst.operands[0].type == LiftedOperandType::Register &&
+            inst.operands[1].type == LiftedOperandType::ImmediateNil) {
+            const SSARef loadRef{static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion};
+            if (const auto users = m_currentFunction->users.find(loadRef); users != m_currentFunction->users.end()) {
+                const bool loopPadding = std::ranges::any_of(users->second, [&](const LiftedInstruction *user) {
+                    if (!user || user->operands.empty())
+                        return false;
+                    if (user->operation != LiftedOperation::FORGPREP && user->operation != LiftedOperation::FORGPREP_NEXT &&
+                        user->operation != LiftedOperation::FORGPREP_INEXT)
+                        return false;
+                    const int base = user->operands[0].value.reg;
+                    return inst.operands[0].value.reg == base + 1 || inst.operands[0].value.reg == base + 2;
+                });
+                if (loopPadding) {
+                    m_emission.MarkEmitted(i);
+                    continue;
+                }
+            }
+        }
 
         if (m_hasClasses && inst.operation == LiftedOperation::LOAD && inst.operands.size() > 1 && inst.operands[1].type == LiftedOperandType::ImmediateNil) {
             const SSARef ref{static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion};
