@@ -1006,7 +1006,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Type annotations are attached above, so parameter types are readable here.
     timeRewriter("Parameter Renamer", [&] { ParameterRenamer{}.Run(liftedAST.statements, vanillaEnvironment); });
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
-    ConstLocalMarker{}.Run(liftedAST.statements);
+    if (!vanillaEnvironment)
+        ConstLocalMarker{}.Run(liftedAST.statements);
     // ConstantConditionFolder{}.Run(liftedAST.statements);
     const auto robloxPropagationEnd = std::chrono::steady_clock::now();
 

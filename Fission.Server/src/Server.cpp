@@ -284,6 +284,7 @@ namespace {
         // Roblox API names to derive from calls or `require` paths.
         if (mode == "vanilla")
             flags |= DecompilerFlags::VanillaEnvironment;
+        flags |= DecompilerFlags::RecoverInline;
         DecompilationResult result;
         if (mode == "roblox")
             result = g_Decompiler.DecompileRobloxBytecode(*decoded, flags);
