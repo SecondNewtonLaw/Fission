@@ -6311,6 +6311,10 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 if (target->identifier->name == valId->identifier->name)
                     break;
             }
+            // `local x = ...` binds the first vararg without parentheses; the declaration truncates
+            // already, so the adjust-to-one wrapper would render as a redundant `local x = (...)`.
+            if (isNewDef && val && val->nodeKind == ASTNodeKind::VarArgExpression)
+                std::static_pointer_cast<VarArgExpression>(val)->bAdjustToOne = false;
 
             if (isNewDef)
                 statements.push_back(Fission::MakeShared<VariableDeclarationNode>(target, val));

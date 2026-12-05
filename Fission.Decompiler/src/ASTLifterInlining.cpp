@@ -801,6 +801,15 @@ bool ASTLifter::InlinesCopy(const LiftedInstruction *inst) {
     // registers are allocated as a stack, so a copy into a lower register writes a live local: `x = value`
     if (inst->operands.size() > 1 && inst->operands[1].type == LiftedOperandType::Register && inst->operands[0].value.reg < inst->operands[1].value.reg)
         return false;
+    // A copy out of a vararg register that feeds a concatenation is the named binding the source
+    // declared (`local x = ...`). Inlining it replaces the binding with a parenthesized vararg, which
+    // recompiles differently. Other consumers keep the copy inlined: short-circuit chains rely on it.
+    if (inst->operands.size() > 1 && inst->operands[1].type == LiftedOperandType::Register) {
+        const auto *source = m_currentFunction->GetDefinition(inst->operands[1]);
+        const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
+        if (source && source->operation == LiftedOperation::GETVARARGS && user && user->operation == LiftedOperation::CONCAT)
+            return false;
+    }
 
     const SSARef defRef{static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion};
     const auto usersIt = m_currentFunction->users.find(defRef);
