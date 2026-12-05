@@ -3,6 +3,7 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <memory>
 #include <string>
@@ -25,9 +26,7 @@ class KindRenamer {
             std::unordered_set<std::string> claimed;
             std::vector<std::pair<std::string, std::string>> candidates;
             for (const auto &[name, kind] : kinds) {
-                if (kind.empty() || kind == "mixed")
-                    continue;
-                for (const std::string &leaf : LeavesFor(kind)) {
+                for (const std::string &leaf : LeavesFor(kind == "mixed" ? "value" : kind)) {
                     if (occupied.contains(leaf) || claimed.contains(leaf))
                         continue;
                     claimed.insert(leaf);
@@ -52,17 +51,20 @@ class KindRenamer {
     }
 
     static std::vector<std::string> LeavesFor(const std::string &kind) {
+        std::vector<std::string> leaves;
         if (kind == "boolean")
-            return {"flag", "enabled", "condition", "active", "state", "ready", "valid", "ok", "success", "result"};
-        if (kind == "number")
-            return {"value", "amount", "count", "size", "index", "total", "number", "length", "position", "offset"};
-        if (kind == "string")
-            return {"text", "message", "format", "output", "string", "value"};
-        if (kind == "table")
-            return {"data", "object", "source", "target", "items", "list", "map", "set", "args", "props", "options", "config"};
-        if (kind == "value")
-            return {"value", "result", "output", "input", "item", "source", "target", "entry", "node", "record"};
-        return {};
+            leaves = {"flag", "enabled", "condition", "active", "state", "ready", "valid", "ok", "success", "result"};
+        else if (kind == "number")
+            leaves = {"value", "amount", "count", "size", "index", "total", "number", "length", "position", "offset", "width", "height"};
+        else if (kind == "string")
+            leaves = {"text", "message", "format", "output", "string", "value", "label", "line"};
+        else if (kind == "table")
+            leaves = {"data", "object", "source", "target", "items", "list", "map", "set", "args", "props", "options", "config"};
+        for (const std::string &common : {"value",  "result", "data",    "item",    "entry",  "node",    "record",  "output",   "input", "source",
+                                          "target", "state",  "content", "payload", "object", "element", "current", "previous", "next",  "first"})
+            if (std::ranges::find(leaves, common) == leaves.end())
+                leaves.emplace_back(common);
+        return leaves;
     }
 
     static std::string KindOf(const std::shared_ptr<Expression> &value) {
