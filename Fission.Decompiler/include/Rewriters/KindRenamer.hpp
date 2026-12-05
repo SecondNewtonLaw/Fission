@@ -50,6 +50,8 @@ class KindRenamer {
             return {"text", "message", "format", "output", "string", "value"};
         if (kind == "table")
             return {"data", "object", "source", "target", "items", "list", "map", "set", "args", "props", "options", "config"};
+        if (kind == "value")
+            return {"value", "result", "output", "input", "item", "source", "target", "entry", "node", "record"};
         return {};
     }
 
@@ -86,6 +88,11 @@ class KindRenamer {
         }
         case ASTNodeKind::UnaryExpression:
             return std::static_pointer_cast<UnaryExpressionNode>(value)->op == "not " ? "boolean" : "number";
+        case ASTNodeKind::MemberExpression:
+        case ASTNodeKind::IndexExpression:
+            return "value";
+        case ASTNodeKind::VarArgExpression:
+            return "value";
         case ASTNodeKind::IfExpression: {
             const std::string thenKind = KindOf(std::static_pointer_cast<IfExpressionNode>(value)->thenExpr);
             return thenKind == KindOf(std::static_pointer_cast<IfExpressionNode>(value)->elseExpr) ? thenKind : std::string{};
@@ -120,7 +127,7 @@ class KindRenamer {
                 return "table";
             if (key && (key->value == "IsA" || key->value == "IsDescendantOf" || key->value == "HasTag"))
                 return "boolean";
-            return {};
+            return "value";
         }
         default:
             return {};

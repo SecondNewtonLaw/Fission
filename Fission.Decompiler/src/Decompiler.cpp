@@ -931,9 +931,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         timeRewriter("Property Renamer", [&] { PropertyRenamer{}.Run(liftedAST.statements); });
         timeRewriter("Name Field Renamer", [&] { NameFieldRenamer{}.Run(liftedAST.statements); });
     }
+    timeRewriter("Constructor Result Renamer", [&] { ConstructorResultRenamer{}.Run(liftedAST.statements); });
     if (vanillaEnvironment && (flags & DecompilerFlags::AutoNameVariables) == DecompilerFlags::AutoNameVariables)
         timeRewriter("Kind Renamer", [&] { KindRenamer{}.Run(liftedAST.statements); });
-    timeRewriter("Constructor Result Renamer", [&] { ConstructorResultRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Length Count Renamer", [&] { LengthCountRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Loop Variable Renamer", [&] { LoopVariableRenamer{}.Run(liftedAST.statements); });
     // Assignment-based naming is weakest and runs after source-based naming.
