@@ -186,6 +186,17 @@ static bool StatementsDeclareName(const std::vector<std::shared_ptr<Statement>> 
     return false;
 }
 
+// True when a chunk reaches for Roblox-specific lookup/require contracts. Vanilla hosts treat these
+// as implementation-defined, so source-derived names from them must stay off.
+static bool ProgramUsesEnvironmentSensitiveCalls(const DeserializedBytecode &bytecode) {
+    static constexpr std::string_view kSensitive[] = {
+        "require", "GetService", "FindFirstChild", "WaitForChild", "GetAttribute", "FindFirstAncestor", "GetChildren",
+    };
+    return std::ranges::any_of(bytecode.stringTable, [](const std::string &value) {
+        return std::ranges::any_of(kSensitive, [&](std::string_view candidate) { return value == candidate; });
+    });
+}
+
 std::string GetIndentation(int indentationLevel) {
     std::string indent(indentationLevel, ' ');
     return indent;
@@ -386,6 +397,13 @@ static void AddDecompilerOptionsToHeader(ASTFunction &ast, DecompilerFlags flags
     auto header = std::dynamic_pointer_cast<CommentNode>(ast.statements.front());
     if (!header)
         return;
+    if ((flags & DecompilerFlags::OmitFissionComments) == DecompilerFlags::OmitFissionComments) {
+        // `--no-comments` also drops the banner: it is decompiler metadata, not source, and it costs
+        // several lines on every chunk.
+        if (header->comment.find("Decompiled with the Fission decompiler") != std::string::npos)
+            ast.statements.erase(ast.statements.begin());
+        return;
+    }
     header->comment += "\n    Decompile Options: " + FormatDecompilerOptions(flags);
 }
 
@@ -928,6 +946,13 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         timeRewriter("Require Renamer", [&] { RequireRenamer{}.Run(liftedAST.statements); });
         timeRewriter("Getter Renamer", [&] { GetterRenamer{}.Run(liftedAST.statements); });
         timeRewriter("Attribute Renamer", [&] { AttributeRenamer{}.Run(liftedAST.statements); });
+        timeRewriter("Property Renamer", [&] { PropertyRenamer{}.Run(liftedAST.statements); });
+        timeRewriter("Name Field Renamer", [&] { NameFieldRenamer{}.Run(liftedAST.statements); });
+    } else if (!ProgramUsesEnvironmentSensitiveCalls(*deserializedBytecode)) {
+        // Plain-Luau module imports (`import("modules/Foo")`) and field reads are ordinary table
+        // access, not the Roblox require/child-lookup contract.
+        timeRewriter("Require Renamer", [&] { RequireRenamer{}.Run(liftedAST.statements); });
+        timeRewriter("Getter Renamer", [&] { GetterRenamer{}.Run(liftedAST.statements); });
         timeRewriter("Property Renamer", [&] { PropertyRenamer{}.Run(liftedAST.statements); });
         timeRewriter("Name Field Renamer", [&] { NameFieldRenamer{}.Run(liftedAST.statements); });
     }
