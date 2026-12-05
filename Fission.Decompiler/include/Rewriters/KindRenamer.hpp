@@ -16,28 +16,30 @@
 class KindRenamer {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        std::vector<std::vector<std::shared_ptr<Statement>> *> roots{&statements};
-        std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> seen{&statements};
-        CollectFunctionBodies(statements, roots, seen);
+        std::vector<std::vector<std::shared_ptr<Statement>> *> roots;
+        std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> seen;
+        CollectScopes(statements, roots, seen);
         for (auto *body : roots)
             RunRoot(*body);
     }
 
   private:
-    static void CollectFunctionBodies(
+    static void CollectScopes(
         const std::vector<std::shared_ptr<Statement>> &statements, std::vector<std::vector<std::shared_ptr<Statement>> *> &roots,
         std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> &seen
     ) {
+        if (!seen.insert(&statements).second)
+            return;
+        roots.push_back(const_cast<std::vector<std::shared_ptr<Statement>> *>(&statements));
+
         std::function<void(const std::shared_ptr<Expression> &)> collectExpression;
         collectExpression = [&](const std::shared_ptr<Expression> &expression) {
             if (!expression)
                 return;
             if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
                 const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
-                if (function->lpFunctionBody && seen.insert(&function->lpFunctionBody->body).second) {
-                    roots.push_back(&function->lpFunctionBody->body);
-                    CollectFunctionBodies(function->lpFunctionBody->body, roots, seen);
-                }
+                if (function->lpFunctionBody)
+                    CollectScopes(function->lpFunctionBody->body, roots, seen);
                 return;
             }
             ForEachSubExpression(expression, collectExpression);
@@ -48,14 +50,12 @@ class KindRenamer {
                 continue;
             if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
                 const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
-                if (function->lpFunctionBody && seen.insert(&function->lpFunctionBody->body).second) {
-                    roots.push_back(&function->lpFunctionBody->body);
-                    CollectFunctionBodies(function->lpFunctionBody->body, roots, seen);
-                }
+                if (function->lpFunctionBody)
+                    CollectScopes(function->lpFunctionBody->body, roots, seen);
                 continue;
             }
             ForEachStatementExpression(statement, collectExpression);
-            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectFunctionBodies(body, roots, seen); });
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectScopes(body, roots, seen); });
         }
     }
 
