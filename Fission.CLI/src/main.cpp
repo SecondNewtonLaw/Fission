@@ -101,6 +101,8 @@ int main(int argc, char **argv) {
         outputFlags |= DecompilerFlags::OptimizeIR;
     if (debugNotes)
         outputFlags |= DecompilerFlags::FissionDebugNotes;
+    if (std::any_of(argv + 1, argv + argc, [](const char *arg) { return std::strcmp(arg, "--write-ir") == 0; }))
+        outputFlags |= DecompilerFlags::WriteIRToFile;
     if (std::any_of(argv + 1, argv + argc, [](const char *arg) { return std::strcmp(arg, "--recover-inline") == 0; }))
         outputFlags |= DecompilerFlags::RecoverInline;
     int testOptimizationLevel = 1, testDebugLevel = 2;

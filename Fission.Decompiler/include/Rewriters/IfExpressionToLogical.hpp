@@ -5,6 +5,7 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
+#include "SourceGenerator/Generator.hpp"
 
 #include <memory>
 #include <string>
@@ -99,6 +100,12 @@ class IfExpressionToLogical : public ASTRewriter {
         return Fission::MakeShared<UnaryExpressionNode>("not ", condition);
     }
 
+    static std::string Render(const std::shared_ptr<Expression> &expression) {
+        SourceGenerator generator;
+        expression->Accept(&generator);
+        return generator.buffer.str();
+    }
+
     static bool BooleanValue(const std::shared_ptr<Expression> &expression, bool &value) {
         const auto literal = AsLiteral<BooleanLiteralNode>(expression);
         if (!literal)
@@ -121,6 +128,15 @@ class IfExpressionToLogical : public ASTRewriter {
         if (conditional->thenExpr && conditional->elseExpr && !std::dynamic_pointer_cast<IfExpressionNode>(conditional->elseExpr) &&
             BooleanValue(conditional->thenExpr, thenValue) && BooleanValue(conditional->elseExpr, elseValue) && !thenValue && elseValue) {
             slot = Negate(conditional->condition);
+            return;
+        }
+
+        // `if c then a or b else b` is `c and a or b` for any `a`
+        if (const auto either = std::dynamic_pointer_cast<BinaryExpressionNode>(conditional->thenExpr);
+            either && either->op == "or" && conditional->elseExpr && Render(either->right) == Render(conditional->elseExpr)) {
+            slot = Fission::MakeShared<BinaryExpressionNode>(
+                "or", Fission::MakeShared<BinaryExpressionNode>("and", conditional->condition, either->left), conditional->elseExpr
+            );
             return;
         }
 

@@ -161,6 +161,21 @@ TEST_CASE("Roundtrip: nested guards closing with returns read as one guard", "[D
     CHECK(out.find("else") == std::string::npos);
 }
 
+TEST_CASE("Roundtrip: a call folds into a constant operand on its own line only", "[Decompiler][Roundtrip]") {
+    const auto out = DecompileOrFail(R"(
+        local function f(d)
+            local version = tonumber(d.version) or 1
+            local next = math.floor(version)
+            return next + 3, tonumber(d.y) + 1, version
+        end
+        return f({ version = "2", y = "4" })
+    )");
+
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"((?:local|const)\s+\w+\s*=\s*tonumber\(\w+\.version\)\s+or\s+1)")));
+    CHECK(ContainsRegex(out, std::regex(R"((?:local|const)\s+(\w+)\s*=\s*math\.floor\(\w+\)\s+return\s+\1\s*\+\s*3,\s*tonumber\(\w+\.y\)\s*\+\s*1,)")));
+}
+
 TEST_CASE("Roundtrip: an elseif chain of returns keeps its shape", "[Decompiler][Roundtrip]") {
     const auto out = DecompileOrFail(R"(
         local function classify(state)

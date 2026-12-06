@@ -917,6 +917,22 @@ bool ASTLifter::InlinesCall(const LiftedInstruction *inst) {
                                   user->operands[1].type == LiftedOperandType::Register && user->operands[0].value.reg < user->operands[1].value.reg;
         if (EvaluatesInlinedCall(user->operation, true) || assignsLocal)
             return !InliningReordersEffect(inst, user);
+        // `f() or k`, `f() + k`: a register and/or evaluates its right operand eagerly, so only the left one defers. A
+        // consumer on a later line usually reads a local (`local x = f()` then `x + 1`), so the line must match.
+        const bool constantOperand = user->operation == LiftedOperation::ADDK || user->operation == LiftedOperation::SUBK ||
+                                     user->operation == LiftedOperation::MULK || user->operation == LiftedOperation::DIVK ||
+                                     user->operation == LiftedOperation::IDIVK || user->operation == LiftedOperation::MODK ||
+                                     user->operation == LiftedOperation::POWK || user->operation == LiftedOperation::SUBRK ||
+                                     user->operation == LiftedOperation::DIVRK || user->operation == LiftedOperation::ANDK || user->operation == LiftedOperation::ORK;
+        const bool logicalLeft = (user->operation == LiftedOperation::AND || user->operation == LiftedOperation::OR) && user->operands.size() > 2 &&
+                                 user->operands[1].type == LiftedOperandType::Register && user->operands[1].value.reg == usedRef.regIndex &&
+                                 user->operands[1].ssaVersion == usedRef.version;
+        if (constantOperand || logicalLeft) {
+            const auto *function = m_currentFunction->lpLiftedFunction->lpDeserialized;
+            const auto defLine = SourceLine(function, inst->instructionIndex), useLine = SourceLine(function, user->instructionIndex);
+            if (!defLine || !useLine || *defLine == *useLine)
+                return !InliningReordersEffect(inst, user);
+        }
         ExplainKeep(inst, "call consumer is not an inlineable operation", user);
     } else {
         ExplainKeep(inst, "call result has multiple distinct consumers");
