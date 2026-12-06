@@ -28,6 +28,39 @@ static bool IsTableStore(const LiftedInstruction &inst) {
 
 static const LiftedOperand &StoredTable(const LiftedInstruction &store) { return store.operands[store.operation == LiftedOperation::SETLIST ? 0 : 1]; }
 
+static std::optional<int32_t> SourceLine(const DeserializedFunction *function, int32_t pc) {
+    if (!function || function->lineinfo.empty() || pc < 0 || static_cast<size_t>(pc) >= function->instructions.size())
+        return std::nullopt;
+    const size_t offset = function->abslineinfoOffset + (static_cast<size_t>(pc) >> function->linegaplog2) * sizeof(int);
+    if (offset + sizeof(int) > function->lineinfo.size())
+        return std::nullopt;
+    int base = 0;
+    std::memcpy(&base, function->lineinfo.data() + offset, sizeof(int));
+    return base + function->lineinfo[pc];
+}
+
+static bool IsArithmetic(LiftedOperation op) {
+    switch (op) {
+    case LiftedOperation::ADD:
+    case LiftedOperation::SUB:
+    case LiftedOperation::MUL:
+    case LiftedOperation::DIV:
+    case LiftedOperation::IDIV:
+    case LiftedOperation::MOD:
+    case LiftedOperation::POW:
+    case LiftedOperation::ADDK:
+    case LiftedOperation::SUBK:
+    case LiftedOperation::MULK:
+    case LiftedOperation::DIVK:
+    case LiftedOperation::IDIVK:
+    case LiftedOperation::MODK:
+    case LiftedOperation::POWK:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static std::vector<LiftedOperand> RegisterRun(int32_t first, const std::vector<int32_t> &versions) {
     std::vector<LiftedOperand> run(versions.size());
     for (size_t k = 0; k < versions.size(); ++k) {
@@ -488,6 +521,11 @@ bool ASTLifter::ShouldInlineImpl(const LiftedInstruction *inst) {
         return false;
     if (inst->operation == LiftedOperation::GETVARARGS && inst->operands.size() > 1 && inst->operands[1].value.imm.n > 2)
         return false;
+    // the compiler copies a value out of a register only when that register is a local: `local x = ...; f(x)`
+    if (inst->operation == LiftedOperation::GETVARARGS && inst->operands[0].type == LiftedOperandType::Register)
+        if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
+            user && user->operation == LiftedOperation::MOVE)
+            return false;
     if (m_compoundInlined.contains(inst) || m_loopBoundInlined.contains(inst))
         return true;
     if (MustMaterialize(inst))
@@ -531,6 +569,45 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     // loop-cond consumer from another block: inlining would move this call into the loop
     if (m_forcedMaterialization.contains(inst))
         return true;
+
+    // code the compiler inlined from another function carries that function's earlier lines
+    const auto *deserialized = m_currentFunction->lpLiftedFunction->lpDeserialized;
+    if (m_prefixMaxLineOwner != deserialized) {
+        m_prefixMaxLineOwner = deserialized;
+        m_prefixMaxLine.assign(deserialized ? deserialized->instructions.size() : 0, -1);
+        int32_t highest = -1;
+        for (size_t pc = 0; pc < m_prefixMaxLine.size(); ++pc) {
+            m_prefixMaxLine[pc] = highest;
+            highest = (std::max)(highest, SourceLine(deserialized, static_cast<int32_t>(pc)).value_or(-1));
+        }
+    }
+    const auto inlinedCode = [&](const LiftedInstruction *instruction) {
+        const auto line = SourceLine(deserialized, instruction->instructionIndex);
+        return !line || static_cast<size_t>(instruction->instructionIndex) >= m_prefixMaxLine.size() || m_prefixMaxLine[instruction->instructionIndex] > *line;
+    };
+
+    // `x = 0` then `x += a` on a later line: one expression's operators share its start line, so a read-modify-write of
+    // the same register on a later line is the source's next statement
+    if (inst->operands[0].type == LiftedOperandType::Register && !inlinedCode(inst))
+        if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
+            user && IsArithmetic(user->operation) && user->operands.size() > 1 && user->operands[0].type == LiftedOperandType::Register &&
+            user->operands[0].value.reg == inst->operands[0].value.reg && user->operands[1].type == LiftedOperandType::Register &&
+            user->operands[1].value.reg == inst->operands[0].value.reg && user->operands[1].ssaVersion == inst->operands[0].ssaVersion) {
+            const auto *function = m_currentFunction->lpLiftedFunction->lpDeserialized;
+            const auto defLine = SourceLine(function, inst->instructionIndex), useLine = SourceLine(function, user->instructionIndex);
+            if (defLine && useLine && *useLine > *defLine)
+                return true;
+        }
+    // the same update of a standing local, read only by a later statement (`x += a` before `return x`)
+    if (IsArithmetic(inst->operation) && inst->operands.size() > 1 && inst->operands[0].type == LiftedOperandType::Register &&
+        inst->operands[1].type == LiftedOperandType::Register && inst->operands[1].value.reg == inst->operands[0].value.reg && !inlinedCode(inst))
+        if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion}))
+            if (const auto *previous = m_currentFunction->GetDefinition(inst->operands[1]); previous && !ShouldInline(previous)) {
+                const auto *function = m_currentFunction->lpLiftedFunction->lpDeserialized;
+                const auto defLine = SourceLine(function, inst->instructionIndex), useLine = SourceLine(function, user->instructionIndex);
+                if (defLine && useLine && *useLine > *defLine)
+                    return true;
+            }
 
     // a use inside a loop the def is outside of would run the def on every iteration
     if (inst->operation != LiftedOperation::LOAD && inst->operands[0].type == LiftedOperandType::Register)

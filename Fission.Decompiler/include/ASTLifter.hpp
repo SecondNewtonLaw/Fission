@@ -111,6 +111,8 @@ struct ASTLifterFunctionState {
     // Keep cross-block effects and forward-dependent constructors at their original execution site.
     boost::unordered_flat_set<const LiftedInstruction *> m_forcedMaterialization;
     boost::unordered_flat_set<const LiftedInstruction *> m_loopBoundInlined;
+    const void *m_prefixMaxLineOwner = nullptr;
+    std::vector<int32_t> m_prefixMaxLine;
 
     // Repeat conditions consume terminator-only definitions exactly once.
     boost::unordered_flat_set<const LiftedInstruction *> m_deferToConditionInline;

@@ -226,6 +226,32 @@ end
 print(acc, table.concat(matched, ","), table.concat(log, ",")))LUA");
 }
 
+TEST_CASE("An accumulator updated on later lines stays a local", "[Decompiler][Accumulator]") {
+    const int previousOptimization = fuzz::optimizationLevel, previousDebugLevel = fuzz::debugLevel;
+    fuzz::optimizationLevel = 1;
+    fuzz::debugLevel = 1;
+    const auto result = fuzz::FullDecompile(R"LUA(local seed = ...
+local function calls(seed)
+    local total = 0
+    total += math.floor(seed + 1) * math.abs(seed - 1)
+    total += math.floor(seed + 2) * math.abs(seed - 2)
+    local joined = seed
+        + 1
+        + 2
+    return total, joined
+end
+return calls(seed))LUA");
+    fuzz::optimizationLevel = previousOptimization;
+    fuzz::debugLevel = previousDebugLevel;
+    REQUIRE(result.code == DecompileResult::Success);
+    INFO(result.output);
+    CHECK(result.output.find(" = 0\n") != std::string::npos);
+    CHECK(result.output.find("+= math.floor(") != std::string::npos);
+    CHECK(result.output.find("+ 1 + 2") != std::string::npos);
+    CHECK(result.output.find("((...))") == std::string::npos);
+    CHECK(result.output.find("= ...") != std::string::npos);
+}
+
 TEST_CASE("A computed numeric-for bound stays in the loop header", "[Decompiler][ForBound]") {
     const auto result = fuzz::FullDecompile(R"LUA(local function sum(m, o)
     local t = 0

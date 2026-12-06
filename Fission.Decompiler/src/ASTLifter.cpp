@@ -6665,6 +6665,13 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     if (startsNewBinding)
                         isDefined = false;
                 }
+                // `x = x op y` over one register whose old value stands as its own statement updates that local
+                if (const char *symbol = BinaryOperatorSymbol(inst.operation);
+                    symbol && std::string_view(symbol) != "and" && std::string_view(symbol) != "or" && isDefined && inst.operands.size() > 2 &&
+                    inst.operands[1].type == LiftedOperandType::Register && inst.operands[1].value.reg == inst.operands[0].value.reg)
+                    if (const auto *previous = m_currentFunction->GetDefinition(inst.operands[1]); previous && !ShouldInline(previous))
+                        m_currentFunction->ssaOverrides[SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion}] =
+                            ResolveVariableName(inst.operands[1], false);
                 auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(inst.operands[0])));
                 if (inst.operation == LiftedOperation::NEWTABLE)
                     if (const auto *setList = delayedVariadicSetList(inst); setList)
