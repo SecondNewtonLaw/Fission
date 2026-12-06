@@ -21,6 +21,7 @@
 #include "Rewriters/IfChainSimplifier.hpp"
 #include "Rewriters/IfExpressionFolder.hpp"
 #include "Rewriters/IfExpressionToLogical.hpp"
+#include "Rewriters/IfExpressionToStatement.hpp"
 #include "Rewriters/InlineRegionMarker.hpp"
 #include "Rewriters/KindRenamer.hpp"
 #include "Rewriters/LeadingDeclarationSink.hpp"
@@ -1035,6 +1036,12 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     if (vanillaEnvironment)
         timeRewriter("If-Expression To Logical", [&] { IfExpressionToLogical{}.Run(liftedAST.statements); });
     timeRewriter("Leading Declaration Sink", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
+    if (vanillaEnvironment) {
+        // After declaration sinking, a remaining value-shaped if in assignment position is a real
+        // assignment (not a declaration to merge). Convert it to a balanced if so the depth metric
+        // sees the true block shape; simple local targets recompile identically.
+        timeRewriter("If-Expression To Statement", [&] { IfExpressionToStatement{}.Run(liftedAST.statements); });
+    }
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "AST rewrites changed root statement count from {} to {}", statementsBeforeRewrite, liftedAST.statements.size()
