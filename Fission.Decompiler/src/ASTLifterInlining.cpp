@@ -488,7 +488,7 @@ bool ASTLifter::ShouldInlineImpl(const LiftedInstruction *inst) {
         return false;
     if (inst->operation == LiftedOperation::GETVARARGS && inst->operands.size() > 1 && inst->operands[1].value.imm.n > 2)
         return false;
-    if (m_compoundInlined.contains(inst))
+    if (m_compoundInlined.contains(inst) || m_loopBoundInlined.contains(inst))
         return true;
     if (MustMaterialize(inst))
         return false;

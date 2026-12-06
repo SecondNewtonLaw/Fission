@@ -145,6 +145,76 @@ return f)LUA");
     CHECK(result.output.find("return (get())") != std::string::npos);
 }
 
+TEST_CASE("An upvalue store is not fused into the following return", "[Decompiler][LocalFusion][Upvalue]") {
+    const int previousOptimization = fuzz::optimizationLevel, previousDebugLevel = fuzz::debugLevel;
+    fuzz::optimizationLevel = 1;
+    fuzz::debugLevel = 1;
+    BindingLifetimeRegressions::CheckResult(
+        R"LUA(
+local function make()
+    local acc = 1
+    local function bump(k)
+        acc = acc * 2 + k
+        return acc
+    end
+    local function peek() return acc end
+    return bump, peek
+end
+local bump, peek = make()
+return bump(1), peek(), bump(2), peek()
+)LUA",
+        "return: 3\t3\t8\t8\n"
+    );
+    fuzz::optimizationLevel = previousOptimization;
+    fuzz::debugLevel = previousDebugLevel;
+}
+
+TEST_CASE("Inlined predicates between short-circuit tests keep every edge", "[Decompiler][ControlFlow][InlinedPredicate]") {
+    const int previousOptimization = fuzz::optimizationLevel, previousDebugLevel = fuzz::debugLevel;
+    fuzz::optimizationLevel = 2;
+    fuzz::debugLevel = 1;
+    BindingLifetimeRegressions::CheckResult(
+        R"LUA(
+local log = {}
+local function check(tag, cond)
+    log[#log + 1] = tag
+    return cond
+end
+local function f(row)
+    local out = {}
+    for c = 1, #row do
+        local v = row[c]
+        if (check("n", v < 0) and check("e", v % 2 == 0)) or check("h", v > 50) then
+            out[#out + 1] = "y" .. v
+            if v > 100 then break end
+            continue
+        end
+        out[#out + 1] = "n" .. v
+    end
+    return table.concat(out, ",")
+end
+return f({ -3, -4, 60, 7, 200, 1 }), table.concat(log, "")
+)LUA",
+        "return: \"n-3,y-4,y60,n7,y200\"\t\"nehnenhnhnh\"\n"
+    );
+    fuzz::optimizationLevel = previousOptimization;
+    fuzz::debugLevel = previousDebugLevel;
+}
+
+TEST_CASE("A computed numeric-for bound stays in the loop header", "[Decompiler][ForBound]") {
+    const auto result = fuzz::FullDecompile(R"LUA(local function sum(m, o)
+    local t = 0
+    for i = 1, #m do t += m[i] end
+    for i = o.a, o.b, o.c do t += i end
+    return t
+end
+return sum)LUA");
+    REQUIRE(result.code == DecompileResult::Success);
+    INFO(result.output);
+    CHECK(result.output.find("= 1, #") != std::string::npos);
+    CHECK(result.output.find(".a, ") != std::string::npos);
+}
+
 TEST_CASE("Repeat condition sees value selected after an early break", "[Decompiler][BindingLifetime][RepeatConditionScope]") {
     bool declarationPlacementOnly = false;
     SECTION("declaration placement") { declarationPlacementOnly = true; }

@@ -1967,11 +1967,52 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         const int32_t entry = SoleEntryVersion(b, *def);
                         def = entry < 0 ? nullptr : lookupDef(r, entry);
                     }
-                    if (def && def->operation == LiftedOperation::LOAD)
+                    if (def && def->operation == LiftedOperation::LOAD) {
                         m_emission.MarkEmitted(def->instructionIndex);
+                        return;
+                    }
+                    // a computed bound (`for i = 1, #t`) read only by the loop folds into the header when
+                    // nothing but constant loads separate it from FORNPREP
+                    if (!def || def >= tail || def->operation == LiftedOperation::PHI || def->operation == LiftedOperation::CALL ||
+                        def->operation == LiftedOperation::CALLFB || def->operation == LiftedOperation::NAMECALL ||
+                        def->operation == LiftedOperation::NAMECALLUDATA || def->operation == LiftedOperation::NEWCLOSURE ||
+                        def->operation == LiftedOperation::DUPCLOSURE || def->operation == LiftedOperation::GETVARARGS ||
+                        def->operation == LiftedOperation::NEWTABLE || def->operation == LiftedOperation::DUPTABLE || def->operands.empty() ||
+                        def->operands[0].type != LiftedOperandType::Register)
+                        return;
+                    if (BeginsDebugLocal(*def, def->operands[0].value.reg))
+                        return;
+                    // a copy folds only as a read of a live local; a copied single-use temp would be dragged into the header
+                    if (def->operation == LiftedOperation::MOVE &&
+                        (def->operands.size() < 2 || def->operands[1].type != LiftedOperandType::Register ||
+                         (def->operands[1].value.reg >= analyzedFunction.lpLiftedFunction->lpDeserialized->numparams &&
+                          analyzedFunction.GetDefinition(def->operands[1]) && analyzedFunction.IsSingleUse(def->operands[1]))))
+                        return;
+                    const auto users = analyzedFunction.users.find(SSARef{def->operands[0].value.reg, def->operands[0].ssaVersion});
+                    if (users == analyzedFunction.users.end())
+                        return;
+                    for (const auto *user : users->second)
+                        if (user->operation != LiftedOperation::FORNPREP && user->operation != LiftedOperation::FORNLOOP &&
+                            !std::ranges::any_of(b.phiNodes, [&](const LiftedInstruction &phi) { return &phi == user; }))
+                            return;
+                    for (const auto *p = def + 1; p < tail; ++p) {
+                        if (p->operation == LiftedOperation::NOP)
+                            continue;
+                        if ((p->operation != LiftedOperation::LOAD && !m_loopBoundInlined.contains(p)) || p->operands.empty() ||
+                            p->operands[0].type != LiftedOperandType::Register)
+                            return;
+                        for (size_t i = 1; i < def->operands.size(); ++i)
+                            if (def->operands[i].type == LiftedOperandType::Register && def->operands[i].value.reg == p->operands[0].value.reg)
+                                return;
+                    }
+                    for (const auto &other : analyzedFunction.basicBlocks)
+                        if (&other != &b && other.lpHead > def && other.lpHead <= tail)
+                            return;
+                    m_loopBoundInlined.insert(def);
                 };
-                markLoopValue(baseReg, limitVer);
+                // reverse evaluation order: a bound folds only past later bounds that already folded
                 markLoopValue(baseReg + 1, stepVer);
+                markLoopValue(baseReg, limitVer);
                 markLoopValue(baseReg + 2, startVer);
                 continue;
             }
@@ -3375,7 +3416,25 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         if (armTail && (armTail->operation == LiftedOperation::JUMPIF || armTail->operation == LiftedOperation::JUMPIFNOT) &&
                             !armTail->operands.empty() && armTail->operands[0].type == LiftedOperandType::Register) {
                             const LiftedOperand tested = armTail->operands[0];
-                            for (const LiftedInstruction *instruction = armBlock.lpHead; instruction && instruction < armTail; ++instruction)
+                            // an arm that calls or stores between tests is a statement arm (an inlined predicate), not a value
+                            const bool valueArm =
+                                std::none_of(static_cast<const LiftedInstruction *>(armBlock.lpHead), armTail, [](const LiftedInstruction &instruction) {
+                                    switch (instruction.operation) {
+                                    case LiftedOperation::CALL:
+                                    case LiftedOperation::CALLFB:
+                                    case LiftedOperation::NAMECALL:
+                                    case LiftedOperation::NAMECALLUDATA:
+                                    case LiftedOperation::SETTABLE:
+                                    case LiftedOperation::SETTABLEKS:
+                                    case LiftedOperation::SETTABLEN:
+                                    case LiftedOperation::SETGLOBAL:
+                                    case LiftedOperation::SETUPVAL:
+                                        return true;
+                                    default:
+                                        return false;
+                                    }
+                                });
+                            for (const LiftedInstruction *instruction = armBlock.lpHead; valueArm && instruction && instruction < armTail; ++instruction)
                                 if (!instruction->operands.empty() && instruction->operands[0].type == LiftedOperandType::Register &&
                                     instruction->operands[0].value.reg == tested.value.reg && instruction->operands[0].ssaVersion == tested.ssaVersion) {
                                     materialisesTestedValue = true;

@@ -6,12 +6,19 @@
 #include "Rewriters/ASTRewriter.hpp"
 
 #include <cctype>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 class LocalFusion : public ASTRewriter {
+  public:
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) {
+        m_root = &statements;
+        ASTRewriter::Run(statements);
+    }
+
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         // A repeat body shares its scope with the `until` condition; the condition is not part of
@@ -31,6 +38,27 @@ class LocalFusion : public ASTRewriter {
     }
 
   private:
+    const std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
+    // fusion moves closures within a body but never drops one, so a body's capture answer stays valid
+    std::map<std::pair<const void *, std::string>, bool> m_capturedMemo;
+
+    // a closure sees every store to a binding it captures, wherever that closure sits in the function
+    bool CapturedInFunction(const std::shared_ptr<Expression> &target, const std::string &name) {
+        if (IsObservableIdentifier(target))
+            return true;
+        const auto *body = m_functionStack.empty() ? m_root : &m_functionStack.back()->lpFunctionBody->body;
+        if (!body)
+            return true;
+        const auto [entry, inserted] = m_capturedMemo.try_emplace({body, name}, false);
+        if (inserted) {
+            Usage usage;
+            for (const auto &statement : *body)
+                CountStatement(statement, name, usage);
+            entry->second = usage.captured;
+        }
+        return entry->second;
+    }
+
     struct Usage {
         size_t reads = 0;
         size_t writes = 0;
@@ -683,6 +711,9 @@ class LocalFusion : public ASTRewriter {
                     return false;
             }
         }
+
+        if (fromAssignment && CapturedInFunction(std::static_pointer_cast<AssignmentStatementNode>(stmts[index])->left, name))
+            return false;
 
         auto value = sourceValue;
         if (!ReplaceReadInStatement(stmts[index + 1], name, value))

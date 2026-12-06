@@ -110,6 +110,7 @@ struct ASTLifterFunctionState {
 
     // Keep cross-block effects and forward-dependent constructors at their original execution site.
     boost::unordered_flat_set<const LiftedInstruction *> m_forcedMaterialization;
+    boost::unordered_flat_set<const LiftedInstruction *> m_loopBoundInlined;
 
     // Repeat conditions consume terminator-only definitions exactly once.
     boost::unordered_flat_set<const LiftedInstruction *> m_deferToConditionInline;
