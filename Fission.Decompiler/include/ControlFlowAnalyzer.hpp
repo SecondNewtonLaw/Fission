@@ -538,6 +538,9 @@ class ControlFlowAnalyzer {
 
     // Rewrites a branch whose two arms only load opposite booleans into one CONDVALUE.
     bool FoldConditionValues(AnalyzedFunction &func);
+    static bool ConstantSelect(
+        AnalyzedFunction &func, const BasicBlock &header, LiftedInstruction *&fallLoad, LiftedInstruction *&fallJump, LiftedInstruction *&takenLoad
+    );
 
     void OptimiseGraphInternal(std::vector<BasicBlock> &blocks);
 

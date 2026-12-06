@@ -1789,33 +1789,108 @@ bool ControlFlowAnalyzer::FoldConditionValues(AnalyzedFunction &func) {
         }
         auto *falseLoad = realInstruction(fallthrough);
         auto *trueLoad = realInstruction(taken);
-        if (!boolLoad(falseLoad, LiftedOperation::LOADNJUMP) || !boolLoad(trueLoad, LiftedOperation::LOAD) ||
-            falseLoad->operands[0].value.reg != trueLoad->operands[0].value.reg || falseLoad->operands[1].value.imm.b == trueLoad->operands[1].value.imm.b)
+        LiftedInstruction *falseJump = nullptr;
+        if (boolLoad(falseLoad, LiftedOperation::LOADNJUMP) && boolLoad(trueLoad, LiftedOperation::LOAD) &&
+            falseLoad->operands[0].value.reg == trueLoad->operands[0].value.reg && falseLoad->operands[1].value.imm.b != trueLoad->operands[1].value.imm.b) {
+            // the arms sit between the branch and their join, reached only through this branch
+            if (fallthrough.lpHead != branch + 1 || taken.lpHead != fallthrough.lpTail + 1 || fallthrough.predecessors.size() != 1 ||
+                taken.predecessors.size() != 1 || fallthrough.successors.size() != 1 || taken.successors != fallthrough.successors)
+                continue;
+            const auto &join = blocks[fallthrough.successors[0]];
+            if (join.lpHead != taken.lpTail + 1 || join.predecessors.size() != 2)
+                continue;
+        } else if (!ConstantSelect(func, header, falseLoad, falseJump, trueLoad)) {
             continue;
-        // the arms sit between the branch and their join, reached only through this branch
-        if (fallthrough.lpHead != branch + 1 || taken.lpHead != fallthrough.lpTail + 1 || fallthrough.predecessors.size() != 1 ||
-            taken.predecessors.size() != 1 || fallthrough.successors.size() != 1 || taken.successors != fallthrough.successors)
-            continue;
-        const auto &join = blocks[fallthrough.successors[0]];
-        if (join.lpHead != taken.lpTail + 1 || join.predecessors.size() != 2)
-            continue;
+        }
 
         std::vector<LiftedOperand> operands{falseLoad->operands[0]};
         operands.insert(operands.end(), branch->operands.begin(), branch->operands.end());
         operands.emplace_back().type = LiftedOperandType::ImmediateInteger;
         operands.back().value.imm.n = static_cast<int32_t>(branch->operation);
-        operands.emplace_back().type = LiftedOperandType::ImmediateBool;
-        operands.back().value.imm.b = trueLoad->operands[1].value.imm.b;
+        operands.push_back(trueLoad->operands[1]);
+        operands.push_back(falseLoad->operands[1]);
         branch->operation = LiftedOperation::CONDVALUE;
         branch->operands = std::move(operands);
-        for (auto *load : {falseLoad, trueLoad}) {
+        for (auto *load : {falseLoad, falseJump, trueLoad}) {
+            if (!load)
+                continue;
             load->operation = LiftedOperation::NOP;
             load->operands.clear();
         }
-        Explain(header, "optimize: branch only selects a boolean; folded into one value");
+        Explain(header, "optimize: branch only selects between two constants; folded into one value");
         changed = true;
     }
     return changed;
+}
+
+// `c and K1 or K2`: the fallthrough loads one constant and jumps over the taken arm, which loads another into
+// the same register; nothing else enters either arm, and both meet at the instruction after the taken load.
+bool ControlFlowAnalyzer::ConstantSelect(
+    AnalyzedFunction &func, const BasicBlock &header, LiftedInstruction *&fallLoad, LiftedInstruction *&fallJump, LiftedInstruction *&takenLoad
+) {
+    auto &blocks = func.basicBlocks;
+    auto *const branch = header.lpTail;
+    const auto &taken = blocks[*header.ifStatementTrue];
+    if (!taken.lpHead || taken.lpHead <= branch)
+        return false;
+    const auto constantLoad = [](const LiftedInstruction *inst) {
+        if (!inst || inst->operation != LiftedOperation::LOAD || inst->operands.size() < 2 || inst->operands[0].type != LiftedOperandType::Register)
+            return false;
+        const auto type = inst->operands[1].type;
+        return type == LiftedOperandType::ImmediateNil || type == LiftedOperandType::ImmediateBool || type == LiftedOperandType::ImmediateInteger ||
+               type == LiftedOperandType::ImmediateConstant;
+    };
+    std::vector<LiftedInstruction *> fall;
+    for (auto *inst = branch + 1; inst < taken.lpHead; ++inst)
+        if (inst->operation != LiftedOperation::NOP)
+            fall.push_back(inst);
+    if (fall.size() != 2 || !constantLoad(fall[0]) || fall[1]->operation != LiftedOperation::JUMP || fall[1]->operands.empty())
+        return false;
+    LiftedInstruction *takenValue = nullptr;
+    auto *const instructions = func.lpLiftedFunction->instructions.data();
+    auto *const end = instructions + func.lpLiftedFunction->instructions.size();
+    auto *joinHead = taken.lpHead;
+    for (; joinHead < end; ++joinHead) {
+        if (joinHead->operation == LiftedOperation::NOP)
+            continue;
+        if (takenValue)
+            break;
+        takenValue = joinHead;
+    }
+    if (!constantLoad(takenValue) || takenValue->operands[0].value.reg != fall[0]->operands[0].value.reg ||
+        fall[1] + fall[1]->operands[0].value.imm.n != joinHead || joinHead >= end)
+        return false;
+    // a boolean pair is a condition's value and stays with the condition lifting; equal arms are one constant
+    const auto &one = fall[0]->operands[1], &other = takenValue->operands[1];
+    if ((one.type == LiftedOperandType::ImmediateBool && other.type == LiftedOperandType::ImmediateBool) ||
+        (one.type == other.type && (one.type == LiftedOperandType::ImmediateNil ||
+                                    (one.type == LiftedOperandType::ImmediateBool && one.value.imm.b == other.value.imm.b) ||
+                                    (one.type == LiftedOperandType::ImmediateInteger && one.value.imm.n == other.value.imm.n) ||
+                                    (one.type == LiftedOperandType::ImmediateConstant && one.value.imm.k == other.value.imm.k))))
+        return false;
+    // only the branch and the fallthrough jump may enter the region or the join; a join that loops back is a
+    // loop's exit test, whose shape the loop recovery reads
+    for (const auto &block : blocks) {
+        if (!block.lpHead || block.lpHead <= branch || block.lpHead > joinHead)
+            continue;
+        const size_t expected = block.lpHead == joinHead ? 2 : 1;
+        if (block.predecessors.size() != expected)
+            return false;
+        const auto loopsBack = [&](uint32_t succ) {
+            const auto &next = blocks[succ];
+            if (next.lpHead && next.lpHead <= branch)
+                return true;
+            // the back edge can sit in a block of its own
+            return next.lpHead == next.lpTail && next.lpTail && next.lpTail->operation == LiftedOperation::JUMP && next.successors.size() == 1 &&
+                   blocks[next.successors[0]].lpHead && blocks[next.successors[0]].lpHead <= branch;
+        };
+        if (block.lpHead == joinHead && std::ranges::any_of(block.successors, loopsBack))
+            return false;
+    }
+    fallLoad = fall[0];
+    fallJump = fall[1];
+    takenLoad = takenValue;
+    return true;
 }
 
 void ControlFlowAnalyzer::OptimizeGraph(AnalyzedFunction &func) {

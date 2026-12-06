@@ -256,14 +256,19 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
     switch (def->operation) {
 
     case LiftedOperation::CONDVALUE: {
-        if (def->operands.size() < 3)
+        if (def->operands.size() < 4)
             return Fission::MakeShared<BooleanLiteralNode>(false);
         const LiftedInstruction branch{
-            static_cast<LiftedOperation>(def->operands[def->operands.size() - 2].value.imm.n), def->instructionIndex,
-            std::vector<LiftedOperand>(def->operands.begin() + 1, def->operands.end() - 2)
+            static_cast<LiftedOperation>(def->operands[def->operands.size() - 3].value.imm.n), def->instructionIndex,
+            std::vector<LiftedOperand>(def->operands.begin() + 1, def->operands.end() - 3)
         };
         auto condition = LiftCondition(&branch);
-        return def->operands.back().value.imm.b ? condition : InvertCondition(condition);
+        const auto &whenTaken = def->operands[def->operands.size() - 2], &otherwise = def->operands.back();
+        if (whenTaken.type == LiftedOperandType::ImmediateBool && otherwise.type == LiftedOperandType::ImmediateBool &&
+            whenTaken.value.imm.b != otherwise.value.imm.b)
+            return whenTaken.value.imm.b ? condition : InvertCondition(condition);
+        // the fallthrough arm is the source's `then` (`c and K1 or K2`)
+        return Fission::MakeShared<IfExpressionNode>(InvertCondition(condition), LiftExpression(otherwise), LiftExpression(whenTaken));
     }
 
     case LiftedOperation::SUBRK:

@@ -190,6 +190,18 @@ TEST_CASE("Roundtrip: a constructor passed straight to a call names an earlier l
     CHECK(ContainsRegex(out, std::regex(R"(table\.insert\(\w+\.inventory,\s*\{\s*id\s*=\s*\w+\.id,\s*count\s*=\s*\w+\s*\}\))")));
 }
 
+TEST_CASE("Roundtrip: a constant choice stays inside the call that takes it", "[Decompiler][Roundtrip]") {
+    const auto out = DecompileOrFail(R"(
+        local function encode(data)
+            return string.format("%d|%d|%d", data.version, next(data.quests) and 1 or 0, data.seen)
+        end
+        return encode({ version = 2, quests = { a = 1 }, seen = 5 })
+    )");
+
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"(return string\.format\("%d\|%d\|%d", \w+\.version, .*next\(\w+\.quests\).*, \w+\.seen\))")));
+}
+
 TEST_CASE("Roundtrip: an elseif chain of returns keeps its shape", "[Decompiler][Roundtrip]") {
     const auto out = DecompileOrFail(R"(
         local function classify(state)
