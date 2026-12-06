@@ -995,35 +995,252 @@ class DeclarationHoister {
         });
     }
 
+    // Scoped name resolution for closure mentions: a read resolves to a binding declared in the
+    // function (parameter, local, call result, loop variable, local function) when it is in scope at
+    // the read. Only reads that stay unresolved reach an enclosing function or global.
+    using ScopeChain = std::vector<std::unordered_set<std::string>>;
+
+    static bool IsActive(const ScopeChain &scopes, const std::string &name) {
+        return std::ranges::any_of(scopes, [&](const auto &scope) { return scope.contains(name); });
+    }
+
+    static void DeclareName(ScopeChain &scopes, const std::shared_ptr<Expression> &identifier) {
+        if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(identifier); id && id->identifier)
+            scopes.back().insert(id->identifier->name);
+    }
+
+    static void DeclareFunctionArguments(const FunctionDeclarationNode &fn, ScopeChain &scopes) {
+        for (const auto &argument : fn.argumentsNames | std::views::values)
+            if (argument)
+                DeclareName(scopes, argument->argumentName);
+    }
+
+    static void WalkExprOuterReads(const std::shared_ptr<Expression> &expression, const ScopeChain &scopes, MentionSet &out) {
+        if (!expression)
+            return;
+        switch (expression->nodeKind) {
+        case ASTNodeKind::IdentifierExpression:
+            if (const auto id = std::static_pointer_cast<IdentifierExpressionNode>(expression); id->identifier && !IsActive(scopes, id->identifier->name))
+                out.names.insert(id->identifier->name);
+            return;
+        case ASTNodeKind::MemberExpression: {
+            const auto member = std::static_pointer_cast<MemberExpressionNode>(expression);
+            WalkExprOuterReads(member->table, scopes, out); // `.key` is a field name, not a read
+            return;
+        }
+        case ASTNodeKind::IndexExpression: {
+            const auto index = std::static_pointer_cast<IndexExpressionNode>(expression);
+            WalkExprOuterReads(index->left, scopes, out);
+            WalkExprOuterReads(index->right, scopes, out);
+            return;
+        }
+        case ASTNodeKind::TableBinaryExpression: {
+            const auto binary = std::static_pointer_cast<TableBinaryExpressionNode>(expression);
+            WalkExprOuterReads(binary->left, scopes, out);
+            WalkExprOuterReads(binary->right, scopes, out);
+            return;
+        }
+        case ASTNodeKind::BinaryExpression: {
+            const auto binary = std::static_pointer_cast<BinaryExpressionNode>(expression);
+            if (binary->op == "=") {
+                WalkExprOuterReads(binary->right, scopes, out); // table entry key
+                return;
+            }
+            WalkExprOuterReads(binary->left, scopes, out);
+            WalkExprOuterReads(binary->right, scopes, out);
+            return;
+        }
+        case ASTNodeKind::CallExpression: {
+            const auto call = std::static_pointer_cast<CallExpressionNode>(expression);
+            WalkExprOuterReads(call->callee, scopes, out);
+            for (const auto &argument : call->arguments)
+                WalkExprOuterReads(argument, scopes, out);
+            return;
+        }
+        case ASTNodeKind::MethodCallExpression: {
+            const auto call = std::static_pointer_cast<NameCallExpressionNode>(expression);
+            WalkExprOuterReads(call->calledOn, scopes, out);
+            for (const auto &argument : call->arguments)
+                WalkExprOuterReads(argument, scopes, out);
+            return;
+        }
+        case ASTNodeKind::FunctionDeclarationNode: {
+            const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expression);
+            if (fn->lpFunctionBody) {
+                ScopeChain inner = scopes;
+                inner.emplace_back();
+                DeclareFunctionArguments(*fn, inner);
+                for (const auto &statement : fn->lpFunctionBody->body)
+                    WalkStmtOuterReads(statement, inner, out);
+            }
+            return;
+        }
+        default:
+            ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { WalkExprOuterReads(child, scopes, out); });
+            return;
+        }
+    }
+
+    static void DeclareCallResults(const std::shared_ptr<Expression> &expression, ScopeChain &scopes) {
+        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression); call && call->bIsLocalDeclaration)
+            for (const auto &ret : call->rets)
+                DeclareName(scopes, ret);
+        else if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression); call && call->bIsLocalDeclaration)
+            for (const auto &ret : call->rets)
+                DeclareName(scopes, ret);
+    }
+
+    static void WalkStmtOuterReads(const std::shared_ptr<Statement> &statement, ScopeChain &scopes, MentionSet &out) {
+        if (!statement)
+            return;
+        switch (statement->nodeKind) {
+        case ASTNodeKind::VariableDeclaration: {
+            const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(statement);
+            WalkExprOuterReads(declaration->value, scopes, out);
+            DeclareName(scopes, declaration->identifier);
+            return;
+        }
+        case ASTNodeKind::AssignmentStatement: {
+            const auto assignment = std::static_pointer_cast<AssignmentStatementNode>(statement);
+            if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(assignment->left); id && id->identifier) {
+                if (!IsActive(scopes, id->identifier->name))
+                    out.names.insert(id->identifier->name);
+            } else {
+                WalkExprOuterReads(assignment->left, scopes, out);
+            }
+            WalkExprOuterReads(assignment->right, scopes, out);
+            return;
+        }
+        case ASTNodeKind::CompoundAssignment: {
+            const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(statement);
+            WalkExprOuterReads(compound->left, scopes, out);
+            WalkExprOuterReads(compound->right, scopes, out);
+            return;
+        }
+        case ASTNodeKind::ExpressionStatement: {
+            const auto expression = std::static_pointer_cast<ExpressionStatementNode>(statement);
+            WalkExprOuterReads(expression->expression, scopes, out);
+            DeclareCallResults(expression->expression, scopes);
+            return;
+        }
+        case ASTNodeKind::ReturnExpression: {
+            const auto ret = std::static_pointer_cast<ReturnStatementNode>(statement);
+            for (const auto &value : ret->returnValues)
+                WalkExprOuterReads(value, scopes, out);
+            return;
+        }
+        case ASTNodeKind::IfStatement: {
+            const auto branch = std::static_pointer_cast<IfStatementNode>(statement);
+            WalkExprOuterReads(branch->condition, scopes, out);
+            if (branch->thenBranch) {
+                ScopeChain inner = scopes;
+                inner.emplace_back();
+                for (const auto &child : branch->thenBranch->body)
+                    WalkStmtOuterReads(child, inner, out);
+            }
+            if (branch->elseBranch) {
+                ScopeChain inner = scopes;
+                inner.emplace_back();
+                for (const auto &child : branch->elseBranch->body)
+                    WalkStmtOuterReads(child, inner, out);
+            }
+            return;
+        }
+        case ASTNodeKind::WhileStatement: {
+            const auto loop = std::static_pointer_cast<WhileStatementNode>(statement);
+            WalkExprOuterReads(loop->condition, scopes, out);
+            if (loop->body) {
+                ScopeChain inner = scopes;
+                inner.emplace_back();
+                for (const auto &child : loop->body->body)
+                    WalkStmtOuterReads(child, inner, out);
+            }
+            return;
+        }
+        case ASTNodeKind::RepeatStatement: {
+            const auto loop = std::static_pointer_cast<RepeatStatementNode>(statement);
+            ScopeChain inner = scopes;
+            inner.emplace_back();
+            if (loop->body)
+                for (const auto &child : loop->body->body)
+                    WalkStmtOuterReads(child, inner, out);
+            WalkExprOuterReads(loop->condition, inner, out);
+            return;
+        }
+        case ASTNodeKind::ForNumeric: {
+            const auto loop = std::static_pointer_cast<ForNumericNode>(statement);
+            WalkExprOuterReads(loop->startVariable, scopes, out);
+            WalkExprOuterReads(loop->increaseBy, scopes, out);
+            WalkExprOuterReads(loop->maxIncreased, scopes, out);
+            ScopeChain inner = scopes;
+            inner.emplace_back();
+            DeclareName(inner, loop->loopVariable);
+            if (loop->lpLoopBody)
+                for (const auto &child : loop->lpLoopBody->body)
+                    WalkStmtOuterReads(child, inner, out);
+            return;
+        }
+        case ASTNodeKind::ForGeneral: {
+            const auto loop = std::static_pointer_cast<ForGeneralNode>(statement);
+            WalkExprOuterReads(loop->generator, scopes, out);
+            WalkExprOuterReads(loop->state, scopes, out);
+            WalkExprOuterReads(loop->index, scopes, out);
+            ScopeChain inner = scopes;
+            inner.emplace_back();
+            for (const auto &variable : loop->loopVariables)
+                DeclareName(inner, variable);
+            if (loop->body)
+                for (const auto &child : loop->body->body)
+                    WalkStmtOuterReads(child, inner, out);
+            return;
+        }
+        case ASTNodeKind::FunctionDeclarationNode: {
+            const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(statement);
+            if (fn->bIsLocalDeclaration) {
+                if (!fn->functionName.empty())
+                    scopes.back().insert(fn->functionName);
+            }
+            if (fn->lpFunctionBody) {
+                ScopeChain inner = scopes;
+                inner.emplace_back();
+                DeclareFunctionArguments(*fn, inner);
+                for (const auto &child : fn->lpFunctionBody->body)
+                    WalkStmtOuterReads(child, inner, out);
+            }
+            return;
+        }
+        case ASTNodeKind::BlockStatement: {
+            const auto block = std::static_pointer_cast<BlockStatementNode>(statement);
+            ScopeChain inner = scopes;
+            inner.emplace_back();
+            for (const auto &child : block->body)
+                WalkStmtOuterReads(child, inner, out);
+            return;
+        }
+        case ASTNodeKind::Comment:
+        case ASTNodeKind::BreakStatement:
+        case ASTNodeKind::ContinueStatement:
+            return;
+        default:
+            out.everything = true;
+            return;
+        }
+    }
+
     // a closure reaches outer locals only through captures; its own same-named locals are not outer uses
     static void CollectFunctionMentions(const FunctionDeclarationNode &fn, MentionSet &out) {
         if (!fn.lpFunctionBody)
             return;
         MentionSet inner;
-        std::unordered_set<std::string> own;
-        for (const auto &argument : fn.argumentsNames | std::views::values)
-            if (auto id = argument ? std::dynamic_pointer_cast<IdentifierExpressionNode>(argument->argumentName) : nullptr; id && id->identifier)
-                own.insert(id->identifier->name);
-        for (const auto &c : fn.lpFunctionBody->body) {
-            CollectStatementMentions(c, inner);
-            CollectOwnDeclarations(c, own);
-        }
+        ScopeChain scopes(1);
+        DeclareFunctionArguments(fn, scopes);
+        for (const auto &c : fn.lpFunctionBody->body)
+            WalkStmtOuterReads(c, scopes, inner);
         out.everything |= inner.everything;
         for (const auto &name : inner.names)
-            if (!own.contains(name) || fn.capturedNames.contains(name))
-                out.names.insert(name);
-    }
-
-    static void CollectOwnDeclarations(const std::shared_ptr<Statement> &s, std::unordered_set<std::string> &own) {
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(s)) {
-            if (const auto name = DeclName(decl); !name.empty())
-                own.insert(name);
-            return;
-        }
-        ForEachChildBlock(s, [&](const std::vector<std::shared_ptr<Statement>> &body) {
-            for (const auto &c : body)
-                CollectOwnDeclarations(c, own);
-        });
+            out.names.insert(name);
+        for (const auto &name : fn.capturedNames)
+            out.names.insert(name);
     }
 
     static void CollectExprMentions(const std::shared_ptr<Expression> &e, MentionSet &out) {

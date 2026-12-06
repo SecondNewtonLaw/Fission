@@ -1055,6 +1055,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // A bare prologue local whose uses are dominated by one write in disjoint branches becomes a
     // per-branch declaration, removing the entry LOADNIL without sharing a value across branches.
     timeRewriter("Local Declaration Splitter", [&] { LocalDeclarationSplitter{}.Run(liftedAST.statements); });
+    // Scoped mention resolution can leave a bare declaration above the write that initializes it;
+    // sink those so the binding sits at its first use instead of shifting register first-use order.
+    timeRewriter("Leading Declaration Sink (late)", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "AST rewrites changed root statement count from {} to {}", statementsBeforeRewrite, liftedAST.statements.size()
