@@ -4751,15 +4751,70 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                              (genDef->operation == LiftedOperation::CALL || genDef->operation == LiftedOperation::CALLFB ||
                               genDef->operation == LiftedOperation::NAMECALL));
 
+                        auto hoistGeneratorTable = [&](std::shared_ptr<Expression> &generator) {
+                            // `for k, v in pairs({...})`: the constructor is evaluated once at the loop
+                            // header either way; `local t = {...}` is the source shape and keeps the
+                            // register layout. Use a fresh name no other binding uses so a repeat's
+                            // until condition can never resolve to it.
+                            const auto call = std::dynamic_pointer_cast<CallExpressionNode>(generator);
+                            if (!call || call->arguments.size() != 1)
+                                return;
+                            const auto callee = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->callee);
+                            const auto table = AsLiteral<TableLiteralNode>(call->arguments.front());
+                            if (!callee || !callee->identifier || !table ||
+                                (callee->identifier->name != "pairs" && callee->identifier->name != "ipairs" && callee->identifier->name != "next"))
+                                return;
+                            // A spread vararg constructor (`ipairs({...})`) is a source-level capture of
+                            // the varargs; keep it inline in the header.
+                            if (std::ranges::any_of(table->expressions, [](const auto &entry) {
+                                    return entry && entry->nodeKind == ASTNodeKind::VarArgExpression;
+                                }))
+                                return;
+                            const auto occupied = [&](const std::string &candidate) {
+                                if (m_currentFunction->enclosingNames.contains(candidate))
+                                    return true;
+                                for (const auto &entry : m_currentFunction->variableNames)
+                                    if (entry.second == candidate)
+                                        return true;
+                                for (const auto &entry : m_currentFunction->ssaOverrides)
+                                    if (entry.second == candidate)
+                                        return true;
+                                for (const auto &entry : m_currentFunction->globalRegNames)
+                                    if (entry.second == candidate)
+                                        return true;
+                                for (const auto &entry : m_currentFunction->upvalueNames)
+                                    if (entry.second == candidate)
+                                        return true;
+                                for (const auto &debugLocal : m_currentFunction->lpLiftedFunction->lpDeserialized->locvars)
+                                    if (debugLocal.varname == candidate)
+                                        return true;
+                                return false;
+                            };
+                            std::string tableName;
+                            for (int candidate = 1000; tableName.empty(); ++candidate) {
+                                const std::string attempt = std::format("v{}", candidate);
+                                if (!occupied(attempt))
+                                    tableName = attempt;
+                            }
+                            call->arguments.front() = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(tableName));
+                            stmts.push_back(
+                                Fission::MakeShared<VariableDeclarationNode>(
+                                    Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(tableName)), table
+                                )
+                            );
+                        };
+
                         if (allFromSameCall) {
                             // e.g. for k,v in pairs(t) do; the call returns 3 values
                             forNode->generator = LiftCall(*genDef, genDef->instructionIndex, true);
+                            hoistGeneratorTable(forNode->generator);
                             forNode->state = nullptr;
                             forNode->index = nullptr;
                         } else {
                             op.value.reg = baseReg;
                             op.ssaVersion = genVer;
                             forNode->generator = LiftExpression(op, false);
+                            hoistGeneratorTable(forNode->generator);
 
                             // The prep's nil state/control loads were consumed above (skipped, not declared),
                             // so do not let LiftExpression resolve them as a recycled register's name.

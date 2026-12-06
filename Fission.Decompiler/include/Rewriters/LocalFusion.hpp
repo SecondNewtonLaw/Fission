@@ -553,6 +553,10 @@ class LocalFusion : public ASTRewriter {
         // the shape the export rewriter reconstructs `export` declarations from.
         if (AsLiteral<TableLiteralNode>(declaration->value) && ReturnValuesTableFreeze(stmts[index + 1]))
             return false;
+        // `local t = {...}; for k, v in pairs(t)` is the source idiom; the constructor belongs in the
+        // declaration, not the loop header.
+        if (AsLiteral<TableLiteralNode>(declaration->value) && stmts[index + 1]->nodeKind == ASTNodeKind::ForGeneral)
+            return false;
         if (stmts[index + 1]->nodeKind == ASTNodeKind::CompoundAssignment || stmts[index + 1]->nodeKind == ASTNodeKind::FunctionDeclarationNode ||
             stmts[index + 1]->nodeKind == ASTNodeKind::WhileStatement || stmts[index + 1]->nodeKind == ASTNodeKind::RepeatStatement ||
             stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric)
