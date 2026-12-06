@@ -1,4 +1,4 @@
-name: Release Fission Server
+name: Release Fission
 
 on:
   workflow_dispatch:
@@ -110,7 +110,7 @@ jobs:
         run: cmake -S . -B build -DBUILD_TESTING=OFF -DUSE_CCACHE=OFF "-DFISSION_VERSION=${{ matrix.version_ref }}" ${{ matrix.configure_args }}
 
       - name: Build
-        run: cmake --build build --config Release --target Fission.Server.CLI --parallel
+        run: cmake --build build --config Release --target Fission.Server.CLI Fission.Batch Fission.Batch.Worker --parallel
 
       - name: Smoke test Linux server
         if: runner.os == 'Linux'
@@ -132,7 +132,15 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp "${{ matrix.binary_path }}" "dist/${{ matrix.artifact_filename }}"
+          server_path="${{ matrix.binary_path }}"
+          batch_path="${server_path/Fission.Server/Fission.Batch}"
+          worker_path="${server_path/Fission.Server/Fission.Batch.Worker}"
+          artifact="${{ matrix.artifact }}"
+          base="${server_path##*/}"
+          ext="${base#Fission.Server}"
+          cp "$server_path" "dist/${{ matrix.artifact_filename }}"
+          cp "$batch_path" "dist/${artifact/fission-server/fission-batch}${ext}"
+          cp "$worker_path" "dist/${artifact/fission-server/fission-batch-worker}${ext}"
           chmod +x dist/*
 
       - name: Upload artifact
@@ -226,7 +234,7 @@ jobs:
         with:
           tag_name: ${{ inputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: Fission Server ${{ inputs.tag }}
+          name: Fission ${{ inputs.tag }}
           body: ${{ inputs.description }}
           draft: ${{ inputs.draft }}
           prerelease: ${{ inputs.prerelease }}
