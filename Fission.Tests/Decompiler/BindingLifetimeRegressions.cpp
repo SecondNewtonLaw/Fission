@@ -110,6 +110,21 @@ return migrate)LUA");
     CHECK(sameLine);
 }
 
+TEST_CASE("Effectful assert condition fuses into the call", "[Decompiler][LocalFusion]") {
+    const int previousDebugLevel = fuzz::debugLevel;
+    fuzz::debugLevel = 1;
+    const auto result = fuzz::FullDecompile(R"LUA(local function check(buf)
+    local ok = buffer.readi32(buf, 0) == 1
+    assert(ok, "bad header")
+    return true
+end
+return check)LUA");
+    fuzz::debugLevel = previousDebugLevel;
+    REQUIRE(result.code == DecompileResult::Success);
+    INFO(result.output);
+    CHECK(result.output.find("assert(buffer.readi32") != std::string::npos);
+}
+
 TEST_CASE("Repeat condition sees value selected after an early break", "[Decompiler][BindingLifetime][RepeatConditionScope]") {
     bool declarationPlacementOnly = false;
     SECTION("declaration placement") { declarationPlacementOnly = true; }

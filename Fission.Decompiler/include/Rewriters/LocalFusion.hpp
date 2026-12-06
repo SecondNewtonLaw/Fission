@@ -563,8 +563,18 @@ class LocalFusion : public ASTRewriter {
         } else {
             return false;
         }
-        if (!IsGeneratedTemp(name) || !IsMovableValue(sourceValue))
+        if (!IsGeneratedTemp(name))
             return false;
+        const bool movable = IsMovableValue(sourceValue);
+        if (!movable) {
+            // Moving an effectful value one statement later is only safe when the consumer evaluates
+            // nothing observable before it. `local c = <call>; assert(c, msg)` is that shape: the
+            // callee is a plain name and the value is its first argument.
+            const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmts[index + 1]);
+            const auto call = expression ? std::dynamic_pointer_cast<CallExpressionNode>(expression->expression) : nullptr;
+            if (!call || call->arguments.empty() || IdentifierName(call->callee).empty() || !ContainsName(call->arguments.front(), name))
+                return false;
+        }
         if (fromAssignment) {
             // An assignment to a temp that still has a declaration in this block is a rebind of that
             // local, not a fresh temporary: the source declared it and the store is its use.
