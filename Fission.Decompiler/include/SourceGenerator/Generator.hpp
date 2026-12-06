@@ -119,6 +119,11 @@ class SourceGenerator : public Visitor {
     }
 
     void EmitPrefix(const std::shared_ptr<Expression> &e) {
+        // A truncated vararg already renders as `(...)`; wrapping it again gives `((...))`.
+        if (const auto vararg = std::dynamic_pointer_cast<VarArgExpression>(e); vararg && vararg->bAdjustToOne) {
+            vararg->Accept(this);
+            return;
+        }
         if (e == nullptr || (IsPrefixSafe(e) && !RendersAsInterpolation(e))) {
             if (e != nullptr)
                 e->Accept(this);

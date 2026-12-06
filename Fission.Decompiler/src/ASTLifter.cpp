@@ -6579,6 +6579,31 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             const auto *def = m_currentFunction->GetDefinition(inst.operands[0]);
             if (def == &inst) {
                 auto isDefined = m_definedRegisters.contains(inst.operands[0].value.reg);
+                // Without debug locals a recycled register keeps its old name. When the previous
+                // value is dead and never captured, a fresh constructor is a new binding, not a
+                // write to the old local: declaring it keeps `local t = {}` from becoming `t = {}`
+                // and attaching the following method stores to the stale value.
+                if (isDefined && (inst.operation == LiftedOperation::NEWTABLE || inst.operation == LiftedOperation::DUPTABLE)) {
+                    const auto current = SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
+                    bool startsNewBinding = true;
+                    for (const auto &[ref, users] : m_currentFunction->users) {
+                        if (ref.regIndex != current.regIndex || ref.version >= current.version)
+                            continue;
+                        if (m_referenceCapturedValues.contains(ref)) {
+                            startsNewBinding = false;
+                            break;
+                        }
+                        for (const auto *user : users)
+                            if (user->instructionIndex > inst.instructionIndex) {
+                                startsNewBinding = false;
+                                break;
+                            }
+                        if (!startsNewBinding)
+                            break;
+                    }
+                    if (startsNewBinding)
+                        isDefined = false;
+                }
                 auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(inst.operands[0])));
                 if (inst.operation == LiftedOperation::NEWTABLE)
                     if (const auto *setList = delayedVariadicSetList(inst); setList)

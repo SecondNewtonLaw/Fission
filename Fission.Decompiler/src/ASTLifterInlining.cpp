@@ -653,6 +653,58 @@ std::optional<bool> ASTLifter::InlinesConstructor(const LiftedInstruction *inst)
                     user->operation == LiftedOperation::SETTABLEKS || user->operation == LiftedOperation::SETTABLEN) &&
                    user->operands.size() > table && user->operands[table].value.reg == defRef.regIndex && user->operands[table].ssaVersion == defRef.version;
         };
+        // A bare constructor that reaches a generic-for generator is read once, at the loop header,
+        // so the inline path re-creates it after the statements built before the loop and renumbers
+        // those locals. Keep the binding at its definition instead.
+        bool genericForGenerator = false;
+        {
+            SSARef current = defRef;
+            for (int step = 0; step < 8 && !genericForGenerator; ++step) {
+                const auto consumers = m_currentFunction->users.find(current);
+                if (consumers == m_currentFunction->users.end())
+                    break;
+                const LiftedInstruction *copy = nullptr;
+                for (const auto *user : consumers->second) {
+                    if (user->operation == LiftedOperation::MOVE) {
+                        copy = user;
+                        continue;
+                    }
+                    if (user->operation != LiftedOperation::CALL && user->operation != LiftedOperation::CALLFB && user->operation != LiftedOperation::NAMECALL)
+                        continue;
+                    if (user->operands.empty() || user->operands[0].type != LiftedOperandType::Register)
+                        continue;
+                    const int32_t callBase = user->operands[0].value.reg;
+                    for (const auto &candidate : m_currentFunction->lpLiftedFunction->instructions) {
+                        if (candidate.operation != LiftedOperation::FORGPREP && candidate.operation != LiftedOperation::FORGPREP_NEXT &&
+                            candidate.operation != LiftedOperation::FORGPREP_INEXT)
+                            continue;
+                        if (!candidate.operands.empty() && candidate.operands[0].type == LiftedOperandType::Register &&
+                            candidate.operands[0].value.reg == callBase && candidate.instructionIndex > user->instructionIndex) {
+                            genericForGenerator = true;
+                            break;
+                        }
+                    }
+                }
+                if (!copy)
+                    break;
+                const auto outputs = m_defsByInstruction.find(copy);
+                if (outputs == m_defsByInstruction.end() || outputs->second.size() != 1)
+                    break;
+                current = outputs->second.front();
+            }
+        }
+        const bool spreadsVarArgs = users != m_currentFunction->users.end() && std::ranges::any_of(users->second, [&](const LiftedInstruction *user) {
+                                        if (user->operation != LiftedOperation::SETLIST)
+                                            return false;
+                                        return std::ranges::any_of(SetListElements(*user), [&](const LiftedOperand &element) {
+                                            const auto *definition = m_currentFunction->GetDefinition(element);
+                                            return definition && definition->operation == LiftedOperation::GETVARARGS;
+                                        });
+                                    });
+        if (genericForGenerator && users != m_currentFunction->users.end() && !spreadsVarArgs && std::ranges::none_of(users->second, ownStore)) {
+            ExplainKeep(inst, "constructor feeds a generic-for generator");
+            return false;
+        }
         if (users != m_currentFunction->users.end() &&
             std::ranges::any_of(users->second, [&](const LiftedInstruction *user) { return ownStore(user) && user->operation != LiftedOperation::SETLIST; })) {
             boost::unordered_flat_set<const LiftedInstruction *> readers;

@@ -73,6 +73,22 @@ return first(), second(), v0 == v1
     );
 }
 
+TEST_CASE("A dead table local frees its register for a new binding", "[Decompiler][BindingLifetime][RegisterReuse]") {
+    const int previousDebugLevel = fuzz::debugLevel;
+    fuzz::debugLevel = 1;
+    BindingLifetimeRegressions::CheckResult(
+        R"LUA(
+local first = { name = "first" }
+local firstSeen = first.name
+local second = {}
+function second.new(value) return value + 1 end
+return firstSeen, second.new(2)
+)LUA",
+        "return: first\t3\n"
+    );
+    fuzz::debugLevel = previousDebugLevel;
+}
+
 TEST_CASE("Repeat condition sees value selected after an early break", "[Decompiler][BindingLifetime][RepeatConditionScope]") {
     bool declarationPlacementOnly = false;
     SECTION("declaration placement") { declarationPlacementOnly = true; }
