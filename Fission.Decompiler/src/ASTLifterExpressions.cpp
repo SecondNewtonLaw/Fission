@@ -1256,13 +1256,15 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
         }
         return true;
     };
-    // a local declared before this local table is named in its constructor as-is
+    // a local declared before this table is named in its constructor as-is
     auto earlierLocal = [&](const LiftedOperand &value) {
-        if (!tableIsLocal || value.type != LiftedOperandType::Register || IsDiamondBoolLoad(value))
+        if (value.type != LiftedOperandType::Register || IsDiamondBoolLoad(value))
             return false;
         const auto *def = m_currentFunction->GetDefinition(value);
         if (!def || ShouldInline(def) || isLaterName(def))
             return false;
+        if (!tableIsLocal)
+            return def->operation != LiftedOperation::NEWCLOSURE && def->operation != LiftedOperation::DUPCLOSURE;
         // a closure read more than once is declared by name; a single-use one renders in place
         return (def->operation != LiftedOperation::NEWCLOSURE && def->operation != LiftedOperation::DUPCLOSURE) || !m_currentFunction->IsSingleUse(value) ||
                !m_inlineableClosures.contains({static_cast<uint8_t>(value.value.reg), value.ssaVersion});

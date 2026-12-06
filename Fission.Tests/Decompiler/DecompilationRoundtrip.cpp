@@ -176,6 +176,20 @@ TEST_CASE("Roundtrip: a call folds into a constant operand on its own line only"
     CHECK(ContainsRegex(out, std::regex(R"((?:local|const)\s+(\w+)\s*=\s*math\.floor\(\w+\)\s+return\s+\1\s*\+\s*3,\s*tonumber\(\w+\.y\)\s*\+\s*1,)")));
 }
 
+TEST_CASE("Roundtrip: a constructor passed straight to a call names an earlier local", "[Decompiler][Roundtrip]") {
+    const auto out = DecompileOrFail(R"(
+        local function add(result, stack)
+            local count = math.clamp(math.floor(stack.count), 1, 99)
+            table.insert(result.inventory, { id = stack.id, count = count })
+            return #result.inventory
+        end
+        return add({ inventory = {} }, { id = "a", count = 3 })
+    )");
+
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"(table\.insert\(\w+\.inventory,\s*\{\s*id\s*=\s*\w+\.id,\s*count\s*=\s*\w+\s*\}\))")));
+}
+
 TEST_CASE("Roundtrip: an elseif chain of returns keeps its shape", "[Decompiler][Roundtrip]") {
     const auto out = DecompileOrFail(R"(
         local function classify(state)
