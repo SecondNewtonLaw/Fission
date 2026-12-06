@@ -543,19 +543,43 @@ class LocalFusion : public ASTRewriter {
     }
 
     bool TryFuseAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t index) {
-        const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
-        if (!declaration || !declaration->value || declaration->type.has_value() || declaration->bExported)
+        std::string name;
+        std::shared_ptr<Expression> sourceValue;
+        bool fromAssignment = false;
+        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index])) {
+            if (!declaration->value || declaration->type.has_value() || declaration->bExported)
+                return false;
+            name = IdentifierName(declaration->identifier);
+            sourceValue = declaration->value;
+        } else if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[index])) {
+            // A generated temp whose declaration was already fused can still receive its value in a
+            // later statement (`local x = ...` removed, then `x = ...`). Treat that first write as a
+            // definition, but never move a source binding.
+            name = IdentifierName(assignment->left);
+            sourceValue = assignment->right;
+            fromAssignment = true;
+            if (!sourceValue)
+                return false;
+        } else {
             return false;
-        const std::string name = IdentifierName(declaration->identifier);
-        if (!IsGeneratedTemp(name) || !IsMovableValue(declaration->value))
+        }
+        if (!IsGeneratedTemp(name) || !IsMovableValue(sourceValue))
             return false;
+        if (fromAssignment) {
+            // An assignment to a temp that still has a declaration in this block is a rebind of that
+            // local, not a fresh temporary: the source declared it and the store is its use.
+            for (const auto &statement : stmts)
+                if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement);
+                    declaration && IdentifierName(declaration->identifier) == name)
+                    return false;
+        }
         // An exported chunk is `local T = {...}; return table.freeze(T)`; inlining the table erases
         // the shape the export rewriter reconstructs `export` declarations from.
-        if (AsLiteral<TableLiteralNode>(declaration->value) && ReturnValuesTableFreeze(stmts[index + 1]))
+        if (AsLiteral<TableLiteralNode>(sourceValue) && ReturnValuesTableFreeze(stmts[index + 1]))
             return false;
         // `local t = {...}; for k, v in pairs(t)` is the source idiom; the constructor belongs in the
         // declaration, not the loop header.
-        if (AsLiteral<TableLiteralNode>(declaration->value) && stmts[index + 1]->nodeKind == ASTNodeKind::ForGeneral)
+        if (AsLiteral<TableLiteralNode>(sourceValue) && stmts[index + 1]->nodeKind == ASTNodeKind::ForGeneral)
             return false;
         if (stmts[index + 1]->nodeKind == ASTNodeKind::CompoundAssignment || stmts[index + 1]->nodeKind == ASTNodeKind::FunctionDeclarationNode ||
             stmts[index + 1]->nodeKind == ASTNodeKind::WhileStatement || stmts[index + 1]->nodeKind == ASTNodeKind::RepeatStatement ||
@@ -570,13 +594,11 @@ class LocalFusion : public ASTRewriter {
         // Moving a value that can invoke a metamethod (index, arithmetic, concat, compare, call) into
         // the consumer would place it after anything the consumer evaluates first. `return calls,
         // result.value` must read `calls` only after the arithmetic ran, so refuse that placement.
-        if (!IsEffectFreeValue(declaration->value) && PrecededByObservable(stmts[index + 1], name))
+        if (!IsEffectFreeValue(sourceValue) && PrecededByObservable(stmts[index + 1], name))
             return false;
 
         // The value is consumed by the very next statement. A later read would see whatever the
         // register holds then, which is safe only after an unconditional overwrite of this binding.
-        // Only stateless-inspection consumers gain the relaxed rule; other consumers keep the strict
-        // no-other-mention requirement so a reused register cannot silently reorder an evaluation.
         if (StatementInspectsName(stmts[index + 1], name)) {
             for (size_t other = index + 2; other < stmts.size(); ++other) {
                 if (IsDirectOverwrite(stmts[other], name))
@@ -587,9 +609,19 @@ class LocalFusion : public ASTRewriter {
                     return false;
             }
         } else {
+            // `local t = expr; target = t` is the source shape `target = expr`; a later temp rebind is
+            // not a read of this binding. Other consumers keep the no-other-mention rule: a declaration
+            // that a source local used once should stay a declaration.
+            bool consumerStoresTemp = false;
+            if (const auto nextAssignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[index + 1]); nextAssignment && nextAssignment->right)
+                consumerStoresTemp = IdentifierName(nextAssignment->right) == name;
+            const bool allowRebind = fromAssignment || consumerStoresTemp;
             for (size_t other = 0; other < stmts.size(); ++other) {
                 if (other == index || other == index + 1)
                     continue;
+                // A rebind ends this binding's lifetime; later reads belong to the new value.
+                if (allowRebind && other > index + 1 && IsDirectOverwrite(stmts[other], name))
+                    break;
                 Usage usage;
                 CountStatement(stmts[other], name, usage);
                 if (usage.reads != 0 || usage.writes != 0 || usage.captured)
@@ -597,7 +629,7 @@ class LocalFusion : public ASTRewriter {
             }
         }
 
-        auto value = declaration->value;
+        auto value = sourceValue;
         if (!ReplaceReadInStatement(stmts[index + 1], name, value))
             return false;
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));

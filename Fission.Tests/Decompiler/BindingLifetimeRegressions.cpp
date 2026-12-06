@@ -84,9 +84,30 @@ local second = {}
 function second.new(value) return value + 1 end
 return firstSeen, second.new(2)
 )LUA",
-        "return: first\t3\n"
+        "return: \"first\"\t3\n"
     );
     fuzz::debugLevel = previousDebugLevel;
+}
+
+TEST_CASE("Temp fallback assignment fuses into its table store", "[Decompiler][LocalFusion]") {
+    const int previousDebugLevel = fuzz::debugLevel;
+    fuzz::debugLevel = 1;
+    const auto result = fuzz::FullDecompile(R"LUA(local function migrate(data)
+    data.quests = data.quests or {}
+    data.settings = data.settings or { music = true, sfx = true }
+    return data
+end
+return migrate)LUA");
+    fuzz::debugLevel = previousDebugLevel;
+    REQUIRE(result.code == DecompileResult::Success);
+    INFO(result.output);
+    const size_t storePosition = result.output.find(".quests =");
+    const size_t fallbackPosition = storePosition == std::string::npos ? std::string::npos : result.output.find("or {}", storePosition);
+    const size_t lineEnd = storePosition == std::string::npos ? std::string::npos : result.output.find('\n', storePosition);
+    CHECK(storePosition != std::string::npos);
+    CHECK(fallbackPosition != std::string::npos);
+    const bool sameLine = lineEnd == std::string::npos || fallbackPosition < lineEnd;
+    CHECK(sameLine);
 }
 
 TEST_CASE("Repeat condition sees value selected after an early break", "[Decompiler][BindingLifetime][RepeatConditionScope]") {
