@@ -15,28 +15,27 @@ static const std::array<AccessType, 256> kOpcodeAccessTable = [] {
 
     auto set = [&](LiftedOperation op, AccessType type) { table[static_cast<size_t>(op)] = type; };
 
-    for (auto op : {LiftedOperation::SETGLOBAL,      LiftedOperation::SETUPVAL,    LiftedOperation::SETTABLE,      LiftedOperation::SETTABLEKS,
-                    LiftedOperation::SETTABLEN,      LiftedOperation::SETLIST,     LiftedOperation::RETURN,        LiftedOperation::JUMPIF,
-                    LiftedOperation::JUMPIFNOT,      LiftedOperation::JUMPIFEQ,    LiftedOperation::JUMPIFLE,      LiftedOperation::JUMPIFLT,
-                    LiftedOperation::JUMPIFNOTEQ,    LiftedOperation::JUMPIFNOTLE, LiftedOperation::JUMPIFNOTLT,   LiftedOperation::JUMPXEQK,
-                    LiftedOperation::CAPTURE,        LiftedOperation::FASTCALL,    LiftedOperation::FASTPCALL,     LiftedOperation::FASTCALL1,
-                    LiftedOperation::FASTCALL2,      LiftedOperation::FASTCALL2K,  LiftedOperation::FORGLOOP,      LiftedOperation::FORGPREP_NEXT,
-                    LiftedOperation::FORGPREP,
-                    LiftedOperation::FORGPREP_INEXT, LiftedOperation::FORNPREP,    LiftedOperation::FASTCALL3,     LiftedOperation::SETUDATAKS,
-                    LiftedOperation::NEWCLASSMEMBER, LiftedOperation::CMPPROTO,    LiftedOperation::FORNLOOP}) {
+    for (auto op : {LiftedOperation::SETGLOBAL,   LiftedOperation::SETUPVAL,       LiftedOperation::SETTABLE,    LiftedOperation::SETTABLEKS,
+                    LiftedOperation::SETTABLEN,   LiftedOperation::SETLIST,        LiftedOperation::RETURN,      LiftedOperation::JUMPIF,
+                    LiftedOperation::JUMPIFNOT,   LiftedOperation::JUMPIFEQ,       LiftedOperation::JUMPIFLE,    LiftedOperation::JUMPIFLT,
+                    LiftedOperation::JUMPIFNOTEQ, LiftedOperation::JUMPIFNOTLE,    LiftedOperation::JUMPIFNOTLT, LiftedOperation::JUMPXEQK,
+                    LiftedOperation::CAPTURE,     LiftedOperation::FASTCALL,       LiftedOperation::FASTPCALL,   LiftedOperation::FASTCALL1,
+                    LiftedOperation::FASTCALL2,   LiftedOperation::FASTCALL2K,     LiftedOperation::FORGLOOP,    LiftedOperation::FORGPREP_NEXT,
+                    LiftedOperation::FORGPREP,    LiftedOperation::FORGPREP_INEXT, LiftedOperation::FORNPREP,    LiftedOperation::FASTCALL3,
+                    LiftedOperation::SETUDATAKS,  LiftedOperation::NEWCLASSMEMBER, LiftedOperation::CMPPROTO,    LiftedOperation::FORNLOOP}) {
         set(op, AccessType::Read);
     }
 
     for (auto op :
-         {LiftedOperation::LOAD,       LiftedOperation::LOADNJUMP,    LiftedOperation::MOVE,       LiftedOperation::GETGLOBAL,  LiftedOperation::GETUPVAL,
-          LiftedOperation::GETIMPORT,  LiftedOperation::GETTABLE,     LiftedOperation::GETTABLEKS, LiftedOperation::GETTABLEN,  LiftedOperation::NEWCLOSURE,
-          LiftedOperation::NAMECALL,   LiftedOperation::ADD,          LiftedOperation::SUB,        LiftedOperation::MUL,        LiftedOperation::DIV,
-          LiftedOperation::MOD,        LiftedOperation::POW,          LiftedOperation::ADDK,       LiftedOperation::SUBK,       LiftedOperation::MULK,
-          LiftedOperation::DIVK,       LiftedOperation::MODK,         LiftedOperation::POWK,       LiftedOperation::AND,        LiftedOperation::OR,
-          LiftedOperation::ANDK,       LiftedOperation::ORK,          LiftedOperation::NOT,        LiftedOperation::MINUS,      LiftedOperation::LENGTH,
-          LiftedOperation::NEWTABLE,   LiftedOperation::DUPTABLE,     LiftedOperation::GETVARARGS, LiftedOperation::DUPCLOSURE, LiftedOperation::SUBRK,
-          LiftedOperation::CONCAT,     LiftedOperation::DIVRK,        LiftedOperation::IDIV,       LiftedOperation::IDIVK,
-          LiftedOperation::GETUDATAKS, LiftedOperation::NAMECALLUDATA, LiftedOperation::NEWCLASS,      LiftedOperation::CONDVALUE}) {
+         {LiftedOperation::LOAD,          LiftedOperation::LOADNJUMP, LiftedOperation::MOVE,       LiftedOperation::GETGLOBAL,  LiftedOperation::GETUPVAL,
+          LiftedOperation::GETIMPORT,     LiftedOperation::GETTABLE,  LiftedOperation::GETTABLEKS, LiftedOperation::GETTABLEN,  LiftedOperation::NEWCLOSURE,
+          LiftedOperation::NAMECALL,      LiftedOperation::ADD,       LiftedOperation::SUB,        LiftedOperation::MUL,        LiftedOperation::DIV,
+          LiftedOperation::MOD,           LiftedOperation::POW,       LiftedOperation::ADDK,       LiftedOperation::SUBK,       LiftedOperation::MULK,
+          LiftedOperation::DIVK,          LiftedOperation::MODK,      LiftedOperation::POWK,       LiftedOperation::AND,        LiftedOperation::OR,
+          LiftedOperation::ANDK,          LiftedOperation::ORK,       LiftedOperation::NOT,        LiftedOperation::MINUS,      LiftedOperation::LENGTH,
+          LiftedOperation::NEWTABLE,      LiftedOperation::DUPTABLE,  LiftedOperation::GETVARARGS, LiftedOperation::DUPCLOSURE, LiftedOperation::SUBRK,
+          LiftedOperation::CONCAT,        LiftedOperation::DIVRK,     LiftedOperation::IDIV,       LiftedOperation::IDIVK,      LiftedOperation::GETUDATAKS,
+          LiftedOperation::NAMECALLUDATA, LiftedOperation::NEWCLASS,  LiftedOperation::CONDVALUE}) {
         set(op, AccessType::Write);
     }
 
@@ -514,8 +513,10 @@ void SSABuilder::CreatePhiNodes(AnalyzedFunction *lpOriginalFunction, const std:
                     }
 
                     frontierBlock->phiNodes.push_back(std::move(phi));
-                    Explain(*frontierBlock, "inserted phi for R{} because B{} is in B{}'s dominance frontier and R{} is live on entry", reg, frontierId,
-                            blockId, reg);
+                    Explain(
+                        *frontierBlock, "inserted phi for R{} because B{} is in B{}'s dominance frontier and R{} is live on entry", reg, frontierId, blockId,
+                        reg
+                    );
 
                     if (inWorkList[frontierId] != visitedToken) {
                         inWorkList[frontierId] = visitedToken;
@@ -590,6 +591,11 @@ std::vector<int> SSABuilder::RenameBlock(int blockId, AnalyzedFunction &func) {
                         op.ssaVersion = CurrentVersion(reg);
                     }
 
+                    // a fastcall only hints its CALL, which reads the same registers again
+                    if (inst->operation == LiftedOperation::FASTCALL || inst->operation == LiftedOperation::FASTCALL1 ||
+                        inst->operation == LiftedOperation::FASTCALL2 || inst->operation == LiftedOperation::FASTCALL2K ||
+                        inst->operation == LiftedOperation::FASTCALL3)
+                        continue;
                     auto ref = SSARef{reg, CurrentVersion(reg)};
                     func.useCounts[ref]++;
                     func.users[ref].push_back(inst);
@@ -832,8 +838,10 @@ std::vector<int> SSABuilder::RenameBlock(int blockId, AnalyzedFunction &func) {
                     phi.operands[predIndex + 1].ssaVersion = CurrentVersion(reg);
                     func.useCounts[SSARef{reg, CurrentVersion(reg)}]++;
                     func.users[SSARef{static_cast<uint8_t>(reg), CurrentVersion(reg)}].push_back(&phi);
-                    Explain(succ, "phi R{} input[{}] from B{} = R{}#{} from the current dominator stack", reg, predIndex, block.dwBlockId, reg,
-                            phi.operands[predIndex + 1].ssaVersion);
+                    Explain(
+                        succ, "phi R{} input[{}] from B{} = R{}#{} from the current dominator stack", reg, predIndex, block.dwBlockId, reg,
+                        phi.operands[predIndex + 1].ssaVersion
+                    );
                 }
             }
         }
@@ -878,8 +886,10 @@ void SSABuilder::Build(AnalyzedFunction &func) {
     DEBUG_ASSERT(!func.basicBlocks.empty());
     DEBUG_ASSERT(func.lpLiftedFunction != nullptr);
     if (m_debugNotes && m_debugNotes->Enabled())
-        m_debugFunction = std::format("F{} ({})", func.lpLiftedFunction->lpDeserialized ? static_cast<int>(func.lpLiftedFunction->lpDeserialized->bytecodeId) : -1,
-                                      func.lpLiftedFunction->name);
+        m_debugFunction = std::format(
+            "F{} ({})", func.lpLiftedFunction->lpDeserialized ? static_cast<int>(func.lpLiftedFunction->lpDeserialized->bytecodeId) : -1,
+            func.lpLiftedFunction->name
+        );
     int totalRegs = 255;
     if (func.lpLiftedFunction && func.lpLiftedFunction->lpDeserialized) {
         totalRegs = func.lpLiftedFunction->lpDeserialized->maxstacksize;

@@ -517,7 +517,7 @@ class SourceGenerator : public Visitor {
             EmitPrefix(lpNode->callee);
             buffer << "(";
             for (size_t i = 0; i < lpNode->arguments.size(); i++) {
-                lpNode->arguments.at(i)->Accept(this);
+                EmitWithPrecedence(0, lpNode->arguments.at(i).get());
                 if (i < lpNode->arguments.size() - 1)
                     buffer << ", ";
             }
@@ -1033,7 +1033,7 @@ class SourceGenerator : public Visitor {
             lpNode->callWhat->Accept(this);
             buffer << "(";
             for (size_t i = 0; i < lpNode->arguments.size(); i++) {
-                lpNode->arguments.at(i)->Accept(this);
+                EmitWithPrecedence(0, lpNode->arguments.at(i).get());
                 if (i < lpNode->arguments.size() - 1)
                     buffer << ", ";
             }
@@ -1065,7 +1065,7 @@ class SourceGenerator : public Visitor {
             lpNode->callWhat->Accept(this);
             buffer << "(";
             for (size_t i = 0; i < lpNode->arguments.size(); i++) {
-                lpNode->arguments.at(i)->Accept(this);
+                EmitWithPrecedence(0, lpNode->arguments.at(i).get());
                 if (i < lpNode->arguments.size() - 1)
                     buffer << ", ";
             }
