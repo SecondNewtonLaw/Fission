@@ -1674,7 +1674,18 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     }
                     return false;
                 };
-                for (int suffix = 2; shadows(name); ++suffix)
+                // A local that reuses an upvalue's name would capture the upvalue's reads; hostile debug
+                // names can make the two collide, so keep them distinct.
+                const auto upvalueNameTaken = [&](const std::string &candidate) {
+                    for (const auto &[index, upName] : analyzedFunction.upvalueNameOverrides)
+                        if (upName == candidate)
+                            return true;
+                    for (const auto &[index, upName] : analyzedFunction.upvalueNames)
+                        if (upName == candidate)
+                            return true;
+                    return false;
+                };
+                for (int suffix = 2; shadows(name) || upvalueNameTaken(name); ++suffix)
                     name = std::format("{}_{}", baseName, suffix);
                 debugNames[i] = name;
             }
@@ -1835,6 +1846,14 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         std::ranges::sort(definitions, [](const auto &left, const auto &right) { return left.second->instructionIndex < right.second->instructionIndex; });
         std::vector<size_t> nextInBlock;
         boost::unordered_flat_set<SSARef, std::hash<SSARef>> seen;
+        // A nested function restarts SSA numbering, so `v<reg>_<version>` can spell an enclosing
+        // function's local and shadow it. Suffix until it no longer collides.
+        const auto temporaryName = [&](int32_t reg, int32_t version) {
+            std::string name = std::format("v{}_{}", reg, version);
+            for (int suffix = 2; analyzedFunction.enclosingNames.contains(name); ++suffix)
+                name = std::format("v{}_{}_{}", reg, version, suffix);
+            return name;
+        };
         for (size_t i = 0; i + 1 < definitions.size(); ++i) {
             const auto [ref, definition] = definitions[i];
             if (definition->operation == LiftedOperation::NAMECALL || definition->operation == LiftedOperation::NAMECALLUDATA)
@@ -1850,7 +1869,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                user->operands[0].type == LiftedOperandType::Register && user->operands[0].value.reg == reg &&
                                user->operands[0].ssaVersion == ref.version;
                     }))
-                    analyzedFunction.ssaOverrides[ref] = std::format("v{}_{}", reg, ref.version);
+                    analyzedFunction.ssaOverrides[ref] = temporaryName(reg, ref.version);
             }
             auto current = ref;
             int32_t lastUse = definition->instructionIndex;
@@ -1903,7 +1922,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     overlaps = true;
             }
             if (overlaps)
-                analyzedFunction.ssaOverrides[ref] = std::format("v{}_{}", reg, ref.version);
+                analyzedFunction.ssaOverrides[ref] = temporaryName(reg, ref.version);
         }
     }
 

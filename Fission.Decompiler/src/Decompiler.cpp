@@ -37,6 +37,7 @@
 #include "Rewriters/ScopeBlockFlattener.hpp"
 #include "Rewriters/ScopeBlockIntroducer.hpp"
 #include "Rewriters/SelfAssignmentEliminator.hpp"
+#include "Rewriters/ShadowRenamer.hpp"
 #include "Rewriters/ShortCircuitChainFolder.hpp"
 #include "Rewriters/ShortCircuitFolder.hpp"
 #include "Rewriters/WhileTrueRepeatRewriter.hpp"
@@ -1057,6 +1058,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         RobloxTypeInferer{}.Infer(liftedAST, inferRobloxTypes, autoNameVariables);
     // Type annotations are attached above, so parameter types are readable here.
     timeRewriter("Parameter Renamer", [&] { ParameterRenamer{}.Run(liftedAST.statements, vanillaEnvironment); });
+    // Parameter/local renames above can introduce a shadow of an enclosing binding; fix those last so
+    // the emitted names are safe against hostile or heuristic collisions.
+    timeRewriter("Shadow Renamer", [&] { ShadowRenamer{}.Run(liftedAST.statements); });
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
     if (!vanillaEnvironment)
         ConstLocalMarker{}.Run(liftedAST.statements);
