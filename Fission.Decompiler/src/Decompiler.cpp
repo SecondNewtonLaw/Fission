@@ -23,6 +23,7 @@
 #include "Rewriters/IfExpressionToLogical.hpp"
 #include "Rewriters/InlineRegionMarker.hpp"
 #include "Rewriters/KindRenamer.hpp"
+#include "Rewriters/LeadingDeclarationSink.hpp"
 #include "Rewriters/LengthCountRenamer.hpp"
 #include "Rewriters/LocalFusion.hpp"
 #include "Rewriters/LoopVariableRenamer.hpp"
@@ -1032,6 +1033,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     });
     if (vanillaEnvironment)
         timeRewriter("If-Expression To Logical", [&] { IfExpressionToLogical{}.Run(liftedAST.statements); });
+    timeRewriter("Leading Declaration Sink", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "AST rewrites changed root statement count from {} to {}", statementsBeforeRewrite, liftedAST.statements.size()
