@@ -503,6 +503,9 @@ namespace fuzz {
                             const auto &operand = inst->operands[i];
                             if (operand.type != LiftedOperandType::Register)
                                 continue;
+                            // a CONDVALUE's arm values are read by the arms' own loads in the VM
+                            if (inst->operation == LiftedOperation::CONDVALUE && i + 2 >= inst->operands.size())
+                                continue;
                             const AccessType mode = SSABuilder::GetRegisterAccess(*inst, i);
                             if (mode == AccessType::Read || mode == AccessType::ReadWrite)
                                 versions[operand.value.reg].insert(operand.ssaVersion);

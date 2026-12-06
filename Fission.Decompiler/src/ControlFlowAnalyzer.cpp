@@ -1833,12 +1833,15 @@ bool ControlFlowAnalyzer::ConstantSelect(
     const auto &taken = blocks[*header.ifStatementTrue];
     if (!taken.lpHead || taken.lpHead <= branch)
         return false;
+    // a constant, or a copy of another register (`if c then a else b`)
     const auto constantLoad = [](const LiftedInstruction *inst) {
-        if (!inst || inst->operation != LiftedOperation::LOAD || inst->operands.size() < 2 || inst->operands[0].type != LiftedOperandType::Register)
+        if (!inst || inst->operands.size() < 2 || inst->operands[0].type != LiftedOperandType::Register)
             return false;
         const auto type = inst->operands[1].type;
-        return type == LiftedOperandType::ImmediateNil || type == LiftedOperandType::ImmediateBool || type == LiftedOperandType::ImmediateInteger ||
-               type == LiftedOperandType::ImmediateConstant;
+        if (inst->operation == LiftedOperation::MOVE)
+            return type == LiftedOperandType::Register && inst->operands[1].value.reg != inst->operands[0].value.reg;
+        return inst->operation == LiftedOperation::LOAD && (type == LiftedOperandType::ImmediateNil || type == LiftedOperandType::ImmediateBool ||
+                                                            type == LiftedOperandType::ImmediateInteger || type == LiftedOperandType::ImmediateConstant);
     };
     std::vector<LiftedInstruction *> fall;
     for (auto *inst = branch + 1; inst < taken.lpHead; ++inst)
@@ -1866,6 +1869,7 @@ bool ControlFlowAnalyzer::ConstantSelect(
         (one.type == other.type && (one.type == LiftedOperandType::ImmediateNil ||
                                     (one.type == LiftedOperandType::ImmediateBool && one.value.imm.b == other.value.imm.b) ||
                                     (one.type == LiftedOperandType::ImmediateInteger && one.value.imm.n == other.value.imm.n) ||
+                                    (one.type == LiftedOperandType::Register && one.value.reg == other.value.reg) ||
                                     (one.type == LiftedOperandType::ImmediateConstant && one.value.imm.k == other.value.imm.k))))
         return false;
     // only the branch and the fallthrough jump may enter the region or the join; a join that loops back is a
