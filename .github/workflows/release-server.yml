@@ -49,7 +49,7 @@ jobs:
             configure_shell: bash
             version_ref: "$FISSION_VERSION"
 
-          - os: windows-latest
+          - os: windows-2022
             artifact: fission-server-windows-x86_64
             artifact_filename: fission-server-windows-x86_64.exe
             configure_args: -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
