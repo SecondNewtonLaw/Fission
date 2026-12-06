@@ -14,7 +14,7 @@
 
 class LocalDeclarationSplitter : public ASTRewriter {
   protected:
-    void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override { SplitBlock(stmts); }
+    void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override { SplitBlock(stmts, m_tailScopeExpr); }
 
   private:
     struct Replacement {
@@ -76,7 +76,10 @@ class LocalDeclarationSplitter : public ASTRewriter {
 
     // Validates a statement list (from `start`) and records replacements. Returns false when any path
     // can read the name before a write, or a use is reachable outside the branch that declares it.
-    static bool PlanBlock(std::vector<std::shared_ptr<Statement>> &body, const size_t start, const std::string &name, Plan &plan) {
+    static bool PlanBlock(
+        std::vector<std::shared_ptr<Statement>> &body, const size_t start, const std::string &name, Plan &plan,
+        const std::shared_ptr<Expression> &tailExpr = nullptr
+    ) {
         std::vector<size_t> mentions;
         for (size_t index = start; index < body.size(); ++index)
             if (DeclarationHoister::Mentions(body[index], name))
@@ -100,33 +103,58 @@ class LocalDeclarationSplitter : public ASTRewriter {
             return true;
         }
 
-        // Otherwise every use at this level must sit inside an if whose test does not read the name,
-        // and each using arm must itself be dominated by a write.
+        // The until condition shares this body's scope; a declaration inside a branch cannot cover it.
+        if (tailExpr && DeclarationHoister::Mentions(tailExpr, name))
+            return false;
+
+        // Otherwise every use at this level must sit inside a scope whose header does not read the
+        // name, and each using body must itself be dominated by a write. Loops are safe when the
+        // value does not carry out of the body: the prologue binding then becomes a per-iteration one.
         for (const size_t index : mentions) {
-            const auto branch = std::dynamic_pointer_cast<IfStatementNode>(body[index]);
-            if (!branch || !branch->thenBranch || DeclarationHoister::Mentions(branch->condition, name)) {
-                return false;
-            }
-            bool anyArm = false;
-            for (auto *arm : {&branch->thenBranch, &branch->elseBranch}) {
-                if (!*arm)
-                    continue;
-                const bool uses = std::ranges::any_of((*arm)->body, [&](const auto &statement) { return DeclarationHoister::Mentions(statement, name); });
-                if (!uses)
-                    continue;
-                if (!PlanBlock((*arm)->body, 0, name, plan)) {
+            if (const auto branch = std::dynamic_pointer_cast<IfStatementNode>(body[index]); branch && branch->thenBranch) {
+                if (DeclarationHoister::Mentions(branch->condition, name))
                     return false;
+                bool anyArm = false;
+                for (auto *arm : {&branch->thenBranch, &branch->elseBranch}) {
+                    if (!*arm)
+                        continue;
+                    const bool uses = std::ranges::any_of((*arm)->body, [&](const auto &statement) { return DeclarationHoister::Mentions(statement, name); });
+                    if (!uses)
+                        continue;
+                    if (!PlanBlock((*arm)->body, 0, name, plan))
+                        return false;
+                    anyArm = true;
                 }
-                anyArm = true;
+                if (!anyArm)
+                    return false;
+                continue;
             }
-            if (!anyArm) {
-                return false;
+            if (const auto loop = std::dynamic_pointer_cast<WhileStatementNode>(body[index]); loop && loop->body) {
+                if (DeclarationHoister::Mentions(loop->condition, name) || !PlanBlock(loop->body->body, 0, name, plan))
+                    return false;
+                continue;
             }
+            if (const auto loop = std::dynamic_pointer_cast<ForNumericNode>(body[index]); loop && loop->lpLoopBody) {
+                if (DeclarationHoister::Mentions(loop->startVariable, name) || DeclarationHoister::Mentions(loop->increaseBy, name) ||
+                    DeclarationHoister::Mentions(loop->maxIncreased, name) || !PlanBlock(loop->lpLoopBody->body, 0, name, plan))
+                    return false;
+                continue;
+            }
+            if (const auto loop = std::dynamic_pointer_cast<ForGeneralNode>(body[index]); loop && loop->body) {
+                if (DeclarationHoister::Mentions(loop->generator, name) || DeclarationHoister::Mentions(loop->state, name) ||
+                    DeclarationHoister::Mentions(loop->index, name) || !PlanBlock(loop->body->body, 0, name, plan))
+                    return false;
+                continue;
+            }
+            if (const auto block = std::dynamic_pointer_cast<BlockStatementNode>(body[index]))
+                if (PlanBlock(block->body, 0, name, plan))
+                    continue;
+            return false;
         }
         return true;
     }
 
-    static void SplitBlock(std::vector<std::shared_ptr<Statement>> &stmts) {
+    static void SplitBlock(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tailExpr) {
         for (size_t index = 0; index < stmts.size(); ++index) {
             const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
             if (!declaration || declaration->value || declaration->bExported)
@@ -136,7 +164,7 @@ class LocalDeclarationSplitter : public ASTRewriter {
                 continue;
 
             Plan plan;
-            if (!PlanBlock(stmts, index + 1, name, plan) || plan.empty())
+            if (!PlanBlock(stmts, index + 1, name, plan, tailExpr) || plan.empty())
                 continue;
             for (const auto &replacement : plan)
                 (*replacement.body)[replacement.index] = replacement.value;
