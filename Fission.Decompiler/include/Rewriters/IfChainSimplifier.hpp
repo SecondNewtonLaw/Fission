@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -20,6 +21,15 @@ class IfChainSimplifier : public ASTRewriter {
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         HoistSharedReturn(stmts);
         Simplify(stmts);
+        const bool functionBody = m_functionStack.empty() ? m_root == &stmts : &m_functionStack.back()->lpFunctionBody->body == &stmts;
+        if (functionBody)
+            FlattenClosingElse(stmts);
+    }
+
+  public:
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) {
+        m_root = &statements;
+        ASTRewriter::Run(statements);
     }
 
     void RewriteLoopStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
@@ -51,6 +61,60 @@ class IfChainSimplifier : public ASTRewriter {
     }
 
   private:
+    const std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
+
+    // `if c then return a else return b end` closing a function reads as a guard: `if c then return a end; return b`
+    void FlattenClosingElse(std::vector<std::shared_ptr<Statement>> &stmts) {
+        const auto returnsValue = [](const std::shared_ptr<BlockStatementNode> &arm) {
+            const auto ret = arm && !arm->body.empty() ? std::dynamic_pointer_cast<ReturnStatementNode>(arm->body.back()) : nullptr;
+            return ret && !ret->returnValues.empty();
+        };
+        if (const auto tail = stmts.empty() ? nullptr : std::dynamic_pointer_cast<IfStatementNode>(stmts.back());
+            tail && returnsValue(tail->thenBranch) && returnsValue(tail->elseBranch)) {
+            const auto u = std::dynamic_pointer_cast<UnaryExpressionNode>(tail->condition);
+            const size_t thenSize = tail->thenBranch->body.size(), elseSize = tail->elseBranch->body.size();
+            if ((elseSize == 1 && thenSize > 1) || (thenSize == 1 && elseSize == 1 && u && u->op == "not ")) {
+                tail->condition = InvertCondition(tail->condition);
+                std::swap(tail->thenBranch, tail->elseBranch);
+            }
+            const auto rest = std::move(tail->elseBranch->body);
+            tail->elseBranch.reset();
+            stmts.insert(stmts.end(), rest.begin(), rest.end());
+        }
+        ChainValueDispatch(stmts);
+    }
+
+    // Two or more guards that each return a different value, then a final return, dispatch on a value: an elseif chain.
+    static void ChainValueDispatch(std::vector<std::shared_ptr<Statement>> &stmts) {
+        const auto valueReturn = [](const std::shared_ptr<Statement> &stmt) {
+            const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(stmt);
+            return ret && !ret->returnValues.empty() ? ret : nullptr;
+        };
+        if (stmts.empty() || !valueReturn(stmts.back()))
+            return;
+        std::set<std::string> values{Render(stmts.back())};
+        size_t first = stmts.size() - 1;
+        while (first > 0) {
+            const auto guard = std::dynamic_pointer_cast<IfStatementNode>(stmts[first - 1]);
+            if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 || !valueReturn(guard->thenBranch->body.front()) ||
+                !values.insert(Render(guard->thenBranch->body.front())).second)
+                break;
+            --first;
+        }
+        if (stmts.size() - 1 - first < 2)
+            return;
+        auto tail = Fission::MakeShared<BlockStatementNode>();
+        tail->body.push_back(stmts.back());
+        for (size_t i = stmts.size() - 1; i-- > first;) {
+            const auto guard = std::static_pointer_cast<IfStatementNode>(stmts[i]);
+            guard->elseBranch = tail;
+            tail = Fission::MakeShared<BlockStatementNode>();
+            tail->body.push_back(guard);
+        }
+        stmts.resize(first);
+        stmts.push_back(tail->body.front());
+    }
+
     // Luau copies the return that follows an if chain into each arm, so the chain arrives as guards that return.
     // Where a block continues into `return R`, `if c then A; return R end; rest` is `if c then A else rest end`.
     // A lone `if c then return R end` guard clause is left alone unless an arm with work shows the split.

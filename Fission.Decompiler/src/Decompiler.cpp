@@ -725,6 +725,10 @@ static void OptimizeStatements(std::vector<std::shared_ptr<Statement>> &stmts) {
                 else if (!*cond && ifStmt->elseBranch)
                     replacement = ifStmt->elseBranch->body;
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i));
+                if (!replacement.empty() && (std::dynamic_pointer_cast<ReturnStatementNode>(replacement.back()) ||
+                                             std::dynamic_pointer_cast<BreakStatementNode>(replacement.back()) ||
+                                             std::dynamic_pointer_cast<ContinueStatementNode>(replacement.back())))
+                    stmts.resize(i);
                 stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(i), replacement.begin(), replacement.end());
                 i += replacement.size();
                 continue;

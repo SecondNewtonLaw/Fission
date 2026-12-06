@@ -138,7 +138,45 @@ TEST_CASE("Roundtrip: if statement", "[Decompiler][Roundtrip]") {
     // The branch keeps the exact `math.random() > 0.5` comparison, not the algebraically-flipped `<=`. `>` lowers
     // to `LT(0.5, x)`; flipping to `<=` would reverse the operands and, on NaN or a raising compare, change the
     // result/error. Swapping the arms instead of negating recompiles to the same LT and branch.
-    CHECK(ContainsRegex(out, std::regex(R"(if\s+math\.random\(\)\s*>\s*0\.5\s+then\s+return\s+1\s+else\s+return\s+0\s+end)")));
+    CHECK(ContainsRegex(out, std::regex(R"(if\s+math\.random\(\)\s*>\s*0\.5\s+then\s+return\s+1\s+end\s+return\s+0)")));
+}
+
+TEST_CASE("Roundtrip: nested guards closing with returns read as one guard", "[Decompiler][Roundtrip]") {
+    const auto out = DecompileOrFail(R"(
+        local function can(state, chest)
+            if state.alive then
+                if not chest.locked then
+                    if not state.inCombat then
+                        return true
+                    end
+                end
+            end
+            return false
+        end
+        return can({ alive = true }, { locked = false })
+    )");
+
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"(then\s+return\s+true\s+end\s+return\s+false)")));
+    CHECK(out.find("else") == std::string::npos);
+}
+
+TEST_CASE("Roundtrip: an elseif chain of returns keeps its shape", "[Decompiler][Roundtrip]") {
+    const auto out = DecompileOrFail(R"(
+        local function classify(state)
+            if state.dead then
+                return "dead"
+            elseif state.idle then
+                return "idle"
+            else
+                return "unknown"
+            end
+        end
+        return classify({ idle = true })
+    )");
+
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"(elseif\s+\w+\.idle\s+then\s+return\s+"idle"\s+else\s+return\s+"unknown"\s+end)")));
 }
 
 TEST_CASE("Roundtrip: repeat-until loop", "[Decompiler][Roundtrip]") {
