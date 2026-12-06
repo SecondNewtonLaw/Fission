@@ -2631,7 +2631,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     if (region && std::ranges::all_of(*region, [&](uint32_t id) {
                             const auto &block = m_currentFunction->basicBlocks[id];
                             return block.bType != BlockType::Return && std::ranges::all_of(block.successors, [&](uint32_t successor) {
-                                       return successor == stopBlockId || std::ranges::find(*region, successor) != region->end();
+                                       // the latch and the loop exit lift as `continue` and `break`, leaving the copy like the stop does
+                                       return successor == stopBlockId || std::ranges::find(*region, successor) != region->end() ||
+                                              isInnermostLatch(successor) || (!m_loopExitStack.empty() && successor == m_loopExitStack.back());
                                    });
                         }))
                         return region;

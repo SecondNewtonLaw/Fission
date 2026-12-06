@@ -201,6 +201,31 @@ return f({ -3, -4, 60, 7, 200, 1 }), table.concat(log, "")
     fuzz::debugLevel = previousDebugLevel;
 }
 
+TEST_CASE("Integration: inlined predicates share two effectful tails", "[Decompiler][ControlFlow][InlinedPredicate][Integration]") {
+    integration_test::Check(R"LUA(local log = {}
+local function check(tag, cond)
+    table.insert(log, tag .. (if cond then "1" else "0"))
+    return cond
+end
+local acc, matched = 0, {}
+for c, v in { 0, -4, -3, 60, 55, 7, 3, 120 } do
+    if check("z", v == 0) then continue end
+    if (check("n", v < 0) and check("e", v % 2 == 0)) or (check("h", v > 50) and not check("m", v % 5 == 0)) then
+        table.insert(matched, c)
+        if v > 100 then break end
+        continue
+    end
+    local tries = 0
+    repeat
+        tries += 1
+        acc += v + tries
+        if tries == 2 and v < 10 then continue end
+        acc += 1
+    until tries >= 3 or acc > 40
+end
+print(acc, table.concat(matched, ","), table.concat(log, ",")))LUA");
+}
+
 TEST_CASE("A computed numeric-for bound stays in the loop header", "[Decompiler][ForBound]") {
     const auto result = fuzz::FullDecompile(R"LUA(local function sum(m, o)
     local t = 0
