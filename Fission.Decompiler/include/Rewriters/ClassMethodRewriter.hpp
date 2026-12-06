@@ -118,7 +118,9 @@ class ClassMethodRewriter : public ASTRewriter {
                 if (!firstArgName.empty() && firstArgName != "self" && !NameBoundElsewhere(fn, "self", true) &&
                     BlockReadsIdentifier(fn->lpFunctionBody, "self") && !BlockReadsIdentifier(fn->lpFunctionBody, firstArgName))
                     firstArgName = "self";
-                if (!firstArgName.empty() && FirstParamIsReceiver(fn->lpFunctionBody, firstArgName) && ColonConversionIsSafe(fn, firstArgName))
+                // on a class table an unread first parameter is a receiver the method ignores
+                const bool ignoredReceiver = isClass && !BlockReadsIdentifier(fn->lpFunctionBody, firstArgName);
+                if (!firstArgName.empty() && (ignoredReceiver || FirstParamIsReceiver(fn->lpFunctionBody, firstArgName)) && ColonConversionIsSafe(fn, firstArgName))
                     useColon = true;
             }
 
