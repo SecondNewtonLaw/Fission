@@ -224,7 +224,8 @@ class IfChainSimplifier : public ASTRewriter {
             auto first = std::dynamic_pointer_cast<IfStatementNode>(stmts[i]);
             auto next = std::dynamic_pointer_cast<IfStatementNode>(stmts[i + 1]);
             if (first && next && !first->elseBranch && first->thenBranch && first->thenBranch->body.size() == 1 &&
-                std::dynamic_pointer_cast<ReturnStatementNode>(first->thenBranch->body.front())) {
+                std::dynamic_pointer_cast<ReturnStatementNode>(first->thenBranch->body.front()) && MayHaveEffects(first->condition) &&
+                MayHaveEffects(next->condition)) {
                 if (SameBody(first->thenBranch, next->thenBranch)) {
                     first->condition = Fission::MakeShared<BinaryExpressionNode>("or", first->condition, next->condition);
                     first->elseBranch = next->elseBranch;
@@ -249,6 +250,29 @@ class IfChainSimplifier : public ASTRewriter {
                 if (stmt)
                     stmt->Accept(&generator);
         return generator.buffer.str();
+    }
+
+    static bool MayHaveEffects(const std::shared_ptr<Expression> &expression) {
+        if (!expression)
+            return false;
+        switch (expression->nodeKind) {
+        case ASTNodeKind::CallExpression:
+        case ASTNodeKind::MethodCallExpression:
+        case ASTNodeKind::MemberExpression:
+        case ASTNodeKind::IndexExpression:
+            return true;
+        case ASTNodeKind::IdentifierExpression:
+        case ASTNodeKind::LiteralValue:
+            return false;
+        default: {
+            bool effect = false;
+            ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
+                if (!effect)
+                    effect = MayHaveEffects(child);
+            });
+            return effect;
+        }
+        }
     }
 
     static bool SameBody(const std::shared_ptr<BlockStatementNode> &lhs, const std::shared_ptr<BlockStatementNode> &rhs) {
