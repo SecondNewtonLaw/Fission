@@ -230,6 +230,9 @@ struct ASTLifterFunctionState {
     std::unordered_map<uint32_t, std::shared_ptr<BlockLift>> m_blockLifts;
     // visited blocks a walk meets as a tail it must repeat, with the loop exit that tail runs to
     std::unordered_map<uint32_t, uint32_t> m_repeatedTails;
+    // return block that is the join of the `if` currently lifting its arms; it renders once after
+    // the statement instead of being duplicated inside an arm
+    uint32_t m_joinReturnStop = ~0u;
 
     // union-find over the SSA versions phis join; a root identifies one variable
     std::unordered_map<SSARef, SSARef> m_variableParent;

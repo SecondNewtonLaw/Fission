@@ -2521,11 +2521,12 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
 
         // Duplicate only return-only merges; every other merge may carry an effect. Arms jumping to a shared exit leave it
         // to render once after them.
-        if (currentBlockId == stopBlockId && (!isReturnOnly(currentBlockId) || !m_currentFunction->basicBlocks[currentBlockId].phiNodes.empty() ||
-                                              std::ranges::any_of(m_currentFunction->basicBlocks[currentBlockId].predecessors, [&](uint32_t pred) {
-                                                  const auto *tail = m_currentFunction->basicBlocks[pred].lpTail;
-                                                  return tail && tail->operation == LiftedOperation::JUMP;
-                                              })))
+        if (currentBlockId == stopBlockId &&
+            (currentBlockId == m_joinReturnStop || !isReturnOnly(currentBlockId) || !m_currentFunction->basicBlocks[currentBlockId].phiNodes.empty() ||
+             std::ranges::any_of(m_currentFunction->basicBlocks[currentBlockId].predecessors, [&](uint32_t pred) {
+                 const auto *tail = m_currentFunction->basicBlocks[pred].lpTail;
+                 return tail && tail->operation == LiftedOperation::JUMP;
+             })))
             break;
         // return blocks are allowed to be duplicated, as they have no successors.
         // compilers may inline the return for a break, which is annoying as fuck, and will break our lifting.
@@ -3088,7 +3089,10 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     } else if (reachesContinuationOrReturns(falseIdx, trueIdx)) {
                         mergeIdx = trueIdx;
                     } else if (trueIsReturn && !falseIsReturn) {
-                        mergeIdx = falseIdx;
+                        // The jump target is a return. When the other arm falls into it the return is
+                        // the statement's join (`if c then body end; return`); otherwise it is the
+                        // guard and the other arm is the continuation.
+                        mergeIdx = CanReach(falseIdx, trueIdx, stopBlockId, {currentBlockId}) ? trueIdx : falseIdx;
                     } else if (!trueIsReturn && falseIsReturn) {
                         mergeIdx = trueIdx;
                     } else if (trueIsReturn && falseIsReturn) {
@@ -3099,6 +3103,44 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         };
                         if (compoundTest && bareReturn(trueIdx) && bareReturn(falseIdx))
                             mergeIdx = falseIdx;
+                    }
+
+                    // An arm whose every path ends in a return before the other arm is a guard clause:
+                    // the other arm is the continuation, so the statement lifts as
+                    // `if c then <guard, return> end` and the walk resumes after it. Presenting that
+                    // as if/else duplicates the join and inverts the inner condition. Direct return
+                    // arms are already decided above (a closing if/else keeps its arm order).
+                    if (mergeIdx == InvalidBlockId && !trueIsReturn && !falseIsReturn) {
+                        const auto armTerminatesInReturn = [&](uint32_t startId, uint32_t otherArm) {
+                            if (otherArm <= startId)
+                                return false;
+                            const auto &blocks = m_currentFunction->basicBlocks;
+                            boost::unordered_flat_set<uint32_t> seen;
+                            std::vector<uint32_t> pending{startId};
+                            while (!pending.empty()) {
+                                const uint32_t id = pending.back();
+                                pending.pop_back();
+                                if (id >= otherArm)
+                                    return false;
+                                if (!seen.insert(id).second)
+                                    continue;
+                                const auto &candidate = blocks[id];
+                                if (candidate.bType == BlockType::Return)
+                                    continue;
+                                if (candidate.successors.empty())
+                                    return false;
+                                for (const uint32_t successor : candidate.successors) {
+                                    if (successor <= id || successor >= otherArm)
+                                        return false;
+                                    pending.push_back(successor);
+                                }
+                            }
+                            return true;
+                        };
+                        if (armTerminatesInReturn(trueIdx, falseIdx))
+                            mergeIdx = falseIdx;
+                        else if (armTerminatesInReturn(falseIdx, trueIdx))
+                            mergeIdx = trueIdx;
                     }
                 }
 
@@ -3386,6 +3428,14 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 // against this, not the post-branch set (branch assigns would wrongly suppress the hoist).
                 const auto definedBeforeBranches = m_definedRegisters;
 
+                // A return block that joins the arms renders once after the statement; mark it so an
+                // arm that falls into it does not duplicate it.
+                const uint32_t previousJoinReturnStop = m_joinReturnStop;
+                m_joinReturnStop = mergeIdx != InvalidBlockId && mergeIdx < m_currentFunction->basicBlocks.size() &&
+                                           m_currentFunction->basicBlocks[mergeIdx].bType == BlockType::Return
+                                       ? mergeIdx
+                                       : InvalidBlockId;
+
                 if (mergeIdx == falseIdx) {
                     ifStmt->condition = (trueCond);
                     ifStmt->thenBranch = CreateBlock(co_await LiftControlFlow(trueIdx, mergeIdx, visited));
@@ -3548,6 +3598,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         ifStmt->bFallthroughInElse = false;
                     }
                 }
+                m_joinReturnStop = previousJoinReturnStop;
 
                 // a latch phi fed only from inside this `if` belongs to it, though the latch also ends the loop body
                 const bool latchJoinsOnlyThisIf =
