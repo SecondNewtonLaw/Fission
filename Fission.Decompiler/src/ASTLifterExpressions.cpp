@@ -135,6 +135,9 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
         return vararg;
     }
 
+    // the VM clears a frame on entry, so a slot above the parameters that nothing wrote reads nil
+    if (!def && operand.type == LiftedOperandType::Register && operand.value.reg >= m_currentFunction->lpLiftedFunction->numparams)
+        return Fission::MakeShared<NilLiteralNode>();
     if (!def || (!forceExpression && !ShouldInline(def) && !m_deferToConditionInline.contains(def))) {
         return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(operand, false)));
     }

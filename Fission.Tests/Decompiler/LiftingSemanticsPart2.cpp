@@ -388,6 +388,22 @@ TEST_CASE("Lift: CMPPROTO is elided without crashing or corrupting surrounding c
     CHECK(CompilesOk(out));           // the output is valid Luau
 }
 
+TEST_CASE("Lift: a slot nothing wrote reads nil, not a global", "[Decompiler][UndefinedSlot]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder bb{};
+    const uint32_t main = bb.beginFunction(1, false);
+    bb.emitABC(LOP_CONCAT, 1, 0, 2); // R1 = R0 .. R2, R2 never written
+    bb.emitABC(LOP_RETURN, 1, 2, 0);
+    bb.endFunction(3, 0);
+    bb.setMainFunction(main);
+    bb.finalize();
+
+    const auto out = DecompileVanillaOrFail(bb.getBytecode());
+    INFO("decompile:\n" << out);
+    CHECK(Contains(out, ".. nil"));
+    CHECK_FALSE(Contains(out, "v2"));
+}
+
 TEST_CASE("Lift: userdata field opcodes preserve source semantics", "[Decompiler][Userdata]") {
     EnableLuauFFlagsOnce();
     const std::string field = "value";
