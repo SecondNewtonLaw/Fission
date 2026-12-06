@@ -542,26 +542,49 @@ class LocalFusion : public ASTRewriter {
         return ret && ret->returnValues.size() == 1 && IsTableFreezeCall(ret->returnValues.front());
     }
 
+    // True when the expression reaches `name` before evaluating anything with an observable effect.
+    // Identifier reads and literals are order-neutral; callees of a plain name are lookups.
+    static bool ExprFirstEvaluatesName(const std::shared_ptr<Expression> &expression, const std::string &name) {
+        if (!expression)
+            return false;
+        if (expression->nodeKind == ASTNodeKind::IdentifierExpression)
+            return IdentifierName(expression) == name;
+        if (const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expression))
+            return ExprFirstEvaluatesName(unary->operand, name);
+        if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expression))
+            return ContainsName(binary->left, name) && ExprFirstEvaluatesName(binary->left, name);
+        if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expression))
+            return ExprFirstEvaluatesName(member->table, name);
+        if (const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(expression))
+            return ExprFirstEvaluatesName(index->left, name);
+        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression)) {
+            if (ContainsName(call->callee, name))
+                return ExprFirstEvaluatesName(call->callee, name);
+            if (!call->arguments.empty() && !IdentifierName(call->callee).empty())
+                return ExprFirstEvaluatesName(call->arguments.front(), name);
+            return false;
+        }
+        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression))
+            return ContainsName(call->calledOn, name) && ExprFirstEvaluatesName(call->calledOn, name);
+        return false;
+    }
+
     // True when the statement evaluates the named binding before anything that can have an effect.
     static bool IsFirstEvaluatedRead(const std::shared_ptr<Statement> &statement, const std::string &name) {
         if (!statement)
             return false;
-        if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement)) {
-            const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression);
-            // A plain-name callee is a lookup, not an effect; its first argument runs before the rest.
-            return call && !call->arguments.empty() && !IdentifierName(call->callee).empty() && IdentifierName(call->arguments.front()) == name;
-        }
-        if (const auto branch = std::dynamic_pointer_cast<IfStatementNode>(statement)) {
-            if (IdentifierName(branch->condition) == name)
-                return true;
-            if (const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(branch->condition))
-                return IdentifierName(unary->operand) == name;
-            if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(branch->condition))
-                return IdentifierName(binary->left) == name;
-            return false;
-        }
+        if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement))
+            return ExprFirstEvaluatesName(expression->expression, name);
+        if (const auto branch = std::dynamic_pointer_cast<IfStatementNode>(statement))
+            return ExprFirstEvaluatesName(branch->condition, name);
         if (const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statement))
-            return !ret->returnValues.empty() && IdentifierName(ret->returnValues.front()) == name;
+            return !ret->returnValues.empty() && ExprFirstEvaluatesName(ret->returnValues.front(), name);
+        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement))
+            return !IdentifierName(assignment->left).empty() && ExprFirstEvaluatesName(assignment->right, name);
+        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
+            return ExprFirstEvaluatesName(declaration->value, name);
+        if (const auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(statement))
+            return ExprFirstEvaluatesName(compound->left, name);
         return false;
     }
 
@@ -587,6 +610,10 @@ class LocalFusion : public ASTRewriter {
             return false;
         }
         if (!IsGeneratedTemp(name))
+            return false;
+        // `local x = ...` truncates the varargs; inlining it into an expression changes the bytecode
+        // shape of the spread even where the value is the same.
+        if (sourceValue->nodeKind == ASTNodeKind::VarArgExpression)
             return false;
         const bool movable = IsMovableValue(sourceValue);
         // Moving an effectful value one statement later is safe only when the consumer evaluates
