@@ -26,6 +26,7 @@
 #include "Rewriters/KindRenamer.hpp"
 #include "Rewriters/LeadingDeclarationSink.hpp"
 #include "Rewriters/LengthCountRenamer.hpp"
+#include "Rewriters/LocalDeclarationSplitter.hpp"
 #include "Rewriters/LocalFusion.hpp"
 #include "Rewriters/LoopVariableRenamer.hpp"
 #include "Rewriters/NameFieldRenamer.hpp"
@@ -1051,6 +1052,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         // sees the true block shape; simple local targets recompile identically.
         timeRewriter("If-Expression To Statement", [&] { IfExpressionToStatement{}.Run(liftedAST.statements); });
     }
+    // A bare prologue local whose uses are dominated by one write in disjoint branches becomes a
+    // per-branch declaration, removing the entry LOADNIL without sharing a value across branches.
+    timeRewriter("Local Declaration Splitter", [&] { LocalDeclarationSplitter{}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "AST rewrites changed root statement count from {} to {}", statementsBeforeRewrite, liftedAST.statements.size()
