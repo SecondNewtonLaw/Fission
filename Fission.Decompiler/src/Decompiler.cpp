@@ -41,6 +41,7 @@
 #include "Rewriters/ShadowRenamer.hpp"
 #include "Rewriters/ShortCircuitChainFolder.hpp"
 #include "Rewriters/ShortCircuitFolder.hpp"
+#include "Rewriters/TableConstructorRebuilder.hpp"
 #include "Rewriters/WhileTrueRepeatRewriter.hpp"
 #include "SafetyGuard.hpp"
 #include "SourceGenerator/AstJsonSerializer.hpp"
@@ -1036,6 +1037,14 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     if (vanillaEnvironment)
         timeRewriter("If-Expression To Logical", [&] { IfExpressionToLogical{}.Run(liftedAST.statements); });
     timeRewriter("Leading Declaration Sink", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
+    // Rebuild constructors the lifter split into an empty table plus field stores; consecutive
+    // stores into a fresh table preserve evaluation order and enable the compiler's table template.
+    timeRewriter("Table Constructor Rebuilder", [&] { TableConstructorRebuilder{}.Run(liftedAST.statements); });
+    // Sinking materializes declarations at their first use; a single-use one is still an inline
+    // expression and fusing it removes a temporary the reference source never had. Several passes
+    // are needed because one fuse makes the next declaration adjacent to its reader.
+    for (int pass = 0; pass < 2; ++pass)
+        timeRewriter("Local Fusion 4", [&] { LocalFusion{}.Run(liftedAST.statements); });
     if (vanillaEnvironment) {
         // After declaration sinking, a remaining value-shaped if in assignment position is a real
         // assignment (not a declaration to merge). Convert it to a balanced if so the depth metric

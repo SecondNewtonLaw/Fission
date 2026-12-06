@@ -1,0 +1,113 @@
+// Rebuilds a table literal that the lifter emitted as `local t = {}` followed by consecutive
+// `t.field = value` stores. Storing consecutive fields into a fresh table has the same evaluation
+// order as the constructor form, and the constructor lets the compiler use a constant table
+// template (DUPTABLE) instead of NEWTABLE + SETTABLEKS per field.
+#pragma once
+#include "AbstractSyntaxTree/ASTNode.hpp"
+#include "LuauIdentifiers.hpp"
+#include "Rewriters/ASTRewriter.hpp"
+#include "Rewriters/DeclarationHoister.hpp"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+class TableConstructorRebuilder : public ASTRewriter {
+  protected:
+    void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override { RebuildBlock(stmts); }
+
+  private:
+    static bool IsEmptyTable(const std::shared_ptr<Expression> &expression) {
+        const auto table = AsLiteral<TableLiteralNode>(expression);
+        return table && table->expressions.empty();
+    }
+
+    static std::shared_ptr<Expression> FieldKey(const std::shared_ptr<Expression> &target, const std::string &name, bool &matches) {
+        matches = false;
+        if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(target)) {
+            const auto table = std::dynamic_pointer_cast<IdentifierExpressionNode>(member->table);
+            if (!table || !table->identifier || table->identifier->name != name || !member->key)
+                return nullptr;
+            matches = true;
+            return member->key;
+        }
+        if (const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(target)) {
+            const auto table = std::dynamic_pointer_cast<IdentifierExpressionNode>(index->left);
+            if (!table || !table->identifier || table->identifier->name != name || !index->right)
+                return nullptr;
+            matches = true;
+            return index->right;
+        }
+        return nullptr;
+    }
+
+    static std::shared_ptr<Expression> MakeEntry(const std::shared_ptr<Expression> &key, const std::shared_ptr<Expression> &value) {
+        // The lifter spells constant keys as `name = value` when the name is a legal identifier.
+        if (const auto text = AsLiteral<StringLiteralNode>(key); text && Fission::IsValidLuauIdentifier(text->value))
+            return Fission::MakeShared<BinaryExpressionNode>(
+                "=", Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(text->value)), value
+            );
+        return Fission::MakeShared<TableBinaryExpressionNode>("=", key, value);
+    }
+
+    static void RebuildBlock(std::vector<std::shared_ptr<Statement>> &stmts) {
+        for (size_t index = 0; index < stmts.size(); ++index) {
+            const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
+            if (!declaration || !IsEmptyTable(declaration->value))
+                continue;
+            const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
+            if (!identifier || !identifier->identifier)
+                continue;
+            const std::string name = identifier->identifier->name;
+
+            const auto table = std::make_shared<TableLiteralNode>();
+            std::vector<size_t> removed;
+            size_t next = index + 1;
+            while (next < stmts.size()) {
+                if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[next])) {
+                    bool matches = false;
+                    const auto key = FieldKey(assignment->left, name, matches);
+                    if (!matches || !key || !assignment->right)
+                        break;
+                    // A self-reference would bind to the outer binding inside the constructor.
+                    if (DeclarationHoister::ExpressionMentions(key, name) || DeclarationHoister::ExpressionMentions(assignment->right, name))
+                        break;
+                    table->expressions.push_back(MakeEntry(key, assignment->right));
+                    removed.push_back(next++);
+                    continue;
+                }
+                // `local v = expr; t.k = v` is the same field as `t.k = expr`; inline the temporary.
+                const auto temporary = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[next]);
+                if (!temporary || !temporary->value || next + 1 >= stmts.size())
+                    break;
+                const auto temporaryIdentifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(temporary->identifier);
+                const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[next + 1]);
+                if (!temporaryIdentifier || !temporaryIdentifier->identifier || !assignment || !assignment->right)
+                    break;
+                bool matches = false;
+                const auto key = FieldKey(assignment->left, name, matches);
+                const auto value = std::dynamic_pointer_cast<IdentifierExpressionNode>(assignment->right);
+                if (!matches || !key || !value || !value->identifier || value->identifier->name != temporaryIdentifier->identifier->name)
+                    break;
+                if (DeclarationHoister::ExpressionMentions(key, name) || DeclarationHoister::ExpressionMentions(temporary->value, name))
+                    break;
+                // The temporary must be dead after this store; a later read would lose its binding.
+                const std::string temporaryName = temporaryIdentifier->identifier->name;
+                bool usedLater = false;
+                for (size_t later = next + 2; later < stmts.size() && !usedLater; ++later)
+                    usedLater = DeclarationHoister::Mentions(stmts[later], temporaryName);
+                if (usedLater)
+                    break;
+                table->expressions.push_back(MakeEntry(key, temporary->value));
+                removed.push_back(next);
+                removed.push_back(next + 1);
+                next += 2;
+            }
+            if (removed.empty())
+                continue;
+            declaration->value = table;
+            for (auto it = removed.rbegin(); it != removed.rend(); ++it)
+                stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(*it));
+        }
+    }
+};
