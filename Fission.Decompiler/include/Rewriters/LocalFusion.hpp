@@ -53,6 +53,30 @@ class LocalFusion : public ASTRewriter {
         return identifier->identifier->name;
     }
 
+    // Reorder-neutral table contents: literals and identifier reads, with plain `name = value`
+    // fields only. Computed keys (`[expr] =`) can call user code or raise (e.g. a nil key) and are
+    // never reorderable.
+    static bool IsSimpleTableValue(const std::shared_ptr<Expression> &expression) {
+        if (!expression)
+            return false;
+        if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expression); binary && binary->op == "=") {
+            const bool plainKey = AsLiteral<StringLiteralNode>(binary->left) != nullptr || binary->left->nodeKind == ASTNodeKind::IdentifierExpression;
+            if (!plainKey)
+                return false;
+            return IsSimpleTableValue(binary->right);
+        }
+        if (expression->nodeKind == ASTNodeKind::IdentifierExpression)
+            return true;
+        if (expression->nodeKind != ASTNodeKind::LiteralValue)
+            return false;
+        if (const auto table = AsLiteral<TableLiteralNode>(expression)) {
+            for (const auto &entry : table->expressions)
+                if (!IsSimpleTableValue(entry))
+                    return false;
+        }
+        return true;
+    }
+
     // Only effect-free values: moving one one statement later cannot reorder a call, allocation or error.
     static bool IsMovableValue(const std::shared_ptr<Expression> &expression) {
         if (!expression)
@@ -61,7 +85,7 @@ class LocalFusion : public ASTRewriter {
         case ASTNodeKind::IdentifierExpression:
             return true;
         case ASTNodeKind::LiteralValue:
-            return !AsLiteral<TableLiteralNode>(expression);
+            return IsSimpleTableValue(expression);
         case ASTNodeKind::MemberExpression: {
             const auto member = std::static_pointer_cast<MemberExpressionNode>(expression);
             return IsMovableValue(member->table) && IsMovableValue(member->key);
@@ -74,7 +98,9 @@ class LocalFusion : public ASTRewriter {
             return IsMovableValue(std::static_pointer_cast<UnaryExpressionNode>(expression)->operand);
         case ASTNodeKind::BinaryExpression: {
             const auto binary = std::static_pointer_cast<BinaryExpressionNode>(expression);
-            return binary->op != "and" && binary->op != "or" && IsMovableValue(binary->left) && IsMovableValue(binary->right);
+            // and/or keep short-circuit evaluation; substituting the whole expression preserves it,
+            // and the ordering gate in TryFuseAt refuses placement after an observable evaluation.
+            return IsMovableValue(binary->left) && IsMovableValue(binary->right);
         }
         default:
             return false;
@@ -499,12 +525,33 @@ class LocalFusion : public ASTRewriter {
         return true;
     }
 
+    static bool IsTableFreezeCall(const std::shared_ptr<Expression> &expression) {
+        const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression);
+        if (!call)
+            return false;
+        const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(call->callee);
+        if (!member)
+            return false;
+        const auto root = std::dynamic_pointer_cast<IdentifierExpressionNode>(member->table);
+        const auto key = AsLiteral<StringLiteralNode>(member->key);
+        return root && root->identifier && root->identifier->name == "table" && key && key->value == "freeze";
+    }
+
+    static bool ReturnValuesTableFreeze(const std::shared_ptr<Statement> &statement) {
+        const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statement);
+        return ret && ret->returnValues.size() == 1 && IsTableFreezeCall(ret->returnValues.front());
+    }
+
     bool TryFuseAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t index) {
         const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
         if (!declaration || !declaration->value || declaration->type.has_value() || declaration->bExported)
             return false;
         const std::string name = IdentifierName(declaration->identifier);
         if (!IsGeneratedTemp(name) || !IsMovableValue(declaration->value))
+            return false;
+        // An exported chunk is `local T = {...}; return table.freeze(T)`; inlining the table erases
+        // the shape the export rewriter reconstructs `export` declarations from.
+        if (AsLiteral<TableLiteralNode>(declaration->value) && ReturnValuesTableFreeze(stmts[index + 1]))
             return false;
         if (stmts[index + 1]->nodeKind == ASTNodeKind::CompoundAssignment || stmts[index + 1]->nodeKind == ASTNodeKind::FunctionDeclarationNode ||
             stmts[index + 1]->nodeKind == ASTNodeKind::WhileStatement || stmts[index + 1]->nodeKind == ASTNodeKind::RepeatStatement ||

@@ -1022,6 +1022,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Scope blocks run last against final statement lifetimes.
     timeRewriter("Scope Block Introducer", [&] { ScopeBlockIntroducer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 3", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
+    // Hoister 3 promotes loop/branch writes into declarations; fuse those bindings into the
+    // expression that consumes them before the block structure is finalized.
+    timeRewriter("Local Fusion 3", [&] { LocalFusion{}.Run(liftedAST.statements); });
     timeRewriter("Scope Block Flattener", [&] {
         ScopeBlockFlattener{}.Run(
             liftedAST.statements, (flags & DecompilerFlags::OmitFissionComments) == static_cast<DecompilerFlags>(0) || !vanillaEnvironment
