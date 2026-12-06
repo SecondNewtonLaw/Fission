@@ -542,6 +542,29 @@ class LocalFusion : public ASTRewriter {
         return ret && ret->returnValues.size() == 1 && IsTableFreezeCall(ret->returnValues.front());
     }
 
+    // True when the statement evaluates the named binding before anything that can have an effect.
+    static bool IsFirstEvaluatedRead(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        if (!statement)
+            return false;
+        if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement)) {
+            const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression);
+            // A plain-name callee is a lookup, not an effect; its first argument runs before the rest.
+            return call && !call->arguments.empty() && !IdentifierName(call->callee).empty() && IdentifierName(call->arguments.front()) == name;
+        }
+        if (const auto branch = std::dynamic_pointer_cast<IfStatementNode>(statement)) {
+            if (IdentifierName(branch->condition) == name)
+                return true;
+            if (const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(branch->condition))
+                return IdentifierName(unary->operand) == name;
+            if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(branch->condition))
+                return IdentifierName(binary->left) == name;
+            return false;
+        }
+        if (const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statement))
+            return !ret->returnValues.empty() && IdentifierName(ret->returnValues.front()) == name;
+        return false;
+    }
+
     bool TryFuseAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t index) {
         std::string name;
         std::shared_ptr<Expression> sourceValue;
@@ -566,15 +589,10 @@ class LocalFusion : public ASTRewriter {
         if (!IsGeneratedTemp(name))
             return false;
         const bool movable = IsMovableValue(sourceValue);
-        if (!movable) {
-            // Moving an effectful value one statement later is only safe when the consumer evaluates
-            // nothing observable before it. `local c = <call>; assert(c, msg)` is that shape: the
-            // callee is a plain name and the value is its first argument.
-            const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmts[index + 1]);
-            const auto call = expression ? std::dynamic_pointer_cast<CallExpressionNode>(expression->expression) : nullptr;
-            if (!call || call->arguments.empty() || IdentifierName(call->callee).empty() || !ContainsName(call->arguments.front(), name))
-                return false;
-        }
+        // Moving an effectful value one statement later is safe only when the consumer evaluates
+        // nothing observable before it.
+        if (!movable && !IsFirstEvaluatedRead(stmts[index + 1], name))
+            return false;
         if (fromAssignment) {
             // An assignment to a temp that still has a declaration in this block is a rebind of that
             // local, not a fresh temporary: the source declared it and the store is its use.

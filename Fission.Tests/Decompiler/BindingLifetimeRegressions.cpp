@@ -125,6 +125,26 @@ return check)LUA");
     CHECK(result.output.find("assert(buffer.readi32") != std::string::npos);
 }
 
+TEST_CASE("Effectful temp fuses into the first if condition and return value", "[Decompiler][LocalFusion]") {
+    const int previousDebugLevel = fuzz::debugLevel;
+    fuzz::debugLevel = 1;
+    const auto result = fuzz::FullDecompile(R"LUA(local function get() return true end
+local function f()
+    local c = get()
+    if c then
+        return 1
+    end
+    local r = get()
+    return r
+end
+return f)LUA");
+    fuzz::debugLevel = previousDebugLevel;
+    REQUIRE(result.code == DecompileResult::Success);
+    INFO(result.output);
+    CHECK(result.output.find("if get() then") != std::string::npos);
+    CHECK(result.output.find("return (get())") != std::string::npos);
+}
+
 TEST_CASE("Repeat condition sees value selected after an early break", "[Decompiler][BindingLifetime][RepeatConditionScope]") {
     bool declarationPlacementOnly = false;
     SECTION("declaration placement") { declarationPlacementOnly = true; }
