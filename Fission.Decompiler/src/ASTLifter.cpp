@@ -3068,8 +3068,14 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     return true;
                 };
                 if (stopBlockId != InvalidBlockId && !isReturnOnly(stopBlockId) && (trueIdx == stopBlockId || falseIdx == stopBlockId) &&
-                    !stopArmIsGlueIntoMerge())
-                    mergeIdx = stopBlockId;
+                    !stopArmIsGlueIntoMerge()) {
+                    const uint32_t otherArm = trueIdx == stopBlockId ? falseIdx : trueIdx;
+                    // A test whose taken arm jumps to the loop's own latch is the source's `continue`:
+                    // present it as a guard (`if c then continue end`) with the other arm after it.
+                    const bool latchGuard = isInnermostLatch(stopBlockId) && otherArm != stopBlockId && !isInnermostLatch(otherArm) &&
+                                            (m_loopExitStack.empty() || otherArm != m_loopExitStack.back());
+                    mergeIdx = latchGuard ? otherArm : stopBlockId;
+                }
                 // A returned value merge is still this test's join when the other arm computes into its phi.
                 if (stopBlockId != InvalidBlockId && isReturnOnly(stopBlockId) && !m_currentFunction->basicBlocks[stopBlockId].phiNodes.empty() &&
                     (trueIdx == stopBlockId || falseIdx == stopBlockId) &&
@@ -3415,6 +3421,24 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     if (join >= 0 && static_cast<uint32_t>(join) != trueIdx && static_cast<uint32_t>(join) != falseIdx && afterArms &&
                         (stopBlockId == InvalidBlockId || static_cast<uint32_t>(join) <= stopBlockId))
                         mergeIdx = static_cast<uint32_t>(join);
+                }
+
+                // A test that joins at the loop's own latch is a `continue` arm plus the rest of the
+                // body: present it as `if c then continue end` instead of nesting the rest under the
+                // inverted condition.
+                if ((mergeIdx == trueIdx || mergeIdx == falseIdx) && isInnermostLatch(mergeIdx)) {
+                    const uint32_t otherArm = mergeIdx == trueIdx ? falseIdx : trueIdx;
+                    // Only a direct comparison reads as a guard; a materialized boolean chain or a
+                    // short-circuit test keeps its nested form (negating it would rewrite the
+                    // expression the source wrote).
+                    const auto *tail = block.lpTail;
+                    const bool directComparison = tail && (tail->operation == LiftedOperation::JUMPXEQK || tail->operation == LiftedOperation::JUMPIFEQ ||
+                                                           tail->operation == LiftedOperation::JUMPIFNOTEQ || tail->operation == LiftedOperation::JUMPIFLE ||
+                                                           tail->operation == LiftedOperation::JUMPIFNOTLE || tail->operation == LiftedOperation::JUMPIFLT ||
+                                                           tail->operation == LiftedOperation::JUMPIFNOTLT);
+                    if (directComparison && otherArm != mergeIdx && !armIsEarlyExit(otherArm) && !isInnermostLatch(otherArm) &&
+                        (m_loopExitStack.empty() || otherArm != m_loopExitStack.back()))
+                        mergeIdx = otherArm;
                 }
 
                 auto ifStmt = Fission::MakeShared<IfStatementNode>();
