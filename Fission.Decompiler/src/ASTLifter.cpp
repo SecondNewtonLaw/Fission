@@ -927,14 +927,6 @@ bool ASTLifter::TryLambdaLiftClosure(
     // value back into such a local from a hoisted forwarder without shadowing it, so those keep the
     // bounded refusal; only upvalue-style captures (where the write-back is a real upvalue store) are
     // lifted.
-    const auto isRegisterCaptureName = [](const std::string &name) {
-        if (name.size() < 2 || name[0] != 'v')
-            return false;
-        for (size_t i = 1; i < name.size(); ++i)
-            if ((name[i] < '0' || name[i] > '9') && name[i] != '_')
-                return false;
-        return true;
-    };
     // Register-named captures reach the site-box path. A single capture at plain scope is made
     // authoritative below; multi-capture sites (e.g. a closure over many locals) keep the site-box
     // behaviour they had, which lets the lift dedupe their bodies instead of unfolding them.
@@ -2765,7 +2757,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 // A loop header's own conditional drives the iteration: following its constant edge
                 // would skip the loop body or exit, so only a plain `if` inside a loop is folded.
                 const bool loopConstantTest = booleanConstantTest && !m_loopExitStack.empty() && block.bType != BlockType::LoopHeader;
-                if ((mergeIdx == InvalidBlockId && m_loopExitStack.empty() || loopConstantTest) && block.lpTail && !block.lpTail->operands.empty()) {
+                if (((mergeIdx == InvalidBlockId && m_loopExitStack.empty()) || loopConstantTest) && block.lpTail && !block.lpTail->operands.empty()) {
                     const auto sharesEnclosingLoop = [&](uint32_t blockId) {
                         if (blockId >= m_loopsOfBlock.size() || currentBlockId >= m_loopsOfBlock.size())
                             return false;
