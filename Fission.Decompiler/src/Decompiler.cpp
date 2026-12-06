@@ -1081,6 +1081,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Parameter/local renames above can introduce a shadow of an enclosing binding; fix those last so
     // the emitted names are safe against hostile or heuristic collisions.
     timeRewriter("Shadow Renamer", [&] { ShadowRenamer{}.Run(liftedAST.statements); });
+    // Parameter/type naming can materialize a bare declaration that did not exist at the earlier
+    // split stage; split those too, then repair any shadow the new per-branch locals introduced.
+    timeRewriter("Local Declaration Splitter (late)", [&] { LocalDeclarationSplitter{}.Run(liftedAST.statements); });
+    timeRewriter("Shadow Renamer (late)", [&] { ShadowRenamer{}.Run(liftedAST.statements); });
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
     if (!vanillaEnvironment)
         ConstLocalMarker{}.Run(liftedAST.statements);
