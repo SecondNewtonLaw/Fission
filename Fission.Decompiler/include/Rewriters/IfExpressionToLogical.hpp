@@ -89,6 +89,24 @@ class IfExpressionToLogical : public ASTRewriter {
         }
     }
 
+    // Exact negation: `==`/`~=` swap, every other test keeps its expression under `not` so NaN and
+    // comparison errors behave the same.
+    static std::shared_ptr<Expression> Negate(const std::shared_ptr<Expression> &condition) {
+        if (const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(condition); unary && unary->op == "not ")
+            return unary->operand;
+        if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(condition); binary && (binary->op == "==" || binary->op == "~="))
+            return Fission::MakeShared<BinaryExpressionNode>(binary->op == "==" ? "~=" : "==", binary->left, binary->right);
+        return Fission::MakeShared<UnaryExpressionNode>("not ", condition);
+    }
+
+    static bool BooleanValue(const std::shared_ptr<Expression> &expression, bool &value) {
+        const auto literal = AsLiteral<BooleanLiteralNode>(expression);
+        if (!literal)
+            return false;
+        value = literal->value;
+        return true;
+    }
+
     static void Transform(std::shared_ptr<Expression> &slot) {
         if (!slot)
             return;
@@ -97,6 +115,14 @@ class IfExpressionToLogical : public ASTRewriter {
         auto conditional = std::dynamic_pointer_cast<IfExpressionNode>(slot);
         if (!conditional)
             return;
+
+        // `if c then false else true` is exactly `not c`; and the value is a real boolean either way.
+        bool thenValue = false, elseValue = false;
+        if (conditional->thenExpr && conditional->elseExpr && !std::dynamic_pointer_cast<IfExpressionNode>(conditional->elseExpr) &&
+            BooleanValue(conditional->thenExpr, thenValue) && BooleanValue(conditional->elseExpr, elseValue) && !thenValue && elseValue) {
+            slot = Negate(conditional->condition);
+            return;
+        }
 
         std::vector<std::pair<std::shared_ptr<Expression>, std::shared_ptr<Expression>>> arms;
         auto cursor = conditional;
