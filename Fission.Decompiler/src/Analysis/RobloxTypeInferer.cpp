@@ -544,9 +544,15 @@ void RobloxTypeInferer::Visit(ReturnStatementNode *lpNode) {
 }
 
 void RobloxTypeInferer::Visit(ExpressionStatementNode *lpNode) {
+    // the call's arguments read the bindings its declared results shadow
+    VisitNode(lpNode->expression);
     if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(lpNode->expression)) {
         if (m_inferTypes)
             AnnotateCallReturn(call.get(), ExpressionType(call, m_env), m_env);
+        if (m_autoNameVariables && call->bIsLocalDeclaration)
+            for (const auto &ret : call->rets)
+                if (auto name = IdentifierName(ret))
+                    m_renames.erase(*name);
         if (m_autoNameVariables && !call->rets.empty())
             if (auto current = IdentifierName(call->rets[0]))
                 if (auto wanted = ExpressionAutoName(call)) {
@@ -561,6 +567,10 @@ void RobloxTypeInferer::Visit(ExpressionStatementNode *lpNode) {
     } else if (auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(lpNode->expression)) {
         if (m_inferTypes)
             AnnotateCallReturn(nameCall.get(), ExpressionType(nameCall, m_env), m_env);
+        if (m_autoNameVariables && nameCall->bIsLocalDeclaration)
+            for (const auto &ret : nameCall->rets)
+                if (auto name = IdentifierName(ret))
+                    m_renames.erase(*name);
         if (m_autoNameVariables && !nameCall->rets.empty())
             if (auto current = IdentifierName(nameCall->rets[0]))
                 if (auto wanted = ExpressionAutoName(nameCall)) {
@@ -573,7 +583,6 @@ void RobloxTypeInferer::Visit(ExpressionStatementNode *lpNode) {
                     }
                 }
     }
-    VisitNode(lpNode->expression);
 }
 
 void RobloxTypeInferer::Visit(BlockStatementNode *lpNode) { VisitStatementList(lpNode->body, m_env); }
@@ -627,8 +636,11 @@ void RobloxTypeInferer::Visit(VariableDeclarationNode *lpNode) {
         if (auto name = IdentifierName(lpNode->identifier))
             m_env[*name] = *type;
     }
+    // the initializer reads the binding this declaration shadows
+    VisitNode(lpNode->value);
     if (m_autoNameVariables)
-        if (auto current = IdentifierName(lpNode->identifier))
+        if (auto current = IdentifierName(lpNode->identifier)) {
+            m_renames.erase(*current);
             if (auto wanted = ExpressionAutoName(lpNode->value)) {
                 auto resolved = ResolveAutoName(*current, *wanted);
                 RenameIdentifier(lpNode->identifier, resolved);
@@ -638,7 +650,7 @@ void RobloxTypeInferer::Visit(VariableDeclarationNode *lpNode) {
                         m_env[resolved] = m_env.at(*current);
                 }
             }
-    VisitNode(lpNode->value);
+        }
 }
 
 void RobloxTypeInferer::Visit(TableLiteralNode *lpNode) {
