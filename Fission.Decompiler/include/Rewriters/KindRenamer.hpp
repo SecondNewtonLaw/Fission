@@ -19,12 +19,21 @@ class KindRenamer {
         std::vector<std::vector<std::shared_ptr<Statement>> *> roots;
         std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> seen;
         CollectScopes(statements, roots, seen);
-        for (auto *body : roots)
+        for (auto *body : roots) {
+            // an `until` condition sees the repeat body's locals, so it renames with them
+            const auto condition = m_repeatConditions.find(body);
+            if (condition != m_repeatConditions.end())
+                body->push_back(Fission::MakeShared<ExpressionStatementNode>(condition->second));
             RunRoot(*body);
+            if (condition != m_repeatConditions.end())
+                body->pop_back();
+        }
     }
 
   private:
-    static void CollectScopes(
+    std::unordered_map<const std::vector<std::shared_ptr<Statement>> *, std::shared_ptr<Expression>> m_repeatConditions;
+
+    void CollectScopes(
         const std::vector<std::shared_ptr<Statement>> &statements, std::vector<std::vector<std::shared_ptr<Statement>> *> &roots,
         std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> &seen
     ) {
@@ -54,6 +63,9 @@ class KindRenamer {
                     CollectScopes(function->lpFunctionBody->body, roots, seen);
                 continue;
             }
+            if (statement->nodeKind == ASTNodeKind::RepeatStatement)
+                if (const auto repeat = std::static_pointer_cast<RepeatStatementNode>(statement); repeat->body && repeat->condition)
+                    m_repeatConditions.emplace(&repeat->body->body, repeat->condition);
             ForEachStatementExpression(statement, collectExpression);
             ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectScopes(body, roots, seen); });
         }

@@ -192,7 +192,19 @@ class LocalFusion : public ASTRewriter {
                 CountExpression(result, name, usage, false);
             return;
         }
+        if (const auto field = FieldValue(expression)) {
+            CountExpression(*field, name, usage, read);
+            return;
+        }
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CountExpression(child, name, usage, read); });
+    }
+
+    // `{name = value}`: the key is a field name, not a read of a binding called `name`
+    static std::shared_ptr<Expression> *FieldValue(const std::shared_ptr<Expression> &expression) {
+        if (expression->nodeKind != ASTNodeKind::BinaryExpression)
+            return nullptr;
+        const auto binary = std::static_pointer_cast<BinaryExpressionNode>(expression);
+        return binary->op == "=" ? &binary->right : nullptr;
     }
 
     static void CountStatement(const std::shared_ptr<Statement> &statement, const std::string &name, Usage &usage) {
@@ -296,6 +308,8 @@ class LocalFusion : public ASTRewriter {
             slot = value;
             return true;
         }
+        if (const auto field = FieldValue(slot))
+            return ReplaceReadInExpression(*field, name, value);
         switch (slot->nodeKind) {
         case ASTNodeKind::BinaryExpression:
         case ASTNodeKind::TableBinaryExpression: {
@@ -494,6 +508,8 @@ class LocalFusion : public ASTRewriter {
         // A closure body is not evaluated here; captures do not make this expression touch the name.
         if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode)
             return false;
+        if (const auto field = FieldValue(expression))
+            return ContainsName(*field, name);
         bool found = false;
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
             if (!found)

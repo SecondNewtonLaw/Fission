@@ -153,6 +153,32 @@ class ScopeAwareRenamer {
                         if (reads)
                             selfShadowing.insert(id->identifier->name);
                     }
+            // a mention before the binding's statement reads an outer binding of the same name
+            {
+                std::unordered_set<std::string> pending;
+                for (const auto &[var, leaf] : candidates)
+                    pending.insert(var);
+                if (includeParams && enclosingFn)
+                    for (const auto &[idx, arg] : enclosingFn->argumentsNames)
+                        if (arg)
+                            if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
+                                pending.erase(id->identifier->name);
+                for (const auto &s : scope) {
+                    if (pending.empty())
+                        break;
+                    std::unordered_map<std::string, int> declared;
+                    CountScopeDecls(s, declared);
+                    for (auto it = pending.begin(); it != pending.end();) {
+                        if (declared.contains(*it))
+                            it = pending.erase(it);
+                        else if (MentionsFree(s, *it)) {
+                            selfShadowing.insert(*it);
+                            it = pending.erase(it);
+                        } else
+                            ++it;
+                    }
+                }
+            }
 
             std::unordered_map<std::string, int> leafClaims;
             for (const auto &[var, leaf] : candidates)
@@ -195,6 +221,35 @@ class ScopeAwareRenamer {
         for (const auto &fn : fns)
             if (fn->lpFunctionBody)
                 ProcessScope(fn->lpFunctionBody->body, root, detect, usedNames, usedReady, includeParams, fn);
+    }
+
+    // A read of `name` not bound by a closure on the way down.
+    static bool MentionsFree(const std::shared_ptr<Statement> &stmt, const std::string &name) {
+        bool found = false;
+        const std::unordered_map<std::string, std::string> key{{name, name}};
+        std::function<void(const std::shared_ptr<Expression> &)> expression;
+        std::function<void(const std::shared_ptr<Statement> &)> statement = [&](const std::shared_ptr<Statement> &s) {
+            if (!found)
+                ForEachPart(s, statement, expression);
+        };
+        expression = [&](const std::shared_ptr<Expression> &e) {
+            if (found || !e)
+                return;
+            if (e->nodeKind == ASTNodeKind::IdentifierExpression) {
+                const auto id = std::static_pointer_cast<IdentifierExpressionNode>(e);
+                found = id->identifier && id->identifier->name == name;
+                return;
+            }
+            if (e->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(e);
+                if (FunctionBoundKeys(fn, key).empty())
+                    statement(fn->lpFunctionBody);
+                return;
+            }
+            ForEachSubExpression(e, expression);
+        };
+        statement(stmt);
+        return found;
     }
 
     template <typename Visit> static void ForEachLoopBinding(const std::shared_ptr<Statement> &stmt, Visit &&visit) {
@@ -325,10 +380,12 @@ class ScopeAwareRenamer {
             if (id->identifier && !shadowed.contains(id->identifier->name)) {
                 auto it = rename.find(id->identifier->name);
                 if (it != rename.end()) {
-                    const auto &old = id->identifier->name;
-                    id->identifier->bSynthetic = id->identifier->bSynthetic ||
-                                                 (old.size() > 1 && old[0] == 'v' && std::isdigit(static_cast<unsigned char>(old[1])));
-                    id->identifier->name = it->second;
+                    // the lifter shares one Identifier between same-named bindings in sibling scopes
+                    auto renamed = Fission::MakeShared<Identifier>(*id->identifier);
+                    const auto &old = renamed->name;
+                    renamed->bSynthetic = renamed->bSynthetic || (old.size() > 1 && old[0] == 'v' && std::isdigit(static_cast<unsigned char>(old[1])));
+                    renamed->name = it->second;
+                    id->identifier = std::move(renamed);
                 }
             }
             return;

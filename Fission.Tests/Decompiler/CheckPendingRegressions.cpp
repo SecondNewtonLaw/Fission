@@ -211,6 +211,22 @@ TEST_CASE("Check pending P8: automatic names do not shadow globals read in scope
     CheckTraceWith(source, optimization, debug, DecompilerFlags::AutoNameVariables | DecompilerFlags::InferRobloxTypes | DecompilerFlags::InferTypes);
 }
 
+TEST_CASE("Automatic names keep every read bound to its own local", "[Decompiler][CheckPending][Semantics]") {
+    const int debug = GENERATE(0, 1);
+    const std::string source = GENERATE(
+        std::string(
+            "local function set(n, v)\n    if n.size == 1 then\n        local old = n.voxel\n        if old == v then return 0 end\n        n.voxel = v\n"
+            "        local was = if old ~= 0 then 1 else 0\n        local now = if v ~= 0 then 1 else 0\n        n.count = now\n        return now - was\n"
+            "    end\n    return -1\nend\nlocal t = { size = 1, voxel = 3 }\nprint(set(t, 0), t.count, set(t, 5), t.count, set(t, 5))"
+        ),
+        std::string(
+            "local q = { 4, 2, 7 }\nlocal function find(target)\n    local i = 0\n    repeat\n        i += 1\n        local v = q[i]\n"
+            "        local hit = v == target\n    until hit or v == nil\n    return i\nend\nprint(find(2), find(7), find(9))"
+        )
+    );
+    CheckTraceWith(source, 1, debug, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+}
+
 TEST_CASE("Check pending N1-N5, N8: compiler lowerings read back in their source form", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(x) return x end
 print(f(1))
