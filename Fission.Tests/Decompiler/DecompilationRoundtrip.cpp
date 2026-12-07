@@ -249,6 +249,20 @@ TEST_CASE("Roundtrip: a vararg read below its consumer is a local", "[Decompiler
     CHECK(ContainsRegex(out, std::regex(R"((?:local|const)\s+(\w+)\s*=\s*\.\.\.\s+return\s+tostring\(\1\))")));
 }
 
+TEST_CASE("Roundtrip: a value read from below its consumer's register stays a local", "[Decompiler][Roundtrip]") {
+    const auto out = DecompileOrFail(R"(
+        local function hit(target, power)
+            local damage = power - target.resistance
+            target.health -= damage
+            return target.health
+        end
+        return hit({ resistance = 2, health = 10 }, 5)
+    )");
+
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"((?:local|const)\s+(\w+)\s*=\s*\w+\s*-\s*\w+\.resistance\s+\w+\.health\s*-=\s*\1)")));
+}
+
 TEST_CASE("Roundtrip: an elseif chain of returns keeps its shape", "[Decompiler][Roundtrip]") {
     const auto out = DecompileOrFail(R"(
         local function classify(state)

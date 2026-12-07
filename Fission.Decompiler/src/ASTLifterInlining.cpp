@@ -589,6 +589,15 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         return !line || static_cast<size_t>(instruction->instructionIndex) >= m_prefixMaxLine.size() || m_prefixMaxLine[instruction->instructionIndex] > *line;
     };
 
+    // an operand's temporary sits at or above the register its consumer writes; a value kept below it was a local
+    if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && inst->operation != LiftedOperation::MOVE &&
+        inst->operands[0].value.reg >= deserialized->numparams && !inlinedCode(inst))
+        if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
+            user && user->operation != LiftedOperation::PHI && user->operation != LiftedOperation::MOVE && !user->operands.empty() &&
+            user->operands[0].type == LiftedOperandType::Register &&
+            SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg)
+            return true;
+
     // `x = 0` then `x += a` on a later line: one expression's operators share its start line, so a read-modify-write of
     // the same register on a later line is the source's next statement
     if (inst->operands[0].type == LiftedOperandType::Register && !inlinedCode(inst))
