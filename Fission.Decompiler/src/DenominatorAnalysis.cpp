@@ -198,10 +198,13 @@ std::map<int32_t, DominatorInfo> AnalyzeDenominators(const AnalyzedFunction &fun
             if (!info.contains(pId))
                 continue;
 
-            int32_t runner = pId;
-            while (runner != -1 && runner != info[blkId].idom) {
-                info[runner].dominanceFrontier.insert(blkId);
-                runner = info[runner].idom;
+            // a runner already holding blkId was reached by an earlier predecessor's walk, which went on to the same stop
+            const int32_t stop = info[blkId].idom;
+            for (int32_t runner = pId; runner != -1 && runner != stop;) {
+                auto &runnerInfo = info[runner];
+                if (!runnerInfo.dominanceFrontier.insert(blkId).second)
+                    break;
+                runner = runnerInfo.idom;
             }
         }
     }

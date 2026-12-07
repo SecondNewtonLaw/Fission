@@ -498,13 +498,12 @@ AnalyzedFunction ControlFlowAnalyzer::DetermineBasicBlocksInternal(LiftedFunctio
     auto basicBlocks = PartitionBlocks(lpLiftedFunction);
 
     std::vector<AnalyzedFunction> subfuncs;
+    // growth would copy whole subtrees: AnalyzedFunction's move is not noexcept
+    subfuncs.reserve(lpLiftedFunction->subfunctions.size());
+    for (auto &func : lpLiftedFunction->subfunctions)
+        subfuncs.push_back(DetermineBasicBlocksInternal(&func));
 
-    for (auto &func : lpLiftedFunction->subfunctions) {
-        auto analyzed = DetermineBasicBlocksInternal(&func);
-        subfuncs.push_back(analyzed);
-    }
-
-    return AnalyzedFunction{lpLiftedFunction, basicBlocks, {}, {}, subfuncs, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+    return AnalyzedFunction{lpLiftedFunction, std::move(basicBlocks), {}, {}, std::move(subfuncs), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
 }
 
 void ControlFlowAnalyzer::OptimiseGraphInternal(std::vector<BasicBlock> &blocks) {

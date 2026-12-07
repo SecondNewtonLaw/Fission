@@ -132,12 +132,20 @@ class IfChainSimplifier : public ASTRewriter {
         };
         if (stmts.empty() || !valueReturn(stmts.back()))
             return;
+        const auto returnGuard = [&](size_t at) {
+            const auto guard = std::dynamic_pointer_cast<IfStatementNode>(stmts[at]);
+            return guard && !guard->elseBranch && guard->thenBranch && guard->thenBranch->body.size() == 1 && valueReturn(guard->thenBranch->body.front())
+                       ? guard
+                       : nullptr;
+        };
+        // rendering a return renders every closure it holds; only a block with two guards can chain
+        if (stmts.size() < 3 || !returnGuard(stmts.size() - 2) || !returnGuard(stmts.size() - 3))
+            return;
         std::set<std::string> values{Render(stmts.back())};
         size_t first = stmts.size() - 1;
         while (first > 0) {
-            const auto guard = std::dynamic_pointer_cast<IfStatementNode>(stmts[first - 1]);
-            if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 || !valueReturn(guard->thenBranch->body.front()) ||
-                !values.insert(Render(guard->thenBranch->body.front())).second)
+            const auto guard = returnGuard(first - 1);
+            if (!guard || !values.insert(Render(guard->thenBranch->body.front())).second)
                 break;
             --first;
         }
@@ -177,10 +185,20 @@ class IfChainSimplifier : public ASTRewriter {
         // a bare `if c then ...; return end` is the usual guard clause and stays one
         if (std::static_pointer_cast<ReturnStatementNode>(hoisted)->returnValues.empty())
             return;
-        const auto returned = Render(hoisted);
-        const auto split = std::any_of(body.begin(), body.end(), [&](const std::shared_ptr<Statement> &stmt) {
+        const auto workingGuard = [](const std::shared_ptr<Statement> &stmt) {
             const auto guard = std::dynamic_pointer_cast<IfStatementNode>(stmt);
-            return guard && !guard->elseBranch && guard->thenBranch && guard->thenBranch->body.size() > 1 && Render(guard->thenBranch->body.back()) == returned;
+            return guard && !guard->elseBranch && guard->thenBranch && guard->thenBranch->body.size() > 1 &&
+                           std::dynamic_pointer_cast<ReturnStatementNode>(guard->thenBranch->body.back())
+                       ? guard
+                       : nullptr;
+        };
+        // rendering a return renders every closure it holds, so look for a candidate arm first
+        if (std::ranges::none_of(body, [&](const std::shared_ptr<Statement> &stmt) { return workingGuard(stmt) != nullptr; }))
+            return;
+        const auto returned = Render(hoisted);
+        const auto split = std::ranges::any_of(body, [&](const std::shared_ptr<Statement> &stmt) {
+            const auto guard = workingGuard(stmt);
+            return guard && Render(guard->thenBranch->body.back()) == returned;
         });
         // statements from the first if on may move into an arm, scoping their locals to it; the hoisted return may not read one
         const auto moved =

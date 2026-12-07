@@ -2864,9 +2864,13 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     const auto sharesEnclosingLoop = [&](uint32_t blockId) {
                         if (blockId >= m_loopsOfBlock.size() || currentBlockId >= m_loopsOfBlock.size())
                             return false;
-                        for (const uint32_t loop : m_loopsOfBlock[currentBlockId])
-                            if (std::ranges::find(m_loopsOfBlock[blockId], loop) != m_loopsOfBlock[blockId].end())
+                        // both lists are ascending loop indices
+                        const auto &mine = m_loopsOfBlock[currentBlockId], &theirs = m_loopsOfBlock[blockId];
+                        for (size_t i = 0, j = 0; i < mine.size() && j < theirs.size();) {
+                            if (mine[i] == theirs[j])
                                 return true;
+                            mine[i] < theirs[j] ? ++i : ++j;
+                        }
                         return false;
                     };
                     const auto blockOfInstruction = [&](const LiftedInstruction *instruction) -> uint32_t {

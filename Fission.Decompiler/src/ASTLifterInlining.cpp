@@ -622,7 +622,8 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             }
 
     // a use inside a loop the def is outside of would run the def on every iteration
-    if (inst->operation != LiftedOperation::LOAD && inst->operands[0].type == LiftedOperandType::Register)
+    if (inst->operation != LiftedOperation::LOAD && inst->operands[0].type == LiftedOperandType::Register &&
+        SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
         if (const auto users = m_currentFunction->users.find({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
             users != m_currentFunction->users.end())
             for (const auto *user : users->second) {
@@ -636,13 +637,15 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
                 // a copy of a local the loop never writes reads the same value on every iteration
                 const bool invariantCopy =
                     inst->operation == LiftedOperation::MOVE && inst->operands.size() > 1 && inst->operands[1].type == LiftedOperandType::Register;
-                if (std::ranges::none_of(m_loopsOfBlock[useBlock], [&](uint32_t index) {
-                        // Loop membership lives in the def block's own loop list (nesting-depth
-                        // long); the def is outside this loop when the list lacks its index.
-                        const auto &defLoops = m_loopsOfBlock[defBlock];
-                        return std::ranges::find(defLoops, index) == defLoops.end() &&
-                               !(invariantCopy && !m_loops[index].writes.test(inst->operands[1].value.reg));
-                    }))
+                // both loop lists are ascending, so one merge finds the use's loops the def is outside of
+                const auto &defLoops = m_loopsOfBlock[defBlock];
+                auto defIt = defLoops.begin();
+                const bool repeats = std::ranges::any_of(m_loopsOfBlock[useBlock], [&](uint32_t index) {
+                    while (defIt != defLoops.end() && *defIt < index)
+                        ++defIt;
+                    return (defIt == defLoops.end() || *defIt != index) && !(invariantCopy && !m_loops[index].writes.test(inst->operands[1].value.reg));
+                });
+                if (!repeats)
                     continue;
                 ExplainKeep(inst, "its use repeats with a loop the definition is outside of", user);
                 return true;
