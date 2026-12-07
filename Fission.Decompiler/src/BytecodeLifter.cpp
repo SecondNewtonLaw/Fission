@@ -250,6 +250,8 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
     // A multret consumer reads the stack top its producer just set; the VM has no other source for it.
     bool multretTopSet = false;
     bool preparedVarargs = false;
+    const DeserializedFunction *capturingChild = nullptr;
+    uint32_t captureIndex = 0;
     // an inlined-call guard jumps straight to its fallback call, so the producer need not sit right above it
     const bool guardsProtos = std::ranges::any_of(function->instructions, [&](const LuauInstruction &word) {
         return LuauInstruction{lpDecoder->DecodeInstruction(word.instruction)}.GetOpCode() == LOP_CMPPROTO;
@@ -280,6 +282,29 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             multretTopSet = b == 0;
         else if (consumesTop)
             multretTopSet = false;
+
+        // the VM keeps a by-value capture inline in the closure; a SETUPVAL on it writes through a non-pointer
+        if (op == LOP_NEWCLOSURE || op == LOP_DUPCLOSURE) {
+            const auto d = raw.GetD();
+            capturingChild = nullptr;
+            captureIndex = 0;
+            if (op == LOP_NEWCLOSURE && d >= 0 && static_cast<size_t>(d) < function->subfunctions.size())
+                capturingChild = function->subfunctions[d];
+            else if (op == LOP_DUPCLOSURE && d >= 0 && static_cast<size_t>(d) < function->constants.size() &&
+                     std::holds_alternative<LuauProto>(function->constants[d].constantData))
+                capturingChild = std::get<LuauProto>(function->constants[d].constantData);
+        } else if (op == LOP_CAPTURE && capturingChild) {
+            if (raw.GetABCOperand(LuauInstruction::LuauOperand::A) == LCT_VAL)
+                for (size_t childPc = 0; childPc < capturingChild->instructions.size();) {
+                    const LuauInstruction child{lpDecoder->DecodeInstruction(capturingChild->instructions[childPc].instruction)};
+                    if (child.GetOpCode() == LOP_SETUPVAL && child.GetABCOperand(LuauInstruction::LuauOperand::B) == captureIndex)
+                        throw Fission::DecompilerError(std::format("malformed bytecode: SETUPVAL writes upvalue {} captured by value", captureIndex));
+                    childPc += std::max<size_t>(child.GetOpCodeSize(), 1);
+                }
+            ++captureIndex;
+        } else {
+            capturingChild = nullptr;
+        }
         pc += size;
     }
 
