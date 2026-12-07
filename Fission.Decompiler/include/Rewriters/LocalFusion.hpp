@@ -516,7 +516,8 @@ class LocalFusion : public ASTRewriter {
                 return PrecededInExpression(call->callee, name);
             // The callee binding is read before the arguments, but standard/library callees are not
             // affected by a fused arithmetic chain; only argument evaluation counts as an observation.
-            bool prior = false;
+            bool prior = !IsIdentifierExpression(call->callee) && call->callee->nodeKind != ASTNodeKind::MemberExpression &&
+                         !IsPureForOrdering(call->callee);
             for (const auto &argument : call->arguments) {
                 if (ContainsName(argument, name))
                     return prior || PrecededInExpression(argument, name);
@@ -573,8 +574,22 @@ class LocalFusion : public ASTRewriter {
         }
         if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
             return PrecededInExpression(declaration->value, name);
-        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement))
+        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement)) {
+            // `t[k] = v` evaluates t and k before v; reading a named table observes nothing
+            const auto observes = [&](const std::shared_ptr<Expression> &part) { return !IsIdentifierExpression(part) && !IsPureForOrdering(part); };
+            if (const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(assignment->left)) {
+                if (ContainsName(index->left, name) || ContainsName(index->right, name))
+                    return PrecededInExpression(index, name);
+                if (observes(index->left) || observes(index->right))
+                    return true;
+            } else if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(assignment->left)) {
+                if (ContainsName(member->table, name))
+                    return PrecededInExpression(member->table, name);
+                if (observes(member->table))
+                    return true;
+            }
             return PrecededInExpression(assignment->right, name);
+        }
         if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement))
             return PrecededInExpression(expression->expression, name);
         if (const auto iff = std::dynamic_pointer_cast<IfStatementNode>(statement))
@@ -617,7 +632,7 @@ class LocalFusion : public ASTRewriter {
 
     // True when the expression reaches `name` before evaluating anything with an observable effect.
     // Identifier reads and literals are order-neutral; callees of a plain name are lookups.
-    static bool ExprFirstEvaluatesName(const std::shared_ptr<Expression> &expression, const std::string &name) {
+    bool ExprFirstEvaluatesName(const std::shared_ptr<Expression> &expression, const std::string &name) const {
         if (!expression)
             return false;
         if (expression->nodeKind == ASTNodeKind::IdentifierExpression)
@@ -633,8 +648,15 @@ class LocalFusion : public ASTRewriter {
         if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression)) {
             if (ContainsName(call->callee, name))
                 return ExprFirstEvaluatesName(call->callee, name);
-            if (!call->arguments.empty() && !IdentifierName(call->callee).empty())
-                return ExprFirstEvaluatesName(call->arguments.front(), name);
+            if (IdentifierName(call->callee).empty())
+                return false;
+            // literals, this frame's locals and closure creation before it observe nothing
+            for (const auto &argument : call->arguments) {
+                if (ContainsName(argument, name))
+                    return ExprFirstEvaluatesName(argument, name);
+                if (!IsEffectFreeValue(argument) && argument->nodeKind != ASTNodeKind::FunctionDeclarationNode)
+                    return false;
+            }
             return false;
         }
         if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression))
@@ -643,7 +665,7 @@ class LocalFusion : public ASTRewriter {
     }
 
     // True when the statement evaluates the named binding before anything that can have an effect.
-    static bool IsFirstEvaluatedRead(const std::shared_ptr<Statement> &statement, const std::string &name) {
+    bool IsFirstEvaluatedRead(const std::shared_ptr<Statement> &statement, const std::string &name) const {
         if (!statement)
             return false;
         if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement))
@@ -703,7 +725,9 @@ class LocalFusion : public ASTRewriter {
         } else {
             return false;
         }
-        if (!IsGeneratedTemp(name))
+        const auto declared = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
+        const auto declaredIdentifier = declared ? std::dynamic_pointer_cast<IdentifierExpressionNode>(declared->identifier) : nullptr;
+        if (!IsGeneratedTemp(name) && !(declaredIdentifier && declaredIdentifier->identifier && declaredIdentifier->identifier->bSynthetic))
             return false;
         // a for header takes a call bound; other computed bounds read better as their own local
         if (stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric && sourceValue->nodeKind != ASTNodeKind::CallExpression &&

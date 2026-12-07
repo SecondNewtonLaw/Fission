@@ -381,8 +381,12 @@ static std::optional<Recovery> RecoverRegion(
     const size_t m = calleeBody.size(), n = body.size();
     if (n == 0 || m * n > (1u << 18))
         return std::nullopt;
+    // an upvalue of a closure over the caller's local reads that local in place: GETUPVAL inlines as a MOVE
     const auto same = [&](size_t a, size_t b) {
-        return BaseOperation(calleeBody[a]->operation) == BaseOperation(body[b]->operation) && calleeBody[a]->operands.size() == body[b]->operands.size();
+        const auto calleeOperation = BaseOperation(calleeBody[a]->operation);
+        const auto bodyOperation = BaseOperation(body[b]->operation);
+        return (calleeOperation == bodyOperation || (calleeOperation == LiftedOperation::GETUPVAL && bodyOperation == LiftedOperation::MOVE)) &&
+               calleeBody[a]->operands.size() == body[b]->operands.size();
     };
     std::vector<uint16_t> lengths((m + 1) * (n + 1), 0);
     const auto length = [&](size_t a, size_t b) -> uint16_t & { return lengths[a * (n + 1) + b]; };

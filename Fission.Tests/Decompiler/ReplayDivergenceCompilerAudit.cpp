@@ -1092,3 +1092,133 @@ print(table.concat(out, ","), skipped))LUA";
     CHECK(output.find("not (") == std::string::npos);
     CHECK(output.find(" > 0 then\n") != std::string::npos);
 }
+
+TEST_CASE("Compiler audit: a guarded call reassigning a declared local stays the source's if", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local cache = { a = 1 }
+function make(k) return k .. "!" end
+local function get(k)
+    local hit = cache[k]
+    if not hit then
+        hit = make(k)
+    end
+    return hit
+end
+local function direct(k)
+    local hit = cache[k] or make(k)
+    print(hit)
+    return hit
+end
+print(get("a"), get("b"), direct("c")))LUA";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    // the if form MOVEs the call's temporary into the local; only a declaration's `or` calls straight into it
+    CHECK(output.find("if not ") != std::string::npos);
+    CHECK(output.find("] or make(") != std::string::npos);
+}
+
+TEST_CASE("Compiler audit: a nested colon method keeps an outer parameter from becoming self", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local M = {}
+M.__index = M
+function M.new(effects, options)
+    local set = setmetatable({ rate = options and options.Rate or 1 }, M)
+    function set.Apply(self, name)
+        return effects[name] + self.rate
+    end
+    return set
+end
+function M.Get(self, k) return self.rate + k end
+local s = M.new({ burn = 3 }, { Rate = 2 })
+print(s:Apply("burn"), s:Get(4)))LUA";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+}
+
+TEST_CASE("Compiler audit: a for-in generator read once stays in its loop header", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local active = { a = { t = 1 }, b = { t = 5 } }
+local function step(dt)
+    local expired = {}
+    for subject, list in active do
+        if list.t <= dt then
+            table.insert(expired, subject)
+        end
+    end
+    for _, s in expired do
+        print(s)
+    end
+end
+step(2))LUA";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 2);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find(" in active do") != std::string::npos);
+}
+TEST_CASE("Compiler audit: an inlined upvalue read does not bind as the recovered call's argument", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local next = next
+local function LookupTable(array)
+    local Out = {}
+    for _, Value in next, array do
+        Out[Value] = true
+    end
+    return Out
+end
+local K = LookupTable({ "and", "break" })
+local T = LookupTable({ "number", "string" })
+print(K["and"], T.string, K.number))LUA";
+    const CompileLevels recover(2, 1, DecompilerFlags::RecoverInline);
+    CheckSemanticParity(source, 2, 1);
+    fuzz::EnableLuauFlags();
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("LookupTable(v0)") == std::string::npos);
+    CHECK(output.find("LookupTable(next)") == std::string::npos);
+}
+TEST_CASE("Compiler audit: a value that can error stays before an assignment target's computed key", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local t = {}
+local function key() print("key") return 1 end
+local function run(x)
+    local v = #x
+    t[key()] = v.n
+end
+print(pcall(run, true))
+local Service = { flag = false }
+local function set(on)
+    Service.flag = on and "a" or "b"
+end
+set(true)
+print(Service.flag))LUA";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find(".flag = if arg0 then") != std::string::npos);
+}
+TEST_CASE("Compiler audit: a parameter default rewritten in place stays its own statement", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local S = { Offset = 0, Length = 10 }
+function S.seek(self, len)
+    len = len or 1
+    self.Offset = math.clamp(self.Offset + len, 0, self.Length)
+end
+S:seek()
+S:seek(4)
+print(S.Offset))LUA";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find(" = arg1 or 1\n") != std::string::npos);
+}

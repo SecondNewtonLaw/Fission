@@ -551,7 +551,24 @@ bool ASTLifter::SingleUse(const LiftedInstruction *inst) const {
     if (inst->operands[0].type != LiftedOperandType::Register)
         return false;
     const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
-    return m_currentFunction->IsSingleUse(inst->operands[0]) || (user && user->operation == LiftedOperation::SETLIST);
+    if (m_currentFunction->IsSingleUse(inst->operands[0]) || (user && user->operation == LiftedOperation::SETLIST))
+        return true;
+    // a for-in header value is read by its prep; the latch only reuses the prep's register
+    const auto users = m_currentFunction->users.find({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
+    if (users == m_currentFunction->users.end() || users->second.empty())
+        return false;
+    const LiftedInstruction *prep = nullptr, *latch = nullptr;
+    for (const auto *candidate : users->second) {
+        auto &slot = candidate->operation == LiftedOperation::FORGLOOP ? latch
+                     : candidate->operation == LiftedOperation::FORGPREP || candidate->operation == LiftedOperation::FORGPREP_NEXT ||
+                             candidate->operation == LiftedOperation::FORGPREP_INEXT
+                         ? prep
+                         : latch;
+        if ((candidate->operation != LiftedOperation::FORGLOOP && &slot == &latch) || (slot && slot != candidate))
+            return false;
+        slot = candidate;
+    }
+    return prep && latch && prep->operands[0].value.reg == latch->operands[0].value.reg;
 }
 
 bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
@@ -620,6 +637,11 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
                 if (defLine && useLine && *useLine > *defLine)
                     return true;
             }
+    // `len = len or 1` on a parameter: expression temporaries are never allocated in a parameter's register
+    if (inst->operands.size() > 1 && inst->operands[0].type == LiftedOperandType::Register && inst->operands[1].type == LiftedOperandType::Register &&
+        inst->operands[1].value.reg == inst->operands[0].value.reg && inst->operands[1].ssaVersion == 0 &&
+        inst->operands[0].value.reg < deserialized->numparams && SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write && !inlinedCode(inst))
+        return true;
 
     // a use inside a loop the def is outside of would run the def on every iteration
     if (inst->operation != LiftedOperation::LOAD && inst->operands[0].type == LiftedOperandType::Register &&
@@ -1722,6 +1744,23 @@ bool ASTLifter::ReadLocationChanged(const LiftedInstruction *def) {
     if (users == m_currentFunction->users.end())
         return false;
     return std::ranges::any_of(users->second, [&](const LiftedInstruction *user) {
+        // the loop header evaluates its generator once, at the prep; the latch only reuses the register
+        if (user->operation == LiftedOperation::FORGLOOP)
+            return false;
+        // the prep follows its header straight-line; a path search would wander around the loop it opens
+        if ((user->operation == LiftedOperation::FORGPREP || user->operation == LiftedOperation::FORGPREP_NEXT ||
+             user->operation == LiftedOperation::FORGPREP_INEXT) &&
+            user > def) {
+            const int32_t defBlock = BlockOf(def), prepBlock = BlockOf(user);
+            const auto &predecessors = m_currentFunction->basicBlocks[prepBlock < 0 ? 0 : prepBlock].predecessors;
+            // the CFG may link the latch back to the prep's block, but the prep itself runs once per entry
+            bool straight = defBlock >= 0 && prepBlock >= 0 &&
+                            (prepBlock == defBlock || std::ranges::find(predecessors, static_cast<uint32_t>(defBlock)) != predecessors.end());
+            for (const auto *at = def + 1; at < user && straight; ++at)
+                straight = (BlockOf(at) == defBlock || BlockOf(at) == prepBlock) && !writes(*at, user);
+            if (straight)
+                return false;
+        }
         return (elementRead && ElementReadStored(def, user, -1)) || ChangedOnPath(def, user, [&](const LiftedInstruction &inst) { return writes(inst, user); });
     });
 }

@@ -47,6 +47,9 @@ class ShortCircuitChainFolder : public ASTRewriter {
                 auto secondForm = AsShortCircuitAssign(stmts[i + 1]);
                 if (!secondForm || secondForm->lhsName != first->lhsName)
                     continue;
+                // `local v = X or f()` calls straight into v; a call MOVEd from its temporary was a later assignment
+                if (first->isDeclaration && std::static_pointer_cast<AssignmentStatementNode>(stmts[i + 1])->bFromCallTemp)
+                    continue;
                 std::unordered_set<std::string> rhsNames;
                 ScopeAwareRenamer::CollectIdentifierNames(Fission::MakeShared<ExpressionStatementNode>(secondForm->rhs), rhsNames);
                 if (rhsNames.contains(first->lhsName))
@@ -117,15 +120,23 @@ class ShortCircuitChainFolder : public ASTRewriter {
 
         auto lhsRead = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(*leftName));
         auto combined = Fission::MakeShared<BinaryExpressionNode>(op, lhsRead, assign->right);
-        return Fission::MakeShared<AssignmentStatementNode>(assign->left, combined);
+        auto rewritten = Fission::MakeShared<AssignmentStatementNode>(assign->left, combined);
+        rewritten->bFromCallTemp = assign->bFromCallTemp;
+        return rewritten;
     }
 
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
-        for (auto &stmt : stmts)
-            if (auto ifStmt = std::dynamic_pointer_cast<IfStatementNode>(stmt))
-                if (auto rewritten = TryRewriteShortCircuitAssignment(ifStmt))
-                    stmt = rewritten;
+        for (size_t i = 0; i < stmts.size(); ++i)
+            if (auto ifStmt = std::dynamic_pointer_cast<IfStatementNode>(stmts[i]))
+                if (auto rewritten = TryRewriteShortCircuitAssignment(ifStmt)) {
+                    // `local v = X; if not v then v = f() end` cannot fold into the declaration; keep the source's if
+                    const auto previous = i ? AsAssignmentForm(stmts[i - 1]) : std::nullopt;
+                    if (std::static_pointer_cast<AssignmentStatementNode>(rewritten)->bFromCallTemp && previous && previous->isDeclaration &&
+                        previous->lhsName == AsShortCircuitAssign(rewritten)->lhsName)
+                        continue;
+                    stmts[i] = rewritten;
+                }
         FoldShortCircuitChain(stmts);
         EraseSelfAssignments(stmts);
     }

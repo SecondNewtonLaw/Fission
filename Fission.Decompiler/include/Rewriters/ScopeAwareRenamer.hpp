@@ -324,8 +324,12 @@ class ScopeAwareRenamer {
             const auto id = std::static_pointer_cast<IdentifierExpressionNode>(expr);
             if (id->identifier && !shadowed.contains(id->identifier->name)) {
                 auto it = rename.find(id->identifier->name);
-                if (it != rename.end())
+                if (it != rename.end()) {
+                    const auto &old = id->identifier->name;
+                    id->identifier->bSynthetic = id->identifier->bSynthetic ||
+                                                 (old.size() > 1 && old[0] == 'v' && std::isdigit(static_cast<unsigned char>(old[1])));
                     id->identifier->name = it->second;
+                }
             }
             return;
         }

@@ -6868,8 +6868,11 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
             if (isNewDef)
                 statements.push_back(Fission::MakeShared<VariableDeclarationNode>(target, val));
-            else
-                statements.push_back(Fission::MakeShared<AssignmentStatementNode>(target, val));
+            else {
+                auto assignment = Fission::MakeShared<AssignmentStatementNode>(target, val);
+                assignment->bFromCallTemp = std::dynamic_pointer_cast<CallExpressionNode>(val) || std::dynamic_pointer_cast<NameCallExpressionNode>(val);
+                statements.push_back(assignment);
+            }
             break;
         }
 
@@ -6935,28 +6938,57 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         const auto &outer = m_loopsOfBlock[here];
                         return std::ranges::any_of(m_loopsOfBlock[there], [&](uint32_t loop) { return std::ranges::find(outer, loop) == outer.end(); });
                     };
-                    const bool readsOld = std::ranges::any_of(inst.operands.begin() + 1, inst.operands.end(), [&](const LiftedOperand &operand) {
-                        return operand.type == LiftedOperandType::Register && operand.value.reg == current.regIndex;
-                    });
-                    bool startsNewBinding = constructor || (!readsOld && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() &&
-                                                            current.regIndex >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams);
-                    bool scopeEnded = constructor;
-                    // O1+ hands a dead, uncaptured local's register to the next single `local` of its block whose
-                    // statement starts after the last read; a write that post-dominates every older value is that local
+                    // reads the register's old value anywhere in this statement's expression; an inlined step of the same
+                    // expression parked in the register (`r = t[k]; r = r.f`) is the new value under construction
                     const auto readsInExpression = [&](const auto &self, const LiftedInstruction *node, int depth) -> bool {
                         for (size_t i = 1; i < node->operands.size(); ++i) {
                             const auto &operand = node->operands[i];
                             if (operand.type != LiftedOperandType::Register)
                                 continue;
-                            if (operand.value.reg == current.regIndex)
-                                return true;
                             const auto *input = m_currentFunction->GetDefinition(operand);
-                            if (depth < 32 && input && input != node && ShouldInline(input) && self(self, input, depth + 1))
+                            const bool inlined = depth < 32 && input && input != node && input->instructionIndex < node->instructionIndex && ShouldInline(input);
+                            if (operand.value.reg == current.regIndex && !inlined)
+                                return true;
+                            if (inlined && self(self, input, depth + 1))
                                 return true;
                         }
                         return false;
                     };
-                    bool reusedDeadLocal = !constructor && here >= 0 && !readsInExpression(readsInExpression, &inst, 0);
+                    const bool readsOld = readsInExpression(readsInExpression, &inst, 0);
+                    bool startsNewBinding = constructor || (!readsOld && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() &&
+                                                            current.regIndex >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams);
+                    bool scopeEnded = constructor;
+                    // O1+ hands a dead, uncaptured local's register to the next single `local` of its block whose
+                    // statement starts after the last read; a write that post-dominates every older value is that local
+                    // `here` is on the old value's main line: a path that skips it only ever leaves (a guard's return), never rejoins
+                    const auto mainLine = [&](int32_t there) {
+                        if (there == here || NearestCommonPostDominator(there, here) == here)
+                            return true;
+                        const auto &blocks = m_currentFunction->basicBlocks;
+                        if (blocks.size() > 4096)
+                            return false;
+                        const auto reach = [&](int32_t from, int32_t avoid) {
+                            std::vector<bool> seen(blocks.size(), false);
+                            std::vector<int32_t> stack{from};
+                            seen[from] = true;
+                            while (!stack.empty()) {
+                                const int32_t at = stack.back();
+                                stack.pop_back();
+                                for (const uint32_t next : blocks[at].successors)
+                                    if (next < blocks.size() && static_cast<int32_t>(next) != avoid && !seen[next]) {
+                                        seen[next] = true;
+                                        stack.push_back(static_cast<int32_t>(next));
+                                    }
+                            }
+                            return seen;
+                        };
+                        const auto skipping = reach(there, here), after = reach(here, -1);
+                        for (size_t b = 0; b < blocks.size(); ++b)
+                            if (skipping[b] && after[b])
+                                return false;
+                        return true;
+                    };
+                    bool reusedDeadLocal = !constructor && here >= 0 && !readsOld;
                     for (const auto &[ref, users] : m_currentFunction->users) {
                         if (!reusedDeadLocal)
                             break;
@@ -6964,8 +6996,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                             continue;
                         const auto *definition = m_currentFunction->GetDefinition({LiftedOperandType::Register, {ref.regIndex}, ref.version});
                         const int32_t there = definition ? BlockOf(definition) : -1;
-                        reusedDeadLocal = there >= 0 && m_loopsOfBlock[there] == m_loopsOfBlock[here] &&
-                                          (there == here || NearestCommonPostDominator(there, here) == here) &&
+                        reusedDeadLocal = there >= 0 && m_loopsOfBlock[there] == m_loopsOfBlock[here] && mainLine(there) &&
                                           std::ranges::none_of(users, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::CAPTURE; });
                     }
                     for (const auto &[ref, users] : m_currentFunction->users) {

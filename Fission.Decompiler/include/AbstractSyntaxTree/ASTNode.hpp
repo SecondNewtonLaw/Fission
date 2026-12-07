@@ -195,6 +195,8 @@ class Identifier : public Declaration {
     std::string name{};
     // A global read or write; its name can match a generated local's (`v0`) without being one.
     bool bIsGlobal = false;
+    // A renamer's name for a generated local (`vN`): still a lifter temporary, not a source local.
+    bool bSynthetic = false;
     explicit Identifier(std::string name) : name(std::move(name)) { this->nodeKind = ASTNodeKind::Identifier; }
     void Accept(Visitor *visitor) override { visitor->Visit(this); }
 };
@@ -212,6 +214,8 @@ class AssignmentStatementNode : public Statement {
   public:
     std::shared_ptr<Expression> left;
     std::shared_ptr<Expression> right;
+    // a MOVE from a call's temporary: `v = f()` into a live local, never one arm of `v = X or f()`
+    bool bFromCallTemp = false;
     AssignmentStatementNode(const std::shared_ptr<Expression> &l, const std::shared_ptr<Expression> &r) : left(l), right(r) {
         this->nodeKind = ASTNodeKind::AssignmentStatement;
     }

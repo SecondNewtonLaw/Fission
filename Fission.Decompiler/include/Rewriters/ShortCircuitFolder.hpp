@@ -198,6 +198,8 @@ class ShortCircuitFolder : public ASTRewriter {
             const auto method = statement ? std::dynamic_pointer_cast<NameCallExpressionNode>(statement->expression) : nullptr;
             return (call && call->bIsLocalDeclaration) || (method && method->bIsLocalDeclaration);
         }();
+        if (const auto assigned = std::dynamic_pointer_cast<AssignmentStatementNode>(guard->thenBranch->body.front()); declares && assigned && assigned->bFromCallTemp)
+            return false;
         InlineifyValue(first);
         InlineifyValue(second);
         auto folded = Fission::MakeShared<BinaryExpressionNode>(op, first, second);

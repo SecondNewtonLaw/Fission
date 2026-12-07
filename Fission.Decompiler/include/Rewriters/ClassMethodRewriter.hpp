@@ -5,6 +5,7 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/ASTRewriter.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <memory>
 #include <optional>
@@ -640,7 +641,40 @@ class ClassMethodRewriter : public ASTRewriter {
             return true;
         // The rename does not enter a closure that takes the renamed name itself, so only bindings the
         // rename can reach have to be counted; the target name `self` is counted everywhere.
-        return !NameBoundElsewhere(fn, receiverName, false) && !NameBoundElsewhere(fn, "self", true);
+        // a nested colon method binds its own `self`, which would capture the renamed reads
+        return !NameBoundElsewhere(fn, receiverName, false) && !NameBoundElsewhere(fn, "self", true) &&
+               !BlockHasColonMethodReading(fn->lpFunctionBody, receiverName);
+    }
+
+    static bool BlockHasColonMethodReading(const std::shared_ptr<BlockStatementNode> &block, const std::string &name) {
+        return block && std::ranges::any_of(block->body, [&](const std::shared_ptr<Statement> &stmt) { return StatementHasColonMethodReading(stmt, name); });
+    }
+
+    static bool StatementHasColonMethodReading(const std::shared_ptr<Statement> &stmt, const std::string &name) {
+        if (!stmt)
+            return false;
+        if (const auto nested = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt))
+            return (nested->functionName.find(':') != std::string::npos && BlockReadsIdentifier(nested->lpFunctionBody, name)) ||
+                   BlockHasColonMethodReading(nested->lpFunctionBody, name);
+        bool found = false;
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expression) {
+            found = found || ExpressionHasColonMethodReading(expression, name);
+        });
+        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                found = found || StatementHasColonMethodReading(child, name);
+        });
+        return found;
+    }
+
+    static bool ExpressionHasColonMethodReading(const std::shared_ptr<Expression> &expression, const std::string &name) {
+        if (!expression)
+            return false;
+        if (const auto nested = std::dynamic_pointer_cast<FunctionDeclarationNode>(expression))
+            return BlockHasColonMethodReading(nested->lpFunctionBody, name);
+        bool found = false;
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { found = found || ExpressionHasColonMethodReading(child, name); });
+        return found;
     }
 
     // True if `name` is bound anywhere inside `fn` other than its first parameter. `nestedParameters`
