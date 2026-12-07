@@ -4,6 +4,7 @@
 #include "LuauIdentifiers.hpp"
 #include "SafetyGuard.hpp"
 
+#include <algorithm>
 #include <libassert/assert.hpp>
 #include <sstream>
 #include <unordered_set>
@@ -246,6 +247,13 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
     // AUX words are part of the preceding instruction. A jump into one executes half an instruction on
     // the real VM, so it is malformed; record them before the decode loop.
     std::unordered_set<size_t> auxiliaryWords;
+    // A multret consumer reads the stack top its producer just set; the VM has no other source for it.
+    bool multretTopSet = false;
+    bool preparedVarargs = false;
+    // an inlined-call guard jumps straight to its fallback call, so the producer need not sit right above it
+    const bool guardsProtos = std::ranges::any_of(function->instructions, [&](const LuauInstruction &word) {
+        return LuauInstruction{lpDecoder->DecodeInstruction(word.instruction)}.GetOpCode() == LOP_CMPPROTO;
+    });
     for (size_t pc = 0; pc < function->instructions.size();) {
         const LuauInstruction raw{lpDecoder->DecodeInstruction(function->instructions[pc].instruction)};
         const size_t size = raw.GetOpCodeSize();
@@ -254,6 +262,24 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             break;
         for (size_t aux = 1; aux < size; ++aux)
             auxiliaryWords.insert(pc + aux);
+
+        const auto op = static_cast<LuauOpcode>(raw.GetOpCode());
+        const auto b = raw.GetABCOperand(LuauInstruction::LuauOperand::B), c = raw.GetABCOperand(LuauInstruction::LuauOperand::C);
+        const bool consumesTop = ((op == LOP_CALL || op == LOP_CALLFB || op == LOP_RETURN) && b == 0) || (op == LOP_SETLIST && c == 0);
+        if (consumesTop && !multretTopSet && !guardsProtos)
+            throw Fission::DecompilerError(std::format("malformed bytecode: multret operand at pc {} has no preceding multret producer", pc));
+        if (op == LOP_PREPVARARGS && pc == 0)
+            preparedVarargs = true;
+        if (op == LOP_GETVARARGS && !preparedVarargs)
+            throw Fission::DecompilerError(std::format("malformed bytecode: GETVARARGS at pc {} in a function without PREPVARARGS", pc));
+        if (op == LOP_CONCAT && b > c)
+            throw Fission::DecompilerError(std::format("malformed bytecode: CONCAT at pc {} has an inverted register range", pc));
+        if (op == LOP_CALL || op == LOP_CALLFB)
+            multretTopSet = c == 0;
+        else if (op == LOP_GETVARARGS)
+            multretTopSet = b == 0;
+        else if (consumesTop)
+            multretTopSet = false;
         pc += size;
     }
 
@@ -676,16 +702,12 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[2].type = LiftedOperandType::ImmediateConstant;
             instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex);
 
-            std::stringstream finalComment;
-            const auto &constant = function->constants.at(instr.operands[2].value.imm.k);
+            if (instr.operands[2].value.imm.k < 0 || static_cast<size_t>(instr.operands[2].value.imm.k) >= function->constants.size() ||
+                function->constants[instr.operands[2].value.imm.k].kType != LUA_TSTRING)
+                throw Fission::DecompilerError(std::format("malformed bytecode: namecall method K{} is not a string", instr.operands[2].value.imm.k));
 
-            if (constant.kType == LUA_TSTRING) {
-                finalComment << "INFO: Setting up namecall: '" << std::get<std::string>(constant.constantData) << "'";
-            } else {
-                finalComment << "WARNING: The constant used in this namecall cannnot be represented.";
-            }
-
-            instr.instructionRemarks = finalComment.str();
+            instr.instructionRemarks =
+                std::format("INFO: Setting up namecall: '{}'", std::get<std::string>(function->constants[instr.operands[2].value.imm.k].constantData));
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
@@ -1443,14 +1465,12 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[2].type = LiftedOperandType::ImmediateConstant;
             instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex) & 0xFFFF;
 
-            std::stringstream finalComment;
-            auto &k0 = function->constants.at(instr.operands[2].value.imm.k);
-            if (k0.kType == LUA_TSTRING) {
-                finalComment << "INFO: Userdata-accelerated namecall: '" << std::get<std::string>(k0.constantData) << "'";
-            } else {
-                finalComment << "WARNING: Userdata-accelerated namecall with non-string method key.";
-            }
-            instr.instructionRemarks = finalComment.str();
+            if (static_cast<size_t>(instr.operands[2].value.imm.k) >= function->constants.size() ||
+                function->constants[instr.operands[2].value.imm.k].kType != LUA_TSTRING)
+                throw Fission::DecompilerError(std::format("malformed bytecode: namecall method K{} is not a string", instr.operands[2].value.imm.k));
+            instr.instructionRemarks = std::format(
+                "INFO: Userdata-accelerated namecall: '{}'", std::get<std::string>(function->constants[instr.operands[2].value.imm.k].constantData)
+            );
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;

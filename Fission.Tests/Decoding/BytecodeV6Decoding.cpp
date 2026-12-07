@@ -166,3 +166,28 @@ TEST_CASE("Type metadata emits executable Luau annotations", "[BytecodeDecoder][
         );
     }
 }
+
+TEST_CASE("Malformed operands the VM cannot execute are rejected", "[BytecodeDecoder][Hostile]") {
+    const std::pair<const char *, std::string> cases[] = {
+        {"namecall method is a number",
+         std::string("\x0e\x03\x00\x00\x01\x2f\x04\x00\x00\x00\x00\x00\x06\x35\x00\x00\x00\x00\x00\x00\x00\x14\x01\x00\x00\x00\x00\x00\x00\x15\x01\x02\x01\x16\x00\x01"
+                     "\x00\x01\x02\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x01\x00\x00\x00\x00\x00",
+                     54)},
+        {"multret return after a fixed call",
+         std::string("\x0e\x03\x00\x00\x01\x22\x04\x00\x00\x00\x00\x00\x05\x35\x00\x00\x00\x00\x00\x00\x00\x06\x01\x00\x00\x15\x01\x01\x02\x16\x01\x00\x00\x00\x00\x01"
+                     "\x00\x00\x00\x00\x00",
+                     41)},
+        {"GETVARARGS without PREPVARARGS",
+         std::string("\x0e\x03\x00\x00\x01\x16\x04\x00\x00\x01\x00\x00\x02\x3f\x00\x03\x00\x16\x00\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00", 29)},
+        {"inverted CONCAT range",
+         std::string("\x0e\x03\x00\x00\x01\x1e\x04\x00\x00\x00\x00\x00\x04\x04\x01\x01\x00\x04\x02\x02\x00\x31\x00\x02\x01\x16\x00\x02\x00\x00\x00\x01\x00\x00\x00\x00\x00",
+                     37)},
+    };
+    for (const auto &[name, bytecode] : cases) {
+        INFO(name);
+        Decompiler decompiler;
+        const auto result = decompiler.DecompileVanillaBytecode(bytecode);
+        CHECK(result.resultCode != DecompileResult::Success);
+        CHECK(result.decompilationOutput.find("malformed bytecode") != std::string::npos);
+    }
+}
