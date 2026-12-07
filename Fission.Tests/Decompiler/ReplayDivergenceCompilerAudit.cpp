@@ -1011,3 +1011,54 @@ TEST_CASE("Compiler audit: alternating table reads and calls lift without depth 
         CheckSemanticParity(source, 2, 1);
     }
 }
+
+TEST_CASE("Compiler audit: a constant-folded argument never binds to a register of the caller", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
+    const CompileLevels recover(fuzz::optimizationLevel, fuzz::debugLevel, DecompilerFlags::RecoverInline);
+    const auto source = R"LUA(local function ack(m, n)
+    if m == 0 then
+        return n + 1
+    elseif n == 0 then
+        return ack(m - 1, 1)
+    end
+    return ack(m - 1, ack(m, n - 1))
+end
+print(ack(2, 3)))LUA";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1, DecompilerFlags::RecoverInline);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("ack(ack") == std::string::npos);
+}
+
+TEST_CASE("Compiler audit: a dead local's register reused by the next local stays its own binding", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local function encode(entities, tick)
+    local capacity = 16 + #entities * 32
+    local buf = buffer.create(capacity)
+    local bitCursor = 0
+    buffer.writebits(buf, bitCursor, 4, 2)
+    bitCursor += 4
+    buffer.writebits(buf, bitCursor, 16, tick)
+    bitCursor += 16
+    local cursor = 4
+    for i = 1, #entities do
+        buffer.writeu8(buf, cursor, entities[i])
+        cursor += 1
+    end
+    return buffer.len(buf), cursor
+end
+print(encode({ 1, 2, 3 }, 7)))LUA";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    // the constant start of a counter stays a declaration, and neither phase hides behind a do-block
+    CHECK(output.find("0 + 4") == std::string::npos);
+    CHECK(output.find("\n    do\n") == std::string::npos);
+    CHECK(output.find("= 4\n") != std::string::npos);
+}

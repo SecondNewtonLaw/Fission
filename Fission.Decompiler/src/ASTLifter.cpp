@@ -6918,6 +6918,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 // and attaching the following method stores to the stale value. Any value is a new binding when
                 // the old one lived in a loop (or drove a `for`) that has ended: its scope freed the register.
                 const bool constructor = inst.operation == LiftedOperation::NEWTABLE || inst.operation == LiftedOperation::DUPTABLE;
+                bool freshLocal = false;
                 if (isDefined) {
                     const auto current = SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
                     const int32_t here = BlockOf(&inst);
@@ -6940,6 +6941,33 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     bool startsNewBinding = constructor || (!readsOld && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() &&
                                                             current.regIndex >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams);
                     bool scopeEnded = constructor;
+                    // O1+ hands a dead, uncaptured local's register to the next single `local` of its block whose
+                    // statement starts after the last read; a write that post-dominates every older value is that local
+                    const auto readsInExpression = [&](const auto &self, const LiftedInstruction *node, int depth) -> bool {
+                        for (size_t i = 1; i < node->operands.size(); ++i) {
+                            const auto &operand = node->operands[i];
+                            if (operand.type != LiftedOperandType::Register)
+                                continue;
+                            if (operand.value.reg == current.regIndex)
+                                return true;
+                            const auto *input = m_currentFunction->GetDefinition(operand);
+                            if (depth < 32 && input && input != node && ShouldInline(input) && self(self, input, depth + 1))
+                                return true;
+                        }
+                        return false;
+                    };
+                    bool reusedDeadLocal = !constructor && here >= 0 && !readsInExpression(readsInExpression, &inst, 0);
+                    for (const auto &[ref, users] : m_currentFunction->users) {
+                        if (!reusedDeadLocal)
+                            break;
+                        if (ref.regIndex != current.regIndex || ref.version >= current.version)
+                            continue;
+                        const auto *definition = m_currentFunction->GetDefinition({LiftedOperandType::Register, {ref.regIndex}, ref.version});
+                        const int32_t there = definition ? BlockOf(definition) : -1;
+                        reusedDeadLocal = there >= 0 && m_loopsOfBlock[there] == m_loopsOfBlock[here] &&
+                                          (there == here || NearestCommonPostDominator(there, here) == here) &&
+                                          std::ranges::none_of(users, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::CAPTURE; });
+                    }
                     for (const auto &[ref, users] : m_currentFunction->users) {
                         if (!startsNewBinding)
                             break;
@@ -6954,14 +6982,30 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                                 startsNewBinding = false;
                                 break;
                             }
-                        scopeEnded = scopeEnded || endedScope(ref, users);
+                        scopeEnded = scopeEnded || reusedDeadLocal || endedScope(ref, users);
                     }
                     if (startsNewBinding && scopeEnded && !constructor)
                         if (const auto users = m_currentFunction->users.find(current); users != m_currentFunction->users.end())
-                            startsNewBinding = std::ranges::none_of(users->second, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::PHI; });
+                            startsNewBinding = std::ranges::none_of(users->second, [&](const LiftedInstruction *user) {
+                                if (user->operation != LiftedOperation::PHI)
+                                    return false;
+                                // a loop the new local enters carries it; any other merge is a branchy expression temp
+                                if (!reusedDeadLocal)
+                                    return true;
+                                const auto &blocks = m_currentFunction->basicBlocks;
+                                const auto merge = std::ranges::find_if(blocks, [&](const BasicBlock &candidate) {
+                                    return !candidate.phiNodes.empty() && user >= candidate.phiNodes.data() &&
+                                           user < candidate.phiNodes.data() + candidate.phiNodes.size();
+                                });
+                                return merge == blocks.end() || m_loopsOfBlock[merge->dwBlockId] == m_loopsOfBlock[here] ||
+                                       std::ranges::any_of(user->operands.begin() + 1, user->operands.end(), [&](const LiftedOperand &input) {
+                                           return input.type == LiftedOperandType::Register && input.ssaVersion < current.version;
+                                       });
+                            });
                     if ((startsNewBinding && scopeEnded) ||
                         (OnlyBoundsNumericFor(*m_currentFunction, inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg)))
                         isDefined = false;
+                    freshLocal = startsNewBinding && reusedDeadLocal;
                 }
                 // `x = x op y` over one register whose old value stands as its own statement updates that local
                 if (const char *symbol = BinaryOperatorSymbol(inst.operation);
@@ -6980,7 +7024,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
                 const bool isParameterWrite = inst.operands[0].value.reg < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams;
                 if ((inst.operands[0].ssaVersion <= 1 && !isParameterWrite && !m_hoistedRegisters.contains(inst.operands[0].value.reg)) ||
-                    (!isDefined && !AssignsCapturedOrphan(inst)) || DeclaresLocal(inst, inst.operands[0])) {
+                    (!isDefined && (freshLocal || !AssignsCapturedOrphan(inst))) || DeclaresLocal(inst, inst.operands[0])) {
                     const auto users = m_currentFunction->users.find({inst.operands[0].value.reg, inst.operands[0].ssaVersion});
                     const bool unreadNil = inst.operation == LiftedOperation::LOAD && inst.operands.size() > 1 &&
                                            inst.operands[1].type == LiftedOperandType::ImmediateNil &&

@@ -47,6 +47,21 @@ class ScopeBlockFlattener {
             collect(call->rets);
     }
 
+    static bool OpensSingleLocal(const std::shared_ptr<Statement> &statement) {
+        if (std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
+            return true;
+        const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(statement);
+        return function && function->bIsLocalDeclaration;
+    }
+
+    // `local name = value` whose value does not read the old binding
+    static bool Redeclares(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        if (const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(statement))
+            return function->bIsLocalDeclaration && function->functionName == name;
+        const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement);
+        return declaration && DeclaredName(statement) == name && !(declaration->value && DeclarationHoister::ExpressionMentions(declaration->value, name));
+    }
+
     bool CanFlatten(
         const std::shared_ptr<BlockStatementNode> &block, const std::vector<std::shared_ptr<Statement>> &parent, size_t index,
         const std::shared_ptr<Expression> &tailExpr
@@ -73,14 +88,27 @@ class ScopeBlockFlattener {
         }
         if (declared.empty())
             return true;
-        for (size_t other = 0; other < parent.size(); ++other) {
+        // O1+ hands a dead local's register to the next single `local`, which the block would push a register up; flattened,
+        // the block's names only need to stay unread until a redeclaration rebinds them. Several dead locals hand theirs out
+        // highest first, so only a lone one keeps its order.
+        const bool reusedNext = declared.size() == 1 && index + 1 < parent.size() && OpensSingleLocal(parent[index + 1]);
+        std::vector<size_t> rebound(declared.size(), parent.size());
+        if (reusedNext)
+            for (size_t k = 0; k < declared.size(); ++k)
+                for (size_t other = index + 1; other < parent.size(); ++other)
+                    if (Redeclares(parent[other], declared[k])) {
+                        rebound[k] = other;
+                        break;
+                    }
+        for (size_t other = reusedNext ? index + 1 : 0; other < parent.size(); ++other) {
             if (other == index || !parent[other])
                 continue;
             auto &mentioned = m_mentioned[other];
             if (!mentioned)
                 mentioned = DeclarationHoister::MentionedNames(parent[other]);
-            if (!*mentioned || std::ranges::any_of(declared, [&](const std::string &name) { return (*mentioned)->contains(name); }))
-                return false;
+            for (size_t k = 0; k < declared.size(); ++k)
+                if (other < rebound[k] && (!*mentioned || (*mentioned)->contains(declared[k])))
+                    return false;
         }
         if (tailExpr)
             for (const std::string &name : declared)
@@ -122,18 +150,25 @@ class ScopeBlockFlattener {
             ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { Process(body, nullptr); });
         }
 
-        std::vector<std::shared_ptr<Statement>> flattened;
-        flattened.reserve(statements.size());
-        m_mentioned.assign(statements.size(), std::nullopt);
-        for (size_t index = 0; index < statements.size(); ++index) {
-            const auto block = std::dynamic_pointer_cast<BlockStatementNode>(statements[index]);
-            if (block && CanFlatten(block, statements, index, tailExpr)) {
-                for (auto &child : block->body)
-                    flattened.push_back(std::move(child));
-                continue;
+        // flattening a block can expose the `local` that lets the block before it flatten
+        // ponytail: bounded passes, a reverse in-place splice if long block chains ever matter
+        bool changed = true;
+        for (int pass = 0; changed && pass < 8; ++pass) {
+            changed = false;
+            std::vector<std::shared_ptr<Statement>> flattened;
+            flattened.reserve(statements.size());
+            m_mentioned.assign(statements.size(), std::nullopt);
+            for (size_t index = 0; index < statements.size(); ++index) {
+                const auto block = std::dynamic_pointer_cast<BlockStatementNode>(statements[index]);
+                if (block && CanFlatten(block, statements, index, tailExpr)) {
+                    for (auto &child : block->body)
+                        flattened.push_back(std::move(child));
+                    changed = true;
+                    continue;
+                }
+                flattened.push_back(std::move(statements[index]));
             }
-            flattened.push_back(std::move(statements[index]));
+            statements = std::move(flattened);
         }
-        statements = std::move(flattened);
     }
 };

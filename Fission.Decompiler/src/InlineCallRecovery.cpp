@@ -178,6 +178,33 @@ static std::bitset<256> Writes(const LiftedInstruction &instruction) {
     return written;
 }
 
+// The unmatched callee instruction at `a` computes a value a matched instruction reads: the inliner folded it to a constant.
+static bool FoldedIntoMatched(const std::vector<const LiftedInstruction *> &calleeBody, const std::vector<int32_t> &matchOf, size_t a) {
+    auto pending = Writes(*calleeBody[a]);
+    for (size_t b = a + 1; b < calleeBody.size() && pending.any(); ++b) {
+        const auto &instruction = *calleeBody[b];
+        bool reads = false;
+        for (size_t index = 0; index < instruction.operands.size() && !reads; ++index) {
+            const AccessType access = SSABuilder::GetRegisterAccess(instruction, index);
+            reads = instruction.operands[index].type == LiftedOperandType::Register && pending.test(instruction.operands[index].value.reg) &&
+                    (access == AccessType::Read || access == AccessType::ReadWrite);
+        }
+        const auto operation = BaseOperation(instruction.operation);
+        if (!reads && instruction.operands.size() > 1 &&
+            (operation == LiftedOperation::CALL || operation == LiftedOperation::CALLFB || operation == LiftedOperation::RETURN)) {
+            const int32_t first = instruction.operands[0].value.reg + (operation == LiftedOperation::RETURN ? 0 : 1);
+            const int32_t count = instruction.operands[1].value.imm.n;
+            const int32_t end = count == 0 ? 256 : (std::min)(256, instruction.operands[0].value.reg + count - (operation == LiftedOperation::RETURN ? 1 : 0));
+            for (int32_t reg = (std::max)(first, 0); reg < end && !reads; ++reg)
+                reads = pending.test(reg);
+        }
+        if (reads)
+            return matchOf[b] >= 0;
+        pending &= ~Writes(instruction);
+    }
+    return false;
+}
+
 static std::optional<int32_t> JumpTarget(const LiftedInstruction &instruction) {
     const auto jump = ControlFlowAnalyzer::JumpOperand(instruction.operation);
     if (!jump || instruction.operands.size() <= jump->first)
@@ -453,7 +480,7 @@ static std::optional<Recovery> RecoverRegion(
             bound[parameter] = argument;
         return bound[parameter]->key == argument.key;
     };
-    boost::unordered_flat_set<int32_t> written;
+    boost::unordered_flat_set<int32_t> written, folded;
     int32_t maxReturns = 0;
     for (size_t a = 0; a < m; ++a) {
         const auto &instruction = *calleeBody[a];
@@ -463,8 +490,13 @@ static std::optional<Recovery> RecoverRegion(
             const auto &operand = instruction.operands[index];
             const AccessType access = SSABuilder::GetRegisterAccess(instruction, index);
             if (operand.type != LiftedOperandType::Register || operand.value.reg >= parameters || written.contains(operand.value.reg) ||
-                (access != AccessType::Read && access != AccessType::ReadWrite) || matchOf[a] < 0)
+                (access != AccessType::Read && access != AccessType::ReadWrite))
                 continue;
+            if (matchOf[a] < 0) {
+                if (BaseOperation(instruction.operation) != LiftedOperation::JUMPXEQK && FoldedIntoMatched(calleeBody, matchOf, a))
+                    folded.insert(operand.value.reg);
+                continue;
+            }
             const auto argument = argumentFrom(body[matchOf[a]]->operands[index]);
             if (!argument || !bind(operand.value.reg, *argument))
                 return std::nullopt;
@@ -490,6 +522,9 @@ static std::optional<Recovery> RecoverRegion(
                 written.insert(reg);
     }
     if (std::ranges::any_of(bound, [](const auto &argument) { return !argument.has_value(); }))
+        return std::nullopt;
+    // a read the inliner folded (`m - 1` became `1`) took a constant argument; a register binding came from aligning by shape alone
+    if (std::ranges::any_of(folded, [&](int32_t parameter) { return bound[parameter]->operand.type == LiftedOperandType::Register; }))
         return std::nullopt;
 
     const auto closure = EnsureClosure(chain, callee, lo, state, false);

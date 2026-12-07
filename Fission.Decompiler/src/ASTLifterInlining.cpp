@@ -1054,8 +1054,18 @@ bool ASTLifter::InlinesValue(const LiftedInstruction *inst) {
             return false;
     }
 
+    const auto rewritesOwnRegister = [&] {
+        if (inst->operation != LiftedOperation::LOAD || inst->operands[0].type != LiftedOperandType::Register)
+            return false;
+        const auto users = m_currentFunction->users.find({inst->operands[0].value.reg, inst->operands[0].ssaVersion});
+        return users != m_currentFunction->users.end() && std::ranges::any_of(users->second, [&](const LiftedInstruction *user) {
+                   return !user->operands.empty() && user->operands[0].type == LiftedOperandType::Register &&
+                          user->operands[0].value.reg == inst->operands[0].value.reg && SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write;
+               });
+    };
     if ((!raisesWhenInlined || singleUse) && m_currentFunction->IsSimpleOrConstant(inst->operands[0]) &&
-        !m_currentFunction->IsConsumedByPhi(inst->operands[0]) && inst->operands[0].ssaVersion != 1 /* the first version declares the local */)
+        !m_currentFunction->IsConsumedByPhi(inst->operands[0]) && inst->operands[0].ssaVersion != 1 /* the first version declares the local */ &&
+        !rewritesOwnRegister())
         return true;
 
     // a constant may be read at every use unless a reader rewrites its register (`x = x + 1` needs the declaration)
