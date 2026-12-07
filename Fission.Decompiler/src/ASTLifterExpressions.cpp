@@ -1655,6 +1655,10 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
                     // constructor held (hash-predicted) keep folding.
                     if (bFoundSetList && lengthWindow.isNewtable && lengthWindow.hintHashRaw == 0 && lengthWindow.bulkHole)
                         break;
+                    // a template names every record field of its constructor; a key outside it was stored afterwards
+                    if (inst.operation == LiftedOperation::DUPTABLE &&
+                        !templateKeys.contains(std::get<std::string>(ConstantAt(candidate.operands[2].value.imm.k).constantData)))
+                        break;
                     const bool closure = closureField(candidate.operands[0]);
                     if (!closure && (readsTableReg(candidate.operands[0]) || !(valueFoldable(candidate.operands[0]) || earlierLocal(candidate.operands[0])) ||
                                      (tableIsLocal && readsLaterName(candidate.operands[0]))))

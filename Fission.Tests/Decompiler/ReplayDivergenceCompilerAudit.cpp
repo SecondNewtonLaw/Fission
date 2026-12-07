@@ -1570,3 +1570,19 @@ print(E.new() == E))LUA";
     CHECK(output.find(" = setmetatable({}, {})") != std::string::npos);
     CHECK(output.find("local captured0_2_1 = setmetatable") == std::string::npos);
 }
+TEST_CASE("Compiler audit: a store after a template constructor stays a statement", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local A = {}
+local B = string.rep("x", 2)
+local C = { N = A, P = { ID = 131 }, V = B }
+C.E = B
+function C.G(x) return A[x] end
+print(C.E, C.G(1), C.V))LUA";
+    for (const int optimization : {1, 2})
+        CheckSemanticParity(source, optimization, 1);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(1, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find(".E = ") != std::string::npos);
+}
