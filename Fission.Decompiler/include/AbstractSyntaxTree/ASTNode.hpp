@@ -352,6 +352,8 @@ class VariableDeclarationNode : public Declaration {
     std::shared_ptr<Expression> value;
     bool bExported = false;
     bool bConst = false;
+    // unread on purpose (it pins a closure capture); dead-local elimination must keep it
+    bool bRetain = false;
     std::optional<std::shared_ptr<Expression>> type = std::nullopt;
     VariableDeclarationNode(std::shared_ptr<Identifier> identifier) : identifier(Fission::MakeShared<IdentifierExpressionNode>(identifier)), value(nullptr) {
         this->nodeKind = ASTNodeKind::VariableDeclaration;

@@ -39,7 +39,7 @@ class DeadLocalEliminator : public ASTRewriter {
                 stmts[i] && stmts[i]->nodeKind == ASTNodeKind::VariableDeclaration ? std::static_pointer_cast<VariableDeclarationNode>(stmts[i]) : nullptr;
             std::string name;
             const bool namedLocal = decl && SimpleLocalName(decl, name);
-            if (namedLocal && IsPure(decl->value)) {
+            if (namedLocal && !decl->bRetain && IsPure(decl->value)) {
                 const auto next = later.find(name);
                 if (next == later.end() ? !tail.contains(name) : !next->second) {
                     keep[i] = false;

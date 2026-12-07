@@ -380,6 +380,7 @@ struct PendingChildLift {
     FissionDebugNotes *debugNotes;
     std::shared_ptr<const InlineSourceMap> inlineSources;
     std::vector<std::pair<int32_t, std::shared_ptr<Identifier>>> params;
+    std::shared_ptr<Statement> prologue = nullptr;
     bool done = false;
 };
 static thread_local std::vector<PendingChildLift> *t_pendingChildLifts = nullptr;
@@ -745,6 +746,8 @@ static void RunPendingChildLift(size_t index) {
     if (rewrite != t_lambdaBoxRewrite.end())
         t_currentBoxNames = rewrite->second;
     item.body->body = child.LiftBody(*item.function).statements;
+    if (item.prologue)
+        item.body->body.insert(item.body->body.begin(), item.prologue);
     if (rewrite != t_lambdaBoxRewrite.end()) {
         for (const auto &statement : item.body->body)
             RewriteBoxedStatement(statement, rewrite->second);
@@ -3914,6 +3917,34 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
             if (block.loopLatch.has_value()) {
                 uint32_t latchIdx = block.loopLatch.value();
                 uint32_t exitIdx = block.loopLatch.value();
+                // a by-reference captured cell no CLOSEUPVALS ends inside the loop is shared by every iteration
+                if (latchIdx < m_currentFunction->basicBlocks.size() && m_currentFunction->basicBlocks[latchIdx].lpTail) {
+                    const int32_t loopEnd = m_currentFunction->basicBlocks[latchIdx].lpTail->instructionIndex;
+                    for (const uint32_t b : NaturalLoopBlocks(m_currentFunction->basicBlocks, currentBlockId, latchIdx)) {
+                        const auto &member = m_currentFunction->basicBlocks[b];
+                        if (!member.lpHead || !member.lpTail)
+                            continue;
+                        for (const auto *inst = member.lpHead; inst <= member.lpTail; ++inst) {
+                            if (inst->operands.empty() || inst->operands[0].type != LiftedOperandType::Register)
+                                continue;
+                            const auto &target = inst->operands[0];
+                            if (m_definedRegisters.contains(target.value.reg) ||
+                                !m_referenceCaptureStarts.contains({static_cast<uint8_t>(target.value.reg), target.ssaVersion}))
+                                continue;
+                            const auto &closes = m_currentFunction->lpLiftedFunction->upvalueCloses;
+                            const bool closedInLoop = std::ranges::any_of(closes, [&](const auto &close) {
+                                return close.first > inst->instructionIndex && close.first <= loopEnd && close.second <= target.value.reg;
+                            });
+                            if (closedInLoop)
+                                continue;
+                            nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(
+                                Fission::MakeShared<Identifier>(m_currentFunction->GetVarName(target.value.reg, target.ssaVersion))
+                            ));
+                            m_definedRegisters.insert(target.value.reg);
+                            m_hoistedRegisters.insert(target.value.reg);
+                        }
+                    }
+                }
                 std::optional<std::pair<uint32_t, std::string>> earlyForExit;
                 constexpr uint32_t kForFlags = static_cast<uint32_t>(LoopBlockFlags::ForNumericLoop) | static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop) |
                                                static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop_Pairs) |
@@ -6674,6 +6705,23 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             }
             auto bodyBlock = Fission::MakeShared<BlockStatementNode>();
             DeferChildLift(*targetFunc, bodyBlock);
+            // an upvalue-free NEWCLOSURE in a loop yields a distinct function each iteration; the compiler
+            // only keeps that (instead of sharing one DUPCLOSURE) when the closure captures a loop local
+            if (proto->nups == 0 && static_cast<size_t>(BlockOf(&inst)) < m_loopsOfBlock.size() && !m_loopsOfBlock[BlockOf(&inst)].empty()) {
+                const std::string anchor = std::format("identity_{}", proto->bytecodeId);
+                auto cell = Fission::MakeShared<VariableDeclarationNode>(
+                    Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(anchor)),
+                    Fission::MakeShared<TableLiteralNode>(std::vector<std::shared_ptr<Expression>>{})
+                );
+                cell->bRetain = true;
+                statements.push_back(cell);
+                auto read = Fission::MakeShared<VariableDeclarationNode>(
+                    Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>("_")),
+                    Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(anchor))
+                );
+                read->bRetain = true;
+                t_pendingChildLifts->back().prologue = read;
+            }
 
             if (const auto name = m_currentFunction->ssaOverrides.find({inst.operands[0].value.reg, inst.operands[0].ssaVersion});
                 name != m_currentFunction->ssaOverrides.end())
