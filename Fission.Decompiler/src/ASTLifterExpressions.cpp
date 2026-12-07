@@ -1337,10 +1337,13 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
     const size_t hashCapacity = hashSizeLog > 0 && hashSizeLog < 32 ? size_t{1} << (hashSizeLog - 1) : 0;
     // an inlined table renders at its reader, after the closure's handler, which parked the closure for it
     auto closureField = [&](const LiftedOperand &value) -> bool {
-        if (value.type != LiftedOperandType::Register ||
-            (!tableIsLocal && !assumeInlined && !m_inlineableClosures.contains({static_cast<uint8_t>(value.value.reg), value.ssaVersion})))
+        if (value.type != LiftedOperandType::Register)
             return false;
         const auto *def = m_currentFunction->GetDefinition(value);
+        // a table nested in a local's constructor renders with it, before the closure's handler runs
+        if (!tableIsLocal && !assumeInlined && !m_inlineableClosures.contains({static_cast<uint8_t>(value.value.reg), value.ssaVersion}) &&
+            (!def || m_emission.Emitted(def->instructionIndex)))
+            return false;
         const auto *store = SoleUser({static_cast<uint8_t>(value.value.reg), value.ssaVersion});
         if (!def || (def->operation != LiftedOperation::NEWCLOSURE && def->operation != LiftedOperation::DUPCLOSURE) || !isLaterName(def) || !store)
             return false;
@@ -1794,7 +1797,8 @@ std::shared_ptr<TableLiteralNode> ASTLifter::RenderTableLiteral(const LiftedInst
     };
 
     const auto value = [&](const LiftedOperand &operand, bool closureSlot) -> std::shared_ptr<Expression> {
-        if (!closureSlot || !plan.tableIsLocal)
+        // a table nested in a local's constructor renders with it, before the closure's handler has run
+        if (!closureSlot || (!plan.tableIsLocal && m_inlineableClosures.contains({static_cast<uint8_t>(operand.value.reg), operand.ssaVersion})))
             return LiftExpression(operand);
         auto slot = Fission::MakeShared<FunctionDeclarationNode>(
             "", 0, std::unordered_map<int32_t, std::shared_ptr<FunctionArgumentExpression>>{}, false, nullptr, false
