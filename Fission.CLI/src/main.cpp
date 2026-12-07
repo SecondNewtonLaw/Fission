@@ -342,7 +342,7 @@ int main(int argc, char **argv) {
                 flag->value = true;
         decompiler.SetDecompileBudget(std::chrono::seconds(120));
         const auto t0 = std::chrono::steady_clock::now();
-        const auto r = isVanilla ? decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::PrintTimingBreakdown | outputFlags)
+        const auto r = isVanilla ? decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::PrintTimingBreakdown | DecompilerFlags::VanillaEnvironment | outputFlags)
                                  : decompiler.DecompileRobloxBytecode(bytecode, DecompilerFlags::PrintTimingBreakdown | outputFlags);
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         const size_t lines = static_cast<size_t>(std::count(r.decompilationOutput.begin(), r.decompilationOutput.end(), '\n'));

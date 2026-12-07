@@ -50,7 +50,54 @@ class TableConstructorRebuilder : public ASTRewriter {
         return Fission::MakeShared<TableBinaryExpressionNode>("=", key, value);
     }
 
+    static std::optional<std::string> KeyText(const std::shared_ptr<Expression> &key) {
+        if (const auto text = AsLiteral<StringLiteralNode>(key))
+            return text->value;
+        if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(key); identifier && identifier->identifier)
+            return identifier->identifier->name;
+        return std::nullopt;
+    }
+
+    static bool IsPlainLiteral(const std::shared_ptr<Expression> &value) {
+        const auto table = AsLiteral<TableLiteralNode>(value);
+        return value && value->nodeKind == ASTNodeKind::LiteralValue && (!table || table->expressions.empty());
+    }
+
+    // A template constructor keeps `key = nil` for a field whose value needed control flow; the store right
+    // after it is that field. Later fields must be literals, which the source evaluated after it for free.
+    static void FillTemplateSlots(std::vector<std::shared_ptr<Statement>> &stmts) {
+        for (size_t index = 0; index + 1 < stmts.size(); ++index) {
+            const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
+            const auto table = declaration ? AsLiteral<TableLiteralNode>(declaration->value) : nullptr;
+            const auto identifier = declaration ? std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier) : nullptr;
+            if (!table || table->expressions.empty() || !identifier || !identifier->identifier)
+                continue;
+            const std::string name = identifier->identifier->name;
+            while (index + 1 < stmts.size()) {
+                const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[index + 1]);
+                bool matches = false;
+                const auto key = assignment ? FieldKey(assignment->left, name, matches) : nullptr;
+                const auto text = matches ? KeyText(key) : std::nullopt;
+                if (!text || !assignment->right || DeclarationHoister::ExpressionMentions(assignment->right, name))
+                    break;
+                auto &entries = table->expressions;
+                const auto slot = std::ranges::find_if(entries, [&](const std::shared_ptr<Expression> &entry) {
+                    const auto field = std::dynamic_pointer_cast<BinaryExpressionNode>(entry);
+                    return field && field->op == "=" && KeyText(field->left) == text && AsLiteral<NilLiteralNode>(field->right);
+                });
+                if (slot == entries.end() || !std::all_of(slot + 1, entries.end(), [](const std::shared_ptr<Expression> &entry) {
+                        const auto field = std::dynamic_pointer_cast<BinaryExpressionNode>(entry);
+                        return field && IsPlainLiteral(field->right);
+                    }))
+                    break;
+                std::static_pointer_cast<BinaryExpressionNode>(*slot)->right = assignment->right;
+                stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index + 1));
+            }
+        }
+    }
+
     static void RebuildBlock(std::vector<std::shared_ptr<Statement>> &stmts) {
+        FillTemplateSlots(stmts);
         for (size_t index = 0; index < stmts.size(); ++index) {
             const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
             if (!declaration || !IsEmptyTable(declaration->value))

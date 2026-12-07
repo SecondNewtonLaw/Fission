@@ -1420,6 +1420,19 @@ print(total, kinds, best))LUA";
     INFO(output);
     CHECK(output.find(" or {}, \"ore\", \"gem\")") != std::string::npos);
 }
+TEST_CASE("Compiler audit: a template field computed through a branch returns to its constructor", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local function record(parts)
+    return { id = 1, meta = parts[5] ~= "" and parts[5] or nil, kind = "x" }
+end
+print(record({ "a", "b", "c", "d", "" }).meta, record({ "a", "b", "c", "d", "m" }).meta))LUA";
+    for (const int opt : {1, 2})
+        CheckSemanticParity(source, opt, 1);
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find(".meta =") == std::string::npos);
+}
 TEST_CASE("Compiler audit: a body split by calls inlined into it recovers whole", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
     const auto source = R"LUA(local function outer()
     local n = 0
