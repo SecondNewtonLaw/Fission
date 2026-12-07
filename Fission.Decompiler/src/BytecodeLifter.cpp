@@ -1370,6 +1370,20 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
 
         case LOP_JUMPXEQKN:
         case LOP_JUMPXEQKS: {
+            // the VM checks the register's type against the opcode, not the constant's; a mismatched constant never compares equal
+            if (const auto aux = ReadAuxWord(function, currentIndex);
+                function->constants.at(LUAU_INSN_AUX_KV(aux)).kType != (opCode == LOP_JUMPXEQKS ? LUA_TSTRING : LUA_TNUMBER)) {
+                if (LUAU_INSN_AUX_NOT(aux) != 0) {
+                    auto &jump = liftedFunction.instructions.emplace_back(LiftedOperation::JUMP);
+                    jump.operands.resize(1);
+                    jump.operands[0].type = LiftedOperandType::ImmediateInteger;
+                    jump.operands[0].value.imm.n = instruction.GetD() + 1;
+                } else {
+                    liftedFunction.instructions.emplace_back(LiftedOperation::NOP);
+                }
+                liftedFunction.instructions.emplace_back(LiftedOperation::NOP);
+                break;
+            }
             // if (instruction.GetD() == 1u) {
             //     // instruction doesn't contribute to CFlow, eliminate straight up.
             //     auto &ins = liftedFunction.instructions.emplace_back(LiftedOperation::NOP);

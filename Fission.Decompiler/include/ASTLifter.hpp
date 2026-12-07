@@ -288,6 +288,7 @@ class ASTLifter : private ASTLifterFunctionState {
     void SetDebugNotes(FissionDebugNotes *debugNotes) { m_debugNotes = debugNotes; }
     void SetInlineSources(std::shared_ptr<const InlineSourceMap> sources) { m_inlineSources = std::move(sources); }
     void ReleaseRetainedState();
+    size_t PrologueEnd() const { return m_prologueEnd; }
 
     struct PinnedRegisterScope {
         ASTLifter *m_lpLifter;
@@ -315,6 +316,10 @@ class ASTLifter : private ASTLifterFunctionState {
   private:
     FissionDebugNotes *m_debugNotes = nullptr;
     std::shared_ptr<const InlineSourceMap> m_inlineSources;
+    // GETIMPORT resolves at load time, so an import of a global the program reassigns reads a prologue local
+    std::unordered_set<std::string> m_reassignedGlobals;
+    std::map<std::string, std::string> m_staleImports;
+    size_t m_prologueEnd = 0;
     // Records on each statement the inlined function its code came from, and notes each call rebuilt from an inlined body.
     void StampInlineSources(std::vector<std::shared_ptr<Statement>> &statements);
     std::string m_debugFunction;

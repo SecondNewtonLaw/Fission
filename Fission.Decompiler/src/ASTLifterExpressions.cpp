@@ -377,6 +377,15 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
 
         if (parts.empty())
             return Fission::MakeShared<NilLiteralNode>();
+        if (m_reassignedGlobals.contains(parts[0])) {
+            std::string path = parts[0], name = "import_" + parts[0];
+            for (size_t i = 1; i < parts.size(); ++i) {
+                path += "." + parts[i];
+                name += "_" + parts[i];
+            }
+            m_staleImports.emplace(path, name);
+            return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name));
+        }
 
         std::shared_ptr<Expression> curr = Fission::MakeShared<IdentifierExpressionNode>(GlobalIdentifier(parts[0]));
         for (size_t i = 1; i < parts.size(); ++i)

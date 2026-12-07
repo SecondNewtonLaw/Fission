@@ -867,6 +867,12 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
         ASTLifter *lifter;
         ~ReleaseState() { lifter->ReleaseRetainedState(); }
     } releaseState{this};
+    m_reassignedGlobals.clear();
+    m_staleImports.clear();
+    for (const auto &[_, function] : liftedFunctions)
+        for (const auto &inst : function->lpLiftedFunction->instructions)
+            if (inst.operation == LiftedOperation::SETGLOBAL && inst.operands.size() > 1)
+                m_reassignedGlobals.insert(std::get<std::string>(function->lpLiftedFunction->lpDeserialized->constants[inst.operands[1].value.imm.k].constantData));
     auto result = LiftBody(analyzedFunction);
     for (size_t i = 0; i < pending.size(); ++i) {
         Fission::CheckDecompileDeadline();
@@ -876,6 +882,19 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
     for (const auto &name : t_authoritativeBoxNames)
         if (!BoxCapturedLocalInBlock(result.statements, name))
             throw Fission::DecompilerError("malformed bytecode: captured local has no declaration");
+    std::vector<std::shared_ptr<Statement>> prologue;
+    for (const auto &[path, name] : m_staleImports) {
+        std::shared_ptr<Expression> value;
+        for (const auto part : std::views::split(path, '.')) {
+            const std::string key(part.begin(), part.end());
+            value = value ? std::static_pointer_cast<Expression>(Fission::MakeShared<MemberExpressionNode>(value, key))
+                          : Fission::MakeShared<IdentifierExpressionNode>(GlobalIdentifier(key));
+        }
+        prologue.push_back(Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name)), value));
+    }
+    const size_t at = !prologue.empty() && !result.statements.empty() && result.statements.front()->nodeKind == ASTNodeKind::Comment ? 1 : 0;
+    result.statements.insert(result.statements.begin() + static_cast<std::ptrdiff_t>(at), prologue.begin(), prologue.end());
+    m_prologueEnd = prologue.empty() ? 0 : at + prologue.size();
     return result;
 }
 
@@ -4983,6 +5002,12 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         if (allFromSameCall) {
                             // e.g. for k,v in pairs(t) do; the call returns 3 values
                             forNode->generator = LiftCall(*genDef, genDef->instructionIndex, true);
+                            // FORGPREP_NEXT hands `next` to the VM's table walk, and the FORGLOOP ipairs bit stops that walk at the array part
+                            if (block.lpTail->operation == LiftedOperation::FORGPREP_NEXT && (static_cast<uint32_t>(latchTail->operands[2].value.imm.n) & 0x80000000u))
+                                if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(forNode->generator))
+                                    if (const auto callee = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->callee);
+                                        callee && callee->identifier && callee->identifier->name == "pairs")
+                                        call->callee = Fission::MakeShared<IdentifierExpressionNode>(GlobalIdentifier("ipairs"));
                             hoistGeneratorTable(forNode->generator);
                             forNode->state = nullptr;
                             forNode->index = nullptr;
