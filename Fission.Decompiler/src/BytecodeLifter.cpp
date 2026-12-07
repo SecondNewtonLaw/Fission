@@ -693,6 +693,32 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             break;
         }
         case LOP_NAMECALL: {
+            const auto a = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
+            const bool callFollows = currentIndex + 2 < function->instructions.size() && [&] {
+                const LuauInstruction next{lpDecoder->DecodeInstruction(function->instructions[currentIndex + 2].instruction)};
+                return (next.GetOpCode() == LOP_CALL || next.GetOpCode() == LOP_CALLFB) && next.GetABCOperand(LuauInstruction::LuauOperand::A) == a;
+            }();
+            if (!callFollows) {
+                // without its CALL a NAMECALL is only `R(A+1) = obj; R(A) = obj.method`
+                auto &self = liftedFunction.instructions.emplace_back(LiftedOperation::MOVE);
+                self.operands.resize(2);
+                self.operands[0].type = LiftedOperandType::Register;
+                self.operands[0].value.reg = a + 1;
+                self.operands[1].type = LiftedOperandType::Register;
+                self.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
+                auto &method = liftedFunction.instructions.emplace_back(LiftedOperation::GETTABLEKS);
+                method.operands.resize(3);
+                method.operands[0].type = LiftedOperandType::Register;
+                method.operands[0].value.reg = a;
+                method.operands[1].type = LiftedOperandType::Register;
+                method.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
+                method.operands[2].type = LiftedOperandType::ImmediateConstant;
+                method.operands[2].value.imm.k = ReadAuxWord(function, currentIndex);
+                if (method.operands[2].value.imm.k < 0 || static_cast<size_t>(method.operands[2].value.imm.k) >= function->constants.size() ||
+                    function->constants[method.operands[2].value.imm.k].kType != LUA_TSTRING)
+                    throw Fission::DecompilerError(std::format("malformed bytecode: namecall method K{} is not a string", method.operands[2].value.imm.k));
+                break;
+            }
             auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::NAMECALL);
             instr.operands.resize(3);
             instr.operands[0].type = LiftedOperandType::Register;
