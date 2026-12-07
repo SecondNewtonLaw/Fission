@@ -1405,6 +1405,21 @@ f(3))LUA";
     INFO(output);
     CHECK(output.find("if type(arg0) == \"table\" then") != std::string::npos);
 }
+TEST_CASE("Compiler audit: an or-default argument fuses into a call declaring its register again", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local function summarize(t, a, b)
+    return #t, a, b
+end
+local restored = ...
+local total, kinds, best = summarize(restored or {}, "ore", "gem")
+print(total, kinds, best))LUA";
+    for (const int opt : {0, 1})
+        CheckSemanticParity(source, opt, 1);
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(1, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find(" or {}, \"ore\", \"gem\")") != std::string::npos);
+}
 TEST_CASE("Compiler audit: a body split by calls inlined into it recovers whole", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
     const auto source = R"LUA(local function outer()
     local n = 0

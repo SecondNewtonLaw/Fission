@@ -376,6 +376,18 @@ class LocalFusion : public ASTRewriter {
 
     // `name = expr` or `name = f(...)` with no self-reference: the binding is definitely replaced
     // here, so any later use observes the new value, not the declaration being fused.
+    static bool RedeclaresName(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
+            return IdentifierName(declaration->identifier) == name;
+        const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement);
+        const auto call = expression ? std::dynamic_pointer_cast<CallExpressionNode>(expression->expression) : nullptr;
+        const auto method = expression ? std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression) : nullptr;
+        const auto declares = [&](const std::vector<std::shared_ptr<Expression>> &rets, bool local) {
+            return local && std::ranges::any_of(rets, [&](const auto &result) { return IdentifierName(result) == name; });
+        };
+        return (call && declares(call->rets, call->bIsLocalDeclaration)) || (method && declares(method->rets, method->bIsLocalDeclaration));
+    }
+
     static bool IsDirectOverwrite(const std::shared_ptr<Statement> &statement, const std::string &name) {
         const auto readsName = [&](const std::shared_ptr<Expression> &expression) {
             Usage usage;
@@ -774,7 +786,9 @@ class LocalFusion : public ASTRewriter {
 
         Usage nextUsage;
         CountStatement(stmts[index + 1], name, nextUsage);
-        if (nextUsage.reads != 1 || nextUsage.writes != 0 || nextUsage.captured)
+        // `local a, name, b = f(name)` reads the temp before declaring its successor; every later mention is the new local
+        const bool consumerRedeclares = nextUsage.writes == 1 && RedeclaresName(stmts[index + 1], name);
+        if (nextUsage.reads != 1 || (nextUsage.writes != 0 && !consumerRedeclares) || nextUsage.captured)
             return false;
 
         // Moving a value that can invoke a metamethod (index, arithmetic, concat, compare, call) into
@@ -786,7 +800,14 @@ class LocalFusion : public ASTRewriter {
         // The value is consumed by the very next statement. A later read would see whatever the
         // register holds then, which is safe only after an unconditional overwrite of this binding.
         size_t rebind = 0;
-        if (StatementInspectsName(stmts[index + 1], name)) {
+        if (consumerRedeclares) {
+            for (size_t other = 0; other < index; ++other) {
+                Usage usage;
+                CountStatement(stmts[other], name, usage);
+                if (usage.reads != 0 || usage.writes != 0 || usage.captured)
+                    return false;
+            }
+        } else if (StatementInspectsName(stmts[index + 1], name)) {
             for (size_t other = index + 2; other < stmts.size(); ++other) {
                 if (IsDirectOverwrite(stmts[other], name)) {
                     rebind = other;
