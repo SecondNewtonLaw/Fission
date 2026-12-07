@@ -18,7 +18,9 @@
 #include <format>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 class InlineRegionMarker {
@@ -99,6 +101,8 @@ class InlineRegionMarker {
 
         std::vector<std::shared_ptr<Statement>> rebuilt;
         rebuilt.reserve(statements.size());
+        // statements are only ever moved out behind `i`, so a later statement's names stay valid
+        std::vector<std::optional<std::optional<std::unordered_set<std::string>>>> mentioned(statements.size());
         for (size_t i = 0; i < statements.size();) {
             const int32_t origin = origins[i];
             if (origin < 0 || origin == enclosing || static_cast<size_t>(origin) >= m_sources->sources.size()) {
@@ -118,11 +122,16 @@ class InlineRegionMarker {
                 true, true
             );
             const auto readLater = [&](const std::string &name) {
-                return std::any_of(
-                           statements.begin() + static_cast<std::ptrdiff_t>(i), statements.end(),
-                           [&](const auto &later) { return later && DeclarationHoister::Mentions(later, name); }
-                       ) ||
-                       (readAfter && DeclarationHoister::ExpressionMentions(readAfter, name));
+                for (size_t later = i; later < statements.size(); ++later) {
+                    if (!statements[later])
+                        continue;
+                    auto &names = mentioned[later];
+                    if (!names)
+                        names = DeclarationHoister::MentionedNames(statements[later]);
+                    if (!*names || (*names)->contains(name))
+                        return true;
+                }
+                return readAfter && DeclarationHoister::ExpressionMentions(readAfter, name);
             };
             // bare `local x` heading the run evaluate nothing and may open before the block
             size_t body = start;

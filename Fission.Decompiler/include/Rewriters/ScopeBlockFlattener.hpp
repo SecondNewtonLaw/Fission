@@ -5,7 +5,10 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 
+#include <algorithm>
 #include <functional>
+#include <optional>
+#include <unordered_set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -19,6 +22,8 @@ class ScopeBlockFlattener {
 
   private:
     bool m_preserveInlinedRegions = true;
+    // per statement of the list being flattened: the names it mentions (inner nullopt: any name)
+    std::vector<std::optional<std::optional<std::unordered_set<std::string>>>> m_mentioned;
     static std::string DeclaredName(const std::shared_ptr<Statement> &statement) {
         if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement)) {
             if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier); identifier && identifier->identifier)
@@ -71,9 +76,11 @@ class ScopeBlockFlattener {
         for (size_t other = 0; other < parent.size(); ++other) {
             if (other == index || !parent[other])
                 continue;
-            for (const std::string &name : declared)
-                if (DeclarationHoister::Mentions(parent[other], name))
-                    return false;
+            auto &mentioned = m_mentioned[other];
+            if (!mentioned)
+                mentioned = DeclarationHoister::MentionedNames(parent[other]);
+            if (!*mentioned || std::ranges::any_of(declared, [&](const std::string &name) { return (*mentioned)->contains(name); }))
+                return false;
         }
         if (tailExpr)
             for (const std::string &name : declared)
@@ -117,6 +124,7 @@ class ScopeBlockFlattener {
 
         std::vector<std::shared_ptr<Statement>> flattened;
         flattened.reserve(statements.size());
+        m_mentioned.assign(statements.size(), std::nullopt);
         for (size_t index = 0; index < statements.size(); ++index) {
             const auto block = std::dynamic_pointer_cast<BlockStatementNode>(statements[index]);
             if (block && CanFlatten(block, statements, index, tailExpr)) {

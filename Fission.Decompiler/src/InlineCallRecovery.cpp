@@ -320,7 +320,8 @@ static std::optional<Recovery> RecoverRegion(
         const auto target = JumpTarget(instruction);
         const bool inside = instruction.instructionIndex >= lo && instruction.instructionIndex <= hi;
         if (inside && instruction.operation == LiftedOperation::RETURN)
-            return std::nullopt;
+            return instruction.instructionIndex > lo ? RecoverRegion(analyzed, chain, map, state, source, lo, instruction.instructionIndex - 1, frame)
+                                                     : std::nullopt;
         if (target && (inside ? (*target < lo || *target > hi + 1) : (*target > lo && *target <= hi)))
             return std::nullopt;
     }
@@ -375,10 +376,17 @@ static std::optional<Recovery> RecoverRegion(
         }
     }
     // returns become copies into the call's target and jumps past the body
+    size_t matchedEnd = n;
+    while (matchedEnd > 0 && !bodyMatched[matchedEnd - 1])
+        --matchedEnd;
     for (size_t b = 0; b < n; ++b)
         if (!bodyMatched[b] && body[b]->operation != LiftedOperation::MOVE && body[b]->operation != LiftedOperation::JUMP &&
-            body[b]->operation != LiftedOperation::LOAD && body[b]->operation != LiftedOperation::LOADNJUMP)
+            body[b]->operation != LiftedOperation::LOAD && body[b]->operation != LiftedOperation::LOADNJUMP) {
+            // the caller's own work after an inlined call in the same expression keeps the callee's line; it is not body
+            if (b >= matchedEnd && body[b]->instructionIndex > lo)
+                return RecoverRegion(analyzed, chain, map, state, source, lo, body[b]->instructionIndex - 1, frame);
             return std::nullopt;
+        }
 
     const auto &callerConstants = function.lpDeserialized->constants;
     struct Argument {

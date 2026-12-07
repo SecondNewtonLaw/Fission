@@ -530,6 +530,23 @@ TEST_CASE("Compiler audit: a recovered call nested as an argument keeps the sour
     CHECK(output.find("return print(seed(") != std::string::npos);
 }
 
+TEST_CASE("Compiler audit: inlined calls inside a larger expression are recovered", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
+    // the caller's multiply and return after each inlined body carry the callee's last line
+    const CompileLevels recover(fuzz::optimizationLevel, fuzz::debugLevel, DecompilerFlags::RecoverInline);
+    const auto source = "local function outer(c)\n    local function amount()\n        assert(c.p, 'never')\n"
+                        "        return if c.p.m < 0.1 then 0.1 else c.p.m / 92\n    end\n    local function scale()\n"
+                        "        assert(c.p, 'never')\n        return math.clamp(c.p.m / 16, 0.1, 2)\n    end\n"
+                        "    return function(t)\n        return math.sin(t) * amount() * scale()\n    end\nend\n"
+                        "print(outer({ p = { m = 3 } })(1), outer({ p = { m = 0 } })(2))";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("* amount() * scale()") != std::string::npos);
+}
+
 TEST_CASE("Compiler audit: a short-circuit value of calls stays one expression", "[Decompiler][ReplayRegress][Semantics]") {
     const auto source = "local t = {}\nfunction t.x() print('x') return 1 end\nfunction t.y() print('y') return nil end\n"
                         "local a = t.x() and t.y()\nlocal b = t.y() or t.x()\nprint(a, b)\nassert(t.x() and t.x(), 'm')";
