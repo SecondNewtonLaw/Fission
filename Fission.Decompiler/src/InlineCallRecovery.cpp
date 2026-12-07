@@ -580,6 +580,14 @@ static std::optional<Recovery> RecoverRegion(
         return std::nullopt;
     EnsureClosure(chain, callee, lo, state, true);
 
+    // an inlined body runs at the stack top: scratch at base+1 means every register from base up is free, so the call can
+    // land on its result register directly instead of being copied down from above the frame
+    if (count == 1 && base + arguments + 1 <= 255 && bodyWrites.test(base + 1) && (closure->upvalue || closure->index < base) &&
+        std::ranges::all_of(bound, [&](const std::optional<Argument> &binding) {
+            return binding->operand.type != LiftedOperandType::Register || binding->operand.value.reg < base;
+        }))
+        frame = base;
+
     Recovery recovery{lo, hi, source, {}};
     auto &code = recovery.code;
     code.push_back(
@@ -595,7 +603,7 @@ static std::optional<Recovery> RecoverRegion(
         );
     }
     code.push_back(LiftedInstruction{LiftedOperation::CALL, -1, {Register(frame), Integer(arguments + 1), Integer(count + 1)}});
-    for (int32_t j = 0; j < count; ++j)
+    for (int32_t j = 0; j < count && frame != base; ++j)
         code.push_back(LiftedInstruction{LiftedOperation::MOVE, -1, {Register(base + j), Register(frame + j)}});
     return recovery;
 }

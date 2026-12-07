@@ -467,12 +467,29 @@ static std::string PathText(const std::shared_ptr<Expression> &expression) {
     return "";
 }
 
+// a call rebuilt from an inlined body: the callee is a never-reassigned local whose every return yields one value
+bool ASTLifter::RecoveredCallReturnsOne(int32_t callDefIndex) const {
+    const auto &lifted = *m_currentFunction->lpLiftedFunction;
+    if (!m_inlineSources || callDefIndex < 0 || static_cast<size_t>(callDefIndex) >= lifted.recoveredCallAt.size() || lifted.recoveredCallAt[callDefIndex] < 0)
+        return false;
+    const auto source = lifted.recoveredCalls[lifted.recoveredCallAt[callDefIndex]];
+    if (source < 0 || static_cast<size_t>(source) >= m_inlineSources->sources.size())
+        return false;
+    const auto callee = m_inlineSources->lifted.find(m_inlineSources->sources[source].function);
+    return callee != m_inlineSources->lifted.end() && std::ranges::all_of(callee->second->instructions, [](const LiftedInstruction &instruction) {
+               return instruction.operation != LiftedOperation::RETURN || (instruction.operands.size() > 1 && instruction.operands[1].value.imm.n == 2);
+           });
+}
+
 bool ASTLifter::IsMultretCall(const LiftedInstruction &callDef, int32_t callDefIndex) const {
     if (callDef.operation == LiftedOperation::NAMECALL)
         return true; // a method call is never a fast builtin -> always multret-capable
     if (callDef.operation != LiftedOperation::CALL && callDef.operation != LiftedOperation::CALLFB)
         return true;
-    const auto *guard = FastcallGuard(m_currentFunction->lpLiftedFunction->instructions, callDefIndex);
+    if (RecoveredCallReturnsOne(callDefIndex))
+        return false;
+    const auto &lifted = *m_currentFunction->lpLiftedFunction;
+    const auto *guard = FastcallGuard(lifted.instructions, callDefIndex);
     // a builtin spreads unless it declares exactly one result (math.modf returns 2, select is variadic)
     return !guard || Luau::Compile::getBuiltinInfo(guard->operands[0].value.imm.n).results != 1;
 }
@@ -599,7 +616,7 @@ ASTLifter::LiftCall(const LiftedInstruction &inst, int32_t instructionIndex, boo
             }
             args.push_back(LiftExpression(op, false));
             if (def && (def->operation == LiftedOperation::CALL || def->operation == LiftedOperation::CALLFB || def->operation == LiftedOperation::NAMECALL)) {
-                adjustArgCallDef = def;
+                adjustArgCallDef = RecoveredCallReturnsOne(def->instructionIndex) ? nullptr : def;
             } else {
                 adjustArgCallDef = nullptr;
             }

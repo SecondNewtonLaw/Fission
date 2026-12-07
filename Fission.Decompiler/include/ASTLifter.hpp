@@ -393,6 +393,7 @@ class ASTLifter : private ASTLifterFunctionState {
     // Resolve SETLIST elements for folded and deferred constructor paths.
     std::shared_ptr<Expression> LiftSetListElement(const LiftedInstruction &setList, size_t k, bool forceComputed);
     // Identify calls that require truncation when inlined into a spread-tail position.
+    bool RecoveredCallReturnsOne(int32_t callDefIndex) const;
     bool IsMultretCall(const LiftedInstruction &callDef, int32_t callDefIndex) const;
     bool ShouldInline(const LiftedInstruction *inst);
     // Resolve a set of decisions together; used by helpers that inspect a whole range.

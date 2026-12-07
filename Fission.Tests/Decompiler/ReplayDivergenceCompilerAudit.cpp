@@ -517,6 +517,19 @@ print(dispatch(0), dispatch(1)))LUA";
     CHECK(output.find("v1 = advance(v1, 3)\n") != std::string::npos);
 }
 
+TEST_CASE("Compiler audit: a recovered call nested as an argument keeps the source shape", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
+    const CompileLevels recover(fuzz::optimizationLevel, fuzz::debugLevel, DecompilerFlags::RecoverInline);
+    const auto source = "local function seed(x, z)\n    return (x * 7 + z) % 13\nend\nlocal function random(x, z)\n    return print(seed(x, z))\nend\n"
+                        "random(tonumber(\"2\"), 3)\nlocal alias = random\nreturn alias(4, 5)";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("return print(seed(") != std::string::npos);
+}
+
 TEST_CASE("Compiler audit: a recovered call stored by an unfolded constructor runs once", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
     const CompileLevels recover(fuzz::optimizationLevel, fuzz::debugLevel, DecompilerFlags::RecoverInline);
     const auto source = "local get = function()\n    return ({ x = 1 }).x\nend\nlocal t = { { 1 }, get(), y = get == print }\nprint(t[2])";
