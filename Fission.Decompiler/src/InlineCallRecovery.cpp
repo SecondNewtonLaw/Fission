@@ -424,11 +424,16 @@ static std::optional<Recovery> RecoverRegion(
         std::string key;
         LiftedOperand operand;
     };
-    const auto argumentFrom = [&](const LiftedOperand &operand) -> std::optional<Argument> {
+    const auto argumentFrom = [&](this const auto &argumentFrom, const LiftedOperand &operand) -> std::optional<Argument> {
         switch (operand.type) {
         case LiftedOperandType::Register:
-            if (inBody.contains(analyzed.GetDefinition(operand)))
+            if (const auto *definition = analyzed.GetDefinition(operand); inBody.contains(definition)) {
+                // a constant argument the body loads for a register-only operand (`value < low` with `low` = 0)
+                if (definition && definition->operation == LiftedOperation::LOAD && definition->operands.size() > 1 &&
+                    definition->operands[1].type != LiftedOperandType::Register)
+                    return argumentFrom(definition->operands[1]);
                 return std::nullopt;
+            }
             return Argument{std::format("r{}.{}", operand.value.reg, operand.ssaVersion), Register(operand.value.reg)};
         case LiftedOperandType::ImmediateConstant:
             if (operand.value.imm.k >= 0 && static_cast<size_t>(operand.value.imm.k) < callerConstants.size())

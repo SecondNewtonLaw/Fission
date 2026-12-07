@@ -138,7 +138,8 @@ TEST_CASE("Roundtrip: if statement", "[Decompiler][Roundtrip]") {
     // The branch keeps the exact `math.random() > 0.5` comparison, not the algebraically-flipped `<=`. `>` lowers
     // to `LT(0.5, x)`; flipping to `<=` would reverse the operands and, on NaN or a raising compare, change the
     // result/error. Swapping the arms instead of negating recompiles to the same LT and branch.
-    CHECK(ContainsRegex(out, std::regex(R"(if\s+math\.random\(\)\s*>\s*0\.5\s+then\s+return\s+1\s+end\s+return\s+0)")));
+    // `x` stays a local: the return arm loads above its register
+    CHECK(ContainsRegex(out, std::regex(R"((local|const)\s+x\s*=\s*math\.random\(\)\s+if\s+x\s*>\s*0\.5\s+then\s+return\s+1\s+end\s+return\s+0)")));
 }
 
 TEST_CASE("Roundtrip: nested guards closing with returns read as one guard", "[Decompiler][Roundtrip]") {

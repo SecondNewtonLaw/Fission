@@ -643,6 +643,33 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         inst->operands[0].value.reg < deserialized->numparams && SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write && !inlinedCode(inst))
         return true;
 
+    // `local d = f(); if d > r then ... end`: a freed temporary would be reused by both arms, a local keeps them above it
+    if (const auto defs = m_defsByInstruction.find(inst);
+        inst->operands[0].type == LiftedOperandType::Register &&
+        (inst->operation == LiftedOperation::CALL || inst->operation == LiftedOperation::CALLFB || inst->operation == LiftedOperation::NAMECALL) &&
+        defs != m_defsByInstruction.end() &&
+        defs->second.size() == 1 && defs->second.front().regIndex == inst->operands[0].value.reg)
+        if (const auto *user = SoleUser(defs->second.front())) {
+            const int32_t block = BlockOf(user);
+            const auto &blocks = m_currentFunction->basicBlocks;
+            if (block >= 0 && blocks[block].lpTail == user && blocks[block].successors.size() == 2 && BlockOf(inst) == block) {
+                const auto lowestWrite = [&](uint32_t successor) {
+                    int32_t lowest = 256;
+                    if (successor >= blocks.size() || !blocks[successor].lpHead || blocks[successor].predecessors.size() != 1)
+                        return lowest;
+                    for (const auto *at = blocks[successor].lpHead; at && at <= blocks[successor].lpTail; ++at)
+                        if (!at->operands.empty() && at->operands[0].type == LiftedOperandType::Register &&
+                            SSABuilder::GetRegisterAccess(*at, 0) == AccessType::Write)
+                            lowest = (std::min)(lowest, static_cast<int32_t>(at->operands[0].value.reg));
+                    return lowest;
+                };
+                const int32_t reg = inst->operands[0].value.reg;
+                const int32_t thenLowest = lowestWrite(blocks[block].successors[0]), elseLowest = lowestWrite(blocks[block].successors[1]);
+                if (thenLowest < 256 && elseLowest < 256 && thenLowest > reg && elseLowest > reg)
+                    return true;
+            }
+        }
+
     // a use inside a loop the def is outside of would run the def on every iteration
     if (inst->operation != LiftedOperation::LOAD && inst->operands[0].type == LiftedOperandType::Register &&
         SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)

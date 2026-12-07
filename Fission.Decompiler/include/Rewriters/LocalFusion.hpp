@@ -674,8 +674,16 @@ class LocalFusion : public ASTRewriter {
             return ExprFirstEvaluatesName(branch->condition, name);
         if (const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statement))
             return !ret->returnValues.empty() && ExprFirstEvaluatesName(ret->returnValues.front(), name);
-        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement))
-            return !IdentifierName(assignment->left).empty() && ExprFirstEvaluatesName(assignment->right, name);
+        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement)) {
+            // a store into a local's field evaluates nothing before its value
+            bool plainTarget = !IdentifierName(assignment->left).empty();
+            if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(assignment->left))
+                plainTarget = IsEffectFreeValue(member->table) && !ContainsName(member->table, name);
+            else if (const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(assignment->left))
+                plainTarget = IsEffectFreeValue(index->left) && IsEffectFreeValue(index->right) && !ContainsName(index->left, name) &&
+                              !ContainsName(index->right, name);
+            return plainTarget && ExprFirstEvaluatesName(assignment->right, name);
+        }
         if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
             return ExprFirstEvaluatesName(declaration->value, name);
         if (const auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(statement))

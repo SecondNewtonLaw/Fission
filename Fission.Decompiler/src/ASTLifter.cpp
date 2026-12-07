@@ -3793,8 +3793,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         ifStmt->thenBranch = CreateBlock(co_await LiftControlFlow(trueIdx, armStop, visited));
                         m_definedRegisters = definedBeforeBranches;
                         elseStmts = co_await LiftControlFlow(falseIdx, armStop, visited);
-                        // the arm the test falls into is the source's `then`
-                        ifStmt->bFallthroughInElse = true;
+                        // the arm the test falls into is the source's `then`; an or-chain's body can be that fallthrough itself
+                        const auto *trueHead = m_currentFunction->basicBlocks[trueIdx].lpHead;
+                        const auto *falseHead = m_currentFunction->basicBlocks[falseIdx].lpHead;
+                        ifStmt->bFallthroughInElse = !compoundTest || !trueHead || !falseHead || falseHead->instructionIndex < trueHead->instructionIndex ||
+                                                     m_currentFunction->basicBlocks[trueIdx].bType != BlockType::Return;
                     }
                     if (!elseStmts.empty()) {
                         ifStmt->elseBranch = CreateBlock(elseStmts);

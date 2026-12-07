@@ -1222,3 +1222,61 @@ print(S.Offset))LUA";
     INFO(output);
     CHECK(output.find(" = arg1 or 1\n") != std::string::npos);
 }
+TEST_CASE("Compiler audit: a constant argument the inlined body loads still recovers the call", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
+    const auto source = R"LUA(local function clamp(value, low, high)
+    if value < low then
+        return low
+    elseif value > high then
+        return high
+    end
+    return value
+end
+local function heal(actor)
+    actor.health = clamp(actor.health + 40, 0, actor.maxHealth)
+    return actor
+end
+print(heal({ health = 70, maxHealth = 100 }).health))LUA";
+    const CompileLevels recover(2, 1, DecompilerFlags::RecoverInline);
+    CheckSemanticParity(source, 2, 1);
+    fuzz::EnableLuauFlags();
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find(".health = clamp(") != std::string::npos);
+}
+
+TEST_CASE("Compiler audit: a guard leaving a loop arm stays before the arm's locals", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local function step(actor, delta, g)
+    for i = 1, 4 do
+        if actor.mode == 0 then
+            actor.x += delta
+        elseif actor.mode == 1 then
+            local target = actor.target
+            if not target or not target.alive then
+                actor.mode = 0
+                break
+            end
+            local distance = g(actor, target)
+            if distance > actor.range * actor.range then
+                actor.x += (target.x - actor.x) * delta
+            else
+                actor.mode = 2
+            end
+        else
+            actor.mode = 0
+        end
+    end
+    return actor
+end
+local function far() return 100 end
+print(step({ mode = 1, x = 0, range = 2, target = { x = 5, alive = true } }, 0.5, far).x)
+print(step({ mode = 1, x = 0, range = 2 }, 0.5, far).mode))LUA";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("if not target or not target.alive then") != std::string::npos);
+    CHECK(output.find(" = arg2(arg0, target)\n") != std::string::npos);
+}

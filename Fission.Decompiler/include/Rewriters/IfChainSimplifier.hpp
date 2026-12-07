@@ -326,7 +326,14 @@ class IfChainSimplifier : public ASTRewriter {
             if (!branch || !branch->thenBranch || branch->thenBranch->body.empty() || !branch->elseBranch || branch->elseBranch->body.empty())
                 continue;
             const auto &exit = branch->thenBranch->body.back();
-            if (!std::dynamic_pointer_cast<ContinueStatementNode>(exit) && !std::dynamic_pointer_cast<BreakStatementNode>(exit))
+            // a returning guard compiles the same with or without the else; an else leading with an `if` is an elseif chain
+            const auto returned = std::dynamic_pointer_cast<ReturnStatementNode>(exit);
+            const auto &last = branch->elseBranch->body.back();
+            const bool returns = returned && !returned->returnValues.empty() && !branch->bFallthroughInElse &&
+                                 !std::dynamic_pointer_cast<IfStatementNode>(branch->elseBranch->body.front()) &&
+                                 !std::dynamic_pointer_cast<ReturnStatementNode>(last) && !std::dynamic_pointer_cast<BreakStatementNode>(last) &&
+                                 !std::dynamic_pointer_cast<ContinueStatementNode>(last);
+            if (!std::dynamic_pointer_cast<ContinueStatementNode>(exit) && !std::dynamic_pointer_cast<BreakStatementNode>(exit) && !returns)
                 continue;
             const bool declares = std::ranges::any_of(branch->elseBranch->body, [](const std::shared_ptr<Statement> &stmt) {
                 const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt);
@@ -338,8 +345,8 @@ class IfChainSimplifier : public ASTRewriter {
             branch->elseBranch.reset();
             stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), rest.begin(), rest.end());
         }
-        for (auto &stmt : stmts) {
-            auto ifS = std::dynamic_pointer_cast<IfStatementNode>(stmt);
+        for (size_t index = 0; index < stmts.size(); ++index) {
+            auto ifS = std::dynamic_pointer_cast<IfStatementNode>(stmts[index]);
             if (!ifS)
                 continue;
             if (ifS->thenBranch && ifS->thenBranch->body.empty() && ifS->elseBranch && !ifS->elseBranch->body.empty()) {
@@ -355,6 +362,29 @@ class IfChainSimplifier : public ASTRewriter {
                 ifS->condition = InvertCondition(ifS->condition);
                 std::swap(ifS->thenBranch, ifS->elseBranch);
                 ifS->bFallthroughInElse = false;
+                // the test falls into an arm that leaves: the source is the guard `if c then ...; return end` and the rest after it
+                const auto &exit = ifS->thenBranch->body.back();
+                const auto returned = std::dynamic_pointer_cast<ReturnStatementNode>(exit);
+                const auto &last = ifS->elseBranch->body.back();
+                const bool leaves = std::dynamic_pointer_cast<BreakStatementNode>(exit) || std::dynamic_pointer_cast<ContinueStatementNode>(exit) ||
+                                    (returned && !returned->returnValues.empty() &&
+                                     !std::dynamic_pointer_cast<IfStatementNode>(ifS->elseBranch->body.front()) &&
+                                     !std::dynamic_pointer_cast<ReturnStatementNode>(last) && !std::dynamic_pointer_cast<BreakStatementNode>(last) &&
+                                     !std::dynamic_pointer_cast<ContinueStatementNode>(last));
+                const bool declares = std::ranges::any_of(ifS->elseBranch->body, [](const std::shared_ptr<Statement> &inner) {
+                    const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(inner);
+                    const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(inner);
+                    const auto call = expression ? std::dynamic_pointer_cast<CallExpressionNode>(expression->expression) : nullptr;
+                    const auto method = expression ? std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression) : nullptr;
+                    return std::dynamic_pointer_cast<VariableDeclarationNode>(inner) || (fn && fn->bIsLocalDeclaration) ||
+                           (call && call->bIsLocalDeclaration) || (method && method->bIsLocalDeclaration);
+                });
+                if (leaves && (!declares || index + 1 == stmts.size())) {
+                    const auto rest = std::move(ifS->elseBranch->body);
+                    ifS->elseBranch.reset();
+                    stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(index + 1), rest.begin(), rest.end());
+                    continue;
+                }
             }
 
             bool condNegated = false;
