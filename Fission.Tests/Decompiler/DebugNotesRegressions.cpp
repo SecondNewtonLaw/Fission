@@ -65,7 +65,7 @@ TEST_CASE("Debug notes name the instruction blocking effect movement", "[Decompi
 end
 local value = mark("first", 3)
 print("between")
-return value + tonumber("1"))LUA");
+return value)LUA");
     REQUIRE(result.resultCode == DecompileResult::Success);
     CHECK(result.debugNotes.find("keep _") != std::string::npos);
     CHECK(result.debugNotes.find("barrier _") != std::string::npos);

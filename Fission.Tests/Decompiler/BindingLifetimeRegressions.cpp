@@ -9,6 +9,7 @@
 #include "Rewriters/DeclarationHoister.hpp"
 #include "SourceGenerator/Generator.hpp"
 #include <catch2/catch_test_macros.hpp>
+#include <regex>
 
 namespace BindingLifetimeRegressions {
     static void CheckResult(const std::string &source, const std::string &expected, bool declarationPlacementOnly = false) {
@@ -125,7 +126,7 @@ return check)LUA");
     CHECK(result.output.find("assert(buffer.readi32") != std::string::npos);
 }
 
-TEST_CASE("Effectful temp fuses into the first if condition and return value", "[Decompiler][LocalFusion]") {
+TEST_CASE("A held call result stays a local in the if and fuses into the return", "[Decompiler][LocalFusion]") {
     const int previousDebugLevel = fuzz::debugLevel;
     fuzz::debugLevel = 1;
     const auto result = fuzz::FullDecompile(R"LUA(local function get() return true end
@@ -141,7 +142,8 @@ return f)LUA");
     fuzz::debugLevel = previousDebugLevel;
     REQUIRE(result.code == DecompileResult::Success);
     INFO(result.output);
-    CHECK(result.output.find("if get() then") != std::string::npos);
+    // `return 1` lands above the call's register, so the tested value is a local the then-arm still holds
+    CHECK(std::regex_search(result.output, std::regex(R"((?:local|const) (\w+) = get\(\)\s+if \1 then)")));
     CHECK(result.output.find("return (get())") != std::string::npos);
 }
 

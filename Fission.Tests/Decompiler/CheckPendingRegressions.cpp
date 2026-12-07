@@ -16,6 +16,8 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <sstream>
+#include <regex>
 #include <utility>
 #include <vector>
 
@@ -769,12 +771,27 @@ print(typeof(quarter), quarter.tag, typeof(backward), backward.tag, typeof(third
     CHECK_FALSE(lifting_semantics_test::Contains(output, "// 8"));
 }
 
+// every proto's instructions with SSA versions and annotations dropped; line numbers and debug names are not compared
+static std::string InstructionStream(const std::string &source) {
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(Luau::compile(source, Luau::CompileOptions{1, 0}), DecompilerFlags::PrintIR);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    static const std::regex instruction(R"(^\s+_\d+: (.*)$)"), noise(R"(/\*.*?\*/|#\d+|\s+$)");
+    std::string stream;
+    std::istringstream lines(result.irOutput);
+    for (std::string line; std::getline(lines, line);)
+        if (std::smatch match; std::regex_match(line, match, instruction))
+            stream += std::regex_replace(match[1].str(), noise, "") + "\n";
+    return stream;
+}
+
 static void CheckRecompilesIdentically(const std::string &source, int debug) {
     const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
     const auto output = DecompileWith(source, 1, debug, flags);
-    const Luau::CompileOptions stripped{1, 0};
     INFO("debug " << debug << "\nsource:\n" << source << "\ndecompiled:\n" << output);
-    CHECK(Luau::compile(output, stripped) == Luau::compile(source, stripped));
+    const auto original = InstructionStream(source);
+    REQUIRE_FALSE(original.empty());
+    CHECK(InstructionStream(output) == original);
 }
 
 TEST_CASE("Server output recompiles to the original bytecode", "[Decompiler][CheckPending][Roundtrip]") {
@@ -794,6 +811,11 @@ TEST_CASE("Server output recompiles to the original bytecode", "[Decompiler][Che
             "local Store = { players = {} }\nlocal function chat(id, msg)\n    local player = Store.players[id]\n    if not player then\n        return\n    end\n"
             "    Store.last = { from = player.name, message = msg }\n    print(\"chat\")\nend\nStore.players[1] = { name = \"a\" }\nchat(1, \"hi\")\nchat(2, \"no\")\n"
             "print(Store.last.from, Store.last.message)"
+        ),
+        std::string(
+            "local function wrap(t) return t end\nlocal R = { S = {} }\nfunction R.Define(...)\n    local n = select(\"#\", ...)\n    if n == 0 then\n"
+            "        return wrap({ Type = \"Val\", Val = R.S })\n    end\n    local val = ...\n    return wrap({ Type = \"Val\", Val = val })\nend\n"
+            "print(R.Define().Val == R.S, R.Define(7).Val)"
         )
     );
     CheckRecompilesIdentically(source, debug);

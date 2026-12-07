@@ -657,24 +657,33 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         return !line || static_cast<size_t>(instruction->instructionIndex) >= m_prefixMaxLine.size() || m_prefixMaxLine[instruction->instructionIndex] > *line;
     };
 
+    // a call's first operand reads the callee; the value it leaves there is a later version
+    SSARef ownDef{static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion};
+    if (const auto defs = m_defsByInstruction.find(inst); defs != m_defsByInstruction.end() && defs->second.size() == 1 && defs->second.front().regIndex == ownDef.regIndex)
+        ownDef = defs->second.front();
+
     // an operand's temporary sits at or above the register its consumer writes; a value kept below it was a local
     if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && inst->operation != LiftedOperation::MOVE &&
         inst->operands[0].value.reg >= deserialized->numparams && !inlinedCode(inst))
-        if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
+        if (const auto *user = SoleUser(ownDef);
             user && user->operation != LiftedOperation::PHI &&
             (user->operation != LiftedOperation::MOVE || (deserialized->locvars.empty() && !inlinedCode(user))) && !user->operands.empty() &&
             user->operands[0].type == LiftedOperandType::Register &&
-            SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg)
+            SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg) {
+            ExplainKeep(inst, "its consumer writes above its register", user);
             return true;
+        }
 
     // a freed temporary's register is the next one allocated: when registers above it are written after its use while it
     // never is, something still holds it, and only a local outlives its use
-    const bool singleValue = inst->operation != LiftedOperation::GETVARARGS && inst->operation != LiftedOperation::NAMECALL &&
+    const bool singleValue = !(inst->operation == LiftedOperation::GETVARARGS && (inst->operands.size() < 2 || inst->operands[1].value.imm.n != 2)) &&
+                             inst->operation != LiftedOperation::NAMECALL &&
                              !((inst->operation == LiftedOperation::CALL || inst->operation == LiftedOperation::CALLFB) &&
                                (inst->operands.size() < 3 || inst->operands[2].value.imm.n != 2));
     if (singleValue && inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && deserialized->locvars.empty() &&
-        inst->operands[0].value.reg >= deserialized->numparams && !inlinedCode(inst) && SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
-        if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
+        inst->operands[0].value.reg >= deserialized->numparams && !inlinedCode(inst) &&
+        (SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write || ownDef.version != inst->operands[0].ssaVersion))
+        if (const auto *user = SoleUser(ownDef);
             user && user->operation != LiftedOperation::PHI && user->operation != LiftedOperation::MOVE && user->operation != LiftedOperation::FORNPREP &&
             user->operation != LiftedOperation::FORGPREP && user->operation != LiftedOperation::FORGPREP_NEXT &&
             user->operation != LiftedOperation::FORGPREP_INEXT && BlockOf(user) == BlockOf(inst) && RegisterHeldAfterUse(inst->operands[0].value.reg, user, inlinedCode)) {

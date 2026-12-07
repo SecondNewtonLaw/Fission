@@ -524,8 +524,13 @@ TEST_CASE("Lift: FastWait keeps short-circuit duration separate from timer", "[D
     std::smatch timer;
     REQUIRE(std::regex_search(function, duration, std::regex(R"(const\s+(\w+)(?:: number)? = tonumber\(arg0\) or 0\.03333333333333333)")));
     REQUIRE(std::regex_search(function, timer, std::regex(R"(const\s+(\w+) = tick\(\))")));
-    CHECK(Contains(function, "[coroutine.running()] = " + timer[1].str() + " + " + duration[1].str()));
-    CHECK(Contains(function, std::string("coroutine.yield() - ") + timer[1].str()));
+    // the yield lands above the running thread's register and the difference above the yield: both are held locals
+    std::smatch thread;
+    std::smatch resumed;
+    REQUIRE(std::regex_search(function, thread, std::regex(R"(const\s+(\w+)(?:: thread)? = coroutine\.running\(\))")));
+    REQUIRE(std::regex_search(function, resumed, std::regex(R"(const\s+(\w+) = coroutine\.yield\(\))")));
+    CHECK(Contains(function, "[" + thread[1].str() + "] = " + timer[1].str() + " + " + duration[1].str()));
+    CHECK(Contains(function, "return " + resumed[1].str() + " - " + timer[1].str()));
     CHECK_FALSE(Contains(function, "v2 + (v2 or"));
     CHECK_FALSE(Contains(function, "\n    do\n"));
     CHECK_FALSE(Contains(result.decompilationOutput, ": table"));

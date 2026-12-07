@@ -5865,6 +5865,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             auto defs = m_defsByInstruction[&inst];
             std::ranges::sort(defs, {}, &SSARef::regIndex);
             const int32_t baseReg = inst.operands[0].value.reg;
+            // one value into one register is an ordinary definition, recycled-register locals included
+            if (inst.operands.size() > 1 && inst.operands[1].value.imm.n == 2 && defs.size() == 1 && defs.front().regIndex == baseReg)
+                goto liftDefinition;
             bool declares = false;
             if (auto targets = FoldMultiAssignment(inst, defs, statements, declares); !targets.empty()) {
                 auto spread = Fission::MakeShared<CallExpressionNode>(
@@ -6925,7 +6928,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
         case LiftedOperation::FORGLOOP:
             break;
 
-        default: {
+        default:
+        liftDefinition: {
             if (inst.operands.empty())
                 break;
             if (inst.operands[0].type != LiftedOperandType::Register)
@@ -7097,6 +7101,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                             if (user->instructionIndex < setList->instructionIndex && storeSiteSnapshotableKey(inst, *user))
                                 m_setListKeySnapshots.try_emplace(user, freshKeyName(*user));
                 auto val = LiftExpression(inst.operands[0], true);
+                // a single target already adjusts `...` to one value
+                if (inst.operation == LiftedOperation::GETVARARGS)
+                    val = Fission::MakeShared<VarArgExpression>();
 
                 const bool isParameterWrite = inst.operands[0].value.reg < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams;
                 if ((inst.operands[0].ssaVersion <= 1 && !isParameterWrite && !m_hoistedRegisters.contains(inst.operands[0].value.reg)) ||
@@ -7127,7 +7134,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                                     )
                                 );
                             }
-                if (forceDefinitions || inst.operation == LiftedOperation::NEWTABLE || inst.operation == LiftedOperation::DUPTABLE)
+                if (forceDefinitions || inst.operation == LiftedOperation::NEWTABLE || inst.operation == LiftedOperation::DUPTABLE ||
+                    inst.operation == LiftedOperation::GETVARARGS)
                     m_emission.MarkEmitted(inst.instructionIndex);
             }
             break;
