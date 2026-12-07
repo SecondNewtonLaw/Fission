@@ -531,3 +531,32 @@ TEST_CASE("Integration: a local carried through nested numeric loops is not rede
 end
 print(crc16("hello world", 11), crc16("abc", 3)))LUA");
 }
+
+TEST_CASE("Integration: a local updated through a compound field store is not fused into its guard", "[Decompiler][Rewriter][Integration]") {
+    integration_test::Check(R"LUA(local S = { [1] = { quests = { a = { progress = 1 } } } }
+local function f(id, k, n)
+    local p = S[id]
+    local q = p and p.quests and p.quests[k]
+    if q then
+        q.progress += n
+    end
+end
+f(1, "a", 4)
+f(2, "a", 4)
+print(S[1].quests.a.progress))LUA");
+}
+
+TEST_CASE("Integration: a temp rebound after its declaration is fused still declares the rebind", "[Decompiler][Rewriter][Integration]") {
+    integration_test::Check(R"LUA(local function f(cs, dt)
+    for _, c in cs do
+        local kt = c.a + c.b
+        c.massT = kt > 1e-12 and 1.0 / kt or 0.0
+        local pen = c.depth - 0.004
+        c.bias = pen > 0.0 and (0.22 / dt) * pen or 0.0
+        c.out = c.vx - c.w
+    end
+end
+local cs = { { a = 1, b = 2, depth = 0.5, vx = 3, w = 1 }, { a = 0, b = 0, depth = 0, vx = 1, w = 1 } }
+f(cs, 0.5)
+print(rawget(_G, "v8"), cs[1].massT, cs[1].bias, cs[2].massT, cs[2].bias, cs[1].out))LUA");
+}

@@ -227,6 +227,8 @@ class LocalFusion : public ASTRewriter {
             if (IdentifierName(compound->left) == name) {
                 ++usage.reads;
                 ++usage.writes;
+            } else {
+                CountExpression(compound->left, name, usage, true);
             }
             CountExpression(compound->right, name, usage, true);
             return;
@@ -733,10 +735,13 @@ class LocalFusion : public ASTRewriter {
 
         // The value is consumed by the very next statement. A later read would see whatever the
         // register holds then, which is safe only after an unconditional overwrite of this binding.
+        size_t rebind = 0;
         if (StatementInspectsName(stmts[index + 1], name)) {
             for (size_t other = index + 2; other < stmts.size(); ++other) {
-                if (IsDirectOverwrite(stmts[other], name))
+                if (IsDirectOverwrite(stmts[other], name)) {
+                    rebind = other;
                     break;
+                }
                 Usage usage;
                 CountStatement(stmts[other], name, usage);
                 if (usage.reads != 0 || usage.writes != 0 || usage.captured)
@@ -754,8 +759,10 @@ class LocalFusion : public ASTRewriter {
                 if (other == index || other == index + 1)
                     continue;
                 // A rebind ends this binding's lifetime; later reads belong to the new value.
-                if (allowRebind && other > index + 1 && IsDirectOverwrite(stmts[other], name))
+                if (allowRebind && other > index + 1 && IsDirectOverwrite(stmts[other], name)) {
+                    rebind = other;
                     break;
+                }
                 Usage usage;
                 CountStatement(stmts[other], name, usage);
                 if (usage.reads != 0 || usage.writes != 0 || usage.captured)
@@ -769,6 +776,17 @@ class LocalFusion : public ASTRewriter {
         auto value = sourceValue;
         if (!ReplaceReadInStatement(stmts[index + 1], name, value))
             return false;
+        // the declaration moved into its reader, so the later rebind now introduces the local
+        if (!fromAssignment && rebind != 0) {
+            if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[rebind])) {
+                stmts[rebind] = Fission::MakeShared<VariableDeclarationNode>(assignment->left, assignment->right);
+            } else if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmts[rebind])) {
+                if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression))
+                    call->bIsLocalDeclaration = true;
+                else if (const auto method = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression))
+                    method->bIsLocalDeclaration = true;
+            }
+        }
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));
         std::erase_if(m_readsMemo, [&](const auto &entry) { return entry.first.second == name; });
         return true;
