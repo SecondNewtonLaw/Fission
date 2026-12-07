@@ -286,6 +286,11 @@ class IfExpressionFolder {
         FoldBooleanOrValue(stmts);
     }
 
+    // a bare `local` the bytecode loads nil into keeps arms that store to it as statements; arms that declare were lifted apart from it
+    static bool AssignsArms(const std::shared_ptr<IfStatementNode> &ifStmt) {
+        return ifStmt->thenBranch && !ifStmt->thenBranch->body.empty() && std::dynamic_pointer_cast<AssignmentStatementNode>(ifStmt->thenBranch->body.back());
+    }
+
     void FoldLevel(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t i = 0; i < stmts.size(); ++i) {
             Fission::CheckDecompileDeadline();
@@ -302,7 +307,7 @@ class IfExpressionFolder {
             if (i > 0) {
                 if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i - 1]); decl && !decl->value) {
                     if (auto did = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier);
-                        did && did->identifier && did->identifier->name == name) {
+                        did && did->identifier && did->identifier->name == name && !(did->identifier->bHeldRegister && AssignsArms(ifStmt))) {
                         std::unordered_set<std::string> names;
                         ScopeAwareRenamer::CollectIdentifierNames(Fission::MakeShared<ExpressionStatementNode>(ifExpr), names);
                         const bool shadowsEarlierBinding =
@@ -324,6 +329,10 @@ class IfExpressionFolder {
             // stay statements, as a chain assigning an existing local reads.
             if (Calls(ifExpr))
                 continue;
+            if (const auto decl = i > 0 ? std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i - 1]) : nullptr; decl && !decl->value)
+                if (const auto did = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier);
+                    did && did->identifier && did->identifier->name == name && did->identifier->bHeldRegister && AssignsArms(ifStmt))
+                    continue;
             // keep the folded arm's own target: rebuilding it drops flags such as bIsGlobal, which
             // would turn a global store into a local assignment and shadow the global for later reads.
             auto lhs = foldTarget ? foldTarget : Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name));

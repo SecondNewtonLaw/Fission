@@ -1534,6 +1534,9 @@ class DeclarationHoister {
                            ? std::static_pointer_cast<AssignmentStatementNode>(stmts[i + 1])
                            : nullptr;
             const auto name = decl ? DeclName(decl) : std::string{};
+            if (const auto declared = decl ? std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier) : nullptr;
+                declared && declared->identifier && declared->identifier->bHeldRegister)
+                continue;
             auto lhs = asn && asn->left && asn->left->nodeKind == ASTNodeKind::IdentifierExpression
                            ? std::static_pointer_cast<IdentifierExpressionNode>(asn->left)
                            : nullptr;

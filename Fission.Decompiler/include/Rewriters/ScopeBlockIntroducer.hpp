@@ -506,7 +506,7 @@ class ScopeBlockIntroducer {
             }
             const auto declared = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
             const auto assigned = std::dynamic_pointer_cast<IdentifierExpressionNode>(assignment->left);
-            if (declared == nullptr || assigned == nullptr || !declared->identifier || !assigned->identifier ||
+            if (declared == nullptr || assigned == nullptr || !declared->identifier || !assigned->identifier || declared->identifier->bHeldRegister ||
                 declared->identifier->name != assigned->identifier->name || CapturesNameInClosure(assignment->right, declared->identifier->name)) {
                 ++i;
                 continue;

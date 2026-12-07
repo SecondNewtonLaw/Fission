@@ -2111,14 +2111,15 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         SpliceLatchCopies(ast.statements);
         StampInlineSources(ast.statements);
         if (!m_heldRegisterDefs.empty()) {
-            std::unordered_set<std::string> held;
+            std::unordered_map<int32_t, std::string> held;
             for (const auto *def : m_heldRegisterDefs)
-                held.insert(ResolveVariableName(def->operands[0]));
+                held.emplace(def->instructionIndex, ResolveVariableName(def->operands[0]));
             const auto mark = [&](this const auto &self, std::vector<std::shared_ptr<Statement>> &body) -> void {
                 for (const auto &statement : body) {
                     if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
                         if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
-                            identifier && identifier->identifier && held.contains(identifier->identifier->name))
+                            identifier && identifier->identifier && held.contains(declaration->originPc) &&
+                            held.at(declaration->originPc) == identifier->identifier->name)
                             identifier->identifier->bHeldRegister = true;
                     ForEachChildBlock(statement, self);
                 }

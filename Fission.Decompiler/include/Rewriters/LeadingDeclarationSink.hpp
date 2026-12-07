@@ -70,7 +70,8 @@ class LeadingDeclarationSink : public ASTRewriter {
         if (!declaration || declaration->value || declaration->type.has_value() || declaration->bExported)
             return false;
         const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
-        if (!identifier || !identifier->identifier)
+        // a bare `local` the bytecode loads nil into is its own statement
+        if (!identifier || !identifier->identifier || identifier->identifier->bHeldRegister)
             return false;
         const std::string name = identifier->identifier->name;
         for (size_t next = index + 1; next < stmts.size(); ++next) {

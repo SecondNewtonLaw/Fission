@@ -628,8 +628,14 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         inst->operation != LiftedOperation::NAMECALL && inst->operands[0].type == LiftedOperandType::Register && inst->operands[0].ssaVersion > 0 &&
         SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
         if (const auto defs = m_defsByInstruction.find(inst); defs != m_defsByInstruction.end() && defs->second.size() == 1 &&
-                                                              m_currentFunction->useCounts[defs->second.front()] == 0)
+                                                              m_currentFunction->useCounts[defs->second.front()] == 0) {
+            // an unread nil is a bare `local x`: its later stores are statements, not one expression's arms
+            if (const auto users = m_currentFunction->users.find(defs->second.front());
+                inst->operation == LiftedOperation::LOAD && inst->operands.size() > 1 && inst->operands[1].type == LiftedOperandType::ImmediateNil &&
+                (users == m_currentFunction->users.end() || users->second.empty()))
+                m_heldRegisterDefs.insert(inst);
             return true;
+        }
 
     // loop-cond consumer from another block: inlining would move this call into the loop
     if (m_forcedMaterialization.contains(inst))
