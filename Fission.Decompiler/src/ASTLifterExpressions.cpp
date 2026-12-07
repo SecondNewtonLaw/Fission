@@ -424,9 +424,27 @@ static const LiftedInstruction *FastcallGuard(const std::vector<LiftedInstructio
 
 // a successful builtin resumes right after the CALL its skip operand names
 static bool SkipsTo(const LiftedInstruction &guard, int32_t callIndex) {
-    const bool shortForm = guard.operation == LiftedOperation::FASTCALL || guard.operation == LiftedOperation::FASTCALL1;
     const auto &skip = guard.operands[guard.operation == LiftedOperation::FASTCALL ? 1 : 2];
-    return guard.instructionIndex + (shortForm ? 1 : 2) + skip.value.imm.n == callIndex;
+    return guard.instructionIndex + 1 + skip.value.imm.n == callIndex;
+}
+
+static LiftedOperand ValueSource(const AnalyzedFunction *function, LiftedOperand operand) {
+    for (int depth = 0; depth < 16 && operand.type == LiftedOperandType::Register; ++depth) {
+        const auto *def = function->GetDefinition(operand);
+        if (!def || def->operands.size() < 2 || (def->operation != LiftedOperation::MOVE && def->operation != LiftedOperation::LOAD))
+            break;
+        operand = def->operands[1];
+    }
+    return operand;
+}
+
+static bool SameValue(const AnalyzedFunction *function, const LiftedOperand &a, const LiftedOperand &b) {
+    const auto x = ValueSource(function, a), y = ValueSource(function, b);
+    if (x.type != y.type)
+        return false;
+    if (x.type == LiftedOperandType::Register)
+        return x.value.reg == y.value.reg && x.ssaVersion == y.ssaVersion;
+    return std::memcmp(&x.value, &y.value, sizeof(x.value)) == 0;
 }
 
 static bool IsBuiltinName(const std::string &name) {
@@ -517,17 +535,21 @@ ASTLifter::LiftCall(const LiftedInstruction &inst, int32_t instructionIndex, boo
     // a call in the final argument slot truncated to one value; rendered bare it would spread on recompile
     const LiftedInstruction *adjustArgCallDef = nullptr;
 
+    // the VM runs the FASTCALL's builtin on the FASTCALL's operands and skips the CALL
+    const LiftedInstruction *guard = nullptr;
+    if (!isNameCall)
+        if (const auto *candidate = FastcallGuard(m_currentFunction->lpLiftedFunction->instructions, callInfoIndex); candidate && SkipsTo(*candidate, callInfoIndex))
+            guard = candidate;
+
     if (calleeOverride)
         callee = std::move(calleeOverride);
     else if (isNameCall)
         callee = LiftExpression(resolvedInst.operands[1], false);
-    else {
+    else
         callee = LiftExpression(resolvedInst.operands[0], false);
-        // the VM runs the FASTCALL's builtin and skips the CALL, whatever function the CALL names
+    if (!isNameCall) {
         const auto *source = m_currentFunction->GetDefinition(resolvedInst.operands[0]);
-        if (const auto *guard = FastcallGuard(m_currentFunction->lpLiftedFunction->instructions, callInfoIndex);
-            guard && source && (source->operation == LiftedOperation::GETIMPORT || source->operation == LiftedOperation::GETGLOBAL) &&
-            SkipsTo(*guard, callInfoIndex)) {
+        if (guard && source && (source->operation == LiftedOperation::GETIMPORT || source->operation == LiftedOperation::GETGLOBAL)) {
             const auto builtin = GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(guard->operands[0].value.imm.n));
             if (const auto named = PathText(callee); named != builtin && IsBuiltinName(named) && IsBuiltinName(builtin)) {
                 std::shared_ptr<Expression> path;
@@ -581,6 +603,20 @@ ASTLifter::LiftCall(const LiftedInstruction &inst, int32_t instructionIndex, boo
             } else {
                 adjustArgCallDef = nullptr;
             }
+        }
+        if (guard && guard->operation != LiftedOperation::FASTCALL) {
+            std::vector<LiftedOperand> guardArgs{guard->operands[1]};
+            for (size_t g = 3; g < guard->operands.size(); ++g)
+                guardArgs.push_back(guard->operands[g]);
+            if (guardArgs.size() == args.size() && guardArgs.size() == argVersions.size())
+                for (size_t k = 0; k < args.size(); ++k) {
+                    LiftedOperand passed;
+                    passed.type = LiftedOperandType::Register;
+                    passed.value.reg = regFunc + 1 + k;
+                    passed.ssaVersion = argVersions[k];
+                    if (!SameValue(m_currentFunction, passed, guardArgs[k]))
+                        args[k] = LiftExpression(guardArgs[k], false);
+                }
         }
     }
 
