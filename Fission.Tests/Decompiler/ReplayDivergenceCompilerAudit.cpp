@@ -1310,6 +1310,79 @@ print(#part("Wallpaper", {X = 2, Y = 1, Z = 1}, {X = 0, Y = 0, Z = 0}), #part("F
     INFO(output);
     CHECK(output.find("until true") == std::string::npos);
 }
+TEST_CASE("Compiler audit: a mode arm returning under a comparison keeps its elseif chain", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local function step(actor, world, delta)
+    local budget = 3
+    while budget > 0 do
+        budget -= 1
+        if actor.mode == 0 then
+            actor.x += 1
+        elseif actor.mode == 30 then
+            actor.despawn = (actor.despawn or 0) + delta
+            if actor.despawn > 5 then
+                world.remove(actor)
+                return actor
+            end
+        elseif actor.mode == 31 then
+            local nextMode = world.scripted(actor, delta)
+            if nextMode then
+                actor.mode = nextMode
+            end
+        else
+            actor.mode = 0
+        end
+    end
+    return actor
+end
+local world = { remove = function(a) print("removed", a.mode) end, scripted = function(a, d) return d > 1 and 0 or nil end }
+for _, mode in {0, 30, 31, 7} do
+    local a = step({ mode = mode, x = 0, despawn = 4 }, world, 2)
+    print(a.mode, a.x, a.despawn)
+end)LUA";
+    for (const int opt : {1, 2})
+        CheckSemanticParity(source, opt, 1);
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("elseif arg0.mode == 30 then") != std::string::npos);
+    CHECK(output.find("continue") == std::string::npos);
+}
+TEST_CASE("Compiler audit: an inlined body local reusing a dead caller register still recovers", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
+    const auto source = R"LUA(local function distanceSquared(a, b)
+    local dx = a.x - b.x
+    local dz = a.z - b.z
+    return dx * dx + dz * dz
+end
+local function walk(actor)
+    local route = actor.route
+    local first = route and route[1]
+    if first then
+        actor.x += (first.x - actor.x) * 0.5
+        if distanceSquared(actor, first) < 0.5 then
+            actor.done = true
+        end
+    end
+    return actor
+end
+print(walk({ x = 0, z = 0, route = { { x = 0.2, z = 0 } } }).done))LUA";
+    const CompileLevels recover(2, 1, DecompilerFlags::RecoverInline);
+    CheckSemanticParity(source, 2, 1);
+    fuzz::EnableLuauFlags();
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("if distanceSquared(arg0, ") != std::string::npos);
+}
+TEST_CASE("Compiler audit: unread result slots below a read one keep the recovered call's base", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
+    const auto source = R"LUA(local function f()
+    return 1, 2, 3
+end
+local a, b, c, d = f()
+local x, y = (f())
+print(tostring(d), tostring(y)))LUA";
+    const CompileLevels recover(2, 1, DecompilerFlags::RecoverInline);
+    CheckSemanticParity(source, 2, 1);
+}
 TEST_CASE("Compiler audit: a body split by calls inlined into it recovers whole", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
     const auto source = R"LUA(local function outer()
     local n = 0

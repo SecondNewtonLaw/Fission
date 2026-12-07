@@ -22,6 +22,8 @@ class ASTRewriter {
     // Runs post-order after nested blocks.
     virtual void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) = 0;
     virtual void RewriteLoopStatements(std::vector<std::shared_ptr<Statement>> &) {}
+    // a loop body before its children are rewritten
+    virtual void PrepareLoopStatements(std::vector<std::shared_ptr<Statement>> &) {}
 
     // A repeat condition shares its body's scope and must participate in use analysis.
     std::shared_ptr<Expression> m_tailScopeExpr;
@@ -55,6 +57,12 @@ class ASTRewriter {
             const auto repeat = stmt && stmt->nodeKind == ASTNodeKind::RepeatStatement ? std::static_pointer_cast<RepeatStatementNode>(stmt) : nullptr;
             const bool loop = IsLoopStatement(stmt);
             ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
+                if (loop) {
+                    const auto saved = m_tailScopeExpr;
+                    m_tailScopeExpr = repeat ? repeat->condition : nullptr;
+                    PrepareLoopStatements(body);
+                    m_tailScopeExpr = saved;
+                }
                 RewriteBlock(body, repeat ? repeat->condition : nullptr);
                 if (loop) {
                     const auto saved = m_tailScopeExpr;

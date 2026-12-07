@@ -32,6 +32,45 @@ class IfChainSimplifier : public ASTRewriter {
         ASTRewriter::Run(statements);
     }
 
+    // before child rewrites flatten an arm that now ends in an exit out of its chain
+    void PrepareLoopStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        if (!m_tailScopeExpr)
+            NestTailNegatedCompareGuards(stmts);
+    }
+
+    // an arm of the statement closing the loop body also falls to the latch
+    static void NestTailNegatedCompareGuards(std::vector<std::shared_ptr<Statement>> &stmts) {
+        // `if a then ...; exit end; rest` runs rest only when not a: once nesting lets the arm fall through, rest is its else
+        for (size_t i = 0; i + 1 < stmts.size(); ++i) {
+            const auto branch = std::dynamic_pointer_cast<IfStatementNode>(stmts[i]);
+            if (!branch || branch->elseBranch || !branch->thenBranch || !AlwaysExits(branch->thenBranch->body))
+                continue;
+            NestTailNegatedCompareGuards(branch->thenBranch->body);
+            if (AlwaysExits(branch->thenBranch->body))
+                continue;
+            branch->elseBranch = Fission::MakeShared<BlockStatementNode>();
+            branch->elseBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
+            stmts.resize(i + 1);
+            break;
+        }
+        // `if not (a < b) then continue else rest end` closing the body is `if a < b then rest end`
+        if (const auto branch = stmts.empty() ? nullptr : std::dynamic_pointer_cast<IfStatementNode>(stmts.back());
+            branch && branch->elseBranch && branch->thenBranch && branch->thenBranch->body.size() == 1 &&
+            std::dynamic_pointer_cast<ContinueStatementNode>(branch->thenBranch->body.front()))
+            if (const auto compare = NegatedCompare(branch->condition)) {
+                branch->condition = compare;
+                branch->thenBranch = branch->elseBranch;
+                branch->elseBranch = nullptr;
+            }
+        NestNegatedCompareGuards(stmts);
+        if (const auto branch = stmts.empty() ? nullptr : std::dynamic_pointer_cast<IfStatementNode>(stmts.back())) {
+            if (branch->thenBranch)
+                NestTailNegatedCompareGuards(branch->thenBranch->body);
+            if (branch->elseBranch)
+                NestTailNegatedCompareGuards(branch->elseBranch->body);
+        }
+    }
+
     void RewriteLoopStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         // a repeat's `until` reads the body's locals, which nesting would scope away
         if (!m_tailScopeExpr)
@@ -92,6 +131,21 @@ class IfChainSimplifier : public ASTRewriter {
 
     // A false jump of `<`/`<=` to the latch prints as `if not (a < b) then continue end`; the source wrote `if a < b then ... end`
     // around the rest of the body, since a continue guard would test `a >= b` with its own jump.
+    static std::shared_ptr<BinaryExpressionNode> NegatedCompare(const std::shared_ptr<Expression> &condition) {
+        const auto negation = std::dynamic_pointer_cast<UnaryExpressionNode>(condition);
+        const auto compare = negation && negation->op == "not " ? std::dynamic_pointer_cast<BinaryExpressionNode>(negation->operand) : nullptr;
+        return compare && (compare->op == "<" || compare->op == "<=" || compare->op == ">" || compare->op == ">=") ? compare : nullptr;
+    }
+
+    static bool AlwaysExits(const std::vector<std::shared_ptr<Statement>> &body) {
+        if (body.empty())
+            return false;
+        if (std::dynamic_pointer_cast<ReturnStatementNode>(body.back()) || std::dynamic_pointer_cast<ContinueStatementNode>(body.back()))
+            return true;
+        const auto branch = std::dynamic_pointer_cast<IfStatementNode>(body.back());
+        return branch && branch->thenBranch && branch->elseBranch && AlwaysExits(branch->thenBranch->body) && AlwaysExits(branch->elseBranch->body);
+    }
+
     static void NestNegatedCompareGuards(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (auto *body = &stmts; body;) {
             auto *next = static_cast<std::vector<std::shared_ptr<Statement>> *>(nullptr);
@@ -100,9 +154,8 @@ class IfChainSimplifier : public ASTRewriter {
                 if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 ||
                     !std::dynamic_pointer_cast<ContinueStatementNode>(guard->thenBranch->body.front()))
                     continue;
-                const auto negation = std::dynamic_pointer_cast<UnaryExpressionNode>(guard->condition);
-                const auto compare = negation && negation->op == "not " ? std::dynamic_pointer_cast<BinaryExpressionNode>(negation->operand) : nullptr;
-                if (!compare || (compare->op != "<" && compare->op != "<=" && compare->op != ">" && compare->op != ">="))
+                const auto compare = NegatedCompare(guard->condition);
+                if (!compare)
                     continue;
                 guard->condition = compare;
                 guard->thenBranch->body.assign(body->begin() + static_cast<std::ptrdiff_t>(i + 1), body->end());

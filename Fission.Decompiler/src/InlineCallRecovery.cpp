@@ -588,20 +588,24 @@ static std::optional<Recovery> RecoverRegion(
             results.set(ref.regIndex);
         }
     };
-    std::bitset<256> bodyWrites;
+    std::bitset<256> bodyWrites, internal;
     for (const auto &[definition, refs] : definitions)
         for (const auto &ref : refs)
             if (!captured.test(ref.regIndex)) {
                 follow(ref, 0);
                 if (definition->operation != LiftedOperation::PHI)
                     bodyWrites.set(ref.regIndex);
+                if (const auto users = analyzed.users.find(ref); users != analyzed.users.end() && !users->second.empty() &&
+                                                                 std::ranges::all_of(users->second, [&](const auto *user) { return inBody.contains(user); }))
+                    internal.set(ref.regIndex);
             }
 
     int32_t base = 0, count = 0;
     if (results.any()) {
         if (bodyWrites.none())
             return std::nullopt;
-        while (!bodyWrites.test(base))
+        // a body local can reuse a dead caller register below the result: a temporary only the body reads, never an unread result slot
+        while (base < 255 && (!bodyWrites.test(base) || (internal.test(base) && !results.test(base))))
             ++base;
         int32_t last = 255;
         while (!results.test(last))
