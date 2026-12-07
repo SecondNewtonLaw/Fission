@@ -41,6 +41,7 @@ class LocalFusion : public ASTRewriter {
     const std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
     // fusion moves closures within a body but never drops one, so a body's capture answer stays valid
     std::map<std::pair<const void *, std::string>, bool> m_capturedMemo;
+    std::map<std::pair<const void *, std::string>, size_t> m_readsMemo;
 
     // a closure sees every store to a binding it captures, wherever that closure sits in the function
     bool CapturedInFunction(const std::shared_ptr<Expression> &target, const std::string &name) {
@@ -57,6 +58,24 @@ class LocalFusion : public ASTRewriter {
             entry->second = usage.captured;
         }
         return entry->second;
+    }
+
+    // an assignment to a binding declared in an enclosing block may be read after this block ends
+    bool ReadOutside(const std::vector<std::shared_ptr<Statement>> &stmts, const std::string &name) {
+        const auto *body = m_functionStack.empty() ? m_root : &m_functionStack.back()->lpFunctionBody->body;
+        if (!body)
+            return true;
+        const auto [entry, inserted] = m_readsMemo.try_emplace({body, name}, 0);
+        if (inserted) {
+            Usage usage;
+            for (const auto &statement : *body)
+                CountStatement(statement, name, usage);
+            entry->second = usage.reads;
+        }
+        Usage local;
+        for (const auto &statement : stmts)
+            CountStatement(statement, name, local);
+        return entry->second > local.reads;
     }
 
     struct Usage {
@@ -712,13 +731,14 @@ class LocalFusion : public ASTRewriter {
             }
         }
 
-        if (fromAssignment && CapturedInFunction(std::static_pointer_cast<AssignmentStatementNode>(stmts[index])->left, name))
+        if (fromAssignment && (CapturedInFunction(std::static_pointer_cast<AssignmentStatementNode>(stmts[index])->left, name) || ReadOutside(stmts, name)))
             return false;
 
         auto value = sourceValue;
         if (!ReplaceReadInStatement(stmts[index + 1], name, value))
             return false;
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));
+        std::erase_if(m_readsMemo, [&](const auto &entry) { return entry.first.second == name; });
         return true;
     }
 };

@@ -418,3 +418,33 @@ store(true)
 store(false)
 print(target[1], target[2]))LUA");
 }
+
+TEST_CASE("Integration: a shared return does not leave arms whose call results it reads", "[Decompiler][Rewriter][Integration]") {
+    integration_test::Check(R"LUA(local function cmp(a, op, b) return a .. op .. b end
+local function f(r, q, a)
+    if r == 1 and q ~= nil then return a .. "!" end
+    if r == 2 and q ~= nil then local s = cmp(a, "==", "nil") return q and "not " .. s or s end
+    if r == 3 and q ~= nil then local s = cmp(a, "==", "x") return q and "not " .. s or s end
+    if r == 4 and q ~= nil then local s = cmp(a, "==", "y") return q and "not " .. s or s end
+    return nil
+end
+print(f(1, true, "a"), f(2, false, "b"), f(3, true, "c"), f(4, false, "d"), f(5, true, "e")))LUA");
+}
+
+TEST_CASE("Integration: a loop write read after the loop is not fused into its guard", "[Decompiler][Rewriter][Integration]") {
+    integration_test::Check(R"LUA(local function f(p, s)
+    local u = 1
+    local v
+    while u <= #p do
+        local w = p[u]
+        if #w < 2 then break end
+        v = string.find(w, s, 1, true)
+        if v then break end
+        if w == "stop" then break end
+        u += 1
+    end
+    if not v then return 0 end
+    return v, u
+end
+print(f({"aaa", "bxb", "ccc"}, "x"), f({"aaa", "stop"}, "x"), f({"aaa", "c"}, "x")))LUA");
+}

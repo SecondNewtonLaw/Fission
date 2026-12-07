@@ -223,6 +223,16 @@ class IfChainSimplifier : public ASTRewriter {
                 for (std::string name; words >> name;)
                     if (mentions(name))
                         return true;
+            } else if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
+                const auto declares = [&](const auto &call) {
+                    return call && call->bIsLocalDeclaration && std::ranges::any_of(call->rets, [&](const std::shared_ptr<Expression> &ret) {
+                               const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(ret);
+                               return identifier && identifier->identifier && mentions(identifier->identifier->name);
+                           });
+                };
+                if (declares(std::dynamic_pointer_cast<CallExpressionNode>(expression->expression)) ||
+                    declares(std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression)))
+                    return true;
             } else if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && mentions(fn->functionName)) {
                 return true;
             } else if (const auto branch = std::dynamic_pointer_cast<IfStatementNode>(stmt)) {
