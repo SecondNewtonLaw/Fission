@@ -350,6 +350,13 @@ static std::optional<Recovery> RecoverRegion(
             break;
         --hi;
     }
+    // so can the caller's test of the call's value (`if f(x) then`)
+    while (hi > lo && instructions[hi].operation == LiftedOperation::NOP)
+        --hi;
+    if (hi > lo && (instructions[hi].operation == LiftedOperation::JUMPIF || instructions[hi].operation == LiftedOperation::JUMPIFNOT ||
+                    instructions[hi].operation == LiftedOperation::JUMPXEQK))
+        if (const auto target = JumpTarget(instructions[hi]); target && (*target < lo || *target > hi + 1))
+            --hi;
     if (hi < lo)
         return std::nullopt;
 
