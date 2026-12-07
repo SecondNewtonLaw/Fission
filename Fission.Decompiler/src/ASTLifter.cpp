@@ -3265,6 +3265,33 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     const bool trueIsReturn = terminalReturn(trueIdx);
                     const bool falseIsReturn = terminalReturn(falseIdx);
 
+                    const auto armTerminatesInReturn = [&](uint32_t startId, uint32_t otherArm, bool innerLoops = false) {
+                        if (otherArm <= startId)
+                            return false;
+                        const auto &blocks = m_currentFunction->basicBlocks;
+                        boost::unordered_flat_set<uint32_t> seen;
+                        std::vector<uint32_t> pending{startId};
+                        while (!pending.empty()) {
+                            const uint32_t id = pending.back();
+                            pending.pop_back();
+                            if (id >= otherArm)
+                                return false;
+                            if (!seen.insert(id).second)
+                                continue;
+                            const auto &candidate = blocks[id];
+                            if (candidate.bType == BlockType::Return)
+                                continue;
+                            if (candidate.successors.empty())
+                                return false;
+                            for (const uint32_t successor : candidate.successors) {
+                                // a loop inside the arm jumps back to a block of the arm itself
+                                if ((successor <= id && (!innerLoops || successor < startId)) || successor >= otherArm)
+                                    return false;
+                                pending.push_back(successor);
+                            }
+                        }
+                        return true;
+                    };
                     if (reachesContinuationOrReturns(trueIdx, falseIdx)) {
                         mergeIdx = falseIdx;
                     } else if (reachesContinuationOrReturns(falseIdx, trueIdx)) {
@@ -3272,10 +3299,15 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     } else if (trueIsReturn && !falseIsReturn) {
                         // The jump target is a return. When the other arm falls into it the return is
                         // the statement's join (`if c then body end; return`); otherwise it is the
-                        // guard and the other arm is the continuation.
-                        mergeIdx = CanReach(falseIdx, trueIdx, stopBlockId, {currentBlockId}) ? trueIdx : falseIdx;
+                        // guard and the other arm is the continuation. A guard is laid out before its
+                        // continuation, so a returning arm laid out first closes an if/else.
+                        if (CanReach(falseIdx, trueIdx, stopBlockId, {currentBlockId}))
+                            mergeIdx = trueIdx;
+                        else if (!armTerminatesInReturn(falseIdx, trueIdx, true))
+                            mergeIdx = falseIdx;
                     } else if (!trueIsReturn && falseIsReturn) {
-                        mergeIdx = trueIdx;
+                        if (!armTerminatesInReturn(trueIdx, falseIdx, true))
+                            mergeIdx = trueIdx;
                     } else if (trueIsReturn && falseIsReturn) {
                         // both arms end in a bare `return`, so `if`/`else` and a guard compile alike; a compound test reads as a guard
                         const auto bareReturn = [&](uint32_t id) {
@@ -3292,32 +3324,6 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     // as if/else duplicates the join and inverts the inner condition. Direct return
                     // arms are already decided above (a closing if/else keeps its arm order).
                     if (mergeIdx == InvalidBlockId && !trueIsReturn && !falseIsReturn) {
-                        const auto armTerminatesInReturn = [&](uint32_t startId, uint32_t otherArm) {
-                            if (otherArm <= startId)
-                                return false;
-                            const auto &blocks = m_currentFunction->basicBlocks;
-                            boost::unordered_flat_set<uint32_t> seen;
-                            std::vector<uint32_t> pending{startId};
-                            while (!pending.empty()) {
-                                const uint32_t id = pending.back();
-                                pending.pop_back();
-                                if (id >= otherArm)
-                                    return false;
-                                if (!seen.insert(id).second)
-                                    continue;
-                                const auto &candidate = blocks[id];
-                                if (candidate.bType == BlockType::Return)
-                                    continue;
-                                if (candidate.successors.empty())
-                                    return false;
-                                for (const uint32_t successor : candidate.successors) {
-                                    if (successor <= id || successor >= otherArm)
-                                        return false;
-                                    pending.push_back(successor);
-                                }
-                            }
-                            return true;
-                        };
                         if (armTerminatesInReturn(trueIdx, falseIdx))
                             mergeIdx = falseIdx;
                         else if (armTerminatesInReturn(falseIdx, trueIdx))

@@ -1383,6 +1383,28 @@ print(tostring(d), tostring(y)))LUA";
     const CompileLevels recover(2, 1, DecompilerFlags::RecoverInline);
     CheckSemanticParity(source, 2, 1);
 }
+TEST_CASE("Compiler audit: a closing if/else whose long arm loops keeps its arm order", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local function f(node)
+    if type(node) == "table" then
+        local out = {}
+        for k in pairs(node) do
+            table.insert(out, tostring(k))
+        end
+        print(table.concat(out))
+    else
+        print(node)
+    end
+end
+f({ a = 1 })
+f(3))LUA";
+    for (const int opt : {1, 2})
+        CheckSemanticParity(source, opt, 1);
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("if type(arg0) == \"table\" then") != std::string::npos);
+}
 TEST_CASE("Compiler audit: a body split by calls inlined into it recovers whole", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
     const auto source = R"LUA(local function outer()
     local n = 0
