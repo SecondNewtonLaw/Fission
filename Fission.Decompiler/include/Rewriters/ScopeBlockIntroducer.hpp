@@ -5,6 +5,7 @@
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
+#include "Rewriters/DeclarationHoister.hpp"
 #include "SafetyGuard.hpp"
 
 #include <algorithm>
@@ -485,38 +486,10 @@ class ScopeBlockIntroducer {
         bubble();
     }
 
-    // True when the expression holds a closure that captures `name`. Merging `local x` with the
-    // following `x = <rhs>` changes what such a closure sees: `local f = function() f() end` does
-    // not put `f` in scope for the body, while `local f; f = function() f() end` does.
+    // Merging `local x` with the following `x = <rhs>` changes what a closure in <rhs> sees: `local f = function() f() end`
+    // does not put `f` in scope for the body, while `local f; f = function() f() end` does.
     static bool CapturesNameInClosure(const std::shared_ptr<Expression> &expr, const std::string &name) {
-        if (!expr)
-            return false;
-        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(expr)) {
-            if (fn->capturedNames.contains(name))
-                return true;
-            if (fn->lpFunctionBody)
-                for (const auto &child : fn->lpFunctionBody->body)
-                    if (StatementCapturesNameInClosure(child, name))
-                        return true;
-            return false;
-        }
-        bool found = false;
-        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { found |= CapturesNameInClosure(child, name); });
-        return found;
-    }
-
-    static bool StatementCapturesNameInClosure(const std::shared_ptr<Statement> &stmt, const std::string &name) {
-        if (!stmt)
-            return false;
-        bool found = false;
-        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { found |= CapturesNameInClosure(expr, name); });
-        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->capturedNames.contains(name))
-            return true;
-        ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
-            for (const auto &child : body)
-                found |= StatementCapturesNameInClosure(child, name);
-        });
-        return found;
+        return DeclarationHoister::CapturesNameInClosure(expr, name);
     }
 
     // `local X` immediately followed by `X = <rhs>` means "evaluate <rhs> against the binding that
@@ -535,6 +508,11 @@ class ScopeBlockIntroducer {
             const auto assigned = std::dynamic_pointer_cast<IdentifierExpressionNode>(assignment->left);
             if (declared == nullptr || assigned == nullptr || !declared->identifier || !assigned->identifier ||
                 declared->identifier->name != assigned->identifier->name || CapturesNameInClosure(assignment->right, declared->identifier->name)) {
+                ++i;
+                continue;
+            }
+            if (!DeclarationHoister::ExpressionMentions(assignment->right, declared->identifier->name) &&
+                DeclarationHoister::KeepsReferenceCapture(body, i + 2, declared->identifier->name)) {
                 ++i;
                 continue;
             }

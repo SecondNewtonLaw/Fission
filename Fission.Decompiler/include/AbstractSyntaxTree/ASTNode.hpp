@@ -197,6 +197,8 @@ class Identifier : public Declaration {
     bool bIsGlobal = false;
     // A renamer's name for a generated local (`vN`): still a lifter temporary, not a source local.
     bool bSynthetic = false;
+    // its register stayed allocated past its only read in the bytecode: a source local, not a temporary to fuse
+    bool bHeldRegister = false;
     explicit Identifier(std::string name) : name(std::move(name)) { this->nodeKind = ASTNodeKind::Identifier; }
     void Accept(Visitor *visitor) override { visitor->Visit(this); }
 };

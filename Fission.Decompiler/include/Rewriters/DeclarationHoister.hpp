@@ -38,6 +38,99 @@ class DeclarationHoister {
         return set.everything || set.names.contains(name);
     }
 
+    static bool CapturesNameInClosure(const std::shared_ptr<Expression> &expr, const std::string &name) {
+        if (!expr)
+            return false;
+        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(expr)) {
+            if (fn->capturedNames.contains(name))
+                return true;
+            if (fn->lpFunctionBody)
+                for (const auto &child : fn->lpFunctionBody->body)
+                    if (StatementCapturesNameInClosure(child, name))
+                        return true;
+            return false;
+        }
+        bool found = false;
+        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { found |= CapturesNameInClosure(child, name); });
+        return found;
+    }
+
+    static bool StatementCapturesNameInClosure(const std::shared_ptr<Statement> &stmt, const std::string &name) {
+        if (!stmt)
+            return false;
+        bool found = false;
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { found |= CapturesNameInClosure(expr, name); });
+        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->capturedNames.contains(name))
+            return true;
+        ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                found |= StatementCapturesNameInClosure(child, name);
+        });
+        return found;
+    }
+
+    // true when `statement` may assign `name`, closures included
+    static bool WritesName(const std::shared_ptr<Statement> &stmt, const std::string &name) {
+        if (!stmt)
+            return false;
+        const auto isName = [&](const std::shared_ptr<Expression> &e) {
+            const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(e);
+            return id && id->identifier && id->identifier->name == name;
+        };
+        if (const auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt); asn && isName(asn->left))
+            return true;
+        if (stmt->nodeKind == ASTNodeKind::CompoundAssignment && isName(std::static_pointer_cast<CompoundBinaryExpressionNode>(stmt)->left))
+            return true;
+        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt)) {
+            if (!fn->bIsLocalDeclaration && fn->functionName == name)
+                return true;
+            if (fn->lpFunctionBody)
+                for (const auto &child : fn->lpFunctionBody->body)
+                    if (WritesName(child, name))
+                        return true;
+        }
+        if (const auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
+            if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(es->expression); call && !call->bIsLocalDeclaration && std::ranges::any_of(call->rets, isName))
+                return true;
+            if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(es->expression); call && !call->bIsLocalDeclaration && std::ranges::any_of(call->rets, isName))
+                return true;
+        }
+        bool found = false;
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { found |= ExpressionWritesName(expr, name); });
+        ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                found |= WritesName(child, name);
+        });
+        return found;
+    }
+
+    static bool ExpressionWritesName(const std::shared_ptr<Expression> &expr, const std::string &name) {
+        if (!expr)
+            return false;
+        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(expr)) {
+            if (fn->lpFunctionBody)
+                for (const auto &child : fn->lpFunctionBody->body)
+                    if (WritesName(child, name))
+                        return true;
+            return false;
+        }
+        bool found = false;
+        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { found |= ExpressionWritesName(child, name); });
+        return found;
+    }
+
+    // `local x; x = rhs` with x captured afterwards and never written again: as `local x = rhs` the capture would be by
+    // value, so the split form is what the bytecode's reference capture came from.
+    static bool KeepsReferenceCapture(const std::vector<std::shared_ptr<Statement>> &body, size_t from, const std::string &name) {
+        bool captured = false;
+        for (size_t i = from; i < body.size(); ++i) {
+            if (WritesName(body[i], name))
+                return false;
+            captured = captured || StatementCapturesNameInClosure(body[i], name);
+        }
+        return captured;
+    }
+
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         std::vector<FunctionWork> functions{{&statements, {}}};
         for (size_t i = 0; i < functions.size(); ++i) {
@@ -1456,7 +1549,8 @@ class DeclarationHoister {
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1));
                 continue;
             }
-            if (decl && !decl->value && !name.empty() && lhs && lhs->identifier && lhs->identifier->name == name && !ExpressionMentions(asn->right, name)) {
+            if (decl && !decl->value && !name.empty() && lhs && lhs->identifier && lhs->identifier->name == name && !ExpressionMentions(asn->right, name) &&
+                !KeepsReferenceCapture(stmts, i + 2, name)) {
                 decl->value = asn->right;
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1));
                 --i;

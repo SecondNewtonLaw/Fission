@@ -168,6 +168,43 @@ const LiftedInstruction *ASTLifter::SoleUser(const SSARef &ref) const {
     return users->second.front();
 }
 
+// Over the straight-line code after `user` up to an unconditional transfer: `reg` is never written again while a register
+// above it is. A merge or an inlined body ends the evidence.
+bool ASTLifter::RegisterHeldAfterUse(int32_t reg, const LiftedInstruction *user, const std::function<bool(const LiftedInstruction *)> &inlined) const {
+    const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+    const auto &blocks = m_currentFunction->basicBlocks;
+    bool above = false;
+    for (auto k = static_cast<size_t>(user->instructionIndex); k < instructions.size(); ++k) {
+        const auto *at = &instructions[k];
+        if (at != user) {
+            const int32_t block = BlockOf(at);
+            if (block < 0) {
+                if (at->operation == LiftedOperation::NOP)
+                    continue;
+                return false;
+            }
+            // a merge that only transfers control allocates nothing; any other merge may come with a different frame
+            if (blocks[block].lpHead == at && blocks[block].predecessors.size() != 1 && blocks[block].lpTail &&
+                !std::all_of(at, static_cast<const LiftedInstruction *>(blocks[block].lpTail) + 1, [](const LiftedInstruction &step) {
+                    return step.operation == LiftedOperation::NOP || step.operation == LiftedOperation::JUMP || step.operation == LiftedOperation::RETURN;
+                }))
+                return false;
+            // an inlined body allocates its own frame above the call's arguments
+            if (inlined(at))
+                return false;
+        }
+        if (const auto defs = m_defsByInstruction.find(at); defs != m_defsByInstruction.end()) {
+            if (std::ranges::any_of(defs->second, [&](const SSARef &def) { return def.regIndex == reg; }))
+                return false;
+            above = above || (at != user && std::ranges::any_of(defs->second, [&](const SSARef &def) { return def.regIndex > reg; }));
+        }
+        if (at->operation == LiftedOperation::JUMP || at->operation == LiftedOperation::RETURN || at->operation == LiftedOperation::BREAK ||
+            at->operation == LiftedOperation::FORNLOOP || at->operation == LiftedOperation::FORGLOOP)
+            return above;
+    }
+    return above;
+}
+
 bool ASTLifter::BeginsDebugLocal(const LiftedInstruction &inst, int32_t reg) const {
     if (m_currentFunction->debugLocalInitializers.contains({inst.instructionIndex, reg}))
         return true;
@@ -622,6 +659,22 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             user->operands[0].type == LiftedOperandType::Register &&
             SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg)
             return true;
+
+    // a freed temporary's register is the next one allocated: when registers above it are written after its use while it
+    // never is, something still holds it, and only a local outlives its use
+    const bool singleValue = inst->operation != LiftedOperation::GETVARARGS && inst->operation != LiftedOperation::NAMECALL &&
+                             !((inst->operation == LiftedOperation::CALL || inst->operation == LiftedOperation::CALLFB) &&
+                               (inst->operands.size() < 3 || inst->operands[2].value.imm.n != 2));
+    if (singleValue && inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && deserialized->locvars.empty() &&
+        inst->operands[0].value.reg >= deserialized->numparams && !inlinedCode(inst) && SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
+        if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
+            user && user->operation != LiftedOperation::PHI && user->operation != LiftedOperation::MOVE && user->operation != LiftedOperation::FORNPREP &&
+            user->operation != LiftedOperation::FORGPREP && user->operation != LiftedOperation::FORGPREP_NEXT &&
+            user->operation != LiftedOperation::FORGPREP_INEXT && BlockOf(user) == BlockOf(inst) && RegisterHeldAfterUse(inst->operands[0].value.reg, user, inlinedCode)) {
+            ExplainKeep(inst, "the next allocation after its use lands above its register", user);
+            m_heldRegisterDefs.insert(inst);
+            return true;
+        }
 
     // `x = 0` then `x += a` on a later line: one expression's operators share its start line, so a read-modify-write of
     // the same register on a later line is the source's next statement

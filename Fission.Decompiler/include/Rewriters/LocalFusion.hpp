@@ -751,6 +751,8 @@ class LocalFusion : public ASTRewriter {
         const auto declaredIdentifier = declared ? std::dynamic_pointer_cast<IdentifierExpressionNode>(declared->identifier) : nullptr;
         if (!IsGeneratedTemp(name) && !(declaredIdentifier && declaredIdentifier->identifier && declaredIdentifier->identifier->bSynthetic))
             return false;
+        if (declaredIdentifier && declaredIdentifier->identifier && declaredIdentifier->identifier->bHeldRegister)
+            return false;
         // a for header takes a call bound; other computed bounds read better as their own local
         if (stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric && sourceValue->nodeKind != ASTNodeKind::CallExpression &&
             sourceValue->nodeKind != ASTNodeKind::MethodCallExpression)

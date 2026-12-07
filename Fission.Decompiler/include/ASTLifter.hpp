@@ -110,6 +110,8 @@ struct ASTLifterFunctionState {
 
     // Keep cross-block effects and forward-dependent constructors at their original execution site.
     boost::unordered_flat_set<const LiftedInstruction *> m_forcedMaterialization;
+    // defs whose register the bytecode kept allocated past their only read
+    boost::unordered_flat_set<const LiftedInstruction *> m_heldRegisterDefs;
     boost::unordered_flat_set<const LiftedInstruction *> m_loopBoundInlined;
     const void *m_prefixMaxLineOwner = nullptr;
     std::vector<int32_t> m_prefixMaxLine;
@@ -451,6 +453,7 @@ class ASTLifter : private ASTLifterFunctionState {
     std::vector<LiftedOperand> CallArguments(const LiftedInstruction &call) const;
     // The user of `ref` when every recorded use is the same instruction.
     const LiftedInstruction *SoleUser(const SSARef &ref) const;
+    bool RegisterHeldAfterUse(int32_t reg, const LiftedInstruction *user, const std::function<bool(const LiftedInstruction *)> &inlined) const;
     // The one instruction reading `ref`, not counting a table's own population stores or a fastcall peeking at its arguments.
     const LiftedInstruction *ValueReader(const SSARef &ref) const;
     // Follows the inlined value `inst` defines through its single readers, entering an inlined constructor through its population

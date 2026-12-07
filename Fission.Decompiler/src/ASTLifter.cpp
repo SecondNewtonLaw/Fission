@@ -2110,6 +2110,21 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         ast.statements = LiftControlFlow(0, InvalidBlockId, visited).Run();
         SpliceLatchCopies(ast.statements);
         StampInlineSources(ast.statements);
+        if (!m_heldRegisterDefs.empty()) {
+            std::unordered_set<std::string> held;
+            for (const auto *def : m_heldRegisterDefs)
+                held.insert(ResolveVariableName(def->operands[0]));
+            const auto mark = [&](this const auto &self, std::vector<std::shared_ptr<Statement>> &body) -> void {
+                for (const auto &statement : body) {
+                    if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
+                        if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
+                            identifier && identifier->identifier && held.contains(identifier->identifier->name))
+                            identifier->identifier->bHeldRegister = true;
+                    ForEachChildBlock(statement, self);
+                }
+            };
+            mark(ast.statements);
+        }
         std::vector<std::shared_ptr<Statement>> sharedDeclarations;
         std::unordered_set<int32_t> insertedShared;
         for (const auto &instruction : analyzedFunction.lpLiftedFunction->instructions)

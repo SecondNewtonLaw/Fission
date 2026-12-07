@@ -1530,3 +1530,43 @@ TEST_CASE("Compiler audit: a long method chain stays one expression", "[Decompil
     INFO(output);
     CHECK(output.find(":w(31):w(32)") != std::string::npos);
 }
+TEST_CASE("Compiler audit: a local kept past its only read stays a local", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local function f(t, i)
+    repeat
+        local remaining = #t - i
+        if remaining <= 0 then
+            break
+        end
+        i += 1
+    until i > #t
+    return i
+end
+print(f({ 1, 2, 3 }, 1)))LUA";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 1, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(1, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("repeat") != std::string::npos);
+    CHECK(output.find(" - arg1\n") != std::string::npos);
+}
+TEST_CASE("Compiler audit: a declaration split for a reference capture stays split", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local E
+do
+    E = setmetatable({}, {})
+    E.__index = E
+    function E.new() return E end
+end
+print(E.new() == E))LUA";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find(" = setmetatable({}, {})") != std::string::npos);
+    CHECK(output.find("local captured0_2_1 = setmetatable") == std::string::npos);
+}

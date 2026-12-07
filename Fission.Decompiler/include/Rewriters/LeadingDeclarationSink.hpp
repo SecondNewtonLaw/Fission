@@ -74,6 +74,8 @@ class LeadingDeclarationSink : public ASTRewriter {
             return false;
         const std::string name = identifier->identifier->name;
         for (size_t next = index + 1; next < stmts.size(); ++next) {
+            if (DeclarationHoister::WritesName(stmts[next], name) && DeclarationHoister::KeepsReferenceCapture(stmts, next + 1, name))
+                return false;
             if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[next]);
                 assignment && IsBareName(assignment->left, name) && assignment->right && !DeclarationHoister::ExpressionMentions(assignment->right, name)) {
                 stmts[next] = Fission::MakeShared<VariableDeclarationNode>(assignment->left, assignment->right);
