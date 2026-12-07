@@ -560,3 +560,30 @@ local cs = { { a = 1, b = 2, depth = 0.5, vx = 3, w = 1 }, { a = 0, b = 0, depth
 f(cs, 0.5)
 print(rawget(_G, "v8"), cs[1].massT, cs[1].bias, cs[2].massT, cs[2].bias, cs[1].out))LUA");
 }
+
+TEST_CASE("Integration: only the second call result being read keeps both results as locals", "[Decompiler][Lifter][Integration]") {
+    integration_test::Check(R"LUA(local out = {}
+local ok, v = xpcall(function() error("boom", 0) end, function(e) return "h:" .. e end)
+out[#out + 1] = v
+print(out[1]))LUA");
+}
+
+TEST_CASE("Integration: a local declared from its outer namesake inside a closure loop keeps both values", "[Decompiler][Rewriter][Integration]") {
+    integration_test::Check(R"LUA(local fns = {}
+for i = 1, 3 do
+    local value = i
+    if i == 2 then
+        continue
+    end
+    local scaled = value * 10
+    fns[#fns + 1] = function() return scaled + value end
+end
+print(fns[1](), fns[2]()))LUA");
+}
+
+TEST_CASE("Integration: a fused multret call in a final argument stays adjusted to one", "[Decompiler][Rewriter][Integration]") {
+    integration_test::Check(R"LUA(local function two() return 1, 2 end
+local function count(...) return select("#", ...) end
+local a = two()
+print(count(a), count(two()), ({ two() })[2]))LUA");
+}

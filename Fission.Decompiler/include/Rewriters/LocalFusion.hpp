@@ -258,6 +258,33 @@ class LocalFusion : public ASTRewriter {
         });
     }
 
+    // a value bound by `local x = f()` kept one result; in a slot that would spread every result it needs `(f())`
+    static std::shared_ptr<Expression> AdjustedToOne(const std::shared_ptr<Expression> &value) {
+        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(value)) {
+            auto copy = Fission::MakeShared<CallExpressionNode>(*call);
+            copy->bAdjustToOne = true;
+            return copy;
+        }
+        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(value)) {
+            auto copy = Fission::MakeShared<NameCallExpressionNode>(*call);
+            copy->bAdjustToOne = true;
+            return copy;
+        }
+        return value;
+    }
+
+    static bool ReplaceReadInList(std::vector<std::shared_ptr<Expression>> &list, const std::string &name, const std::shared_ptr<Expression> &value) {
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (i + 1 == list.size() && list[i] && list[i]->nodeKind == ASTNodeKind::IdentifierExpression && IdentifierName(list[i]) == name) {
+                list[i] = AdjustedToOne(value);
+                return true;
+            }
+            if (ReplaceReadInExpression(list[i], name, value))
+                return true;
+        }
+        return false;
+    }
+
     static bool ReplaceReadInExpression(std::shared_ptr<Expression> &slot, const std::string &name, const std::shared_ptr<Expression> &value) {
         if (!slot)
             return false;
@@ -301,25 +328,17 @@ class LocalFusion : public ASTRewriter {
             auto call = std::static_pointer_cast<CallExpressionNode>(slot);
             if (ReplaceReadInExpression(call->callee, name, value))
                 return true;
-            for (auto &argument : call->arguments)
-                if (ReplaceReadInExpression(argument, name, value))
-                    return true;
-            return false;
+            return ReplaceReadInList(call->arguments, name, value);
         }
         case ASTNodeKind::MethodCallExpression: {
             auto call = std::static_pointer_cast<NameCallExpressionNode>(slot);
             if (ReplaceReadInExpression(call->calledOn, name, value))
                 return true;
-            for (auto &argument : call->arguments)
-                if (ReplaceReadInExpression(argument, name, value))
-                    return true;
-            return false;
+            return ReplaceReadInList(call->arguments, name, value);
         }
         case ASTNodeKind::LiteralValue: {
             if (auto table = AsLiteral<TableLiteralNode>(slot))
-                for (auto &entry : table->expressions)
-                    if (ReplaceReadInExpression(entry, name, value))
-                        return true;
+                return ReplaceReadInList(table->expressions, name, value);
             return false;
         }
         default:
@@ -340,10 +359,7 @@ class LocalFusion : public ASTRewriter {
         }
         if (statement->nodeKind == ASTNodeKind::ReturnExpression) {
             auto ret = std::static_pointer_cast<ReturnStatementNode>(statement);
-            for (auto &expression : ret->returnValues)
-                if (ReplaceReadInExpression(expression, name, value))
-                    return true;
-            return false;
+            return ReplaceReadInList(ret->returnValues, name, value);
         }
         if (statement->nodeKind == ASTNodeKind::ExpressionStatement) {
             auto expression = std::static_pointer_cast<ExpressionStatementNode>(statement);

@@ -142,6 +142,18 @@ class ScopeAwareRenamer {
                         if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
                             scopeDecls[id->identifier->name]++;
 
+            // `local x = x * 10` shadows an outer x its initializer still reads; renaming would retarget that read
+            std::unordered_set<std::string> selfShadowing;
+            for (const auto &s : scope)
+                if (const auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(s); decl && decl->value)
+                    if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier); id && id->identifier) {
+                        bool reads = false;
+                        auto check = [&](const std::shared_ptr<Identifier> &read) { reads = reads || (read && read->name == id->identifier->name); };
+                        WalkExpr(decl->value, check);
+                        if (reads)
+                            selfShadowing.insert(id->identifier->name);
+                    }
+
             std::unordered_map<std::string, int> leafClaims;
             for (const auto &[var, leaf] : candidates)
                 leafClaims[leaf]++;
@@ -154,7 +166,7 @@ class ScopeAwareRenamer {
                     continue;
                 if (IsBuiltinGlobal(leaf))
                     continue;
-                if (scopeDecls[var] != 1)
+                if (scopeDecls[var] != 1 || selfShadowing.contains(var))
                     continue;
                 if (leafClaims[leaf] > 1)
                     continue;

@@ -912,6 +912,10 @@ bool ASTLifter::InlinesCall(const LiftedInstruction *inst) {
     }
     if (usedDefs == 0)
         return false;
+    if (usedRef.regIndex != inst->operands[0].value.reg) {
+        ExplainKeep(inst, "only a later call result has consumers");
+        return false;
+    }
 
     // a SETLIST records its base register twice; count distinct user instructions
     const auto &rawUsers = m_currentFunction->users[usedRef];
