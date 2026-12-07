@@ -816,6 +816,12 @@ TEST_CASE("Server output recompiles to the original bytecode", "[Decompiler][Che
             "local function wrap(t) return t end\nlocal R = { S = {} }\nfunction R.Define(...)\n    local n = select(\"#\", ...)\n    if n == 0 then\n"
             "        return wrap({ Type = \"Val\", Val = R.S })\n    end\n    local val = ...\n    return wrap({ Type = \"Val\", Val = val })\nend\n"
             "print(R.Define().Val == R.S, R.Define(7).Val)"
+        ),
+        std::string(
+            "local V = {}\nV.__index = V\nV.__eq = function(a, b) return a.x == b.x and a.y == b.y end\n"
+            "V.__lt = function(a, b) return a.x < b.x or (a.x == b.x and a.y < b.y) end\n"
+            "local function new(x, y) return setmetatable({ x = x, y = y }, V) end\n"
+            "print(new(1, 2) == new(1, 2), new(1, 2) == new(1, 3), new(1, 2) < new(1, 3), new(2, 0) < new(1, 9), new(1, 5) < new(1, 5))"
         )
     );
     CheckRecompilesIdentically(source, debug);

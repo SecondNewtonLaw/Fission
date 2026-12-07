@@ -130,6 +130,14 @@ class IfExpressionToLogical : public ASTRewriter {
             slot = Negate(conditional->condition);
             return;
         }
+        // a comparison read as a value is already the boolean `if c then true else false` picks
+        if (const auto compare = std::dynamic_pointer_cast<BinaryExpressionNode>(conditional->condition);
+            compare && conditional->thenExpr && conditional->elseExpr && BooleanValue(conditional->thenExpr, thenValue) &&
+            BooleanValue(conditional->elseExpr, elseValue) && thenValue && !elseValue &&
+            (compare->op == "==" || compare->op == "~=" || compare->op == "<" || compare->op == "<=" || compare->op == ">" || compare->op == ">=")) {
+            slot = conditional->condition;
+            return;
+        }
 
         // `if c then a or b else b` is `c and a or b` for any `a`
         if (const auto either = std::dynamic_pointer_cast<BinaryExpressionNode>(conditional->thenExpr);

@@ -27,6 +27,8 @@ class ShortCircuitFolder : public ASTRewriter {
                 continue; // folded in place; re-check the same index
             if (i + 1 < stmts.size() && TryFoldGuardedValue(stmts, i))
                 continue;
+            if (i + 1 < stmts.size() && TryFoldPresetBoolean(stmts, i))
+                continue;
             ++i;
         }
     }
@@ -214,6 +216,63 @@ class ShortCircuitFolder : public ASTRewriter {
         return true;
     }
 
+    // a comparison, `not`, or a boolean literal, or `and`/`or` over those: always exactly true or false
+    static bool IsBoolean(const std::shared_ptr<Expression> &expr) {
+        if (AsLiteral<BooleanLiteralNode>(expr))
+            return true;
+        if (const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expr))
+            return unary->op == "not ";
+        const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expr);
+        if (!binary)
+            return false;
+        if (binary->op == "and" || binary->op == "or")
+            return IsBoolean(binary->left) && IsBoolean(binary->right);
+        return binary->op == "==" || binary->op == "~=" || binary->op == "<" || binary->op == "<=" || binary->op == ">" || binary->op == ">=";
+    }
+
+    static std::shared_ptr<Expression> NegateBoolean(const std::shared_ptr<Expression> &condition) {
+        if (const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(condition); unary && unary->op == "not ")
+            return unary->operand;
+        if (const auto compare = std::dynamic_pointer_cast<BinaryExpressionNode>(condition); compare && (compare->op == "==" || compare->op == "~="))
+            return Fission::MakeShared<BinaryExpressionNode>(compare->op == "==" ? "~=" : "==", compare->left, compare->right);
+        return Fission::MakeShared<UnaryExpressionNode>("not ", condition);
+    }
+
+    // `v = false; if K then v = E end` is `v = K and E`, and `v = true; if K then v = E end` is `v = not K or E`, when K
+    // can only be true or false: the preset is exactly what the skipped test leaves behind
+    static bool TryFoldPresetBoolean(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
+        auto guard = std::dynamic_pointer_cast<IfStatementNode>(stmts[i + 1]);
+        if (!guard || !guard->thenBranch || guard->thenBranch->body.size() != 1 || (guard->elseBranch && !guard->elseBranch->body.empty()) ||
+            !IsBoolean(guard->condition))
+            return false;
+        auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i]);
+        auto assign = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[i]);
+        const auto name = decl ? SimpleIdentName(decl->identifier) : assign ? SimpleIdentName(assign->left) : std::nullopt;
+        const auto preset = AsLiteral<BooleanLiteralNode>(decl ? decl->value : assign ? assign->right : nullptr);
+        if (!name || !preset)
+            return false;
+        const auto stored = std::dynamic_pointer_cast<AssignmentStatementNode>(guard->thenBranch->body.front());
+        if (!stored || SimpleIdentName(stored->left).value_or("") != *name || stored->bFromCallTemp)
+            return false;
+        auto value = stored->right;
+        if (DeclarationHoister::ExpressionMentions(value, *name) || DeclarationHoister::ExpressionMentions(guard->condition, *name))
+            return false;
+        // `X and true or false` over a boolean X is X itself
+        if (const auto either = std::dynamic_pointer_cast<BinaryExpressionNode>(value); either && either->op == "or" && AsLiteral<BooleanLiteralNode>(either->right) &&
+                                                                                          !AsLiteral<BooleanLiteralNode>(either->right)->value)
+            if (const auto both = std::dynamic_pointer_cast<BinaryExpressionNode>(either->left);
+                both && both->op == "and" && AsLiteral<BooleanLiteralNode>(both->right) && AsLiteral<BooleanLiteralNode>(both->right)->value && IsBoolean(both->left))
+                value = both->left;
+        InlineifyValue(value);
+        auto folded = preset->value ? Fission::MakeShared<BinaryExpressionNode>("or", NegateBoolean(guard->condition), value)
+                                    : Fission::MakeShared<BinaryExpressionNode>("and", guard->condition, value);
+        if (decl)
+            decl->value = folded;
+        else
+            assign->right = folded;
+        stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+        return true;
+    }
   private:
     static bool TryFoldAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
         auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i]);
@@ -282,7 +341,7 @@ class GuardedValueFolder : public ShortCircuitFolder {
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         for (size_t i = 0; i + 1 < stmts.size();)
-            if (!TryFoldGuardedValue(stmts, i))
+            if (!TryFoldGuardedValue(stmts, i) && !TryFoldPresetBoolean(stmts, i))
                 ++i;
     }
 };
