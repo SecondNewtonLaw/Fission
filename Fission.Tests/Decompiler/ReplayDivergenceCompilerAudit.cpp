@@ -1062,3 +1062,33 @@ print(encode({ 1, 2, 3 }, 7)))LUA";
     CHECK(output.find("\n    do\n") == std::string::npos);
     CHECK(output.find("= 4\n") != std::string::npos);
 }
+
+TEST_CASE("Compiler audit: a negated comparison guarding the rest of a loop body is the source's if", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local names = { "a", "", "bc" }
+local out = {}
+for i = 1, #names do
+    local length = #names[i]
+    table.insert(out, length)
+    if length > 0 then
+        table.insert(out, names[i])
+        table.insert(out, i)
+    end
+end
+local skipped = 0
+for i = 1, 3 do
+    if names[i] == "" then
+        continue
+    end
+    skipped += i
+end
+print(table.concat(out, ","), skipped))LUA";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("not (") == std::string::npos);
+    CHECK(output.find(" > 0 then\n") != std::string::npos);
+}

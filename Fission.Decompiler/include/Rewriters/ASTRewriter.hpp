@@ -56,8 +56,12 @@ class ASTRewriter {
             const bool loop = IsLoopStatement(stmt);
             ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
                 RewriteBlock(body, repeat ? repeat->condition : nullptr);
-                if (loop)
+                if (loop) {
+                    const auto saved = m_tailScopeExpr;
+                    m_tailScopeExpr = repeat ? repeat->condition : nullptr;
                     RewriteLoopStatements(body);
+                    m_tailScopeExpr = saved;
+                }
             });
         }
         const auto saved = m_tailScopeExpr;

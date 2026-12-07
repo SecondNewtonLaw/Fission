@@ -33,6 +33,9 @@ class IfChainSimplifier : public ASTRewriter {
     }
 
     void RewriteLoopStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        // a repeat's `until` reads the body's locals, which nesting would scope away
+        if (!m_tailScopeExpr)
+            NestNegatedCompareGuards(stmts);
         if (const auto tail = stmts.empty() ? nullptr : std::dynamic_pointer_cast<IfStatementNode>(stmts.back()))
             NestContinueGuards(tail);
         if (stmts.size() < 3 ||
@@ -84,6 +87,30 @@ class IfChainSimplifier : public ASTRewriter {
             }
             if (const auto last = body.empty() ? nullptr : std::dynamic_pointer_cast<IfStatementNode>(body.back()))
                 NestContinueGuards(last);
+        }
+    }
+
+    // A false jump of `<`/`<=` to the latch prints as `if not (a < b) then continue end`; the source wrote `if a < b then ... end`
+    // around the rest of the body, since a continue guard would test `a >= b` with its own jump.
+    static void NestNegatedCompareGuards(std::vector<std::shared_ptr<Statement>> &stmts) {
+        for (auto *body = &stmts; body;) {
+            auto *next = static_cast<std::vector<std::shared_ptr<Statement>> *>(nullptr);
+            for (size_t i = 0; i + 1 < body->size(); ++i) {
+                const auto guard = std::dynamic_pointer_cast<IfStatementNode>((*body)[i]);
+                if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 ||
+                    !std::dynamic_pointer_cast<ContinueStatementNode>(guard->thenBranch->body.front()))
+                    continue;
+                const auto negation = std::dynamic_pointer_cast<UnaryExpressionNode>(guard->condition);
+                const auto compare = negation && negation->op == "not " ? std::dynamic_pointer_cast<BinaryExpressionNode>(negation->operand) : nullptr;
+                if (!compare || (compare->op != "<" && compare->op != "<=" && compare->op != ">" && compare->op != ">="))
+                    continue;
+                guard->condition = compare;
+                guard->thenBranch->body.assign(body->begin() + static_cast<std::ptrdiff_t>(i + 1), body->end());
+                body->resize(i + 1);
+                next = &guard->thenBranch->body;
+                break;
+            }
+            body = next;
         }
     }
 
