@@ -1385,7 +1385,8 @@ const ASTLifter::ValueReads &ASTLifter::CollectReads(const LiftedInstruction *de
     seen.clear();
     pending.push_back(def);
     seen.insert(def);
-    while (!pending.empty() && reads.registers.size() < 64) {
+    // ponytail: per-definition bound; a builder chain of ~150 calls still fits
+    while (!pending.empty() && reads.registers.size() < 512) {
         const auto *reader = pending.back();
         pending.pop_back();
         if (reader->operation == LiftedOperation::GETGLOBAL && reader->operands.size() > 1)

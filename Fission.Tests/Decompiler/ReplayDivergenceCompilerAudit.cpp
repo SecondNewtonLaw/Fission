@@ -1517,3 +1517,16 @@ print("after"))LUA";
     INFO(output);
     CHECK(output.find("if not (") == std::string::npos);
 }
+TEST_CASE("Compiler audit: a long method chain stays one expression", "[Decompiler][ReplayRegress][Semantics]") {
+    std::string source = "local Q = {}\nQ.__index = Q\nfunction Q.new() return setmetatable({ n = 0 }, Q) end\nfunction Q:w(i) self.n = self.n + i return self end\nprint(Q.new()";
+    for (int i = 1; i <= 40; ++i)
+        source += ":w(" + std::to_string(i) + ")";
+    source += ".n)";
+    CheckSemanticParity(source, 2, 1);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find(":w(31):w(32)") != std::string::npos);
+}
