@@ -7,6 +7,7 @@
 #pragma once
 #include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
+#include "Rewriters/DeclarationHoister.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 #include "SourceGenerator/Generator.hpp"
 
@@ -24,6 +25,8 @@ class ShortCircuitFolder : public ASTRewriter {
                 continue; // folded in place; re-check the same index
             if (i + 1 < stmts.size() && TryFoldAt(stmts, i))
                 continue; // folded in place; re-check the same index
+            if (i + 1 < stmts.size() && TryFoldGuardedValue(stmts, i))
+                continue;
             ++i;
         }
     }
@@ -153,6 +156,63 @@ class ShortCircuitFolder : public ASTRewriter {
         return RenderStatements(a) == RenderStatements(b);
     }
 
+  protected:
+    // `v = X; if v then v = Y end` is `v = X and Y`; with `if not v` it is `v = X or Y`
+    static bool TryFoldGuardedValue(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
+        auto guard = std::dynamic_pointer_cast<IfStatementNode>(stmts[i + 1]);
+        if (!guard || !guard->thenBranch || guard->thenBranch->body.size() != 1 || (guard->elseBranch && !guard->elseBranch->body.empty()))
+            return false;
+        std::string op = "and";
+        auto tested = guard->condition;
+        if (auto negated = std::dynamic_pointer_cast<UnaryExpressionNode>(tested); negated && negated->op == "not ") {
+            op = "or";
+            tested = negated->operand;
+        }
+        const auto name = SimpleIdentName(tested);
+        if (!name)
+            return false;
+        auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i]);
+        std::shared_ptr<Expression> first;
+        if (decl && decl->value && SimpleIdentName(decl->identifier).value_or("") == *name)
+            first = decl->value;
+        else
+            first = AsAssignToVar(stmts[i], *name);
+        const auto second = AsAssignToVar(guard->thenBranch->body.front(), *name);
+        // a call's own result target is the assignment, not a read
+        const auto reads = [&](const std::shared_ptr<Expression> &value) {
+            const auto any = [&](const std::shared_ptr<Expression> &callee, const std::vector<std::shared_ptr<Expression>> &arguments) {
+                return DeclarationHoister::ExpressionMentions(callee, *name) ||
+                       std::ranges::any_of(arguments, [&](const auto &argument) { return DeclarationHoister::ExpressionMentions(argument, *name); });
+            };
+            if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(value))
+                return any(call->callee, call->arguments);
+            if (const auto method = std::dynamic_pointer_cast<NameCallExpressionNode>(value))
+                return any(method->calledOn, method->arguments);
+            return DeclarationHoister::ExpressionMentions(value, *name);
+        };
+        if (!first || !second || reads(second))
+            return false;
+        const bool declares = decl || [&] {
+            const auto statement = std::dynamic_pointer_cast<ExpressionStatementNode>(stmts[i]);
+            const auto call = statement ? std::dynamic_pointer_cast<CallExpressionNode>(statement->expression) : nullptr;
+            const auto method = statement ? std::dynamic_pointer_cast<NameCallExpressionNode>(statement->expression) : nullptr;
+            return (call && call->bIsLocalDeclaration) || (method && method->bIsLocalDeclaration);
+        }();
+        InlineifyValue(first);
+        InlineifyValue(second);
+        auto folded = Fission::MakeShared<BinaryExpressionNode>(op, first, second);
+        auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(*name));
+        if (decl)
+            decl->value = folded;
+        else if (declares)
+            stmts[i] = Fission::MakeShared<VariableDeclarationNode>(target, folded);
+        else
+            stmts[i] = Fission::MakeShared<AssignmentStatementNode>(target, folded);
+        stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+        return true;
+    }
+
+  private:
     static bool TryFoldAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
         auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i]);
         std::string vname;
@@ -212,5 +272,15 @@ class ShortCircuitFolder : public ASTRewriter {
         decl->value = orExpr;                                            // local V = C and P or F
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i) + 1); // drop the diamond
         return true;
+    }
+};
+
+// Runs the guarded-value fold again once fusion has merged the split `local v` / `v = X` it needs.
+class GuardedValueFolder : public ShortCircuitFolder {
+  protected:
+    void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        for (size_t i = 0; i + 1 < stmts.size();)
+            if (!TryFoldGuardedValue(stmts, i))
+                ++i;
     }
 };

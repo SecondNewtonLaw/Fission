@@ -1036,6 +1036,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("If-Expression Folder", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
     // Value diamonds only become plain assignments after the if-expression fold, so the and-chain
     // terminal shape is complete here; dead-local elimination below then drops the emptied bindings.
+    timeRewriter("Guarded Value Folder", [&] { GuardedValueFolder{}.Run(liftedAST.statements); });
     timeRewriter("And-Chain Folder", [&] { AndChainFolder{}.Run(liftedAST.statements); });
     timeRewriter("Dead Local Eliminator 2", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
 

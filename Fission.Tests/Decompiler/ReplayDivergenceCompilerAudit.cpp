@@ -530,6 +530,20 @@ TEST_CASE("Compiler audit: a recovered call nested as an argument keeps the sour
     CHECK(output.find("return print(seed(") != std::string::npos);
 }
 
+TEST_CASE("Compiler audit: a short-circuit value of calls stays one expression", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = "local t = {}\nfunction t.x() print('x') return 1 end\nfunction t.y() print('y') return nil end\n"
+                        "local a = t.x() and t.y()\nlocal b = t.y() or t.x()\nprint(a, b)\nassert(t.x() and t.x(), 'm')";
+    for (const int optimization : {1, 2})
+        CheckSemanticParity(source, optimization, 1);
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find(".x() and ") != std::string::npos);
+    CHECK(output.find(".y() or ") != std::string::npos);
+    CHECK(output.find("if ") == std::string::npos);
+}
+
 TEST_CASE("Compiler audit: a recovered call stored by an unfolded constructor runs once", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
     const CompileLevels recover(fuzz::optimizationLevel, fuzz::debugLevel, DecompilerFlags::RecoverInline);
     const auto source = "local get = function()\n    return ({ x = 1 }).x\nend\nlocal t = { { 1 }, get(), y = get == print }\nprint(t[2])";

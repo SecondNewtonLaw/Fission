@@ -1801,7 +1801,7 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
         if (&insts[k] != calleeDef)
             return false;
         for (int32_t j = k - 1; j > defIdx; --j) {
-            if (IsFastCall(insts[j].operation))
+            if (IsFastCall(insts[j].operation) || insts[j].operation == LiftedOperation::FASTPCALL)
                 return true;
             if (insts[j].operation == LiftedOperation::CALL || insts[j].operation == LiftedOperation::CALLFB)
                 return false;
