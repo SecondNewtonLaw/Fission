@@ -662,6 +662,13 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     if (const auto defs = m_defsByInstruction.find(inst); defs != m_defsByInstruction.end() && defs->second.size() == 1 && defs->second.front().regIndex == ownDef.regIndex)
         ownDef = defs->second.front();
 
+    // a parameter's register holds only that parameter: writing it is `param = ...`, never a temporary
+    if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && ownDef.regIndex < deserialized->numparams &&
+        (SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write || ownDef.version != inst->operands[0].ssaVersion) && !inlinedCode(inst)) {
+        ExplainKeep(inst, "it writes a parameter's register");
+        return true;
+    }
+
     // an operand's temporary sits at or above the register its consumer writes; a value kept below it was a local
     if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && inst->operation != LiftedOperation::MOVE &&
         inst->operands[0].value.reg >= deserialized->numparams && !inlinedCode(inst))

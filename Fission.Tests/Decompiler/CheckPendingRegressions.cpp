@@ -822,8 +822,32 @@ TEST_CASE("Server output recompiles to the original bytecode", "[Decompiler][Che
             "V.__lt = function(a, b) return a.x < b.x or (a.x == b.x and a.y < b.y) end\n"
             "local function new(x, y) return setmetatable({ x = x, y = y }, V) end\n"
             "print(new(1, 2) == new(1, 2), new(1, 2) == new(1, 3), new(1, 2) < new(1, 3), new(2, 0) < new(1, 9), new(1, 5) < new(1, 5))"
+        ),
+        std::string(
+            "local function hash(h, x)\n    local q = math.floor(x * 8192 + 0.5) % 2147483647\n"
+            "    h = (h * 1103515245 + q + 12345) % 2147483647\n    return h\nend\nprint(hash(7, 1.5), hash(3, 2.25))"
         )
     );
     CheckRecompilesIdentically(source, debug);
     CheckTraceWith(source, 1, debug, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+}
+TEST_CASE("Automatic service names stop at a redeclaration of the same local", "[Decompiler][CheckPending][Naming]") {
+    const std::string source = "local RF = game:GetService(\"ReplicatedFirst\")\nlocal U = require(RF.Utilities)\nlocal M = {}\n"
+                               "local key = U.RandomString(256)\nfunction M.new(x) return key .. x end\nreturn M";
+    const auto output =
+        DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    std::smatch module;
+    REQUIRE(std::regex_search(output, module, std::regex(R"(local (\w+) = \{\})")));
+    CHECK(std::regex_search(output, std::regex("return " + module[1].str() + R"(\s*$)")));
+    CHECK(lifting_semantics_test::Contains(output, "= game:GetService(\"ReplicatedFirst\")"));
+}
+TEST_CASE("A closure field of a table nested in a local constructor keeps its function", "[Decompiler][CheckPending][Semantics]") {
+    const int debug = GENERATE(0, 1);
+    const std::string source = "local TESTS = {\n    { name = \"a\", run = function() return \"abc\" end, expect = \"abc\" },\n"
+                               "    { name = \"b\", run = function() return \"def\" end, expect = \"def\" },\n}\n"
+                               "for _, test in ipairs(TESTS) do\n    print(test.name, test.run(), test.expect)\nend";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CHECK_FALSE(lifting_semantics_test::Contains(DecompileWith(source, 1, debug, flags), "= nil"));
+    CheckTraceWith(source, 1, debug, flags);
 }
