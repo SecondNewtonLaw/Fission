@@ -2857,7 +2857,10 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                  block.successors.begin(), block.successors.end(),
                  [&](uint32_t successor) { return CanReach(successor, *block.loopLatch, currentBlockId, {currentBlockId}); }
              ) ||
-             (block.loopExit && *block.loopExit != *block.loopLatch && std::ranges::find(block.successors, *block.loopExit) == block.successors.end()));
+             (block.loopExit && *block.loopExit != *block.loopLatch && std::ranges::find(block.successors, *block.loopExit) == block.successors.end()) ||
+             // no exit at all: the header's test is an ordinary branch inside `while true`
+             (!block.loopExit && *block.loopLatch < m_currentFunction->basicBlocks.size() &&
+              m_currentFunction->basicBlocks[*block.loopLatch].bTerminator == BlockTerminator::Unconditional));
         auto stmts = isRepeatHeader || deferredWhileHeader ? std::vector<std::shared_ptr<Statement>>{} : LiftBlockInstructions(block);
 
         // Linear continuation for the next iteration; -1 terminates the loop.

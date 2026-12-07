@@ -1440,6 +1440,21 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                             loopExit = joinedExit(*natural, block, successor);
                         }
                     }
+                    // `while true do ... if c then return end ... end`: Luau lays a test's exit after the latch, so a
+                    // return arm laid out inside the body is a return from within the loop, not its exit.
+                    const auto headerRunsCode = [&] {
+                        for (const LiftedInstruction *instruction = successor.lpHead; instruction && instruction < successor.lpTail; ++instruction)
+                            if (instruction->operation != LiftedOperation::NOP)
+                                return true;
+                        return false;
+                    };
+                    if (exitArm && exitArm == loopExit && block.lpTail->operation == LiftedOperation::JUMP && blocks[*exitArm].bType == BlockType::Return &&
+                        blocks[*exitArm].successors.empty() && blocks[*exitArm].lpHead < block.lpHead && headerRunsCode()) {
+                        Explain(block, "structure: header arm B{} returns inside the infinite loop; it is not the loop exit", *exitArm);
+                        loopExit.reset();
+                        block.loopExit.reset();
+                        successor.loopExit.reset();
+                    }
                     if (!loopExit && block.lpTail->operation == LiftedOperation::JUMP)
                         if (const auto natural = exitAfterLatch(block, successor))
                             loopExit = joinedExit(*natural, block, successor);

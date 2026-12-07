@@ -39,9 +39,17 @@ class IfExpressionFolder {
             return;
         if (branch->elseBranch && branch->elseBranch->body.size() == 1 && EndsInBareReturn(branch->elseBranch))
             branch->elseBranch.reset();
+        // the return arm laid out first is a guard: `if c then return end; X` (negating it jumps over X instead)
         if (branch->elseBranch && branch->thenBranch && branch->thenBranch->body.size() == 1 && EndsInBareReturn(branch->thenBranch)) {
-            branch->condition = Negate(branch->condition);
-            branch->thenBranch = std::move(branch->elseBranch);
+            auto rest = std::move(branch->elseBranch->body);
+            branch->elseBranch.reset();
+            body.insert(body.end(), rest.begin(), rest.end());
+            if (!body.empty())
+                if (const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(body.back()); ret && ret->returnValues.empty() && body.size() > 1 &&
+                                                                                                 body[body.size() - 2] != branch)
+                    body.pop_back();
+            DropTailReturns(body);
+            return;
         }
         for (const auto &arm : {branch->thenBranch, branch->elseBranch}) {
             if (!arm)
