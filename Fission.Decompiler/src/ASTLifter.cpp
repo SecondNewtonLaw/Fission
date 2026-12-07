@@ -6643,11 +6643,34 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 // Without debug locals a recycled register keeps its old name. When the previous
                 // value is dead and never captured, a fresh constructor is a new binding, not a
                 // write to the old local: declaring it keeps `local t = {}` from becoming `t = {}`
-                // and attaching the following method stores to the stale value.
-                if (isDefined && (inst.operation == LiftedOperation::NEWTABLE || inst.operation == LiftedOperation::DUPTABLE)) {
+                // and attaching the following method stores to the stale value. Any value is a new binding when
+                // the old one lived in a loop (or drove a `for`) that has ended: its scope freed the register.
+                const bool constructor = inst.operation == LiftedOperation::NEWTABLE || inst.operation == LiftedOperation::DUPTABLE;
+                if (isDefined) {
                     const auto current = SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
-                    bool startsNewBinding = true;
+                    const int32_t here = BlockOf(&inst);
+                    const auto endedScope = [&](const SSARef &ref, const auto &users) {
+                        if (std::ranges::any_of(users, [](const LiftedInstruction *user) {
+                                return user->operation == LiftedOperation::FORGPREP || user->operation == LiftedOperation::FORGPREP_NEXT ||
+                                       user->operation == LiftedOperation::FORGPREP_INEXT || user->operation == LiftedOperation::FORNPREP;
+                            }))
+                            return true;
+                        const auto *definition = m_currentFunction->GetDefinition({LiftedOperandType::Register, {ref.regIndex}, ref.version});
+                        const int32_t there = definition ? BlockOf(definition) : -1;
+                        if (there < 0 || here < 0)
+                            return false;
+                        const auto &outer = m_loopsOfBlock[here];
+                        return std::ranges::any_of(m_loopsOfBlock[there], [&](uint32_t loop) { return std::ranges::find(outer, loop) == outer.end(); });
+                    };
+                    const bool readsOld = std::ranges::any_of(inst.operands.begin() + 1, inst.operands.end(), [&](const LiftedOperand &operand) {
+                        return operand.type == LiftedOperandType::Register && operand.value.reg == current.regIndex;
+                    });
+                    bool startsNewBinding = constructor || (!readsOld && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() &&
+                                                            current.regIndex >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams);
+                    bool scopeEnded = constructor;
                     for (const auto &[ref, users] : m_currentFunction->users) {
+                        if (!startsNewBinding)
+                            break;
                         if (ref.regIndex != current.regIndex || ref.version >= current.version)
                             continue;
                         if (m_referenceCapturedValues.contains(ref)) {
@@ -6655,14 +6678,16 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                             break;
                         }
                         for (const auto *user : users)
-                            if (user->instructionIndex > inst.instructionIndex) {
+                            if (user->instructionIndex > inst.instructionIndex || (!constructor && user->operation == LiftedOperation::PHI)) {
                                 startsNewBinding = false;
                                 break;
                             }
-                        if (!startsNewBinding)
-                            break;
+                        scopeEnded = scopeEnded || endedScope(ref, users);
                     }
-                    if (startsNewBinding)
+                    if (startsNewBinding && scopeEnded && !constructor)
+                        if (const auto users = m_currentFunction->users.find(current); users != m_currentFunction->users.end())
+                            startsNewBinding = std::ranges::none_of(users->second, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::PHI; });
+                    if (startsNewBinding && scopeEnded)
                         isDefined = false;
                 }
                 // `x = x op y` over one register whose old value stands as its own statement updates that local

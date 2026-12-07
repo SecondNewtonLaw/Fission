@@ -69,6 +69,22 @@ class IfChainSimplifier : public ASTRewriter {
             const auto ret = arm && !arm->body.empty() ? std::dynamic_pointer_cast<ReturnStatementNode>(arm->body.back()) : nullptr;
             return ret && !ret->returnValues.empty();
         };
+        // every arm returns, so a final `else` doing work is the function's own tail
+        for (auto tail = stmts.empty() ? nullptr : std::dynamic_pointer_cast<IfStatementNode>(stmts.back()); tail;
+             tail = std::dynamic_pointer_cast<IfStatementNode>(stmts.back())) {
+            // a bare `return` closing an arm is the compiler's copy of the function's end, not a guard
+            auto arm = tail;
+            while (returnsValue(arm->thenBranch) && arm->elseBranch && arm->elseBranch->body.size() == 1)
+                if (const auto next = std::dynamic_pointer_cast<IfStatementNode>(arm->elseBranch->body.front()))
+                    arm = next;
+                else
+                    break;
+            if (!returnsValue(arm->thenBranch) || !returnsValue(arm->elseBranch) || arm->elseBranch->body.size() < 2)
+                break;
+            const auto rest = std::move(arm->elseBranch->body);
+            arm->elseBranch.reset();
+            stmts.insert(stmts.end(), rest.begin(), rest.end());
+        }
         if (const auto tail = stmts.empty() ? nullptr : std::dynamic_pointer_cast<IfStatementNode>(stmts.back());
             tail && returnsValue(tail->thenBranch) && returnsValue(tail->elseBranch)) {
             const auto u = std::dynamic_pointer_cast<UnaryExpressionNode>(tail->condition);

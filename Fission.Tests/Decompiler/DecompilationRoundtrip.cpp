@@ -202,6 +202,43 @@ TEST_CASE("Roundtrip: a constant choice stays inside the call that takes it", "[
     CHECK(ContainsRegex(out, std::regex(R"(return string\.format\("%d\|%d\|%d", \w+\.version, .*next\(\w+\.quests\).*, \w+\.seen\))")));
 }
 
+TEST_CASE("Roundtrip: a register freed by a finished loop starts a new local", "[Decompiler][Roundtrip]") {
+    const auto out = DecompileOrFail(R"(
+        local function roll(entries, key)
+            local total = 0
+            for _, entry in entries do
+                total += entry.weight
+            end
+            local pity = tostring(key)
+            local limit = #pity > 3
+            return total, pity, limit
+        end
+        return roll({ { weight = 2 }, { weight = 3 } }, "abcd")
+    )");
+
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"((?:local|const)\s+\w+\s*=\s*tostring\(\w+\))")));
+}
+
+TEST_CASE("Roundtrip: a function whose arms all return keeps its tail outside the chain", "[Decompiler][Roundtrip]") {
+    const auto out = DecompileOrFail(R"(
+        local function add(list, len, op, pc)
+            if op == 1 then
+                return len + 1
+            elseif op == 2 then
+                return len + 2
+            end
+            len += 1
+            list[len] = pc
+            return len
+        end
+        return add({}, 0, 3, 7)
+    )");
+
+    INFO("decompile:\n" << out);
+    CHECK(out.find("else") == std::string::npos);
+}
+
 TEST_CASE("Roundtrip: an elseif chain of returns keeps its shape", "[Decompiler][Roundtrip]") {
     const auto out = DecompileOrFail(R"(
         local function classify(state)
