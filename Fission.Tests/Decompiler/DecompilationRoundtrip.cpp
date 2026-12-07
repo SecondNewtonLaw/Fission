@@ -239,6 +239,16 @@ TEST_CASE("Roundtrip: a function whose arms all return keeps its tail outside th
     CHECK(out.find("else") == std::string::npos);
 }
 
+TEST_CASE("Roundtrip: a vararg read below its consumer is a local", "[Decompiler][Roundtrip]") {
+    const auto out = DecompileOrFail(R"(
+        local object = ...
+        return tostring(object):upper(), (...)
+    )");
+
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"((?:local|const)\s+(\w+)\s*=\s*\.\.\.\s+return\s+tostring\(\1\))")));
+}
+
 TEST_CASE("Roundtrip: an elseif chain of returns keeps its shape", "[Decompiler][Roundtrip]") {
     const auto out = DecompileOrFail(R"(
         local function classify(state)

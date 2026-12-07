@@ -521,10 +521,13 @@ bool ASTLifter::ShouldInlineImpl(const LiftedInstruction *inst) {
         return false;
     if (inst->operation == LiftedOperation::GETVARARGS && inst->operands.size() > 1 && inst->operands[1].value.imm.n > 2)
         return false;
-    // the compiler copies a value out of a register only when that register is a local: `local x = ...; f(x)`
+    // the compiler copies a value out of a register only when that register is a local: `local x = ...; f(x)`.
+    // Likewise a temporary sits at or above its consumer's target, so one read from below it is a local.
     if (inst->operation == LiftedOperation::GETVARARGS && inst->operands[0].type == LiftedOperandType::Register)
         if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
-            user && user->operation == LiftedOperation::MOVE)
+            user && (user->operation == LiftedOperation::MOVE ||
+                     (!user->operands.empty() && user->operands[0].type == LiftedOperandType::Register &&
+                      SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg)))
             return false;
     if (m_compoundInlined.contains(inst) || m_loopBoundInlined.contains(inst))
         return true;
