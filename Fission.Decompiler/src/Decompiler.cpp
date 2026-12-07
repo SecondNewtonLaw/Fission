@@ -6,6 +6,7 @@
 #include "Analysis/ConstantPropagation.hpp"
 #include "Analysis/RobloxTypeInferer.hpp"
 #include "Luau/Bytecode.h"
+#include "Luau/Parser.h"
 #include "Rewriters/AttributeRenamer.hpp"
 #include "Rewriters/ChildLookupRenamer.hpp"
 #include "Rewriters/ClassMethodRewriter.hpp"
@@ -848,6 +849,19 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
     }
 }
 
+// Luau's parser caps nesting; source nested past that cap cannot be read back, so it is refused rather than returned
+static void RequireParsableNesting(const std::string &source, size_t deepestIndentation) {
+    constexpr size_t kParseCheckDepth = 100;
+    if (deepestIndentation < kParseCheckDepth)
+        return;
+    Luau::Allocator allocator;
+    Luau::AstNameTable names(allocator);
+    const auto parsed = Luau::Parser::parse(source.data(), source.size(), names, allocator, Luau::ParseOptions{});
+    for (const auto &error : parsed.errors)
+        if (error.getMessage().find("recursion") != std::string::npos)
+            throw Fission::DecompilerError(std::format("the decompiled source nests deeper than the Luau parser accepts: {}", error.getMessage()));
+}
+
 DecompilationResult
 Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, DecompilerFlags flags, uint32_t targetBytecodeId) {
     DEBUG_ASSERT(decoder != nullptr);
@@ -1188,6 +1202,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     }
 
     res.irOutput = std::move(formattedIR);
+    RequireParsableNesting(generator, sourceGenerator.dwDeepestIndentation);
     res.resultCode = DecompileResult::Success;
     res.decompilationOutput = std::move(generator);
     return res;

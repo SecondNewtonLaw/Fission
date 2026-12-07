@@ -22,6 +22,8 @@ class SourceGenerator : public Visitor {
   public:
     std::stringstream buffer;
     size_t dwIndentationLevel = 0;
+    // uncapped, unlike the rendered indentation
+    size_t dwDeepestIndentation = 0;
     static constexpr size_t kIndentationSpaceCount = 4;
     // Past this depth the leading whitespace dominates the output (a nested-table bomb costs O(depth) bytes per
     // line), so deeper levels share the cap. Structure is still visible through the braces themselves.
@@ -55,6 +57,7 @@ class SourceGenerator : public Visitor {
         m_vectorConstructorAlias.clear();
         m_vectorConstructorAlias.shrink_to_fit();
         dwIndentationLevel = 0;
+        dwDeepestIndentation = 0;
         m_minPrecedence = 0;
         m_firstStmtInBlock = false;
         m_measuring = 0;
@@ -156,7 +159,7 @@ class SourceGenerator : public Visitor {
     } // NOLINT(*-return-braced-init-list)
 
     void NextLine() { buffer << "\n"; }
-    void IncreaseIndentation() { this->dwIndentationLevel++; }
+    void IncreaseIndentation() { this->dwDeepestIndentation = std::max(this->dwDeepestIndentation, ++this->dwIndentationLevel); }
     void DecreaseIndentation() {
         ASSERT(this->dwIndentationLevel > 0, "indentation out of range. Overpopped");
         this->dwIndentationLevel--;

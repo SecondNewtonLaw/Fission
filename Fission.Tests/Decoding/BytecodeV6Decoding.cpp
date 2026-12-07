@@ -167,6 +167,26 @@ TEST_CASE("Type metadata emits executable Luau annotations", "[BytecodeDecoder][
     }
 }
 
+TEST_CASE("Source nested past the Luau parser limit is refused, not returned", "[BytecodeDecoder][Hostile]") {
+    Luau::BytecodeBuilder builder;
+    uint32_t inner = builder.beginFunction(0, false);
+    builder.emitABC(LOP_RETURN, 0, 1, 0);
+    builder.endFunction(1, 0);
+    for (int depth = 0; depth < 700; ++depth) {
+        const auto outer = builder.beginFunction(0, false);
+        builder.emitAD(LOP_NEWCLOSURE, 0, static_cast<int16_t>(builder.addChildFunction(inner)));
+        builder.emitABC(LOP_RETURN, 0, 2, 0);
+        builder.endFunction(1, 0);
+        inner = outer;
+    }
+    builder.setMainFunction(inner);
+    builder.finalize();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode());
+    CHECK(result.resultCode != DecompileResult::Success);
+    CHECK(result.errorMessage.find("nests deeper than the Luau parser accepts") != std::string::npos);
+}
+
 TEST_CASE("Malformed operands the VM cannot execute are rejected", "[BytecodeDecoder][Hostile]") {
     const std::pair<const char *, std::string> cases[] = {
         {"namecall method is a number",
