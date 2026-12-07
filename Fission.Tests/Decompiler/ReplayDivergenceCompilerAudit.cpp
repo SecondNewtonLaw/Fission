@@ -1280,3 +1280,24 @@ print(step({ mode = 1, x = 0, range = 2 }, 0.5, far).mode))LUA";
     CHECK(output.find("if not target or not target.alive then") != std::string::npos);
     CHECK(output.find(" = arg2(arg0, target)\n") != std::string::npos);
 }
+TEST_CASE("Compiler audit: an and-chain test keeps its body first", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local api = { a = true, b = true }
+print("start")
+if api.a and api.b and print then
+    print("testing")
+    local x = 1
+    local function f() print(x) x = 124 end
+    f()
+else
+    print("skip")
+end
+print("after"))LUA";
+    for (const int debug : {1, 2})
+        CheckSemanticParity(source, 2, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("if not (") == std::string::npos);
+}

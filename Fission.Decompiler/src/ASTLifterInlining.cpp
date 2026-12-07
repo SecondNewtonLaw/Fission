@@ -586,6 +586,14 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             return true;
     }
 
+    // every temporary is read: a value nobody reads is a local's initializer, and dropping it would drop its evaluation
+    if (inst->operation != LiftedOperation::PHI && inst->operation != LiftedOperation::CALL && inst->operation != LiftedOperation::CALLFB &&
+        inst->operation != LiftedOperation::NAMECALL && inst->operands[0].type == LiftedOperandType::Register && inst->operands[0].ssaVersion > 0 &&
+        SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
+        if (const auto defs = m_defsByInstruction.find(inst); defs != m_defsByInstruction.end() && defs->second.size() == 1 &&
+                                                              m_currentFunction->useCounts[defs->second.front()] == 0)
+            return true;
+
     // loop-cond consumer from another block: inlining would move this call into the loop
     if (m_forcedMaterialization.contains(inst))
         return true;

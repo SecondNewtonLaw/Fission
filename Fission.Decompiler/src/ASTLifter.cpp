@@ -1629,6 +1629,13 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         for (const int32_t version : capturedVersions) {
                             const SSARef ref{reg, version};
                             analyzedFunction.ssaOverrides.try_emplace(ref, name);
+                            // `local t = {}` overwritten before any read is the same local's declaration
+                            if (const SSARef previous{reg, version - 1};
+                                version > 1 && !std::ranges::contains(capturedVersions, version - 1) && analyzedFunction.definitionMap.contains(previous))
+                                if (const auto *initial = analyzedFunction.definitionMap.at(previous);
+                                    initial && initial->operation != LiftedOperation::PHI &&
+                                    (!analyzedFunction.users.contains(previous) || analyzedFunction.users.at(previous).empty()))
+                                    analyzedFunction.ssaOverrides.try_emplace(previous, name);
                             const auto definition = analyzedFunction.definitionMap.find(ref);
                             if (definition != analyzedFunction.definitionMap.end() && definition->second &&
                                 definition->second->operation != LiftedOperation::PHI && definition->second->instructionIndex > cap.instructionIndex)
@@ -3796,8 +3803,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         // the arm the test falls into is the source's `then`; an or-chain's body can be that fallthrough itself
                         const auto *trueHead = m_currentFunction->basicBlocks[trueIdx].lpHead;
                         const auto *falseHead = m_currentFunction->basicBlocks[falseIdx].lpHead;
-                        ifStmt->bFallthroughInElse = !compoundTest || !trueHead || !falseHead || falseHead->instructionIndex < trueHead->instructionIndex ||
-                                                     m_currentFunction->basicBlocks[trueIdx].bType != BlockType::Return;
+                        ifStmt->bFallthroughInElse = !compoundTest || !trueHead || !falseHead || falseHead->instructionIndex < trueHead->instructionIndex;
                     }
                     if (!elseStmts.empty()) {
                         ifStmt->elseBranch = CreateBlock(elseStmts);
@@ -6201,6 +6207,11 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             for (const auto &ref : defs)
                 if (m_currentFunction->useCounts[ref] > 0 || BeginsDebugLocal(resultInst, ref.regIndex))
                     lastUsed = ref.regIndex;
+            // a call statement keeps no results; results kept and never read were `local x = f()`
+            const bool keptUnread = lastUsed < 0 && resultInst.operands.size() > 2 && resultInst.operands[2].value.imm.n > 1;
+            if (keptUnread)
+                for (const auto &ref : defs)
+                    lastUsed = (std::max)(lastUsed, static_cast<int32_t>(ref.regIndex));
 
             std::erase_if(defs, [&](const SSARef &ref) { return ref.regIndex > lastUsed; });
             bool declares = true;
@@ -6209,20 +6220,21 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             if (!folded)
                 for (const auto &ref : defs)
                     lhs.push_back(
-                        Fission::MakeShared<IdentifierExpressionNode>(
-                            Fission::MakeShared<Identifier>(ResolveVariableName({LiftedOperandType::Register, {ref.regIndex}, ref.version}))
-                        )
+                        Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(
+                            keptUnread ? std::format("unused{}_{}", ref.regIndex, ref.version)
+                                       : ResolveVariableName({LiftedOperandType::Register, {ref.regIndex}, ref.version})
+                        ))
                     );
 
             if (!lhs.empty()) {
                 if (auto callNode = std::dynamic_pointer_cast<CallExpressionNode>(callExpr)) {
                     callNode->rets = lhs;
-                    if (folded)
-                        callNode->bIsLocalDeclaration = declares;
+                    if (folded || keptUnread)
+                        callNode->bIsLocalDeclaration = declares || keptUnread;
                 } else if (auto nameCallNode = std::dynamic_pointer_cast<NameCallExpressionNode>(callExpr)) {
                     nameCallNode->rets = lhs;
-                    if (folded)
-                        nameCallNode->bIsLocalDeclaration = declares;
+                    if (folded || keptUnread)
+                        nameCallNode->bIsLocalDeclaration = declares || keptUnread;
                 }
             }
 
