@@ -366,7 +366,7 @@ void ASTLifter::KeepOrderedCompoundAssignments() {
             const SSARef loaded{static_cast<uint8_t>(load->operands[0].value.reg), load->operands[0].ssaVersion};
             bool ordered = true;
             for (auto k = static_cast<size_t>(load->instructionIndex) + 1; ordered && k < static_cast<size_t>(store->instructionIndex); ++k)
-                ordered = &instructions[k] == op || instructions[k].operation == LiftedOperation::NOP ||
+                ordered = &instructions[k] == op || instructions[k].operation == LiftedOperation::NOP || IsFastCall(instructions[k].operation) ||
                           (k < static_cast<size_t>(op->instructionIndex) && RendersAfter(instructions[k], loaded, op));
             if (ordered)
                 continue;

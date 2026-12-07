@@ -33,6 +33,8 @@ class IfChainSimplifier : public ASTRewriter {
     }
 
     void RewriteLoopStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        if (const auto tail = stmts.empty() ? nullptr : std::dynamic_pointer_cast<IfStatementNode>(stmts.back()))
+            NestContinueGuards(tail);
         if (stmts.size() < 3 ||
             (!std::dynamic_pointer_cast<AssignmentStatementNode>(stmts.back()) && !std::dynamic_pointer_cast<ExpressionStatementNode>(stmts.back())))
             return;
@@ -62,6 +64,28 @@ class IfChainSimplifier : public ASTRewriter {
 
   private:
     const std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
+
+    // Luau threads an arm's closing `if c then A end` straight to the loop latch, the same jump as a
+    // `continue` guard; inside an arm that ends the iteration the plain if is the source shape.
+    static void NestContinueGuards(const std::shared_ptr<IfStatementNode> &branch) {
+        for (const auto &arm : {branch->thenBranch, branch->elseBranch}) {
+            if (!arm)
+                continue;
+            auto &body = arm->body;
+            for (size_t i = 0; i + 1 < body.size(); ++i) {
+                const auto guard = std::dynamic_pointer_cast<IfStatementNode>(body[i]);
+                if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 ||
+                    !std::dynamic_pointer_cast<ContinueStatementNode>(guard->thenBranch->body.front()))
+                    continue;
+                guard->condition = InvertCondition(guard->condition);
+                guard->thenBranch->body.assign(body.begin() + static_cast<std::ptrdiff_t>(i + 1), body.end());
+                body.resize(i + 1);
+                break;
+            }
+            if (const auto last = body.empty() ? nullptr : std::dynamic_pointer_cast<IfStatementNode>(body.back()))
+                NestContinueGuards(last);
+        }
+    }
 
     // `if c then return a else return b end` closing a function reads as a guard: `if c then return a end; return b`
     void FlattenClosingElse(std::vector<std::shared_ptr<Statement>> &stmts) {

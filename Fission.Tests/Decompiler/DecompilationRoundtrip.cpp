@@ -448,3 +448,40 @@ TEST_CASE("Integration: a loop write read after the loop is not fused into its g
 end
 print(f({"aaa", "bxb", "ccc"}, "x"), f({"aaa", "stop"}, "x"), f({"aaa", "c"}, "x")))LUA");
 }
+
+TEST_CASE("Roundtrip: an if closing a loop arm stays an if, not a continue guard", "[Decompiler][Roundtrip]") {
+    const auto out = DecompileOrFail(R"(
+        local function step(a, d)
+            for _ = 1, 4 do
+                if a.mode == 1 then
+                    a.charge = (a.charge or 0) + d
+                    if a.charge >= a.windup then
+                        a.charge = 0
+                        a.mode = 3
+                    end
+                elseif a.mode == 2 then
+                    a.mode = 1
+                end
+            end
+            return a
+        end
+        return step({mode = 1, windup = 2}, 1).mode
+    )");
+
+    INFO("decompile:\n" << out);
+    CHECK_FALSE(ContainsRegex(out, std::regex(R"(\bcontinue\b)")));
+    CHECK(ContainsRegex(out, std::regex(R"(if\s+\w+\.charge\s*>=\s*\w+\.windup\s+then)")));
+}
+
+TEST_CASE("Roundtrip: a compound field update keeps its form around a builtin call", "[Decompiler][Roundtrip]") {
+    const auto out = DecompileOrFail(R"(
+        local function f(a, d)
+            a.x += math.cos(a.w) * d
+            return a
+        end
+        return f({x = 1, w = 0}, 2).x
+    )");
+
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"(\w+\.x\s*\+=\s*math\.cos)")));
+}
