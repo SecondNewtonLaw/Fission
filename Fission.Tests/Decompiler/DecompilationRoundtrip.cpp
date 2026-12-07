@@ -485,3 +485,49 @@ TEST_CASE("Roundtrip: a compound field update keeps its form around a builtin ca
     INFO("decompile:\n" << out);
     CHECK(ContainsRegex(out, std::regex(R"(\w+\.x\s*\+=\s*math\.cos)")));
 }
+
+TEST_CASE("Roundtrip: call bounds stay in the numeric for header", "[Decompiler][Roundtrip]") {
+    const auto out = DecompileOrFail(R"(
+        local function f(t, a, b, o)
+            for i = a(), b(), 2 do print(i) end
+            for i = 1, b(t) do print(i) end
+            for i = 1, o:count() do print(i) end
+        end
+        f({}, function() return 1 end, function() return 3 end, { count = function() return 2 end })
+    )");
+
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"(for\s+\w+\s*=\s*\w+\(\),\s*\w+\(\),\s*2\s+do)")));
+    CHECK(ContainsRegex(out, std::regex(R"(for\s+\w+\s*=\s*1,\s*\w+\(\w+\)\s+do)")));
+    CHECK(ContainsRegex(out, std::regex(R"(for\s+\w+\s*=\s*1,\s*\w+:count\(\)\s+do)")));
+}
+
+TEST_CASE("Integration: call bounds keep their evaluation order", "[Decompiler][Rewriter][Integration]") {
+    integration_test::Check(R"LUA(local log = {}
+local function v(x) table.insert(log, x) return x end
+local function f(n)
+    local s = 0
+    for i = v(1), v(n), v(2) do s += i end
+    for i = 1, v(n + 1) do s += i end
+    return s
+end
+print(f(5), table.concat(log, ",")))LUA");
+}
+
+TEST_CASE("Integration: a local carried through nested numeric loops is not redeclared", "[Decompiler][Rewriter][Integration]") {
+    integration_test::Check(R"LUA(local function crc16(data, length)
+    local crc = 0xFFFF
+    for i = 1, length do
+        crc = bit32.bxor(crc, string.byte(data, i))
+        for _ = 1, 8 do
+            if bit32.band(crc, 1) ~= 0 then
+                crc = bit32.bxor(bit32.rshift(crc, 1), 0xA001)
+            else
+                crc = bit32.rshift(crc, 1)
+            end
+        end
+    end
+    return crc
+end
+print(crc16("hello world", 11), crc16("abc", 3)))LUA");
+}

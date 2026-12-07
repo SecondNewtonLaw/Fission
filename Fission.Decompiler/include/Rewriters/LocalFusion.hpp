@@ -567,8 +567,16 @@ class LocalFusion : public ASTRewriter {
             return PrecededInExpression(loop->condition, name);
         if (const auto loop = std::dynamic_pointer_cast<ForGeneralNode>(statement))
             return PrecededInExpression(loop->generator, name);
-        if (const auto loop = std::dynamic_pointer_cast<ForNumericNode>(statement))
-            return PrecededInExpression(loop->startVariable, name);
+        if (const auto loop = std::dynamic_pointer_cast<ForNumericNode>(statement)) {
+            bool prior = false;
+            for (const auto &bound : {loop->startVariable, loop->maxIncreased, loop->increaseBy}) {
+                if (ContainsName(bound, name))
+                    return prior || PrecededInExpression(bound, name);
+                if (bound && !IsPureForOrdering(bound))
+                    prior = true;
+            }
+            return false;
+        }
         return true;
     }
 
@@ -632,6 +640,14 @@ class LocalFusion : public ASTRewriter {
             return ExprFirstEvaluatesName(declaration->value, name);
         if (const auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(statement))
             return ExprFirstEvaluatesName(compound->left, name);
+        // Luau evaluates a numeric for's start, limit and step once, in that order
+        if (const auto loop = std::dynamic_pointer_cast<ForNumericNode>(statement))
+            for (const auto &bound : {loop->startVariable, loop->maxIncreased, loop->increaseBy}) {
+                if (ContainsName(bound, name))
+                    return ExprFirstEvaluatesName(bound, name);
+                if (bound && bound->nodeKind != ASTNodeKind::IdentifierExpression && bound->nodeKind != ASTNodeKind::LiteralValue)
+                    return false;
+            }
         return false;
     }
 
@@ -653,10 +669,27 @@ class LocalFusion : public ASTRewriter {
             fromAssignment = true;
             if (!sourceValue)
                 return false;
+        } else if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmts[index]);
+                   expression && stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric) {
+            // `local n = f()` read once by the bounds of the loop that follows
+            const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression);
+            if (!call || !call->bIsLocalDeclaration || call->rets.size() != 1)
+                return false;
+            name = IdentifierName(call->rets.front());
+            auto value = Fission::MakeShared<CallExpressionNode>(*call);
+            value->rets.clear();
+            value->bIsLocalDeclaration = false;
+            value->bConst = false;
+            value->inlineCall = true;
+            sourceValue = value;
         } else {
             return false;
         }
         if (!IsGeneratedTemp(name))
+            return false;
+        // a for header takes a call bound; other computed bounds read better as their own local
+        if (stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric && sourceValue->nodeKind != ASTNodeKind::CallExpression &&
+            sourceValue->nodeKind != ASTNodeKind::MethodCallExpression)
             return false;
         // `local x = ...` truncates the varargs; inlining it into an expression changes the bytecode
         // shape of the spread even where the value is the same.
@@ -684,8 +717,7 @@ class LocalFusion : public ASTRewriter {
         if (AsLiteral<TableLiteralNode>(sourceValue) && stmts[index + 1]->nodeKind == ASTNodeKind::ForGeneral)
             return false;
         if (stmts[index + 1]->nodeKind == ASTNodeKind::CompoundAssignment || stmts[index + 1]->nodeKind == ASTNodeKind::FunctionDeclarationNode ||
-            stmts[index + 1]->nodeKind == ASTNodeKind::WhileStatement || stmts[index + 1]->nodeKind == ASTNodeKind::RepeatStatement ||
-            stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric)
+            stmts[index + 1]->nodeKind == ASTNodeKind::WhileStatement || stmts[index + 1]->nodeKind == ASTNodeKind::RepeatStatement)
             return false;
 
         Usage nextUsage;
