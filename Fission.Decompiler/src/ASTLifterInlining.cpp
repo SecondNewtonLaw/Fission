@@ -661,7 +661,8 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && inst->operation != LiftedOperation::MOVE &&
         inst->operands[0].value.reg >= deserialized->numparams && !inlinedCode(inst))
         if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
-            user && user->operation != LiftedOperation::PHI && user->operation != LiftedOperation::MOVE && !user->operands.empty() &&
+            user && user->operation != LiftedOperation::PHI &&
+            (user->operation != LiftedOperation::MOVE || (deserialized->locvars.empty() && !inlinedCode(user))) && !user->operands.empty() &&
             user->operands[0].type == LiftedOperandType::Register &&
             SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg)
             return true;

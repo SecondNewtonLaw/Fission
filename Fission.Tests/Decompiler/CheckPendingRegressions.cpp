@@ -768,3 +768,34 @@ print(typeof(quarter), quarter.tag, typeof(backward), backward.tag, typeof(third
     CHECK(lifting_semantics_test::Contains(output, "4 //"));
     CHECK_FALSE(lifting_semantics_test::Contains(output, "// 8"));
 }
+
+static void CheckRecompilesIdentically(const std::string &source, int debug) {
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 1, debug, flags);
+    const Luau::CompileOptions stripped{1, 0};
+    INFO("debug " << debug << "\nsource:\n" << source << "\ndecompiled:\n" << output);
+    CHECK(Luau::compile(output, stripped) == Luau::compile(source, stripped));
+}
+
+TEST_CASE("Server output recompiles to the original bytecode", "[Decompiler][CheckPending][Roundtrip]") {
+    const int debug = 1;
+    const std::string source = GENERATE(
+        std::string(
+            "local function noise(v)\n    local a = (v * 7919 + 104729) % 65536\n    local b = bit32.bxor(a, 23130) + 4660\n    local c = b - b % 256\n"
+            "    return math.floor(c / 256)\nend\nlocal acc = 0\nfor i = 1, 50 do\n    acc = (acc + noise(i)) % 1000003\nend\nprint(acc)"
+        ),
+        std::string(
+            "local function read(buf, offset)\n    local result = 0\n    local shift = 0\n    while true do\n        local b = buffer.readu8(buf, offset)\n"
+            "        offset += 1\n        result = bit32.bor(result, bit32.lshift(bit32.band(b, 0x7F), shift))\n        if bit32.band(b, 0x80) == 0 then\n"
+            "            return result, offset\n        end\n        shift += 7\n    end\nend\nlocal buf = buffer.create(3)\nbuffer.writeu8(buf, 0, 0x96)\n"
+            "buffer.writeu8(buf, 1, 0x01)\nprint(read(buf, 0))"
+        ),
+        std::string(
+            "local Store = { players = {} }\nlocal function chat(id, msg)\n    local player = Store.players[id]\n    if not player then\n        return\n    end\n"
+            "    Store.last = { from = player.name, message = msg }\n    print(\"chat\")\nend\nStore.players[1] = { name = \"a\" }\nchat(1, \"hi\")\nchat(2, \"no\")\n"
+            "print(Store.last.from, Store.last.message)"
+        )
+    );
+    CheckRecompilesIdentically(source, debug);
+    CheckTraceWith(source, 1, debug, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+}
