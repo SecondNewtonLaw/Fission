@@ -200,6 +200,33 @@ TEST_CASE("Malformed operands the VM cannot execute are rejected", "[BytecodeDec
     }
 }
 
+TEST_CASE("A numeric for whose body writes its hidden registers lifts as a while loop", "[BytecodeDecoder][Hostile]") {
+    // `s = 0; for i = 1, <limit> do <write>; s += i end; return s`, with the body op rewritten to target R(A)..R(A+2)
+    const auto forWithBody = [](char limit, const std::string &bodyOp, char trailer) {
+        return std::string("\x0e\x03\x00\x00\x01\x4f\x05\x00\x00\x01\x08\x00\x0a\x41\x00\x00\x00\x04\x00\x00\x00\x04\x03\x01\x00\x04\x01", 27) + limit +
+               std::string("\x00\x04\x02\x01\x00\x38\x01\x03\x00", 9) + bodyOp +
+               std::string("\x21\x00\x00\x03\x39\x01\xfd\xff\x16\x00\x02\x00\x01\x02\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x01\x00\x01\x18\x00\x00\x01\x00\x00\x00"
+                           "\x01\x01\xfe\x04\x01\x00\x00\x00\x00\x00",
+                           43) +
+               trailer + '\0';
+    };
+    const std::pair<const char *, std::string> cases[] = {
+        {"index", forWithBody('\x0a', std::string("\x27\x03\x03\x00", 4), '\x1e')},
+        {"limit", forWithBody('\x14', std::string("\x28\x01\x01\x00", 4), '\x3c')},
+        {"step negated", forWithBody('\x14', std::string("\x33\x02\x02\x00", 4), '\x3c')},
+    };
+    for (const auto &[name, bytecode] : cases)
+        REQUIRE(bytecode.size() == 86);
+    for (const auto &[name, bytecode] : cases) {
+        INFO(name);
+        Decompiler decompiler;
+        const auto result = decompiler.DecompileVanillaBytecode(bytecode);
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        CHECK(result.decompilationOutput.find("while ") != std::string::npos);
+        integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{}, "", "print(__integration_subject())");
+    }
+}
+
 TEST_CASE("A NAMECALL with no CALL lifts as a method lookup", "[BytecodeDecoder][Hostile]") {
     const std::string bytecode(
         "\x0e\x03\x01\x01\x6d\x00\x02\x30\x03\x01\x01\x00\x00\x00\x04\x09\x02\x00\x00\x27\x01\x02\x00\x0a\x01\x00\x00\x16\x00\x02\x00\x01\x02\x00\x00\x00\x00\x00"

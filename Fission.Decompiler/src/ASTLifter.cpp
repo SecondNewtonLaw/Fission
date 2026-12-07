@@ -4297,6 +4297,38 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                 exitIdx = succ;
                     }
 
+                    // a body writing the hidden limit/step/index registers has no `for` spelling; lower to `while`.
+                    // a second latch predecessor is a `continue`, which would skip the explicit increment.
+                    std::array<bool, 3> controlWritten{};
+                    const int controlBase = block.lpTail->operands[0].value.reg;
+                    boost::unordered_flat_set<uint32_t> loopBlocks{block.dwBlockId};
+                    if (!earlyForExit && bodyIdx != latchIdx && latchIdx < m_currentFunction->basicBlocks.size() &&
+                        m_currentFunction->basicBlocks[latchIdx].predecessors.size() <= 2) {
+                        std::vector<uint32_t> pending{latchIdx};
+                        loopBlocks.insert(latchIdx);
+                        while (!pending.empty()) {
+                            const uint32_t at = pending.back();
+                            pending.pop_back();
+                            for (const auto pred : m_currentFunction->basicBlocks[at].predecessors)
+                                if (pred < m_currentFunction->basicBlocks.size() && loopBlocks.insert(pred).second)
+                                    pending.push_back(pred);
+                        }
+                        for (const uint32_t b : loopBlocks) {
+                            if (b == block.dwBlockId || b == latchIdx)
+                                continue;
+                            const auto &bodyBlock = m_currentFunction->basicBlocks[b];
+                            if (!bodyBlock.lpHead || !bodyBlock.lpTail)
+                                continue;
+                            for (const auto *inst = bodyBlock.lpHead; inst <= bodyBlock.lpTail; ++inst)
+                                if (!inst->operands.empty() && inst->operands[0].type == LiftedOperandType::Register &&
+                                    inst->operands[0].value.reg >= controlBase && inst->operands[0].value.reg <= controlBase + 2 &&
+                                    SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
+                                    controlWritten[inst->operands[0].value.reg - controlBase] = true;
+                        }
+                    }
+                    const bool lowerToWhile = std::ranges::any_of(controlWritten, std::identity{});
+                    const bool limitWasDefined = m_definedRegisters.contains(controlBase), stepWasDefined = m_definedRegisters.contains(controlBase + 1);
+
                     auto forNode = Fission::MakeShared<ForNumericNode>();
                     auto forPrepInst = block.lpTail;
                     int32_t limitVer = -1, stepVer = -1, startVer = -1;
@@ -4336,6 +4368,37 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             if (earlyForExit)
                                 m_earlyForExits.emplace_back(exitIdx, earlyForExit->second);
                             const auto definedBeforeLoopBody = m_definedRegisters;
+                            if (lowerToWhile) {
+                                const std::array<std::string, 3> controlNames{"limit", "step", loopVarName};
+                                auto definedInLoop = [&](const LiftedOperand &op) {
+                                    const auto *def = m_currentFunction->GetDefinition(op);
+                                    if (!def)
+                                        return false;
+                                    if (const int b = BlockOf(def); b >= 0)
+                                        return loopBlocks.contains(static_cast<uint32_t>(b));
+                                    for (const uint32_t b : loopBlocks)
+                                        for (const auto &phi : m_currentFunction->basicBlocks[b].phiNodes)
+                                            if (&phi == def)
+                                                return true;
+                                    return false;
+                                };
+                                auto nameOperand = [&](const LiftedOperand &op) {
+                                    if (op.type == LiftedOperandType::Register && op.value.reg >= controlBase && op.value.reg <= controlBase + 2 && definedInLoop(op))
+                                        m_currentFunction->SetVariableName(op.value.reg, op.ssaVersion, controlNames[op.value.reg - controlBase]);
+                                };
+                                for (const uint32_t b : loopBlocks) {
+                                    const auto &loopBlock = m_currentFunction->basicBlocks[b];
+                                    for (const auto &phi : loopBlock.phiNodes)
+                                        for (const auto &op : phi.operands)
+                                            nameOperand(op);
+                                    if (loopBlock.lpHead && loopBlock.lpTail)
+                                        for (const auto *inst = loopBlock.lpHead; inst <= loopBlock.lpTail; ++inst)
+                                            for (const auto &op : inst->operands)
+                                                nameOperand(op);
+                                }
+                                for (int r = controlBase; r <= controlBase + 2; ++r)
+                                    m_definedRegisters.insert(r);
+                            }
                             forNode->lpLoopBody = CreateBlock(co_await LiftControlFlow(bodyIdx, *block.loopLatch, visited));
                             m_definedRegisters = definedBeforeLoopBody;
                             if (hasBreakTarget)
@@ -4497,7 +4560,52 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         forNode->increaseBy = liftLoopValue(baseReg + 1, stepVer);
                     }
                     nodes.insert(nodes.end(), stmts.begin(), stmts.end());
-                    nodes.push_back(forNode);
+                    if (lowerToWhile) {
+                        auto scope = Fission::MakeShared<BlockStatementNode>();
+                        scope->bEmitAsDoBlock = true;
+                        auto name = [](const std::string &text) { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(text)); };
+                        const std::string indexName = loopVarName;
+                        scope->body.push_back(Fission::MakeShared<VariableDeclarationNode>(name(indexName), forNode->startVariable));
+                        // an unwritten literal bound stays inline; anything else is copied once, as FORNPREP does
+                        auto bound = [&](const std::shared_ptr<Expression> &value, bool written, const char *local) -> std::function<std::shared_ptr<Expression>()> {
+                            if (!written && value && value->nodeKind == ASTNodeKind::LiteralValue &&
+                                std::static_pointer_cast<LiteralNode>(value)->literalKind == LiteralNodeKind::Number) {
+                                const double number = std::static_pointer_cast<NumberLiteralNode>(value)->value;
+                                return [number] { return Fission::MakeShared<NumberLiteralNode>(number); };
+                            }
+                            scope->body.push_back(Fission::MakeShared<VariableDeclarationNode>(name(local), value));
+                            return [&name, text = std::string(local)] { return name(text); };
+                        };
+                        const auto limitExpr = bound(forNode->maxIncreased, controlWritten[0], "limit");
+                        const auto stepExpr = bound(forNode->increaseBy, controlWritten[1], "step");
+                        auto ascending = [&] { return Fission::MakeShared<BinaryExpressionNode>("<=", name(indexName), limitExpr()); };
+                        auto descending = [&] { return Fission::MakeShared<BinaryExpressionNode>(">=", name(indexName), limitExpr()); };
+                        auto whileNode = Fission::MakeShared<WhileStatementNode>();
+                        const auto stepProbe = stepExpr();
+                        if (stepProbe->nodeKind == ASTNodeKind::LiteralValue)
+                            whileNode->condition = std::static_pointer_cast<NumberLiteralNode>(stepProbe)->value > 0 ? ascending() : descending();
+                        else {
+                            auto zero = [] { return Fission::MakeShared<NumberLiteralNode>(0.0); };
+                            whileNode->condition = Fission::MakeShared<BinaryExpressionNode>(
+                                "or", Fission::MakeShared<BinaryExpressionNode>("and", Fission::MakeShared<BinaryExpressionNode>(">", stepExpr(), zero()), ascending()),
+                                Fission::MakeShared<BinaryExpressionNode>("and", Fission::MakeShared<BinaryExpressionNode>("<=", stepExpr(), zero()), descending())
+                            );
+                        }
+                        whileNode->body = forNode->lpLoopBody ? forNode->lpLoopBody : Fission::MakeShared<BlockStatementNode>();
+                        if (stepProbe->nodeKind == ASTNodeKind::LiteralValue && std::static_pointer_cast<NumberLiteralNode>(stepProbe)->value < 0)
+                            whileNode->body->body.push_back(Fission::MakeShared<CompoundBinaryExpressionNode>(
+                                "-", name(indexName), Fission::MakeShared<NumberLiteralNode>(-std::static_pointer_cast<NumberLiteralNode>(stepProbe)->value)
+                            ));
+                        else
+                            whileNode->body->body.push_back(Fission::MakeShared<CompoundBinaryExpressionNode>("+", name(indexName), stepExpr()));
+                        scope->body.push_back(whileNode);
+                        nodes.push_back(scope);
+                        if (!limitWasDefined)
+                            m_definedRegisters.erase(controlBase);
+                        if (!stepWasDefined)
+                            m_definedRegisters.erase(controlBase + 1);
+                    } else
+                        nodes.push_back(forNode);
                     if (!loopVariableWasDefined)
                         m_definedRegisters.erase(loopVariableReg);
                 } else if ((block.dwBlockFlags & LoopBlockFlags::WhileLoop) == LoopBlockFlags::WhileLoop) {
