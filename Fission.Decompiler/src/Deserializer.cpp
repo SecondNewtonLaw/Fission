@@ -224,13 +224,14 @@ std::optional<DeserializedBytecode> Deserializer::Deserialize(const std::string 
                 vec.reserve(keyCount);
                 for (uint32_t k = 0; k < keyCount; ++k) {
                     uint32_t key = reader.ReadVariableInteger32();
-                    // Table keys must reference earlier string constants.
+                    // Table keys must reference earlier constants; only string keys name template fields.
                     if (reader.HasFailed() || key >= function.constants.size())
                         return std::nullopt;
                     const auto &constant = function.constants[key];
-                    if (!std::holds_alternative<std::string>(constant.constantData))
+                    if (constant.kType == LUA_TNIL)
                         return std::nullopt;
-                    vec.emplace_back(std::get<std::string>(constant.constantData));
+                    if (std::holds_alternative<std::string>(constant.constantData))
+                        vec.emplace_back(std::get<std::string>(constant.constantData));
                 }
                 function.constants[j].kType = LUA_TTABLE;
                 function.constants[j].constantData = LuauTable{vec};
@@ -246,19 +247,25 @@ std::optional<DeserializedBytecode> Deserializer::Deserialize(const std::string 
                 vec.reserve(keyCount);
                 std::vector<int32_t> tableValues;
                 tableValues.reserve(keyCount);
+                std::vector<int32_t> nonStringKeys(keyCount, -1);
                 for (uint32_t k = 0; k < keyCount; ++k) {
                     uint32_t key = reader.ReadVariableInteger32();
                     if (reader.HasFailed() || key >= function.constants.size())
                         return std::nullopt;
                     const auto &constant = function.constants[key];
                     auto valIdx = reader.Read<int32_t>();
-                    if (!std::holds_alternative<std::string>(constant.constantData))
+                    if (constant.kType == LUA_TNIL)
                         return std::nullopt;
-                    vec.emplace_back(std::get<std::string>(constant.constantData));
+                    if (std::holds_alternative<std::string>(constant.constantData)) {
+                        vec.emplace_back(std::get<std::string>(constant.constantData));
+                    } else {
+                        vec.emplace_back();
+                        nonStringKeys[k] = static_cast<int32_t>(key);
+                    }
                     tableValues.emplace_back(valIdx);
                 }
                 function.constants[j].kType = LUA_TTABLE;
-                function.constants[j].constantData = LuauTable{vec, tableValues};
+                function.constants[j].constantData = LuauTable{vec, tableValues, nonStringKeys};
                 break;
             }
 

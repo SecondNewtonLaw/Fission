@@ -88,6 +88,8 @@ struct LuauVectorConstant {
 struct LuauTable {
     std::vector<std::string> keys{};
     std::vector<int32_t> valueConstantIndices{};
+    // set where a key is not a string; `keys` then holds "" at that position
+    std::vector<int32_t> nonStringKeyConstants{};
 };
 
 // V10 class shape names a class and its declared members; NEWCLASSMEMBER provides method values.

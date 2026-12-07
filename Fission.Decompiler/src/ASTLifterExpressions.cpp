@@ -877,7 +877,9 @@ static std::unordered_set<std::string> TemplateKeys(const LiftedInstruction &ins
         static_cast<size_t>(inst.operands[1].value.imm.k) < constants.size())
         if (const auto &constant = constants[inst.operands[1].value.imm.k]; constant.kType == LUA_TTABLE) {
             const auto &shape = constant.GetValue<LuauTable>();
-            keys.insert(shape.keys.begin(), shape.keys.end());
+            for (size_t i = 0; i < shape.keys.size(); ++i)
+                if (i >= shape.nonStringKeyConstants.size() || shape.nonStringKeyConstants[i] < 0)
+                    keys.insert(shape.keys[i]);
         }
     return keys;
 }
@@ -1702,6 +1704,12 @@ std::shared_ptr<TableLiteralNode> ASTLifter::RenderTableLiteral(const LiftedInst
             for (size_t i = 0; i < tableData.keys.size() && i < tableData.valueConstantIndices.size(); i++) {
                 const auto valIdx = tableData.valueConstantIndices[i];
                 const bool hasValue = valIdx >= 0 && static_cast<size_t>(valIdx) < constants.size();
+                if (i < tableData.nonStringKeyConstants.size() && tableData.nonStringKeyConstants[i] >= 0) {
+                    elements.push_back(Fission::MakeShared<TableBinaryExpressionNode>(
+                        "=", ConstantLiteral(tableData.nonStringKeyConstants[i]), hasValue ? ConstantLiteral(valIdx) : Fission::MakeShared<NilLiteralNode>()
+                    ));
+                    continue;
+                }
                 auto entry = Fission::MakeShared<BinaryExpressionNode>(
                     "=", MakeTableKey(tableData.keys[i]), hasValue ? ConstantLiteral(valIdx) : Fission::MakeShared<NilLiteralNode>()
                 );
