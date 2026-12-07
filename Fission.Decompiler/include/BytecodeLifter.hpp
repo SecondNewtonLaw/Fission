@@ -1,6 +1,7 @@
 #pragma once
 
 #include "InstructionDecoder.hpp"
+#include "Luau/Bytecode.h"
 
 #include <cstddef>
 #include <libassert/assert.hpp>
@@ -162,3 +163,4 @@ class BytecodeLifter {
 };
 
 std::string_view OperationToString(LiftedOperation operation);
+std::string GetLuauBuiltinName(LuauBuiltinFunction id);

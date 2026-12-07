@@ -388,17 +388,11 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
     }
 }
 
-bool ASTLifter::IsMultretCall(const LiftedInstruction &callDef, int32_t callDefIndex) const {
-    if (callDef.operation == LiftedOperation::NAMECALL)
-        return true; // a method call is never a fast builtin -> always multret-capable
-    if (callDef.operation != LiftedOperation::CALL && callDef.operation != LiftedOperation::CALLFB)
-        return true;
-
-    // a fast builtin's FASTCALL sits a few instructions before its CALL; an earlier call in between means a general call
-    const auto &instrs = m_currentFunction->lpLiftedFunction->instructions;
+// a fast builtin's FASTCALL sits a few instructions before its CALL; an earlier call in between means a general call
+static const LiftedInstruction *FastcallGuard(const std::vector<LiftedInstruction> &instrs, int32_t callIndex) {
     constexpr int32_t kScanWindow = 32;
-    const int32_t lo = std::max(0, callDefIndex - kScanWindow);
-    for (int32_t j = callDefIndex - 1; j >= lo; --j) {
+    const int32_t lo = std::max(0, callIndex - kScanWindow);
+    for (int32_t j = callIndex - 1; j >= lo; --j) {
         switch (instrs[j].operation) {
         case LiftedOperation::FASTPCALL:
             continue; // A selects pcall/xpcall, not a Luau builtin metadata id.
@@ -407,19 +401,53 @@ bool ASTLifter::IsMultretCall(const LiftedInstruction &callDef, int32_t callDefI
         case LiftedOperation::FASTCALL2:
         case LiftedOperation::FASTCALL2K:
         case LiftedOperation::FASTCALL3:
-            if (instrs[j].operands.empty())
-                return true;
-            // a builtin spreads unless it declares exactly one result (math.modf returns 2, select is variadic)
-            return Luau::Compile::getBuiltinInfo(instrs[j].operands[0].value.imm.n).results != 1;
+            return instrs[j].operands.empty() ? nullptr : &instrs[j];
         case LiftedOperation::CALL:
         case LiftedOperation::CALLFB:
         case LiftedOperation::NAMECALL:
-            return true;
+            return nullptr;
         default:
             break;
         }
     }
-    return true;
+    return nullptr;
+}
+
+// a successful builtin resumes right after the CALL its skip operand names
+static bool SkipsTo(const LiftedInstruction &guard, int32_t callIndex) {
+    const bool shortForm = guard.operation == LiftedOperation::FASTCALL || guard.operation == LiftedOperation::FASTCALL1;
+    const auto &skip = guard.operands[guard.operation == LiftedOperation::FASTCALL ? 1 : 2];
+    return guard.instructionIndex + (shortForm ? 1 : 2) + skip.value.imm.n == callIndex;
+}
+
+static bool IsBuiltinName(const std::string &name) {
+    static const auto names = [] {
+        std::unordered_set<std::string> all;
+        for (int id = LBF_NONE + 1; id < 256; ++id)
+            if (auto builtin = GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(id)); !builtin.starts_with("Unknown_"))
+                all.insert(std::move(builtin));
+        return all;
+    }();
+    return names.contains(name);
+}
+
+static std::string PathText(const std::shared_ptr<Expression> &expression) {
+    if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression))
+        return identifier->identifier ? identifier->identifier->name : "";
+    if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expression))
+        if (const auto key = AsLiteral<StringLiteralNode>(member->key))
+            return PathText(member->table) + "." + key->value;
+    return "";
+}
+
+bool ASTLifter::IsMultretCall(const LiftedInstruction &callDef, int32_t callDefIndex) const {
+    if (callDef.operation == LiftedOperation::NAMECALL)
+        return true; // a method call is never a fast builtin -> always multret-capable
+    if (callDef.operation != LiftedOperation::CALL && callDef.operation != LiftedOperation::CALLFB)
+        return true;
+    const auto *guard = FastcallGuard(m_currentFunction->lpLiftedFunction->instructions, callDefIndex);
+    // a builtin spreads unless it declares exactly one result (math.modf returns 2, select is variadic)
+    return !guard || Luau::Compile::getBuiltinInfo(guard->operands[0].value.imm.n).results != 1;
 }
 
 std::shared_ptr<Expression>
@@ -484,8 +512,25 @@ ASTLifter::LiftCall(const LiftedInstruction &inst, int32_t instructionIndex, boo
         callee = std::move(calleeOverride);
     else if (isNameCall)
         callee = LiftExpression(resolvedInst.operands[1], false);
-    else
+    else {
         callee = LiftExpression(resolvedInst.operands[0], false);
+        // the VM runs the FASTCALL's builtin and skips the CALL, whatever function the CALL names
+        const auto *source = m_currentFunction->GetDefinition(resolvedInst.operands[0]);
+        if (const auto *guard = FastcallGuard(m_currentFunction->lpLiftedFunction->instructions, callInfoIndex);
+            guard && source && (source->operation == LiftedOperation::GETIMPORT || source->operation == LiftedOperation::GETGLOBAL) &&
+            SkipsTo(*guard, callInfoIndex)) {
+            const auto builtin = GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(guard->operands[0].value.imm.n));
+            if (const auto named = PathText(callee); named != builtin && IsBuiltinName(named) && IsBuiltinName(builtin)) {
+                std::shared_ptr<Expression> path;
+                for (const auto part : std::views::split(builtin, '.')) {
+                    const std::string name(part.begin(), part.end());
+                    path = path ? std::static_pointer_cast<Expression>(Fission::MakeShared<MemberExpressionNode>(path, name))
+                                : Fission::MakeShared<IdentifierExpressionNode>(GlobalIdentifier(name));
+                }
+                callee = path;
+            }
+        }
+    }
 
     if (m_currentFunction->implicitUses.contains(&callInfoInst)) {
         const auto &argVersions = m_currentFunction->implicitUses.at(&callInfoInst);

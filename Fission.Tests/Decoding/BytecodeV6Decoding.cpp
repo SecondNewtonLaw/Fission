@@ -207,3 +207,20 @@ TEST_CASE("A NAMECALL with no CALL lifts as a method lookup", "[BytecodeDecoder]
     CHECK(result.decompilationOutput.find(".m\n") != std::string::npos);
     CHECK(result.decompilationOutput.find("nil") == std::string::npos);
 }
+
+TEST_CASE("A FASTCALL whose CALL names another builtin lifts the builtin the VM runs", "[BytecodeDecoder][Hostile]") {
+    // FASTCALL1 math.floor guarding `math.round(x)`
+    const std::string bytecode(
+        "\x0e\x03\x04\x03\x32\x2e\x35\x08\x74\x6f\x6e\x75\x6d\x62\x65\x72\x04\x6d\x61\x74\x68\x05\x72\x6f\x75\x6e\x64\x00\x01\x61\x03\x00\x00\x01\x02\x00\x0c\x41"
+        "\x00\x00\x00\x05\x01\x00\x00\x49\x3e\x01\x02\x0c\x00\x02\x00\x00\x00\x10\x40\x15\x00\x02\x02\x49\x0c\x00\x03\x06\x02\x00\x00\x0c\x01\x05\x00\x00\x10\x30"
+        "\x80\x15\x01\x02\x00\x16\x01\x00\x00\x06\x03\x01\x03\x02\x04\x00\x00\x10\x40\x03\x03\x03\x04\x04\x00\x10\x30\x80\x00\x01\x00\x01\x18\x00\x00\x00\x00\x00"
+        "\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00",
+        128
+    );
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK(result.decompilationOutput.find("math.floor(") != std::string::npos);
+    CHECK(result.decompilationOutput.find("math.round") == std::string::npos);
+}
