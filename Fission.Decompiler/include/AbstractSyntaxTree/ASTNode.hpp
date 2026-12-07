@@ -594,6 +594,8 @@ class CallExpressionNode : public Expression {
     bool bConst = false;
     // Parentheses truncate a fixed-result call in a spread position.
     bool bAdjustToOne = false;
+    // the callee yields exactly one value, so a spread position needs no truncating parentheses
+    bool bReturnsOne = false;
     // `local a, b = ...`: `rets` bind the varargs; callee and arguments are unused
     bool bSpreadsVarArgs = false;
 

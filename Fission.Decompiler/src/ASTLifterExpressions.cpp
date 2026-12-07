@@ -667,7 +667,9 @@ ASTLifter::LiftCall(const LiftedInstruction &inst, int32_t instructionIndex, boo
             callee, Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(method)), args, rets, isVararg, isNested
         );
     } else {
-        return Fission::MakeShared<CallExpressionNode>(callee, args, rets, isVararg, isNested);
+        auto call = Fission::MakeShared<CallExpressionNode>(callee, args, rets, isVararg, isNested);
+        call->bReturnsOne = !IsMultretCall(resolvedInst, resolvedIdx);
+        return call;
     }
 }
 

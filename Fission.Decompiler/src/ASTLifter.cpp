@@ -6169,6 +6169,11 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // spread path above). A bare `return f()` tail-spreads, changing the returned arity, so mark
             // the call to render parenthesized. IsMultretCall skips single-return fast builtins so
             // `return buffer.readu8(p)` stays bare. Earlier values sit in comma slots that already truncate.
+            // a recovered call landing above its result register reaches the return through a copy
+            for (int hops = 0; lastRetDef && lastRetDef->operation == LiftedOperation::MOVE && lastRetDef->operands.size() > 1 &&
+                               lastRetDef->operands[1].type == LiftedOperandType::Register && hops < 8;
+                 ++hops)
+                lastRetDef = m_currentFunction->GetDefinition(lastRetDef->operands[1]);
             if (!rets.empty() && !lastIsMultretSpread && lastRetDef && IsMultretCall(*lastRetDef, lastRetDef->instructionIndex)) {
                 if (auto c = std::dynamic_pointer_cast<CallExpressionNode>(rets.back()))
                     c->bAdjustToOne = true;

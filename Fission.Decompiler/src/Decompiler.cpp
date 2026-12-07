@@ -937,7 +937,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto irOptimizationStart = std::chrono::steady_clock::now();
     // Recover inlined call sites before any folding: the recovery matches the expanded body against the
     // line table, which constant propagation is free to rewrite.
-    if ((flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline && RecoverInlinedCalls(controlFlowAnalyzedFunction, *inlineSources)) {
+    // A call recovered inside another inlined body joins that body's region, which the next round recovers.
+    for (int round = 0; round < 4 && (flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline &&
+                        RecoverInlinedCalls(controlFlowAnalyzedFunction, *inlineSources);
+         ++round) {
         controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
         controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
         controlFlowAnalyzer.PruneUnreachable(controlFlowAnalyzedFunction);

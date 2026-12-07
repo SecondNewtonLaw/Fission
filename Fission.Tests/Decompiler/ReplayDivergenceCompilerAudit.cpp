@@ -1243,6 +1243,99 @@ print(heal({ health = 70, maxHealth = 100 }).health))LUA";
     INFO(output);
     CHECK(output.find(".health = clamp(") != std::string::npos);
 }
+TEST_CASE("Compiler audit: a call inlined into another inlined body recovers both calls", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
+    const auto source = R"LUA(local function seed(x, z, s)
+    return (x * 7 + z * 3 + s * 5) % 11
+end
+local function wrap(x, z, s)
+    return tostring(seed(x, z, s))
+end
+local function pick(x, z, dx)
+    return wrap(x, z, dx ~= 0 and 2 or 3) .. "!"
+end
+print(pick(1, 2, 0), pick(3, 4, 1)))LUA";
+    const CompileLevels recover(2, 1, DecompilerFlags::RecoverInline);
+    CheckSemanticParity(source, 2, 1);
+    fuzz::EnableLuauFlags();
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("wrap(arg0, arg1, if arg2 ~= 0 then 2 else 3)") != std::string::npos);
+}
+TEST_CASE("Compiler audit: a folded dispatch recovers with the arm its literal selects", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
+    const auto source = R"LUA(local function advance(value, tag)
+    print(tag)
+    return value + tag
+end
+local function dispatch(selector)
+    local result = 3
+    if selector == 0 then
+        result = advance(result, 0)
+    elseif selector == 1 then
+        result = advance(result, 1)
+    elseif selector == 2 then
+        result = advance(result, 2)
+    end
+    return result
+end
+print(dispatch(0))
+print(dispatch(2))
+print(dispatch(-1)))LUA";
+    const CompileLevels recover(2, 1, DecompilerFlags::RecoverInline);
+    CheckSemanticParity(source, 2, 1);
+}
+TEST_CASE("Compiler audit: an or-guarded arm stays an if past a hoisted loop local", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local function part(name, size, position)
+    local out = {}
+    if name == "Wallpaper" or name == "Detached Wall" or name == "Support Column" then
+        for _, face in {1, 2, 3, 4} do
+            local uStart = if face == 1 then -position.X - size.X / 2
+                else -position.Z - size.Z / 2
+            out[#out + 1] = -uStart % 16
+        end
+        local trim = 3
+        for _, side in {-1, 1} do
+            if size.X >= size.Z then
+                out[#out + 1] = trim * side
+            end
+        end
+    end
+    return out
+end
+print(#part("Wallpaper", {X = 2, Y = 1, Z = 1}, {X = 0, Y = 0, Z = 0}), #part("Floor", {X = 1, Y = 1, Z = 1}, {X = 0, Y = 0, Z = 0})))LUA";
+    for (const int opt : {1, 2})
+        CheckSemanticParity(source, opt, 1);
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(1, 1);
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find("until true") == std::string::npos);
+}
+TEST_CASE("Compiler audit: a body split by calls inlined into it recovers whole", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
+    const auto source = R"LUA(local function outer()
+    local n = 0
+    local function mid()
+        local function inner()
+            n += 1
+            return n
+        end
+        return inner
+    end
+    return mid(), mid(), function()
+        return n
+    end
+end
+local i1, i2, get = outer()
+i1()
+i2()
+i1()
+return get())LUA";
+    const CompileLevels recover(2, 1, DecompilerFlags::RecoverInline);
+    CheckSemanticParity(source, 2, 1);
+    fuzz::EnableLuauFlags();
+    const auto output = fuzz::FullDecompile(source).output;
+    INFO(output);
+    CHECK(output.find(" v1, v2, v3 = outer()") != std::string::npos);
+}
 
 TEST_CASE("Compiler audit: a guard leaving a loop arm stays before the arm's locals", "[Decompiler][ReplayRegress][Semantics]") {
     const auto source = R"LUA(local function step(actor, delta, g)

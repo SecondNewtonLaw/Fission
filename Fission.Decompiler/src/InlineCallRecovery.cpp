@@ -132,6 +132,8 @@ static LiftedOperation BaseOperation(LiftedOperation operation) {
         return LiftedOperation::AND;
     case LiftedOperation::ORK:
         return LiftedOperation::OR;
+    case LiftedOperation::CALLFB:
+        return LiftedOperation::CALL;
     default:
         return operation;
     }
@@ -147,6 +149,23 @@ static std::optional<std::string> ConstantKey(const LuauConstant &constant) {
         return std::format("n{}", std::get<double>(constant.constantData));
     case LUA_TSTRING:
         return "s" + std::get<std::string>(constant.constantData);
+    default:
+        return std::nullopt;
+    }
+}
+
+static std::optional<std::string> LiteralKey(const LiftedOperand &operand, const std::vector<LuauConstant> &constants) {
+    switch (operand.type) {
+    case LiftedOperandType::ImmediateConstant:
+        if (operand.value.imm.k >= 0 && static_cast<size_t>(operand.value.imm.k) < constants.size())
+            return ConstantKey(constants[operand.value.imm.k]);
+        return std::nullopt;
+    case LiftedOperandType::ImmediateInteger:
+        return std::format("n{}", static_cast<double>(operand.value.imm.n));
+    case LiftedOperandType::ImmediateBool:
+        return std::format("b{}", operand.value.imm.b);
+    case LiftedOperandType::ImmediateNil:
+        return "nil";
     default:
         return std::nullopt;
     }
@@ -246,6 +265,8 @@ struct ClosureAccess {
 struct Recovery {
     int32_t lo, hi, source;
     std::vector<LiftedInstruction> code;
+    // the inlined body this call sat in, so that body's region can recover in the next round
+    int32_t enclosing = -1;
 };
 
 struct RecoveryState {
@@ -318,19 +339,9 @@ static std::optional<Recovery> RecoverRegion(
     const auto &function = *analyzed.lpLiftedFunction;
     const auto &instructions = function.instructions;
 
-    // a callee that inlines other functions leaves their bodies beside this one as regions of their own
-    const auto &byLine = map.innermostByLine;
-    for (int32_t pc = 0; pc < static_cast<int32_t>(callee->instructions.size()); ++pc) {
-        const auto line = SourceLine(*callee, pc);
-        if (!line || *line < 0 || static_cast<size_t>(*line) >= byLine.size() || byLine[*line] < 0 || byLine[*line] == source)
-            continue;
-        bool enclosing = false;
-        for (int32_t at = sources[source].parent, steps = 0; at >= 0 && !enclosing && steps <= static_cast<int32_t>(sources.size());
-             at = sources[at].parent, ++steps)
-            enclosing = at == byLine[*line];
-        if (!enclosing)
-            return std::nullopt;
-    }
+    // a callee that inlines other functions leaves their bodies beside this one as regions of their own, unless recovered as calls
+    if (std::ranges::any_of(liftedCallee->second->inlineOrigin, [](int32_t origin) { return origin >= 0; }))
+        return std::nullopt;
 
     // the jump closing the caller's `if` arm can carry the body's last line
     while (hi >= lo && instructions[hi].operation == LiftedOperation::JUMP) {
@@ -382,11 +393,17 @@ static std::optional<Recovery> RecoverRegion(
     if (n == 0 || m * n > (1u << 18))
         return std::nullopt;
     // an upvalue of a closure over the caller's local reads that local in place: GETUPVAL inlines as a MOVE
+    // a literal the callee loads is the same literal inlined, so arms differing only in it align to the right one
     const auto same = [&](size_t a, size_t b) {
         const auto calleeOperation = BaseOperation(calleeBody[a]->operation);
         const auto bodyOperation = BaseOperation(body[b]->operation);
-        return (calleeOperation == bodyOperation || (calleeOperation == LiftedOperation::GETUPVAL && bodyOperation == LiftedOperation::MOVE)) &&
-               calleeBody[a]->operands.size() == body[b]->operands.size();
+        if (!(calleeOperation == bodyOperation || (calleeOperation == LiftedOperation::GETUPVAL && bodyOperation == LiftedOperation::MOVE)) ||
+            calleeBody[a]->operands.size() != body[b]->operands.size())
+            return false;
+        if (calleeOperation != LiftedOperation::LOAD || calleeBody[a]->operands.size() < 2)
+            return true;
+        const auto calleeLiteral = LiteralKey(calleeBody[a]->operands[1], callee->constants);
+        return !calleeLiteral || calleeLiteral == LiteralKey(body[b]->operands[1], function.lpDeserialized->constants);
     };
     std::vector<uint16_t> lengths((m + 1) * (n + 1), 0);
     const auto length = [&](size_t a, size_t b) -> uint16_t & { return lengths[a * (n + 1) + b]; };
@@ -414,7 +431,10 @@ static std::optional<Recovery> RecoverRegion(
         if (!bodyMatched[b] && body[b]->operation != LiftedOperation::MOVE && body[b]->operation != LiftedOperation::JUMP &&
             body[b]->operation != LiftedOperation::LOAD && body[b]->operation != LiftedOperation::LOADNJUMP) {
             // the caller's own work after an inlined call in the same expression keeps the callee's line; it is not body
-            if (b >= matchedEnd && body[b]->instructionIndex > lo)
+            // a call rebuilt from a body nested in this one is this body's own work, never the caller's
+            const auto at = static_cast<size_t>(body[b]->instructionIndex);
+            const bool nestedCall = at < function.recoveredCallAt.size() && function.recoveredCallAt[at] >= 0;
+            if (b >= matchedEnd && body[b]->instructionIndex > lo && !nestedCall)
                 return RecoverRegion(analyzed, chain, map, state, source, lo, body[b]->instructionIndex - 1, frame);
             return std::nullopt;
         }
@@ -678,7 +698,7 @@ static void Splice(LiftedFunction &function, const std::vector<Recovery> &recove
                 moved[inside] = static_cast<int32_t>(rebuilt.size());
             for (const auto &instruction : next->code) {
                 rebuilt.push_back(instruction);
-                origins.push_back(-1);
+                origins.push_back(next->enclosing);
                 callAt.push_back(call);
             }
             pc = next->hi + 1;
@@ -750,8 +770,23 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
 
     std::vector<Recovery> recoveries;
     const auto &origin = function.inlineOrigin;
+    // neighbours are judged by the origins this round started from, not the ones its recoveries rewrote
+    const auto initial = origin;
     const auto size = static_cast<int32_t>((std::min)(origin.size(), function.instructions.size()));
     const int32_t frame = function.lpDeserialized ? function.lpDeserialized->maxstacksize : 255;
+    // a body encloses another inlined into it when its own function calls that callee or defines it
+    const auto encloses = [&](int32_t outer, int32_t inner) {
+        if (const auto lifted = map.lifted.find(map.sources[outer].function);
+            lifted != map.lifted.end() && std::ranges::contains(lifted->second->recoveredCalls, inner))
+            return true;
+        for (int32_t at = map.sources[inner].parent, steps = 0; at >= 0 && steps <= static_cast<int32_t>(map.sources.size()); at = map.sources[at].parent, ++steps)
+            if (at == outer)
+                return true;
+        return false;
+    };
+    // the rest of a region whose recovery stopped short: another body of the same callee, or the caller's trailing work
+    bool rest = false;
+    int32_t restEnclosing = -1;
     for (int32_t pc = 0; pc < size;) {
         if (origin[pc] < 0) {
             ++pc;
@@ -760,11 +795,43 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
         int32_t hi = pc;
         while (hi + 1 < size && origin[hi + 1] == origin[pc])
             ++hi;
-        if (auto recovery = RecoverRegion(analyzed, chain, map, state, origin[pc], pc, hi, frame)) {
-            std::fill(function.inlineOrigin.begin() + recovery->hi + 1, function.inlineOrigin.begin() + hi + 1, -1);
-            recoveries.push_back(std::move(*recovery));
+        const std::array neighbours{pc > 0 ? initial[pc - 1] : -1, hi + 1 < size ? initial[hi + 1] : -1};
+        // a body split by one inlined into it is a fragment; it recovers once the nested call is rebuilt and rejoins it
+        if (!rest && std::ranges::any_of(neighbours, [&](int32_t neighbour) {
+                return neighbour >= 0 && neighbour != origin[pc] && encloses(origin[pc], neighbour);
+            })) {
+            pc = hi + 1;
+            continue;
         }
-        pc = hi + 1;
+        const auto calleeHead = [&] {
+            const auto lifted = map.lifted.find(map.sources[origin[pc]].function);
+            if (lifted != map.lifted.end())
+                for (const auto &instruction : lifted->second->instructions)
+                    if (instruction.operation != LiftedOperation::NOP && instruction.operation != LiftedOperation::PREPVARARGS)
+                        return BaseOperation(instruction.operation) == BaseOperation(function.instructions[pc].operation);
+            return false;
+        };
+        auto recovery = !rest || calleeHead() ? RecoverRegion(analyzed, chain, map, state, origin[pc], pc, hi, frame) : std::nullopt;
+        if (!recovery) {
+            if (rest)
+                std::fill(function.inlineOrigin.begin() + pc, function.inlineOrigin.begin() + hi + 1, restEnclosing);
+            rest = false;
+            pc = hi + 1;
+            continue;
+        }
+        if (rest)
+            recovery->enclosing = restEnclosing;
+        else
+            // a FASTCALL carries its argument's line, so the enclosing body's work can trail the recovered range
+            for (const int32_t neighbour : neighbours)
+                if (neighbour >= 0 && neighbour != origin[pc] && encloses(neighbour, origin[pc])) {
+                    recovery->enclosing = neighbour;
+                    break;
+                }
+        rest = recovery->hi < hi;
+        restEnclosing = recovery->enclosing;
+        pc = recovery->hi + 1;
+        recoveries.push_back(std::move(*recovery));
     }
     if (const auto insertions = state.insertions.find(&function); insertions != state.insertions.end()) {
         recoveries.insert(recoveries.end(), insertions->second.begin(), insertions->second.end());

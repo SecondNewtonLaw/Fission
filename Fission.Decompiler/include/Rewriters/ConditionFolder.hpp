@@ -10,6 +10,7 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
+#include "Rewriters/DeclarationHoister.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 #include "SafetyGuard.hpp"
 #include "SourceGenerator/Generator.hpp"
@@ -420,15 +421,26 @@ class ConditionFolder : public ASTRewriter {
     static std::pair<std::shared_ptr<Expression>, size_t> AsLeadingBreakGuard(const std::shared_ptr<BlockStatementNode> &body) {
         if (!body)
             return {nullptr, 0};
+        // a bare `local x` hoisted ahead of the guard only declares a fresh nil, so the guard still leads
         size_t index = 0;
-        while (index < body->body.size() && body->body[index] && body->body[index]->nodeKind == ASTNodeKind::Comment)
-            ++index;
+        std::vector<std::string> declared;
+        for (; index < body->body.size() && body->body[index]; ++index) {
+            if (body->body[index]->nodeKind == ASTNodeKind::Comment)
+                continue;
+            const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(body->body[index]);
+            const auto name = declaration && !declaration->value ? std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier) : nullptr;
+            if (!name || !name->identifier)
+                break;
+            declared.push_back(name->identifier->name);
+        }
         if (index >= body->body.size())
             return {nullptr, index};
         const auto branch = std::dynamic_pointer_cast<IfStatementNode>(body->body[index]);
         if (!branch || branch->elseBranch || !branch->thenBranch || branch->thenBranch->body.size() != 1)
             return {nullptr, index};
         if (!std::dynamic_pointer_cast<BreakStatementNode>(branch->thenBranch->body.front()))
+            return {nullptr, index};
+        if (std::ranges::any_of(declared, [&](const std::string &name) { return DeclarationHoister::ExpressionMentions(branch->condition, name); }))
             return {nullptr, index};
         return {branch->condition, index};
     }

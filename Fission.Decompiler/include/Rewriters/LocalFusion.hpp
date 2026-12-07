@@ -261,6 +261,8 @@ class LocalFusion : public ASTRewriter {
     // a value bound by `local x = f()` kept one result; in a slot that would spread every result it needs `(f())`
     static std::shared_ptr<Expression> AdjustedToOne(const std::shared_ptr<Expression> &value) {
         if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(value)) {
+            if (call->bReturnsOne)
+                return value;
             auto copy = Fission::MakeShared<CallExpressionNode>(*call);
             copy->bAdjustToOne = true;
             return copy;
