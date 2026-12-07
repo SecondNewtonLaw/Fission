@@ -2343,6 +2343,65 @@ std::optional<uint32_t> ASTLifter::DetectInfiniteWhileLatch(uint32_t headerId, u
 }
 
 // FORxLOOP exits through its forward successor; the other edge returns to the loop header or body.
+static boost::unordered_flat_set<uint32_t> NaturalLoopBlocks(const std::vector<BasicBlock> &blocks, uint32_t headerId, uint32_t latchId) {
+    boost::unordered_flat_set<uint32_t> members{headerId, latchId};
+    std::vector<uint32_t> pending{latchId};
+    while (!pending.empty()) {
+        const uint32_t at = pending.back();
+        pending.pop_back();
+        if (at == headerId)
+            continue;
+        for (const auto pred : blocks[at].predecessors)
+            if (pred < blocks.size() && members.insert(pred).second)
+                pending.push_back(pred);
+    }
+    return members;
+}
+
+// which of R(base)..R(base+2) an instruction in the loop body (header and latch excluded) writes
+static std::array<bool, 3> LoopControlWrites(const std::vector<BasicBlock> &blocks, const boost::unordered_flat_set<uint32_t> &members, uint32_t headerId,
+                                             uint32_t latchId, int base) {
+    std::array<bool, 3> written{};
+    for (const uint32_t b : members) {
+        if (b == headerId || b == latchId || !blocks[b].lpHead || !blocks[b].lpTail)
+            continue;
+        for (const auto *inst = blocks[b].lpHead; inst <= blocks[b].lpTail; ++inst)
+            if (!inst->operands.empty() && inst->operands[0].type == LiftedOperandType::Register && inst->operands[0].value.reg >= base &&
+                inst->operands[0].value.reg <= base + 2 && SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
+                written[inst->operands[0].value.reg - base] = true;
+    }
+    return written;
+}
+
+void ASTLifter::NameLoopControlVersions(const boost::unordered_flat_set<uint32_t> &loopBlocks, int base, const std::array<std::string, 3> &names) {
+    auto definedInLoop = [&](const LiftedOperand &op) {
+        const auto *def = m_currentFunction->GetDefinition(op);
+        if (!def)
+            return false;
+        if (const int b = BlockOf(def); b >= 0)
+            return loopBlocks.contains(static_cast<uint32_t>(b));
+        for (const uint32_t b : loopBlocks)
+            for (const auto &phi : m_currentFunction->basicBlocks[b].phiNodes)
+                if (&phi == def)
+                    return true;
+        return false;
+    };
+    auto nameOperand = [&](const LiftedOperand &op) {
+        if (op.type == LiftedOperandType::Register && op.value.reg >= base && op.value.reg <= base + 2 && definedInLoop(op))
+            m_currentFunction->SetVariableName(op.value.reg, op.ssaVersion, names[op.value.reg - base]);
+    };
+    for (const uint32_t b : loopBlocks) {
+        const auto &loopBlock = m_currentFunction->basicBlocks[b];
+        for (const auto &phi : loopBlock.phiNodes)
+            for (const auto &op : phi.operands)
+                nameOperand(op);
+        if (loopBlock.lpHead && loopBlock.lpTail)
+            for (const auto *inst = loopBlock.lpHead; inst <= loopBlock.lpTail; ++inst)
+                for (const auto &op : inst->operands)
+                    nameOperand(op);
+    }
+}
+
 static uint32_t ResolveLoopExitFromLatch(const std::vector<BasicBlock> &blocks, uint32_t latchId, uint32_t headerId) {
     if (latchId >= blocks.size())
         return InvalidBlockId;
@@ -4301,30 +4360,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     // a second latch predecessor is a `continue`, which would skip the explicit increment.
                     std::array<bool, 3> controlWritten{};
                     const int controlBase = block.lpTail->operands[0].value.reg;
-                    boost::unordered_flat_set<uint32_t> loopBlocks{block.dwBlockId};
+                    boost::unordered_flat_set<uint32_t> loopBlocks;
                     if (!earlyForExit && bodyIdx != latchIdx && latchIdx < m_currentFunction->basicBlocks.size() &&
                         m_currentFunction->basicBlocks[latchIdx].predecessors.size() <= 2) {
-                        std::vector<uint32_t> pending{latchIdx};
-                        loopBlocks.insert(latchIdx);
-                        while (!pending.empty()) {
-                            const uint32_t at = pending.back();
-                            pending.pop_back();
-                            for (const auto pred : m_currentFunction->basicBlocks[at].predecessors)
-                                if (pred < m_currentFunction->basicBlocks.size() && loopBlocks.insert(pred).second)
-                                    pending.push_back(pred);
-                        }
-                        for (const uint32_t b : loopBlocks) {
-                            if (b == block.dwBlockId || b == latchIdx)
-                                continue;
-                            const auto &bodyBlock = m_currentFunction->basicBlocks[b];
-                            if (!bodyBlock.lpHead || !bodyBlock.lpTail)
-                                continue;
-                            for (const auto *inst = bodyBlock.lpHead; inst <= bodyBlock.lpTail; ++inst)
-                                if (!inst->operands.empty() && inst->operands[0].type == LiftedOperandType::Register &&
-                                    inst->operands[0].value.reg >= controlBase && inst->operands[0].value.reg <= controlBase + 2 &&
-                                    SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
-                                    controlWritten[inst->operands[0].value.reg - controlBase] = true;
-                        }
+                        loopBlocks = NaturalLoopBlocks(m_currentFunction->basicBlocks, block.dwBlockId, latchIdx);
+                        controlWritten = LoopControlWrites(m_currentFunction->basicBlocks, loopBlocks, block.dwBlockId, latchIdx, controlBase);
                     }
                     const bool lowerToWhile = std::ranges::any_of(controlWritten, std::identity{});
                     const bool limitWasDefined = m_definedRegisters.contains(controlBase), stepWasDefined = m_definedRegisters.contains(controlBase + 1);
@@ -4369,33 +4409,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                 m_earlyForExits.emplace_back(exitIdx, earlyForExit->second);
                             const auto definedBeforeLoopBody = m_definedRegisters;
                             if (lowerToWhile) {
-                                const std::array<std::string, 3> controlNames{"limit", "step", loopVarName};
-                                auto definedInLoop = [&](const LiftedOperand &op) {
-                                    const auto *def = m_currentFunction->GetDefinition(op);
-                                    if (!def)
-                                        return false;
-                                    if (const int b = BlockOf(def); b >= 0)
-                                        return loopBlocks.contains(static_cast<uint32_t>(b));
-                                    for (const uint32_t b : loopBlocks)
-                                        for (const auto &phi : m_currentFunction->basicBlocks[b].phiNodes)
-                                            if (&phi == def)
-                                                return true;
-                                    return false;
-                                };
-                                auto nameOperand = [&](const LiftedOperand &op) {
-                                    if (op.type == LiftedOperandType::Register && op.value.reg >= controlBase && op.value.reg <= controlBase + 2 && definedInLoop(op))
-                                        m_currentFunction->SetVariableName(op.value.reg, op.ssaVersion, controlNames[op.value.reg - controlBase]);
-                                };
-                                for (const uint32_t b : loopBlocks) {
-                                    const auto &loopBlock = m_currentFunction->basicBlocks[b];
-                                    for (const auto &phi : loopBlock.phiNodes)
-                                        for (const auto &op : phi.operands)
-                                            nameOperand(op);
-                                    if (loopBlock.lpHead && loopBlock.lpTail)
-                                        for (const auto *inst = loopBlock.lpHead; inst <= loopBlock.lpTail; ++inst)
-                                            for (const auto &op : inst->operands)
-                                                nameOperand(op);
-                                }
+                                NameLoopControlVersions(loopBlocks, controlBase, {"limit", "step", loopVarName});
                                 for (int r = controlBase; r <= controlBase + 2; ++r)
                                     m_definedRegisters.insert(r);
                             }
@@ -4971,6 +4985,17 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     for (int i = 0; i < numVars; ++i)
                         if (m_definedRegisters.contains(baseReg + 3 + i))
                             definedLoopVariables.insert(baseReg + 3 + i);
+                    // FORGLOOP re-reads generator, state and control each step; a body writing them has no `for` spelling
+                    boost::unordered_flat_set<uint32_t> controlLoopBlocks;
+                    std::array<bool, 3> controlWritten{};
+                    if (block.lpTail->operation == LiftedOperation::FORGPREP && !earlyForExit && *block.loopLatch < m_currentFunction->basicBlocks.size()) {
+                        controlLoopBlocks = NaturalLoopBlocks(m_currentFunction->basicBlocks, block.dwBlockId, *block.loopLatch);
+                        controlWritten = LoopControlWrites(m_currentFunction->basicBlocks, controlLoopBlocks, block.dwBlockId, *block.loopLatch, baseReg);
+                    }
+                    bool lowerToWhile = std::ranges::any_of(controlWritten, std::identity{});
+                    const bool controlWasDefined[3] = {
+                        m_definedRegisters.contains(baseReg), m_definedRegisters.contains(baseReg + 1), m_definedRegisters.contains(baseReg + 2)
+                    };
 
                     {
                         LiftedOperand op;
@@ -5008,6 +5033,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                                         }))
                                                         m_currentFunction->SetVariableName(phi.operands[0].value.reg, phi.operands[0].ssaVersion, *name);
                                         }
+                        }
+                        if (lowerToWhile) {
+                            NameLoopControlVersions(controlLoopBlocks, baseReg, {"generator", "state", "control"});
+                            for (int r = baseReg; r <= baseReg + 2; ++r)
+                                m_definedRegisters.insert(r);
                         }
                         forNode->body = CreateBlock(co_await LiftControlFlow(bodyIdx, *block.loopLatch, visited));
                         m_definedRegisters = definedBeforeLoopBody;
@@ -5148,7 +5178,42 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         }
                     }
                     nodes.insert(nodes.end(), stmts.begin(), stmts.end());
-                    nodes.push_back(forNode);
+                    if (lowerToWhile && forNode->state && !forNode->loopVariables.empty()) {
+                        auto name = [](const std::string &text) { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(text)); };
+                        auto scope = Fission::MakeShared<BlockStatementNode>();
+                        scope->bEmitAsDoBlock = true;
+                        scope->body.push_back(Fission::MakeShared<VariableDeclarationNode>(name("generator"), forNode->generator));
+                        scope->body.push_back(Fission::MakeShared<VariableDeclarationNode>(name("state"), forNode->state));
+                        scope->body.push_back(
+                            Fission::MakeShared<VariableDeclarationNode>(name("control"), forNode->index ? forNode->index : Fission::MakeShared<NilLiteralNode>())
+                        );
+                        std::vector<std::shared_ptr<Expression>> variables;
+                        for (const auto &variable : forNode->loopVariables)
+                            variables.push_back(name(std::static_pointer_cast<IdentifierExpressionNode>(variable)->identifier->name));
+                        const std::string first = std::static_pointer_cast<IdentifierExpressionNode>(forNode->loopVariables.front())->identifier->name;
+                        auto step = Fission::MakeShared<CallExpressionNode>(
+                            name("generator"), std::vector<std::shared_ptr<Expression>>{name("state"), name("control")}, variables, false, false
+                        );
+                        step->bIsLocalDeclaration = true;
+                        auto done = Fission::MakeShared<IfStatementNode>();
+                        done->condition = Fission::MakeShared<BinaryExpressionNode>("==", name(first), Fission::MakeShared<NilLiteralNode>());
+                        done->thenBranch = Fission::MakeShared<BlockStatementNode>();
+                        done->thenBranch->body.push_back(Fission::MakeShared<BreakStatementNode>());
+                        auto whileNode = Fission::MakeShared<WhileStatementNode>();
+                        whileNode->condition = Fission::MakeShared<BooleanLiteralNode>(true);
+                        whileNode->body = Fission::MakeShared<BlockStatementNode>();
+                        whileNode->body->body.push_back(Fission::MakeShared<ExpressionStatementNode>(step));
+                        whileNode->body->body.push_back(done);
+                        whileNode->body->body.push_back(Fission::MakeShared<AssignmentStatementNode>(name("control"), name(first)));
+                        if (forNode->body)
+                            whileNode->body->body.insert(whileNode->body->body.end(), forNode->body->body.begin(), forNode->body->body.end());
+                        scope->body.push_back(whileNode);
+                        nodes.push_back(scope);
+                    } else
+                        nodes.push_back(forNode);
+                    for (int r = 0; lowerToWhile && r < 3; ++r)
+                        if (!controlWasDefined[r])
+                            m_definedRegisters.erase(baseReg + r);
                     for (int i = 0; i < numVars; ++i)
                         if (!definedLoopVariables.contains(baseReg + 3 + i))
                             m_definedRegisters.erase(baseReg + 3 + i);

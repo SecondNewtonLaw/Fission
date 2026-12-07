@@ -468,6 +468,8 @@ class ASTLifter : private ASTLifterFunctionState {
     void CollectCompoundAssignments();
     // Drops compounds whose right-hand side does not fully inline: a part left as a statement would run before the load.
     void KeepOrderedCompoundAssignments();
+    // names every version of R(base)..R(base+2) defined inside the loop, so body writes and reads share one local
+    void NameLoopControlVersions(const boost::unordered_flat_set<uint32_t> &loopBlocks, int base, const std::array<std::string, 3> &names);
     int32_t BlockOf(const LiftedInstruction *inst) const {
         const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
         if (instructions.empty() || inst < instructions.data() || inst >= instructions.data() + instructions.size())
