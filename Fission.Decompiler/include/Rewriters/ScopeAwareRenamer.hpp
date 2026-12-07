@@ -400,6 +400,15 @@ class ScopeAwareRenamer {
             WalkStmt(fn->lpFunctionBody, f);
             return;
         }
+        // a constructor field's key names a field, not a binding (see RenameExpr)
+        if (const auto table = AsLiteral<TableLiteralNode>(expr)) {
+            for (const auto &element : table->expressions)
+                if (element && element->nodeKind == ASTNodeKind::BinaryExpression && std::static_pointer_cast<BinaryExpressionNode>(element)->op == "=")
+                    WalkExpr(std::static_pointer_cast<BinaryExpressionNode>(element)->right, f);
+                else
+                    WalkExpr(element, f);
+            return;
+        }
         ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { WalkExpr(child, f); });
     }
 

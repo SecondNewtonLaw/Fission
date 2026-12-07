@@ -343,7 +343,7 @@ print(t.x, g, u[1], u.k, h, r.y, w))LUA";
     fuzz::EnableLuauFlags();
     const auto output = fuzz::FullDecompile(source).output;
     INFO(output);
-    for (const char *expected : {"= { x = v0 }", "= { v2, k = v2 }", "= { y = -v4 }"})
+    for (const char *expected : {"= { x = x }", "= { k, k = k }", "= { y = -v4 }"})
         CHECK(output.find(expected) != std::string::npos);
 }
 

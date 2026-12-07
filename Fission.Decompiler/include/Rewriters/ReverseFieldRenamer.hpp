@@ -65,7 +65,20 @@ class ReverseFieldRenamer {
         return id && id->identifier ? id->identifier->name : "";
     }
 
+    // `{ key = v3 }`: a constructor field names the local it stores
+    static void CollectTableFields(const std::shared_ptr<Expression> &expression, std::vector<std::pair<std::string, std::string>> &candidates) {
+        if (const auto table = AsLiteral<TableLiteralNode>(expression))
+            for (const auto &entry : table->expressions)
+                if (const auto field = std::dynamic_pointer_cast<BinaryExpressionNode>(entry); field && field->op == "=")
+                    if (const auto key = std::dynamic_pointer_cast<IdentifierExpressionNode>(field->left); key && key->identifier)
+                        if (const auto value = std::dynamic_pointer_cast<IdentifierExpressionNode>(field->right);
+                            value && value->identifier && IsAutoName(value->identifier->name) && ScopeAwareRenamer::IsBareIdentifier(key->identifier->name))
+                            candidates.emplace_back(value->identifier->name, ScopeAwareRenamer::LowerFirst(key->identifier->name));
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectTableFields(child, candidates); });
+    }
+
     static void CollectCandidate(const std::shared_ptr<Statement> &stmt, std::vector<std::pair<std::string, std::string>> &candidates) {
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expression) { CollectTableFields(expression, candidates); });
         auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt);
         if (!asn)
             return;

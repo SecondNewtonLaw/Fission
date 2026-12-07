@@ -1010,13 +1010,14 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         timeRewriter("Name Field Renamer", [&] { NameFieldRenamer{}.Run(liftedAST.statements); });
     }
     timeRewriter("Constructor Result Renamer", [&] { ConstructorResultRenamer{}.Run(liftedAST.statements); });
-    if (vanillaEnvironment && (flags & DecompilerFlags::AutoNameVariables) == DecompilerFlags::AutoNameVariables)
-        timeRewriter("Kind Renamer", [&] { KindRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Length Count Renamer", [&] { LengthCountRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Loop Variable Renamer", [&] { LoopVariableRenamer{}.Run(liftedAST.statements); });
-    // Assignment-based naming is weakest and runs after source-based naming.
+    // Assignment-based naming is weakest and runs after source-based naming; a field or global still names a
+    // local better than its value's kind.
     timeRewriter("Reverse Field Renamer", [&] { ReverseFieldRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Global Assignment Renamer", [&] { GlobalAssignmentRenamer{}.Run(liftedAST.statements); });
+    if (vanillaEnvironment && (flags & DecompilerFlags::AutoNameVariables) == DecompilerFlags::AutoNameVariables)
+        timeRewriter("Kind Renamer", [&] { KindRenamer{}.Run(liftedAST.statements); });
     // Fold branch assignments before scope blocks separate declarations from their diamonds.
     timeRewriter("If-Expression Folder", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
     // Value diamonds only become plain assignments after the if-expression fold, so the and-chain

@@ -283,6 +283,11 @@ class DeclarationHoister {
         case ASTNodeKind::BinaryExpression:
         case ASTNodeKind::TableBinaryExpression: {
             auto b = std::static_pointer_cast<BinaryExpressionNode>(e);
+            // `{key = v}`: the key names a field, not a binding
+            if (e->nodeKind == ASTNodeKind::BinaryExpression && b->op == "=") {
+                CollectExpr(b->right, scopeId);
+                break;
+            }
             CollectExpr(b->left, scopeId);
             CollectExpr(b->right, scopeId);
             break;
@@ -1258,6 +1263,10 @@ class DeclarationHoister {
         case ASTNodeKind::BinaryExpression:
         case ASTNodeKind::TableBinaryExpression: {
             auto b = std::static_pointer_cast<BinaryExpressionNode>(e);
+            if (e->nodeKind == ASTNodeKind::BinaryExpression && b->op == "=") {
+                CollectExprMentions(b->right, out);
+                return;
+            }
             CollectExprMentions(b->left, out);
             CollectExprMentions(b->right, out);
             return;
