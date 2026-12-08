@@ -180,6 +180,21 @@ class ScopeAwareRenamer {
                 }
             }
 
+            // a declaration nested in one block does not bind the same name in a sibling block or after it
+            {
+                std::vector<std::string> names;
+                for (const auto &[var, leaf] : candidates)
+                    names.push_back(var);
+                std::unordered_set<std::string> bound, unbound;
+                if (includeParams && enclosingFn)
+                    for (const auto &[idx, arg] : enclosingFn->argumentsNames)
+                        if (arg)
+                            if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
+                                bound.insert(id->identifier->name);
+                CollectUnboundMentions(scope, names, bound, unbound);
+                selfShadowing.insert(unbound.begin(), unbound.end());
+            }
+
             std::unordered_map<std::string, int> leafClaims;
             for (const auto &[var, leaf] : candidates)
                 leafClaims[leaf]++;
@@ -221,6 +236,47 @@ class ScopeAwareRenamer {
         for (const auto &fn : fns)
             if (fn->lpFunctionBody)
                 ProcessScope(fn->lpFunctionBody->body, root, detect, usedNames, usedReady, includeParams, fn);
+    }
+
+    // Adds to `out` each of `names` that a statement of `block` mentions where no declaration before it, in this block or an
+    // enclosing one, binds it.
+    static void CollectUnboundMentions(
+        const std::vector<std::shared_ptr<Statement>> &block, const std::vector<std::string> &names, std::unordered_set<std::string> bound,
+        std::unordered_set<std::string> &out
+    ) {
+        for (const auto &s : block) {
+            if (!s)
+                continue;
+            std::unordered_map<std::string, int> declared;
+            if (s->nodeKind == ASTNodeKind::VariableDeclaration || s->nodeKind == ASTNodeKind::ExpressionStatement ||
+                s->nodeKind == ASTNodeKind::FunctionDeclarationNode)
+                CountScopeDecls(s, declared);
+            bool hasBlocks = false;
+            ForEachChildBlock(s, [&](const std::vector<std::shared_ptr<Statement>> &) { hasBlocks = true; });
+            for (const auto &name : names) {
+                if (bound.contains(name) || out.contains(name) || declared.contains(name))
+                    continue;
+                bool mentioned = false;
+                if (!hasBlocks)
+                    mentioned = MentionsFree(s, name);
+                else
+                    ForEachStatementExpression(s, [&](const std::shared_ptr<Expression> &e) {
+                        mentioned = mentioned || (e && MentionsFree(Fission::MakeShared<ExpressionStatementNode>(e), name));
+                    });
+                if (mentioned)
+                    out.insert(name);
+            }
+            if (hasBlocks) {
+                auto inner = bound;
+                ForEachLoopBinding(s, [&](const std::shared_ptr<Expression> &binding) {
+                    if (const auto id = NodeCast<IdentifierExpressionNode>(binding); id && id->identifier)
+                        inner.insert(id->identifier->name);
+                });
+                ForEachChildBlock(s, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectUnboundMentions(body, names, inner, out); });
+            }
+            for (const auto &[name, count] : declared)
+                bound.insert(name);
+        }
     }
 
     // A read of `name` not bound by a closure on the way down.
