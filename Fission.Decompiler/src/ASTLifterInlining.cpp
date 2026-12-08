@@ -2317,7 +2317,12 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
         };
         // The walk here crosses a whole call argument run (the register-pressure case builds ten 19-term
         // sums), which is longer than the short-chain cap the ordering checks use.
-        const bool rendersAtSameUse = ShouldInline(&insts[k]) && &insts[k] != calleeOfUse() && InlinedChainInto(insts[k], use, 256).has_value();
+        const auto sameUseEntry =
+            ShouldInline(&insts[k]) && &insts[k] != calleeOfUse() ? InlinedChainInto(insts[k], use, 256) : std::optional<SSARef>{};
+        // an operand ahead of `def` in the use (`a * 31 + f()` built after the call) evaluates before it once rendered
+        const auto defRank = sameUseEntry && defValue && use == directUse ? InputRank(*use, *defValue) : std::nullopt;
+        const auto entryRank = defRank ? InputRank(*use, *sameUseEntry) : std::nullopt;
+        const bool rendersAtSameUse = sameUseEntry && !(defRank && entryRank && *entryRank < *defRank);
         if (!rendersAtSameUse && (CanOperationRaise(insts[k].operation) || KeyMayRaise(insts[k])) && !elementAfterDef(insts[k])) {
             ExplainKeep(def, "intervening evaluation can raise", use, &insts[k]);
             return true;

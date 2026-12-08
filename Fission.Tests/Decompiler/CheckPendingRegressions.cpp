@@ -1152,6 +1152,40 @@ print(pcall(f, 3, 1)))LUA";
     CheckTraceWith(source, 0, 0, flags);
 }
 
+TEST_CASE("An inlined call stays ahead of an operand the inlined body reads after it", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function triple(x)
+    return x, x + 1, x + 2
+end
+local function mix(a, b)
+    return b + ((a - a) + a)
+end
+local function f(a, b, ...)
+    local sum = (... or 0)
+    local pending = {}
+    local function voice(amount, ...)
+        a = (a * 31 + amount) % 9973
+        return mix(math.max(sum + -1, (if 0.5 == a then b else a)), bit32.bor((amount or sum) % 256, 85))
+    end
+    local function bump(input)
+        a = (a * 31 + input) % 9973
+        return -3 % 7
+    end
+    local buf = { -3 }
+    for pass = 1, #buf do
+        for step = 0, 7, 3 do
+            b = (b * 7 + bump(math.max(-pass, math.min(b + b, sum - sum))) + bump(voice(-3))) % 9973
+            if (if pass < a and step == a then b else select(2, triple(10))) <= step then
+            end
+            return a - sum
+        end
+        pending[#pending + 1] = nil
+    end
+end
+print(pcall(f, 3, 4)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 2, 0, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
