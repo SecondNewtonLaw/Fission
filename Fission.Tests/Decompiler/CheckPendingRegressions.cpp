@@ -945,3 +945,11 @@ TEST_CASE("A closing if whose body returns keeps its arm ahead of the fallback r
     CHECK_FALSE(lifting_semantics_test::Contains(output, "if not "));
     CheckRecompilesIdentically(source, 1);
 }
+TEST_CASE("Both arms of a test fill the same bare local before its copied return", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local function pick(a, b)\n    local out\n    if not (a < b) then\n        out = \"x\"\n    else\n        out = \"y\"\n    end\n    return out\nend\n"
+                               "print(pick(1, 2), pick(2, 1), pick(0 / 0, 1))";
+    const auto output = DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "return \"y\""));
+    CheckRecompilesIdentically(source, 1);
+}

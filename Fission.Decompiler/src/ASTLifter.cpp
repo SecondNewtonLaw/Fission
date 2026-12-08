@@ -7138,7 +7138,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         freshLocal = true;
                     }
                     // the bare `local` an unread nil load declared is the variable this write fills
-                    if (UnreadNilDeclaration(m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, current.version - 1}))) {
+                    if (UnreadNilDeclaration(here >= 0 ? ReachingDefinition(current, here)
+                                                       : m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, current.version - 1}))) {
                         isDefined = true;
                         freshLocal = false;
                         fillsDeclaration = true;

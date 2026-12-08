@@ -212,38 +212,72 @@ bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
     if (const auto read = m_currentFunction->users.find(current);
         read != m_currentFunction->users.end() && std::ranges::any_of(read->second, [&](const LiftedInstruction *user) { return m_livePhis.contains(user); }))
         return true;
-    if (!m_dominators)
-        m_dominators = AnalyzeDenominators(*m_currentFunction);
-    const auto dominates = [&](int32_t block) {
-        for (int32_t cursor = here; cursor >= 0;) {
-            if (cursor == block)
-                return true;
-            const auto it = m_dominators->find(cursor);
-            if (it == m_dominators->end() || it->second.idom == cursor)
-                return false;
-            cursor = it->second.idom;
-        }
-        return false;
-    };
     for (int32_t version = 1; version < current.version; ++version) {
         const auto *older = m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, version});
         if (!older || (older->operation != LiftedOperation::PHI && ShouldInline(older)))
             continue;
-        int32_t there = BlockOf(older);
-        if (older->operation == LiftedOperation::PHI) {
-            // a merge nothing reads carries no local
-            if (!m_livePhis.contains(older))
-                continue;
-            const auto &blocks = m_currentFunction->basicBlocks;
-            const auto merge = std::ranges::find_if(blocks, [&](const BasicBlock &candidate) {
-                return !candidate.phiNodes.empty() && older >= candidate.phiNodes.data() && older < candidate.phiNodes.data() + candidate.phiNodes.size();
-            });
-            there = merge == blocks.end() ? -1 : static_cast<int32_t>(merge->dwBlockId);
-        }
-        if (there < 0 || dominates(there))
+        // a merge nothing reads carries no local
+        if (older->operation == LiftedOperation::PHI && !m_livePhis.contains(older))
+            continue;
+        const int32_t there = DefinitionBlock(older);
+        if (there < 0 || BlockDominates(there, here))
             return true;
     }
     return false;
+}
+bool ASTLifter::BlockDominates(int32_t dominator, int32_t block) {
+    const auto &blocks = m_currentFunction->basicBlocks;
+    if (m_dominatorIntervals.size() != blocks.size()) {
+        if (!m_dominators)
+            m_dominators = AnalyzeDenominators(*m_currentFunction);
+        m_dominatorIntervals.assign(blocks.size(), {-1, -1});
+        int32_t clock = 0;
+        std::vector<std::pair<int32_t, size_t>> stack;
+        for (const auto &[id, info] : *m_dominators) {
+            if ((info.idom >= 0 && info.idom != id) || id < 0 || static_cast<size_t>(id) >= blocks.size() || m_dominatorIntervals[id].first >= 0)
+                continue;
+            m_dominatorIntervals[id].first = clock++;
+            stack.emplace_back(id, 0);
+            while (!stack.empty()) {
+                auto &[node, next] = stack.back();
+                const auto found = m_dominators->find(node);
+                if (found != m_dominators->end() && next < found->second.children.size()) {
+                    const int32_t child = found->second.children[next++];
+                    if (child >= 0 && static_cast<size_t>(child) < blocks.size() && m_dominatorIntervals[child].first < 0) {
+                        m_dominatorIntervals[child].first = clock++;
+                        stack.emplace_back(child, 0);
+                    }
+                    continue;
+                }
+                m_dominatorIntervals[node].second = clock++;
+                stack.pop_back();
+            }
+        }
+    }
+    if (dominator < 0 || block < 0 || static_cast<size_t>(dominator) >= blocks.size() || static_cast<size_t>(block) >= blocks.size())
+        return false;
+    const auto [outerIn, outerOut] = m_dominatorIntervals[dominator];
+    const auto [innerIn, innerOut] = m_dominatorIntervals[block];
+    return outerIn >= 0 && innerIn >= 0 && outerIn <= innerIn && innerOut <= outerOut;
+}
+int32_t ASTLifter::DefinitionBlock(const LiftedInstruction *definition) {
+    if (definition->operation != LiftedOperation::PHI)
+        return BlockOf(definition);
+    if (m_phiBlocks.empty())
+        for (const auto &candidate : m_currentFunction->basicBlocks)
+            for (const auto &phi : candidate.phiNodes)
+                m_phiBlocks.emplace(&phi, static_cast<int32_t>(candidate.dwBlockId));
+    const auto found = m_phiBlocks.find(definition);
+    return found == m_phiBlocks.end() ? -1 : found->second;
+}
+// versions are numbered in dominator-tree order, so the newest older version whose block dominates `here` reaches it
+const LiftedInstruction *ASTLifter::ReachingDefinition(const SSARef &current, int32_t here) {
+    for (int32_t version = current.version - 1; version >= 1; --version) {
+        const auto *older = m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, version});
+        if (const int32_t there = older ? DefinitionBlock(older) : -1; there >= 0 && BlockDominates(there, here))
+            return older;
+    }
+    return nullptr;
 }
 bool ASTLifter::BeginsDebugLocal(const LiftedInstruction &inst, int32_t reg) const {
     if (m_currentFunction->debugLocalInitializers.contains({inst.instructionIndex, reg}))
@@ -732,9 +766,10 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     // a write over an unread nil load fills the bare `local` that load declared
     if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && ownDef.version > 1 && !inlinedCode(inst) &&
         SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
-        if (const auto *previous = m_currentFunction->GetDefinition({LiftedOperandType::Register, {ownDef.regIndex}, ownDef.version - 1})) {
+        if (const auto *previous = ReachingDefinition(ownDef, BlockOf(inst))) {
             bool fills = UnreadNilDeclaration(previous);
-            if (!fills && previous->operation == LiftedOperation::PHI && !m_currentFunction->users.contains({ownDef.regIndex, ownDef.version - 1}))
+            if (!fills && previous->operation == LiftedOperation::PHI &&
+                !m_currentFunction->users.contains({ownDef.regIndex, previous->operands[0].ssaVersion}))
                 for (size_t i = 1; i < previous->operands.size() && !fills; ++i)
                     if (previous->operands[i].type == LiftedOperandType::Register)
                         fills = UnreadNilDeclaration(m_currentFunction->GetDefinition(previous->operands[i]));
