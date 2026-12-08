@@ -4534,7 +4534,17 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         loopBlocks = NaturalLoopBlocks(m_currentFunction->basicBlocks, block.dwBlockId, latchIdx);
                         controlWritten = LoopControlWrites(m_currentFunction->basicBlocks, loopBlocks, block.dwBlockId, latchIdx, controlBase);
                     }
-                    const bool lowerToWhile = std::ranges::any_of(controlWritten, std::identity{});
+                    // a back edge testing another register window repeats on its own registers, not on the header's
+                    const LiftedInstruction *shiftedLatch = nullptr;
+                    if (latchIdx < m_currentFunction->basicBlocks.size())
+                        if (const auto *tail = m_currentFunction->basicBlocks[latchIdx].lpTail; tail && tail->operation == LiftedOperation::FORNLOOP &&
+                                                                                                 tail->operands.size() > 1 && tail->operands[1].value.imm.n != 0 &&
+                                                                                                 tail->operands[0].value.reg != controlBase)
+                            shiftedLatch = tail;
+                    if (shiftedLatch && (loopBlocks.empty() || !m_currentFunction->implicitUses.contains(shiftedLatch) ||
+                                         m_currentFunction->implicitUses.at(shiftedLatch).size() < 3))
+                        throw Fission::DecompilerError("numeric loop back edge on a shifted register window has no loop spelling");
+                    const bool lowerToWhile = shiftedLatch || std::ranges::any_of(controlWritten, std::identity{});
                     const bool limitWasDefined = m_definedRegisters.contains(controlBase), stepWasDefined = m_definedRegisters.contains(controlBase + 1);
 
                     auto forNode = Fission::MakeShared<ForNumericNode>();
@@ -4777,8 +4787,70 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             scope->body.push_back(Fission::MakeShared<VariableDeclarationNode>(name(local), value));
                             return [&name, text = std::string(local)] { return name(text); };
                         };
-                        const auto limitExpr = bound(forNode->maxIncreased, controlWritten[0], "limit");
-                        const auto stepExpr = bound(forNode->increaseBy, controlWritten[1], "step");
+                        const int windowWrite = shiftedLatch ? shiftedLatch->operands[0].value.reg + 2 - controlBase : -1;
+                        const auto limitExpr = bound(forNode->maxIncreased, controlWritten[0] || windowWrite == 0, "limit");
+                        const auto stepExpr = bound(forNode->increaseBy, controlWritten[1] || windowWrite == 1, "step");
+                        // FORNLOOP adds step to the index, then repeats while step > 0 ? index <= limit : limit <= index
+                        auto rangeTest = [](const std::shared_ptr<Expression> &limit, const std::shared_ptr<Expression> &step,
+                                            const std::shared_ptr<Expression> &index) -> std::shared_ptr<Expression> {
+                            auto up = Fission::MakeShared<BinaryExpressionNode>("<=", index, limit);
+                            auto down = Fission::MakeShared<BinaryExpressionNode>("<=", CloneExpression(limit), CloneExpression(index));
+                            if (const auto literal = NodeCast<NumberLiteralNode>(step))
+                                return literal->value > 0 ? std::shared_ptr<Expression>(up) : std::shared_ptr<Expression>(down);
+                            return Fission::MakeShared<IfExpressionNode>(
+                                Fission::MakeShared<BinaryExpressionNode>(">", step, Fission::MakeShared<NumberLiteralNode>(0.0)), up, down
+                            );
+                        };
+                        if (shiftedLatch) {
+                            // a `continue` would skip the back edge's own step and test
+                            const auto continues = [](this const auto &self, const std::shared_ptr<BlockStatementNode> &block) -> bool {
+                                for (const auto &statement : block ? block->body : std::vector<std::shared_ptr<Statement>>{}) {
+                                    if (NodeCast<ContinueStatementNode>(statement))
+                                        return true;
+                                    if (const auto nested = NodeCast<BlockStatementNode>(statement); nested && self(nested))
+                                        return true;
+                                    if (const auto branch = NodeCast<IfStatementNode>(statement); branch && (self(branch->thenBranch) || self(branch->elseBranch)))
+                                        return true;
+                                }
+                                return false;
+                            };
+                            if (continues(forNode->lpLoopBody))
+                                throw Fission::DecompilerError("numeric loop back edge on a shifted register window is reached by a continue");
+                            const auto &windowVersions = m_currentFunction->implicitUses.at(shiftedLatch);
+                            auto windowValue = [&](int slot) -> std::shared_ptr<Expression> {
+                                const int reg = shiftedLatch->operands[0].value.reg + slot;
+                                if (reg == controlBase)
+                                    return limitExpr();
+                                if (reg == controlBase + 1)
+                                    return stepExpr();
+                                if (reg == controlBase + 2)
+                                    return name(indexName);
+                                LiftedOperand operand{};
+                                operand.type = LiftedOperandType::Register;
+                                operand.value.reg = static_cast<uint8_t>(reg);
+                                operand.ssaVersion = windowVersions[slot];
+                                auto value = LiftExpression(operand);
+                                if (!NodeCast<IdentifierExpressionNode>(value) && !(slot < 2 && NodeCast<NumberLiteralNode>(value)))
+                                    throw Fission::DecompilerError("numeric loop back edge on a shifted register window reads an unnamed register");
+                                return value;
+                            };
+                            const auto windowLimit = windowValue(0), windowStep = windowValue(1), windowIndex = windowValue(2);
+                            auto body = forNode->lpLoopBody ? forNode->lpLoopBody : Fission::MakeShared<BlockStatementNode>();
+                            body->body.push_back(Fission::MakeShared<CompoundBinaryExpressionNode>("+", windowIndex, windowStep));
+                            auto repeat = Fission::MakeShared<RepeatStatementNode>();
+                            repeat->body = body;
+                            repeat->condition = Fission::MakeShared<UnaryExpressionNode>(
+                                "not", rangeTest(CloneExpression(windowLimit), CloneExpression(windowStep), CloneExpression(windowIndex))
+                            );
+                            auto entry = Fission::MakeShared<IfStatementNode>();
+                            auto initial = [](const std::shared_ptr<Expression> &value, const auto &bound) {
+                                return NodeCast<NumberLiteralNode>(value) ? CloneExpression(value) : bound();
+                            };
+                            entry->condition = rangeTest(initial(forNode->maxIncreased, limitExpr), initial(forNode->increaseBy, stepExpr), name(indexName));
+                            entry->thenBranch = Fission::MakeShared<BlockStatementNode>();
+                            entry->thenBranch->body.push_back(repeat);
+                            scope->body.push_back(entry);
+                        } else {
                         auto ascending = [&] { return Fission::MakeShared<BinaryExpressionNode>("<=", name(indexName), limitExpr()); };
                         auto descending = [&] { return Fission::MakeShared<BinaryExpressionNode>(">=", name(indexName), limitExpr()); };
                         auto whileNode = Fission::MakeShared<WhileStatementNode>();
@@ -4800,6 +4872,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         else
                             whileNode->body->body.push_back(Fission::MakeShared<CompoundBinaryExpressionNode>("+", name(indexName), stepExpr()));
                         scope->body.push_back(whileNode);
+                        }
                         nodes.push_back(scope);
                         if (!limitWasDefined)
                             m_definedRegisters.erase(controlBase);

@@ -873,6 +873,29 @@ TEST_CASE("CFG: a jump to a FORNLOOP without back edge leaves the loop", "[CFG][
     integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2});
 }
 
+TEST_CASE("CFG: a FORNLOOP on a shifted register window repeats on its own registers", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_LOADN, 0, 0);
+    builder.emitAD(LOP_LOADN, 1, 5);
+    builder.emitAD(LOP_LOADN, 2, 1);
+    builder.emitAD(LOP_LOADN, 3, 1);
+    builder.emitAD(LOP_FORNPREP, 1, 3);
+    builder.emitABC(LOP_ADD, 4, 3, 3);
+    builder.emitABC(LOP_ADD, 0, 0, 4);
+    SECTION("One register up") { builder.emitAD(LOP_FORNLOOP, 2, -3); }
+    SECTION("One register down") { builder.emitAD(LOP_FORNLOOP, 0, -3); }
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(5, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode());
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2});
+}
+
 TEST_CASE("CFG: reachable fallthrough is rejected through decompiler API", "[CFG][Safety][Integration]") {
     EnableLuauFFlagsOnce();
     Luau::BytecodeBuilder builder;
