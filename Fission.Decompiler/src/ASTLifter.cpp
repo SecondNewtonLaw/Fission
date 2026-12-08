@@ -1435,6 +1435,11 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     add(global.operands[1].value.imm.k);
                 else if (global.operation == LiftedOperation::GETIMPORT && global.operands.size() >= 3)
                     add(static_cast<int32_t>(global.operands[2].value.imm.u >> 20) & 1023);
+                else if ((global.operation == LiftedOperation::FASTCALL || global.operation == LiftedOperation::FASTCALL1 ||
+                          global.operation == LiftedOperation::FASTCALL2 || global.operation == LiftedOperation::FASTCALL2K ||
+                          global.operation == LiftedOperation::FASTCALL3) &&
+                         !global.operands.empty())
+                    m_fastcalledBuiltins.insert(global.operands[0].value.imm.n);
             for (const auto &child : function.subfunctions)
                 collectGlobals(child);
         };

@@ -886,3 +886,15 @@ TEST_CASE("A bracketed string index keeps its own object register", "[Decompiler
     CheckRecompilesIdentically(bracketed, 1);
     CheckRecompilesIdentically(dotted, 1);
 }
+TEST_CASE("A builtin read through a bracketed library alias does not become a fastcall", "[Decompiler][CheckPending][Roundtrip]") {
+    const auto source = [](const char *index) {
+        return std::string("local lib = bit32\nlocal mix = lib") + index + "\nlocal keep = lib" + index + "\nlocal function hash(h, x)\n    return keep(mix(h, math.floor(x)), 65535)\nend\n"
+               "print(hash(7, 3.5), hash(9, 12.25))";
+    };
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto bracketOutput = DecompileWith(source("[\"bxor\"]"), 1, 1, flags), dotOutput = DecompileWith(source(".bxor"), 1, 1, flags);
+    INFO(bracketOutput << "\n---\n" << dotOutput);
+    CHECK(lifting_semantics_test::Contains(bracketOutput, "[\"bxor\"]"));
+    CHECK_FALSE(lifting_semantics_test::Contains(dotOutput, "[\"bxor\"]"));
+    CheckRecompilesIdentically(source("[\"bxor\"]"), 1);
+}

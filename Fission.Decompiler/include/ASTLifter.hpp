@@ -41,6 +41,8 @@ struct ASTLifterFunctionState {
     bool m_hasClasses = false;
     boost::unordered_flat_set<int32_t> m_definedRegisters;
     std::unordered_set<std::string> m_globalNames;
+    // builtin ids some FASTCALL in this function or its children invokes
+    std::unordered_set<int32_t> m_fastcalledBuiltins;
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_pinnedRegisters;
     // Captured-register declarations must remain before their closures.
     boost::unordered_flat_set<int32_t> m_capturedRegisters;
@@ -458,6 +460,8 @@ class ASTLifter : private ASTLifterFunctionState {
     // whether a write of `current` at `here` assigns an existing variable: a predeclared register, a value a read merge joins,
     // or an older named value of the register defined in a block dominating `here`
     bool OlderLocalEncloses(const SSARef &current, int32_t here);
+    // whether `object.key` names a builtin of a library alias that no FASTCALL in scope invokes, so the source indexed it with brackets
+    bool UnresolvedBuiltinMember(const LiftedInstruction *object, const std::string &key) const;
     bool RegisterHeldAfterUse(int32_t reg, const LiftedInstruction *user, const std::function<bool(const LiftedInstruction *)> &inlined) const;
     // The one instruction reading `ref`, not counting a table's own population stores or a fastcall peeking at its arguments.
     const LiftedInstruction *ValueReader(const SSARef &ref) const;

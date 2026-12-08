@@ -238,7 +238,8 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
                 const auto &key = ConstantAt(current->operands[2].value.imm.k);
                 // `t.k` into a temporary evaluates `t` in that same register; `t["k"]` takes a fresh one for it
                 const auto *object = current->operands[1].type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(current->operands[1]) : nullptr;
-                if (object && object != current && current->operands[1].value.reg != current->operands[0].value.reg && ShouldInline(object) && ShouldInline(current))
+                if ((object && object != current && current->operands[1].value.reg != current->operands[0].value.reg && ShouldInline(object) && ShouldInline(current)) ||
+                    UnresolvedBuiltinMember(object, std::get<std::string>(key.constantData)))
                     value = Fission::MakeShared<IndexExpressionNode>(value, ConstantLiteral(current->operands[2].value.imm.k));
                 else
                     value = Fission::MakeShared<MemberExpressionNode>(value, std::get<std::string>(key.constantData));
@@ -461,6 +462,30 @@ static bool IsBuiltinName(const std::string &name) {
         return all;
     }();
     return names.contains(name);
+}
+
+bool ASTLifter::UnresolvedBuiltinMember(const LiftedInstruction *object, const std::string &key) const {
+    static const auto ids = [] {
+        std::unordered_map<std::string, int32_t> all;
+        for (int id = LBF_NONE + 1; id < 256; ++id)
+            if (auto builtin = GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(id)); !builtin.starts_with("Unknown_"))
+                all.emplace(std::move(builtin), id);
+        return all;
+    }();
+    // a function built without optimization fastcalls nothing, so the missing FASTCALL says nothing about the source
+    if (m_fastcalledBuiltins.empty())
+        return false;
+    for (int hops = 0; object && object->operation == LiftedOperation::MOVE && object->operands.size() > 1 && hops < 8; ++hops)
+        object = m_currentFunction->GetDefinition(object->operands[1]);
+    if (!object || object->operation != LiftedOperation::GETIMPORT || object->operands.size() < 3 || (object->operands[2].value.imm.u >> 30) != 1)
+        return false;
+    const auto &constants = m_currentFunction->lpLiftedFunction->lpDeserialized->constants;
+    const auto global = static_cast<size_t>(object->operands[2].value.imm.u >> 20) & 1023;
+    if (global >= constants.size() || constants[global].kType != LUA_TSTRING)
+        return false;
+    // `lib.f` through a local alias of the library resolves to the builtin and fastcalls; `lib["f"]` does not
+    const auto id = ids.find(std::get<std::string>(constants[global].constantData) + "." + key);
+    return id != ids.end() && !m_fastcalledBuiltins.contains(id->second);
 }
 
 static std::string PathText(const std::shared_ptr<Expression> &expression) {
