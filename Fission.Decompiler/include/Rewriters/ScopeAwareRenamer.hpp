@@ -100,7 +100,7 @@ class ScopeAwareRenamer {
 
         static constexpr std::string_view prefix = "Fission: INFO: binding '";
         std::erase_if(scope, [&](const std::shared_ptr<Statement> &statement) {
-            const auto comment = std::dynamic_pointer_cast<CommentNode>(statement);
+            const auto comment = NodeCast<CommentNode>(statement);
             if (!comment || !comment->bIsInformational || !comment->comment.starts_with(prefix))
                 return false;
             const auto end = comment->comment.find('\'', prefix.size());
@@ -139,14 +139,14 @@ class ScopeAwareRenamer {
             if (includeParams && enclosingFn)
                 for (const auto &[idx, arg] : enclosingFn->argumentsNames)
                     if (arg)
-                        if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
+                        if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
                             scopeDecls[id->identifier->name]++;
 
             // `local x = x * 10` shadows an outer x its initializer still reads; renaming would retarget that read
             std::unordered_set<std::string> selfShadowing;
             for (const auto &s : scope)
-                if (const auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(s); decl && decl->value)
-                    if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier); id && id->identifier) {
+                if (const auto decl = NodeCast<VariableDeclarationNode>(s); decl && decl->value)
+                    if (const auto id = NodeCast<IdentifierExpressionNode>(decl->identifier); id && id->identifier) {
                         bool reads = false;
                         auto check = [&](const std::shared_ptr<Identifier> &read) { reads = reads || (read && read->name == id->identifier->name); };
                         WalkExpr(decl->value, check);
@@ -161,7 +161,7 @@ class ScopeAwareRenamer {
                 if (includeParams && enclosingFn)
                     for (const auto &[idx, arg] : enclosingFn->argumentsNames)
                         if (arg)
-                            if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
+                            if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
                                 pending.erase(id->identifier->name);
                 for (const auto &s : scope) {
                     if (pending.empty())
@@ -352,7 +352,7 @@ class ScopeAwareRenamer {
         for (const auto &[idx, arg] : fn->argumentsNames) {
             if (!arg)
                 continue;
-            if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
+            if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
                 if (keys.contains(id->identifier->name))
                     bound.insert(id->identifier->name);
         }

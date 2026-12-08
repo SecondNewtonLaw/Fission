@@ -31,9 +31,9 @@ class ScopeBlockIntroducer {
         std::vector<std::shared_ptr<Statement>> rebuilt;
         for (auto &stmt : body) {
             bool flattened = false;
-            if (auto block = std::dynamic_pointer_cast<BlockStatementNode>(stmt); block && block->bEmitAsDoBlock) {
+            if (auto block = NodeCast<BlockStatementNode>(stmt); block && block->bEmitAsDoBlock) {
                 const bool hasImpl = std::any_of(block->body.begin(), block->body.end(), [](const std::shared_ptr<Statement> &child) {
-                    const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(child);
+                    const auto fn = NodeCast<FunctionDeclarationNode>(child);
                     return fn && fn->bIsHoistedImpl;
                 });
                 if (hasImpl) {
@@ -56,11 +56,11 @@ class ScopeBlockIntroducer {
     static void CollectExprRefs(const std::shared_ptr<Expression> &expr, std::unordered_set<std::string> &refs) {
         if (!expr)
             return;
-        if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr); id && id->identifier) {
+        if (auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier) {
             refs.insert(id->identifier->name);
             return;
         }
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(expr)) {
+        if (auto fn = NodeCast<FunctionDeclarationNode>(expr)) {
             refs.insert(fn->capturedNames.begin(), fn->capturedNames.end());
             return;
         }
@@ -73,22 +73,22 @@ class ScopeBlockIntroducer {
     static void CollectStatementRefs(const std::shared_ptr<Statement> &stmt, std::unordered_set<std::string> &refs) {
         if (!stmt)
             return;
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt)) {
+        if (auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
             refs.insert(fn->capturedNames.begin(), fn->capturedNames.end());
             return;
         }
-        if (auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
+        if (auto declaration = NodeCast<VariableDeclarationNode>(stmt)) {
             CollectExprRefs(declaration->value, refs); // the declared identifier is the binding, not a read
             return;
         }
-        if (auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
-            if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration) {
+        if (auto expression = NodeCast<ExpressionStatementNode>(stmt)) {
+            if (auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration) {
                 CollectExprRefs(call->callee, refs);
                 for (const auto &arg : call->arguments)
                     CollectExprRefs(arg, refs);
                 return;
             }
-            if (auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration) {
+            if (auto call = NodeCast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration) {
                 CollectExprRefs(call->calledOn, refs);
                 for (const auto &arg : call->arguments)
                     CollectExprRefs(arg, refs);
@@ -109,19 +109,19 @@ class ScopeBlockIntroducer {
         if (!stmt)
             return;
         ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) {
-            const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(expr);
+            const auto fn = NodeCast<FunctionDeclarationNode>(expr);
             if (!fn || !fn->lpFunctionBody)
                 return;
             ScopeDeclarations(fn->lpFunctionBody->body);
         });
-        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->lpFunctionBody) {
+        if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->lpFunctionBody) {
             ScopeDeclarations(fn->lpFunctionBody->body);
             return;
         }
         // A repeat body is not a closed scope: its `until` condition is evaluated inside it and may
         // read a body local. ProcessList gets those condition refs as live-out; the interval pass
         // does not, so scoping the list here would hide the binding from the condition.
-        if (const auto repeat = std::dynamic_pointer_cast<RepeatStatementNode>(stmt); repeat && repeat->body) {
+        if (const auto repeat = NodeCast<RepeatStatementNode>(stmt); repeat && repeat->body) {
             for (const auto &child : repeat->body->body)
                 RecurseFunctionBodies(child);
             return;
@@ -134,13 +134,13 @@ class ScopeBlockIntroducer {
     static bool IsModuleLevel(const std::shared_ptr<Statement> &stmt) {
         if (!stmt)
             return false;
-        if (std::dynamic_pointer_cast<ClassDeclarationNode>(stmt) != nullptr)
+        if (NodeCast<ClassDeclarationNode>(stmt) != nullptr)
             return true;
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt); declaration && declaration->bExported)
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(stmt); declaration && declaration->bExported)
             return true;
-        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bExported)
+        if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bExported)
             return true;
-        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bIsHoistedImpl)
+        if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bIsHoistedImpl)
             return true;
         return false;
     }
@@ -149,18 +149,18 @@ class ScopeBlockIntroducer {
     static bool IsDeclarationOnly(const std::shared_ptr<Statement> &stmt) {
         if (!stmt)
             return true;
-        if (std::dynamic_pointer_cast<CommentNode>(stmt) != nullptr)
+        if (NodeCast<CommentNode>(stmt) != nullptr)
             return true;
-        if (std::dynamic_pointer_cast<VariableDeclarationNode>(stmt) != nullptr)
+        if (NodeCast<VariableDeclarationNode>(stmt) != nullptr)
             return true;
-        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration)
+        if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration)
             return true;
-        const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt);
+        const auto expression = NodeCast<ExpressionStatementNode>(stmt);
         if (!expression)
             return false;
-        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+        if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
             return true;
-        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+        if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
             return true;
         return false;
     }
@@ -169,24 +169,24 @@ class ScopeBlockIntroducer {
     static void CollectDeclaredNames(const std::shared_ptr<Statement> &stmt, std::vector<std::string> &out) {
         if (!stmt)
             return;
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
-            if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier); id && id->identifier)
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(stmt)) {
+            if (const auto id = NodeCast<IdentifierExpressionNode>(declaration->identifier); id && id->identifier)
                 out.push_back(id->identifier->name);
             return;
         }
-        if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && !fn->bAnonymousInline) {
+        if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && !fn->bAnonymousInline) {
             out.push_back(fn->functionName);
             return;
         }
         const auto collectRets = [&](const std::vector<std::shared_ptr<Expression>> &rets) {
             for (const auto &ret : rets)
-                if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(ret); id && id->identifier)
+                if (const auto id = NodeCast<IdentifierExpressionNode>(ret); id && id->identifier)
                     out.push_back(id->identifier->name);
         };
-        if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
-            if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+        if (const auto expression = NodeCast<ExpressionStatementNode>(stmt)) {
+            if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
                 collectRets(call->rets);
-            else if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+            else if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
                 collectRets(call->rets);
         }
     }
@@ -351,7 +351,7 @@ class ScopeBlockIntroducer {
             for (size_t i = 0; i < n; ++i) {
                 if (!declName[i].empty() && seen.count(declName[i]) != 0) {
                     size_t cut = i;
-                    while (cut > segStart && std::dynamic_pointer_cast<CommentNode>(stmts[cut - 1]) != nullptr)
+                    while (cut > segStart && NodeCast<CommentNode>(stmts[cut - 1]) != nullptr)
                         --cut;
                     if (cut > segStart) {
                         cuts.push_back(cut);
@@ -432,9 +432,9 @@ class ScopeBlockIntroducer {
         for (size_t i = n; i-- > 0;) {
             if (declName[i].empty() || !crossing[i] || previousDeclaration[i] == n || !CanDemoteLocal(stmts[i]))
                 continue;
-            const bool initializerCapturesPrevious = captures[i].contains(declName[i]) && !std::dynamic_pointer_cast<FunctionDeclarationNode>(stmts[i]);
+            const bool initializerCapturesPrevious = captures[i].contains(declName[i]) && !NodeCast<FunctionDeclarationNode>(stmts[i]);
             const bool previousFunctionCapturesSelf =
-                captures[previousDeclaration[i]].contains(declName[i]) && std::dynamic_pointer_cast<FunctionDeclarationNode>(stmts[previousDeclaration[i]]);
+                captures[previousDeclaration[i]].contains(declName[i]) && NodeCast<FunctionDeclarationNode>(stmts[previousDeclaration[i]]);
             if (initializerCapturesPrevious || previousFunctionCapturesSelf ||
                 std::any_of(captures.begin() + previousDeclaration[i] + 1, captures.begin() + i, [&](const auto &names) {
                     return names.contains(declName[i]);
@@ -467,7 +467,7 @@ class ScopeBlockIntroducer {
             if (wrapped[s]) {
                 // keep leading comments (e.g. the function-info block) outside the do-block
                 size_t lead = 0;
-                while (lead < seg.size() && std::dynamic_pointer_cast<CommentNode>(seg[lead]) != nullptr)
+                while (lead < seg.size() && NodeCast<CommentNode>(seg[lead]) != nullptr)
                     ++lead;
                 for (size_t k = 0; k < lead; ++k)
                     rebuilt.push_back(seg[k]);
@@ -498,14 +498,14 @@ class ScopeBlockIntroducer {
     // assignment; the RHS then reads the fresh nil instead of the value it was lifted from.
     static void MergeSplitDeclarations(std::vector<std::shared_ptr<Statement>> &body) {
         for (size_t i = 0; i + 1 < body.size();) {
-            auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(body[i]);
-            auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(body[i + 1]);
+            auto declaration = NodeCast<VariableDeclarationNode>(body[i]);
+            auto assignment = NodeCast<AssignmentStatementNode>(body[i + 1]);
             if (declaration == nullptr || assignment == nullptr || declaration->value != nullptr || declaration->bConst) {
                 ++i;
                 continue;
             }
-            const auto declared = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
-            const auto assigned = std::dynamic_pointer_cast<IdentifierExpressionNode>(assignment->left);
+            const auto declared = NodeCast<IdentifierExpressionNode>(declaration->identifier);
+            const auto assigned = NodeCast<IdentifierExpressionNode>(assignment->left);
             if (declared == nullptr || assigned == nullptr || !declared->identifier || !assigned->identifier || declared->identifier->bHeldRegister ||
                 declared->identifier->name != assigned->identifier->name || CapturesNameInClosure(assignment->right, declared->identifier->name)) {
                 ++i;
@@ -528,43 +528,43 @@ class ScopeBlockIntroducer {
     // is unsupported, so the caller leaves the whole list untouched.
     static std::string DeclaredLocalName(const std::shared_ptr<Statement> &stmt, bool &multi) {
         multi = false;
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
-            if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier); id && id->identifier)
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
+            if (auto id = NodeCast<IdentifierExpressionNode>(decl->identifier); id && id->identifier)
                 return id->identifier->name;
             return "";
         }
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && !fn->bAnonymousInline)
+        if (auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && !fn->bAnonymousInline)
             return fn->functionName;
         // call-result local, e.g. `local v = o:m()`; usually an ExpressionStatement wrapping the call.
         if (auto inner = LocalDeclCall(stmt)) {
-            if (auto c = std::dynamic_pointer_cast<CallExpressionNode>(inner))
+            if (auto c = NodeCast<CallExpressionNode>(inner))
                 return SingleRetName(c->rets, multi);
-            if (auto nc = std::dynamic_pointer_cast<NameCallExpressionNode>(inner))
+            if (auto nc = NodeCast<NameCallExpressionNode>(inner))
                 return SingleRetName(nc->rets, multi);
         }
         return "";
     }
 
     static bool CanDemoteLocal(const std::shared_ptr<Statement> &stmt) {
-        if (auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt))
+        if (auto declaration = NodeCast<VariableDeclarationNode>(stmt))
             return declaration->value != nullptr;
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt))
+        if (auto fn = NodeCast<FunctionDeclarationNode>(stmt))
             return fn->bIsLocalDeclaration && !fn->bAnonymousInline;
         return LocalDeclCall(stmt) != nullptr;
     }
 
     static void DemoteLocal(std::shared_ptr<Statement> &stmt) {
-        if (auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
+        if (auto declaration = NodeCast<VariableDeclarationNode>(stmt)) {
             stmt = Fission::MakeShared<AssignmentStatementNode>(declaration->identifier, declaration->value);
             return;
         }
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt)) {
+        if (auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
             fn->bIsLocalDeclaration = false;
             return;
         }
-        if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(LocalDeclCall(stmt)))
+        if (auto call = NodeCast<CallExpressionNode>(LocalDeclCall(stmt)))
             call->bIsLocalDeclaration = false;
-        else if (auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(LocalDeclCall(stmt)))
+        else if (auto nameCall = NodeCast<NameCallExpressionNode>(LocalDeclCall(stmt)))
             nameCall->bIsLocalDeclaration = false;
     }
 
@@ -572,13 +572,13 @@ class ScopeBlockIntroducer {
     // sits directly in the list or inside an ExpressionStatement; nullptr if the statement is not one.
     static std::shared_ptr<Expression> LocalDeclCall(const std::shared_ptr<Statement> &stmt) {
         std::shared_ptr<Expression> e;
-        if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt))
+        if (auto es = NodeCast<ExpressionStatementNode>(stmt))
             e = es->expression;
         else
-            e = std::dynamic_pointer_cast<Expression>(stmt);
-        if (auto c = std::dynamic_pointer_cast<CallExpressionNode>(e); c && c->bIsLocalDeclaration && !c->rets.empty())
+            e = NodeCast<Expression>(stmt);
+        if (auto c = NodeCast<CallExpressionNode>(e); c && c->bIsLocalDeclaration && !c->rets.empty())
             return c;
-        if (auto nc = std::dynamic_pointer_cast<NameCallExpressionNode>(e); nc && nc->bIsLocalDeclaration && !nc->rets.empty())
+        if (auto nc = NodeCast<NameCallExpressionNode>(e); nc && nc->bIsLocalDeclaration && !nc->rets.empty())
             return nc;
         return nullptr;
     }
@@ -588,7 +588,7 @@ class ScopeBlockIntroducer {
             multi = true; // `local a, b = f()`; unsupported
             return "";
         }
-        auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(rets[0]);
+        auto id = NodeCast<IdentifierExpressionNode>(rets[0]);
         if (!id || !id->identifier) {
             multi = true; // non-identifier bind target; bail conservatively
             return "";
@@ -602,30 +602,30 @@ class ScopeBlockIntroducer {
     void ProcessStatement(const std::shared_ptr<Statement> &stmt, std::unordered_set<std::string> &refs, std::unordered_set<std::string> &captures) {
         if (!stmt)
             return;
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
             ScanExpr(decl->value, refs, captures); // RHS only; the bound LHS name is the declaration, not a use
             return;
         }
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt)) {
+        if (auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
             captures.insert(fn->capturedNames.begin(), fn->capturedNames.end());
             if (fn->lpFunctionBody)
                 ProcessList(fn->lpFunctionBody->body, refs);
             return;
         }
-        if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
+        if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
             ScanCallOrExpr(es->expression, refs, captures);
             return;
         }
-        if (std::dynamic_pointer_cast<CallExpressionNode>(stmt) || std::dynamic_pointer_cast<NameCallExpressionNode>(stmt)) {
-            ScanCallOrExpr(std::dynamic_pointer_cast<Expression>(stmt), refs, captures);
+        if (NodeCast<CallExpressionNode>(stmt) || NodeCast<NameCallExpressionNode>(stmt)) {
+            ScanCallOrExpr(NodeCast<Expression>(stmt), refs, captures);
             return;
         }
-        if (auto expr = std::dynamic_pointer_cast<Expression>(stmt)) {
+        if (auto expr = NodeCast<Expression>(stmt)) {
             ScanExpr(expr, refs, captures);
             return;
         }
         // an assignment's bare-identifier LHS write to a scoped-away local is unsafe, so targets count as uses
-        const auto repeat = std::dynamic_pointer_cast<RepeatStatementNode>(stmt);
+        const auto repeat = NodeCast<RepeatStatementNode>(stmt);
         std::unordered_set<std::string> conditionRefs;
         ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &e) { ScanExpr(e, repeat ? conditionRefs : refs, captures); });
         refs.insert(conditionRefs.begin(), conditionRefs.end());
@@ -636,7 +636,7 @@ class ScopeBlockIntroducer {
     // a local declaration (a local decl's rets are the bound names). Falls back to a plain expression
     // scan when `e` is not a call.
     void ScanCallOrExpr(const std::shared_ptr<Expression> &e, std::unordered_set<std::string> &refs, std::unordered_set<std::string> &captures) {
-        if (auto c = std::dynamic_pointer_cast<CallExpressionNode>(e)) {
+        if (auto c = NodeCast<CallExpressionNode>(e)) {
             ScanExpr(c->callee, refs, captures);
             for (const auto &a : c->arguments)
                 ScanExpr(a, refs, captures);
@@ -645,7 +645,7 @@ class ScopeBlockIntroducer {
                     ScanExpr(r, refs, captures);
             return;
         }
-        if (auto nc = std::dynamic_pointer_cast<NameCallExpressionNode>(e)) {
+        if (auto nc = NodeCast<NameCallExpressionNode>(e)) {
             ScanExpr(nc->calledOn, refs, captures);
             for (const auto &a : nc->arguments)
                 ScanExpr(a, refs, captures);

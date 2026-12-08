@@ -31,11 +31,11 @@ class RequireRenamer {
     }
 
     static std::string LeafName(const std::shared_ptr<Expression> &pathExpr) {
-        if (auto mem = std::dynamic_pointer_cast<MemberExpressionNode>(pathExpr)) {
+        if (auto mem = NodeCast<MemberExpressionNode>(pathExpr)) {
             if (auto key = AsLiteral<StringLiteralNode>(mem->key))
                 return key->value;
         }
-        if (auto idx = std::dynamic_pointer_cast<IndexExpressionNode>(pathExpr)) {
+        if (auto idx = NodeCast<IndexExpressionNode>(pathExpr)) {
             if (auto key = AsLiteral<StringLiteralNode>(idx->right))
                 return key->value;
         }
@@ -43,12 +43,12 @@ class RequireRenamer {
     }
 
     static bool IsRequireCallee(const std::shared_ptr<Expression> &callee) {
-        auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(callee);
+        auto id = NodeCast<IdentifierExpressionNode>(callee);
         return id && id->identifier && (id->identifier->name == "require" || id->identifier->name == "import");
     }
 
     static bool IsImportCallee(const std::shared_ptr<Expression> &callee) {
-        auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(callee);
+        auto id = NodeCast<IdentifierExpressionNode>(callee);
         return id && id->identifier && id->identifier->name == "import";
     }
 
@@ -85,7 +85,7 @@ class RequireRenamer {
     static void Propose(
         const std::shared_ptr<Expression> &target, const std::shared_ptr<CallExpressionNode> &call, std::vector<std::pair<std::string, std::string>> &candidates
     ) {
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(target);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(target);
         if (!identifier || !identifier->identifier)
             return;
         if (const std::string leaf = PathRequireLeaf(call); !leaf.empty()) {
@@ -99,18 +99,18 @@ class RequireRenamer {
     static void CollectCandidate(const std::shared_ptr<Statement> &stmt, std::vector<std::pair<std::string, std::string>> &candidates) {
         if (!stmt)
             return;
-        if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
-            if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(es->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1)
+        if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
+            if (auto call = NodeCast<CallExpressionNode>(es->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1)
                 Propose(call->rets[0], call, candidates);
             return;
         }
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
-            if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(decl->value))
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
+            if (auto call = NodeCast<CallExpressionNode>(decl->value))
                 Propose(decl->identifier, call, candidates);
             return;
         }
-        if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt)) {
-            if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(asn->right))
+        if (auto asn = NodeCast<AssignmentStatementNode>(stmt)) {
+            if (auto call = NodeCast<CallExpressionNode>(asn->right))
                 Propose(asn->left, call, candidates);
             return;
         }

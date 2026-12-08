@@ -489,9 +489,9 @@ bool ASTLifter::UnresolvedBuiltinMember(const LiftedInstruction *object, const s
 }
 
 static std::string PathText(const std::shared_ptr<Expression> &expression) {
-    if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression))
+    if (const auto identifier = NodeCast<IdentifierExpressionNode>(expression))
         return identifier->identifier ? identifier->identifier->name : "";
-    if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expression))
+    if (const auto member = NodeCast<MemberExpressionNode>(expression))
         if (const auto key = AsLiteral<StringLiteralNode>(member->key))
             return PathText(member->table) + "." + key->value;
     return "";
@@ -682,9 +682,9 @@ ASTLifter::LiftCall(const LiftedInstruction &inst, int32_t instructionIndex, boo
 
     // `f(a, (g()))`: single-return fast builtins never spread, so IsMultretCall spares them the parens
     if (adjustArgCallDef && !args.empty()) {
-        if (auto c = std::dynamic_pointer_cast<CallExpressionNode>(args.back()))
+        if (auto c = NodeCast<CallExpressionNode>(args.back()))
             c->bAdjustToOne = true;
-        else if (auto n = std::dynamic_pointer_cast<NameCallExpressionNode>(args.back()))
+        else if (auto n = NodeCast<NameCallExpressionNode>(args.back()))
             n->bAdjustToOne = true;
     }
 
@@ -1847,9 +1847,9 @@ std::shared_ptr<TableLiteralNode> ASTLifter::RenderTableLiteral(const LiftedInst
                 if (ldef &&
                     (ldef->operation == LiftedOperation::CALL || ldef->operation == LiftedOperation::CALLFB || ldef->operation == LiftedOperation::NAMECALL) &&
                     IsMultretCall(*ldef, ldef->instructionIndex)) {
-                    if (auto c = std::dynamic_pointer_cast<CallExpressionNode>(elements.back()))
+                    if (auto c = NodeCast<CallExpressionNode>(elements.back()))
                         c->bAdjustToOne = true;
-                    else if (auto n = std::dynamic_pointer_cast<NameCallExpressionNode>(elements.back()))
+                    else if (auto n = NodeCast<NameCallExpressionNode>(elements.back()))
                         n->bAdjustToOne = true;
                 }
             }
@@ -1887,7 +1887,7 @@ std::shared_ptr<TableLiteralNode> ASTLifter::RenderTableLiteral(const LiftedInst
             m_emission.MarkEmitted(store.index);
     // a template names only record fields; beside list items a record field and a bracketed string key compile alike
     for (auto &element : elements)
-        if (const auto keyed = std::dynamic_pointer_cast<TableBinaryExpressionNode>(element))
+        if (const auto keyed = NodeCast<TableBinaryExpressionNode>(element))
             if (const auto str = AsLiteral<StringLiteralNode>(keyed->left); str && (bFoundSetList || templateKeys.contains(str->value)))
                 element = Fission::MakeShared<BinaryExpressionNode>("=", tableKey(str->value), keyed->right);
     const auto literal = [](const std::shared_ptr<Expression> &value) {
@@ -1897,9 +1897,9 @@ std::shared_ptr<TableLiteralNode> ASTLifter::RenderTableLiteral(const LiftedInst
     // a value moved up into its slot would run before an earlier value that stays behind
     bool pinned = false;
     for (size_t i = templateEntries; i < elements.size();) {
-        const auto keyed = std::dynamic_pointer_cast<BinaryExpressionNode>(elements[i]);
+        const auto keyed = NodeCast<BinaryExpressionNode>(elements[i]);
         std::string key;
-        if (const auto id = keyed ? std::dynamic_pointer_cast<IdentifierExpressionNode>(keyed->left) : nullptr; id && id->identifier)
+        if (const auto id = keyed ? NodeCast<IdentifierExpressionNode>(keyed->left) : nullptr; id && id->identifier)
             key = id->identifier->name;
         else if (const auto str = keyed ? AsLiteral<StringLiteralNode>(keyed->left) : nullptr)
             key = str->value;

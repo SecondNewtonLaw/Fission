@@ -25,54 +25,54 @@ class ScopeBlockFlattener {
     // per statement of the list being flattened: the names it mentions (inner nullopt: any name)
     std::vector<std::optional<std::optional<std::unordered_set<std::string>>>> m_mentioned;
     static std::string DeclaredName(const std::shared_ptr<Statement> &statement) {
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement)) {
-            if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier); identifier && identifier->identifier)
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
+            if (const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier); identifier && identifier->identifier)
                 return identifier->identifier->name;
         }
         return {};
     }
 
     static void CollectCallDeclarations(const std::shared_ptr<Statement> &statement, std::vector<std::string> &names) {
-        const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement);
+        const auto expression = NodeCast<ExpressionStatementNode>(statement);
         if (!expression)
             return;
         const auto collect = [&](const std::vector<std::shared_ptr<Expression>> &rets) {
             for (const auto &ret : rets)
-                if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(ret); identifier && identifier->identifier)
+                if (const auto identifier = NodeCast<IdentifierExpressionNode>(ret); identifier && identifier->identifier)
                     names.push_back(identifier->identifier->name);
         };
-        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+        if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
             collect(call->rets);
-        else if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+        else if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
             collect(call->rets);
     }
 
     static bool OpensSingleLocal(const std::shared_ptr<Statement> &statement) {
-        if (std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
+        if (NodeCast<VariableDeclarationNode>(statement))
             return true;
-        const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(statement);
+        const auto function = NodeCast<FunctionDeclarationNode>(statement);
         return function && function->bIsLocalDeclaration;
     }
 
     static bool OpensNoLocal(const std::shared_ptr<Statement> &statement) {
-        if (!statement || OpensSingleLocal(statement) || std::dynamic_pointer_cast<BlockStatementNode>(statement) ||
-            std::dynamic_pointer_cast<ForNumericNode>(statement) || std::dynamic_pointer_cast<ForGeneralNode>(statement) ||
-            std::dynamic_pointer_cast<WhileStatementNode>(statement) || std::dynamic_pointer_cast<RepeatStatementNode>(statement))
+        if (!statement || OpensSingleLocal(statement) || NodeCast<BlockStatementNode>(statement) ||
+            NodeCast<ForNumericNode>(statement) || NodeCast<ForGeneralNode>(statement) ||
+            NodeCast<WhileStatementNode>(statement) || NodeCast<RepeatStatementNode>(statement))
             return false;
         std::vector<std::string> calls;
         CollectCallDeclarations(statement, calls);
         bool none = calls.empty();
         ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) {
-            none = none && std::ranges::all_of(body, [](const std::shared_ptr<Statement> &inner) { return OpensNoLocal(inner) || std::dynamic_pointer_cast<ReturnStatementNode>(inner); });
+            none = none && std::ranges::all_of(body, [](const std::shared_ptr<Statement> &inner) { return OpensNoLocal(inner) || NodeCast<ReturnStatementNode>(inner); });
         });
         return none;
     }
 
     // `local name = value` whose value does not read the old binding
     static bool Redeclares(const std::shared_ptr<Statement> &statement, const std::string &name) {
-        if (const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(statement))
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement))
             return function->bIsLocalDeclaration && function->functionName == name;
-        const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement);
+        const auto declaration = NodeCast<VariableDeclarationNode>(statement);
         return declaration && DeclaredName(statement) == name && !(declaration->value && DeclarationHoister::ExpressionMentions(declaration->value, name));
     }
 
@@ -83,7 +83,7 @@ class ScopeBlockFlattener {
         if (!block || !block->bEmitAsDoBlock)
             return false;
         for (const auto &statement : block->body) {
-            const auto comment = std::dynamic_pointer_cast<CommentNode>(statement);
+            const auto comment = NodeCast<CommentNode>(statement);
             if (m_preserveInlinedRegions && comment && comment->comment.find("inlined call") != std::string::npos)
                 return false;
         }
@@ -177,7 +177,7 @@ class ScopeBlockFlattener {
             flattened.reserve(statements.size());
             m_mentioned.assign(statements.size(), std::nullopt);
             for (size_t index = 0; index < statements.size(); ++index) {
-                const auto block = std::dynamic_pointer_cast<BlockStatementNode>(statements[index]);
+                const auto block = NodeCast<BlockStatementNode>(statements[index]);
                 if (block && CanFlatten(block, statements, index, tailExpr)) {
                     for (auto &child : block->body)
                         flattened.push_back(std::move(child));

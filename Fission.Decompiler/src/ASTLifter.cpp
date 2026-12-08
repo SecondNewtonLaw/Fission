@@ -259,11 +259,11 @@ static bool ReadAfterEnclosingLoop(const AnalyzedFunction &function, const Lifte
 }
 
 std::shared_ptr<Expression> ASTLifter::InvertCondition(const std::shared_ptr<Expression> &cond) {
-    if (auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(cond); unary && unary->op == "not ") {
+    if (auto unary = NodeCast<UnaryExpressionNode>(cond); unary && unary->op == "not ") {
         return unary->operand;
     }
 
-    if (auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(cond)) {
+    if (auto binary = NodeCast<BinaryExpressionNode>(cond)) {
         // `==` / `~=` are exact negations of each other with the same operands, so flipping is sound.
         if (binary->op == "==") {
             binary->op = "~=";
@@ -333,7 +333,7 @@ static std::optional<std::string> HoistedClassName(const AnalyzedFunction &funct
 // Finds whether this function's own statements (not nested closures) declare and/or assign `name`.
 static void ScanBinding(const std::vector<std::shared_ptr<Statement>> &statements, const std::string &name, bool &declared, bool &assigned) {
     const auto named = [&](const std::shared_ptr<Expression> &expression) {
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
         return identifier && identifier->identifier && identifier->identifier->name == name;
     };
     const auto scanRets = [&](const std::vector<std::shared_ptr<Expression>> &rets, bool isDeclaration) {
@@ -341,21 +341,21 @@ static void ScanBinding(const std::vector<std::shared_ptr<Statement>> &statement
             (isDeclaration ? declared : assigned) = true;
     };
     for (const auto &statement : statements) {
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement)) {
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
             declared |= named(declaration->identifier);
-        } else if (const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(statement)) {
+        } else if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
             if (function->functionName == name)
                 (function->bIsLocalDeclaration ? declared : assigned) = true;
-        } else if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement)) {
+        } else if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
             assigned |= named(assignment->left);
-        } else if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement)) {
-            if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression))
+        } else if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
+            if (const auto call = NodeCast<CallExpressionNode>(expression->expression))
                 scanRets(call->rets, call->bIsLocalDeclaration);
-            else if (const auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression))
+            else if (const auto nameCall = NodeCast<NameCallExpressionNode>(expression->expression))
                 scanRets(nameCall->rets, nameCall->bIsLocalDeclaration);
-        } else if (const auto numeric = std::dynamic_pointer_cast<ForNumericNode>(statement)) {
+        } else if (const auto numeric = NodeCast<ForNumericNode>(statement)) {
             declared |= named(numeric->loopVariable);
-        } else if (const auto generic = std::dynamic_pointer_cast<ForGeneralNode>(statement)) {
+        } else if (const auto generic = NodeCast<ForGeneralNode>(statement)) {
             declared |= std::ranges::any_of(generic->loopVariables, named);
         }
         ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { ScanBinding(body, name, declared, assigned); });
@@ -419,7 +419,7 @@ static void RewriteBoxedStatement(const std::shared_ptr<Statement> &stmt, const 
 static void RewriteBoxedExpressionRef(std::shared_ptr<Expression> &expr, const std::vector<std::string> &names) {
     if (!expr)
         return;
-    if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr); id && id->identifier) {
+    if (const auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier) {
         for (size_t k = 0; k < names.size(); ++k)
             if (id->identifier->name == names[k]) {
                 expr = BoxMember(static_cast<int32_t>(k) + 1);
@@ -464,7 +464,7 @@ static void RewriteBoxedExpression(const std::shared_ptr<Expression> &expr, cons
         break;
     }
     case ASTNodeKind::LiteralValue: {
-        if (const auto table = std::dynamic_pointer_cast<TableLiteralNode>(expr))
+        if (const auto table = NodeCast<TableLiteralNode>(expr))
             for (auto &element : table->expressions)
                 RewriteBoxedExpressionRef(element, names);
         break;
@@ -565,7 +565,7 @@ static void BoxNameExpression(const std::shared_ptr<Expression> &expr, const std
 static void BoxNameExpressionRef(std::shared_ptr<Expression> &expr, const std::string &name) {
     if (!expr)
         return;
-    if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr); id && id->identifier) {
+    if (const auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier) {
         if (id->identifier->name == name)
             expr = BoxedNameMember(name);
         return;
@@ -607,7 +607,7 @@ static void BoxNameExpression(const std::shared_ptr<Expression> &expr, const std
         break;
     }
     case ASTNodeKind::LiteralValue: {
-        if (const auto table = std::dynamic_pointer_cast<TableLiteralNode>(expr))
+        if (const auto table = NodeCast<TableLiteralNode>(expr))
             for (auto &element : table->expressions)
                 BoxNameExpressionRef(element, name);
         break;
@@ -707,8 +707,8 @@ static void BoxNameStatement(const std::shared_ptr<Statement> &stmt, const std::
 // means the transform cannot be proven and the decompilation must keep its refusal.
 static bool BoxCapturedLocalInBlock(std::vector<std::shared_ptr<Statement>> &body, const std::string &name) {
     for (size_t i = 0; i < body.size(); ++i) {
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(body[i]); declaration && declaration->identifier) {
-            const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(body[i]); declaration && declaration->identifier) {
+            const auto id = NodeCast<IdentifierExpressionNode>(declaration->identifier);
             if (id && id->identifier && id->identifier->name == name) {
                 if (!declaration->value)
                     return false;
@@ -1566,11 +1566,10 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                     if (startRef.regIndex != reg || !startDef || startDef->operation != LiftedOperation::PHI ||
                                         !starts.contains(startRef.version))
                                         continue;
-                                    const auto owner = std::ranges::find_if(analyzedFunction.basicBlocks, [&](const BasicBlock &block) {
-                                        return std::ranges::any_of(block.phiNodes, [&](const LiftedInstruction &phi) { return &phi == startDef; });
-                                    });
-                                    const int32_t headIndex =
-                                        owner != analyzedFunction.basicBlocks.end() && owner->lpHead ? owner->lpHead->instructionIndex : -1;
+                                    const int32_t owner = DefinitionBlock(startDef);
+                                    const int32_t headIndex = owner >= 0 && analyzedFunction.basicBlocks[owner].lpHead
+                                                                  ? analyzedFunction.basicBlocks[owner].lpHead->instructionIndex
+                                                                  : -1;
                                     for (size_t inputIndex = 1; inputIndex < startDef->operands.size(); ++inputIndex) {
                                         const auto &input = startDef->operands[inputIndex];
                                         if (input.type != LiftedOperandType::Register)
@@ -2145,14 +2144,14 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             // std::function: Linux clang crashes in codegen on a deducing-this lambda here
             std::function<void(std::vector<std::shared_ptr<Statement>> &)> mark = [&](std::vector<std::shared_ptr<Statement>> &body) -> void {
                 for (const auto &statement : body) {
-                    if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
-                        if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
+                    if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
+                        if (const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier);
                             identifier && identifier->identifier && held.contains(declaration->originPc) &&
                             held.at(declaration->originPc) == identifier->identifier->name)
                             identifier->identifier->bHeldRegister = true;
-                    if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement); expression && held.contains(expression->originPc))
-                        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1)
-                            if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->rets.front());
+                    if (const auto expression = NodeCast<ExpressionStatementNode>(statement); expression && held.contains(expression->originPc))
+                        if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1)
+                            if (const auto identifier = NodeCast<IdentifierExpressionNode>(call->rets.front());
                                 identifier && identifier->identifier && held.at(expression->originPc) == identifier->identifier->name)
                                 identifier->identifier->bHeldRegister = true;
                     ForEachChildBlock(statement, mark);
@@ -2298,8 +2297,8 @@ std::shared_ptr<Expression> ASTLifter::LiftCondition(const LiftedInstruction *in
         auto left = LiftExpression(a);
         auto right = LiftExpression(b);
         // `x > 3` lowers to LT(3, x); a literal has no evaluation order, so read it back variable-first
-        const bool pureLiteral = std::dynamic_pointer_cast<LiteralNode>(left) && !AsLiteral<TableLiteralNode>(left) && !AsLiteral<VectorNode>(left);
-        if (std::string_view(op) != mirrored && pureLiteral && !std::dynamic_pointer_cast<LiteralNode>(right))
+        const bool pureLiteral = NodeCast<LiteralNode>(left) && !AsLiteral<TableLiteralNode>(left) && !AsLiteral<VectorNode>(left);
+        if (std::string_view(op) != mirrored && pureLiteral && !NodeCast<LiteralNode>(right))
             return Fission::MakeShared<BinaryExpressionNode>(mirrored, right, left);
         return Fission::MakeShared<BinaryExpressionNode>(op, left, right);
     };
@@ -2436,15 +2435,8 @@ static std::array<bool, 3> LoopControlWrites(const std::vector<BasicBlock> &bloc
 void ASTLifter::NameLoopControlVersions(const boost::unordered_flat_set<uint32_t> &loopBlocks, int base, const std::array<std::string, 3> &names) {
     auto definedInLoop = [&](const LiftedOperand &op) {
         const auto *def = m_currentFunction->GetDefinition(op);
-        if (!def)
-            return false;
-        if (const int b = BlockOf(def); b >= 0)
-            return loopBlocks.contains(static_cast<uint32_t>(b));
-        for (const uint32_t b : loopBlocks)
-            for (const auto &phi : m_currentFunction->basicBlocks[b].phiNodes)
-                if (&phi == def)
-                    return true;
-        return false;
+        const int32_t b = def ? DefinitionBlock(def) : -1;
+        return b >= 0 && loopBlocks.contains(static_cast<uint32_t>(b));
     };
     auto nameOperand = [&](const LiftedOperand &op) {
         if (op.type == LiftedOperandType::Register && op.value.reg >= base && op.value.reg <= base + 2 && definedInLoop(op))
@@ -2690,9 +2682,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                 const auto anyIn = [&](const std::shared_ptr<BlockStatementNode> &block) {
                                     return block && std::ranges::any_of(block->body, [&](const auto &inner) { return self(inner); });
                                 };
-                                if (const auto branch = std::dynamic_pointer_cast<IfStatementNode>(stmt))
+                                if (const auto branch = NodeCast<IfStatementNode>(stmt))
                                     return anyIn(branch->thenBranch) || anyIn(branch->elseBranch);
-                                if (const auto block = std::dynamic_pointer_cast<BlockStatementNode>(stmt))
+                                if (const auto block = NodeCast<BlockStatementNode>(stmt))
                                     return anyIn(block);
                                 return false;
                             };
@@ -4386,12 +4378,12 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             // scan trailing if-return blocks: Luau decomposes `until a or b` into separate exit checks.
                             std::vector<std::shared_ptr<Expression>> exitConds;
                             while (!bodyStmts.empty()) {
-                                auto ifStmt = std::dynamic_pointer_cast<IfStatementNode>(bodyStmts.back());
+                                auto ifStmt = NodeCast<IfStatementNode>(bodyStmts.back());
                                 if (!ifStmt || ifStmt->elseBranch || !ifStmt->thenBranch)
                                     break;
                                 if (ifStmt->thenBranch->body.size() != 1)
                                     break;
-                                auto retStmt = std::dynamic_pointer_cast<ReturnStatementNode>(ifStmt->thenBranch->body[0]);
+                                auto retStmt = NodeCast<ReturnStatementNode>(ifStmt->thenBranch->body[0]);
                                 if (!retStmt || retStmt->returnValues.empty())
                                     break;
                                 exitConds.push_back(ifStmt->condition);
@@ -5210,10 +5202,10 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             // header either way; `local t = {...}` is the source shape and keeps the
                             // register layout. Use a fresh name no other binding uses so a repeat's
                             // until condition can never resolve to it.
-                            const auto call = std::dynamic_pointer_cast<CallExpressionNode>(generator);
+                            const auto call = NodeCast<CallExpressionNode>(generator);
                             if (!call || call->arguments.size() != 1)
                                 return;
-                            const auto callee = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->callee);
+                            const auto callee = NodeCast<IdentifierExpressionNode>(call->callee);
                             const auto table = AsLiteral<TableLiteralNode>(call->arguments.front());
                             if (!callee || !callee->identifier || !table ||
                                 (callee->identifier->name != "pairs" && callee->identifier->name != "ipairs" && callee->identifier->name != "next"))
@@ -5263,8 +5255,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             forNode->generator = LiftCall(*genDef, genDef->instructionIndex, true);
                             // FORGPREP_NEXT hands `next` to the VM's table walk, and the FORGLOOP ipairs bit stops that walk at the array part
                             if (block.lpTail->operation == LiftedOperation::FORGPREP_NEXT && (static_cast<uint32_t>(latchTail->operands[2].value.imm.n) & 0x80000000u))
-                                if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(forNode->generator))
-                                    if (const auto callee = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->callee);
+                                if (const auto call = NodeCast<CallExpressionNode>(forNode->generator))
+                                    if (const auto callee = NodeCast<IdentifierExpressionNode>(call->callee);
                                         callee && callee->identifier && callee->identifier->name == "pairs")
                                         call->callee = Fission::MakeShared<IdentifierExpressionNode>(GlobalIdentifier("ipairs"));
                             hoistGeneratorTable(forNode->generator);
@@ -5555,7 +5547,7 @@ void ASTLifter::SpliceLatchCopies(std::vector<std::shared_ptr<Statement>> &state
         flattened.reserve(body.size());
         for (auto &statement : body) {
             ForEachChildBlock(statement, self);
-            if (const auto block = std::dynamic_pointer_cast<BlockStatementNode>(statement); block && m_latchCopyNodes.contains(block.get())) {
+            if (const auto block = NodeCast<BlockStatementNode>(statement); block && m_latchCopyNodes.contains(block.get())) {
                 self(block->body);
                 flattened.insert(flattened.end(), block->body.begin(), block->body.end());
             } else {
@@ -6021,7 +6013,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // shape), fold this method into the class body as `function name(self, ...) ... end`.
             const SSARef classRef{static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion};
             if (auto pc = m_pendingClasses.find(classRef); pc != m_pendingClasses.end()) {
-                if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(LiftExpression(inst.operands[1]))) {
+                if (auto fn = NodeCast<FunctionDeclarationNode>(LiftExpression(inst.operands[1]))) {
                     fn->functionName = memberName;
                     fn->bAnonymousInline = false;
                     fn->bIsLocalDeclaration = false;
@@ -6124,8 +6116,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 auto elem = LiftSetListElement(inst, k, false);
                 const bool lastElement = k + 1 == versions.size();
                 const bool spreads = variadic && lastElement &&
-                                     (std::dynamic_pointer_cast<CallExpressionNode>(elem) || std::dynamic_pointer_cast<NameCallExpressionNode>(elem) ||
-                                      std::dynamic_pointer_cast<VarArgExpression>(elem));
+                                     (NodeCast<CallExpressionNode>(elem) || NodeCast<NameCallExpressionNode>(elem) ||
+                                      NodeCast<VarArgExpression>(elem));
                 if (spreads) {
                     const std::string packed = freshKeyName(inst);
                     auto packCall = Fission::MakeShared<CallExpressionNode>(
@@ -6254,9 +6246,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                  ++hops)
                 lastRetDef = m_currentFunction->GetDefinition(lastRetDef->operands[1]);
             if (!rets.empty() && !lastIsMultretSpread && lastRetDef && IsMultretCall(*lastRetDef, lastRetDef->instructionIndex)) {
-                if (auto c = std::dynamic_pointer_cast<CallExpressionNode>(rets.back()))
+                if (auto c = NodeCast<CallExpressionNode>(rets.back()))
                     c->bAdjustToOne = true;
-                else if (auto n = std::dynamic_pointer_cast<NameCallExpressionNode>(rets.back()))
+                else if (auto n = NodeCast<NameCallExpressionNode>(rets.back()))
                     n->bAdjustToOne = true;
             }
 
@@ -6318,11 +6310,11 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                                      defs.front().regIndex >= deserializedProto->numparams && m_definedRegisters.contains(defs.front().regIndex) &&
                                      BlockOf(&inst) >= 0 && !OlderLocalEncloses(defs.front(), BlockOf(&inst));
             if (!lhs.empty()) {
-                if (auto callNode = std::dynamic_pointer_cast<CallExpressionNode>(callExpr)) {
+                if (auto callNode = NodeCast<CallExpressionNode>(callExpr)) {
                     callNode->rets = lhs;
                     if (folded || keptUnread || freshResult)
                         callNode->bIsLocalDeclaration = declares || keptUnread || freshResult;
-                } else if (auto nameCallNode = std::dynamic_pointer_cast<NameCallExpressionNode>(callExpr)) {
+                } else if (auto nameCallNode = NodeCast<NameCallExpressionNode>(callExpr)) {
                     nameCallNode->rets = lhs;
                     if (folded || keptUnread || freshResult)
                         nameCallNode->bIsLocalDeclaration = declares || keptUnread || freshResult;
@@ -6635,7 +6627,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     if (user->operation == LiftedOperation::SETGLOBAL &&
                         std::all_of(users.begin(), users.end(), [&](const auto *other) { return other == user; })) {
                         // set to global, not a local function.
-                        auto fDec = std::dynamic_pointer_cast<FunctionDeclarationNode>(statements.back());
+                        auto fDec = NodeCast<FunctionDeclarationNode>(statements.back());
                         // local functions may have a debug name. This is exactly to prevent this
                         fDec->bIsLocalDeclaration = false;
 
@@ -6656,7 +6648,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 }
             }
 
-            if (auto fDec = std::dynamic_pointer_cast<FunctionDeclarationNode>(statements.back()); fDec->bIsLocalDeclaration) {
+            if (auto fDec = NodeCast<FunctionDeclarationNode>(statements.back()); fDec->bIsLocalDeclaration) {
                 m_definedRegisters.insert(inst.operands[0].value.reg);
                 m_currentFunction->SetVariableName(inst.operands[0].value.reg, inst.operands[0].ssaVersion, funcName);
             }
@@ -6923,7 +6915,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     if (user->operation == LiftedOperation::SETGLOBAL &&
                         std::all_of(users.begin(), users.end(), [&](const auto *other) { return other == user; })) {
                         // set to global, not a local function.
-                        auto fDec = std::dynamic_pointer_cast<FunctionDeclarationNode>(statements.back());
+                        auto fDec = NodeCast<FunctionDeclarationNode>(statements.back());
                         // local functions may have a debug name. This is exactly to prevent this
                         fDec->bIsLocalDeclaration = false;
 
@@ -6944,7 +6936,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 }
             }
 
-            if (auto fDec = std::dynamic_pointer_cast<FunctionDeclarationNode>(statements.back());
+            if (auto fDec = NodeCast<FunctionDeclarationNode>(statements.back());
                 fDec->bIsLocalDeclaration && !m_currentFunction->IsConsumedByPhi(inst.operands[0])) {
                 m_definedRegisters.insert(inst.operands[0].value.reg);
                 // Pin the closure name to this SSA version only - see DUPCLOSURE comment.
@@ -6963,7 +6955,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(inst.operands[0])));
             auto val = LiftExpression(inst.operands[1], false);
 
-            if (auto valId = std::dynamic_pointer_cast<IdentifierExpressionNode>(val); valId && valId->identifier) {
+            if (auto valId = NodeCast<IdentifierExpressionNode>(val); valId && valId->identifier) {
                 if (target->identifier->name == valId->identifier->name)
                     break;
             }
@@ -6976,7 +6968,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 statements.push_back(Fission::MakeShared<VariableDeclarationNode>(target, val));
             else {
                 auto assignment = Fission::MakeShared<AssignmentStatementNode>(target, val);
-                assignment->bFromCallTemp = std::dynamic_pointer_cast<CallExpressionNode>(val) || std::dynamic_pointer_cast<NameCallExpressionNode>(val);
+                assignment->bFromCallTemp = NodeCast<CallExpressionNode>(val) || NodeCast<NameCallExpressionNode>(val);
                 statements.push_back(assignment);
             }
             break;
@@ -7187,8 +7179,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                                            (users == m_currentFunction->users.end() || users->second.empty());
                     statements.push_back(Fission::MakeShared<VariableDeclarationNode>(target, unreadNil ? nullptr : val));
                 } else {
-                    const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(val);
-                    const auto left = binary ? std::dynamic_pointer_cast<IdentifierExpressionNode>(binary->left) : nullptr;
+                    const auto binary = NodeCast<BinaryExpressionNode>(val);
+                    const auto left = binary ? NodeCast<IdentifierExpressionNode>(binary->left) : nullptr;
                     if (left && left->identifier->name == target->identifier->name)
                         statements.push_back(Fission::MakeShared<CompoundBinaryExpressionNode>(binary->op, binary->left, binary->right));
                     else
@@ -7342,12 +7334,11 @@ void ASTLifter::SeedEnclosingNames(AnalyzedFunction &target) const {
             target.enclosingNames.insert(it->second);
         else
             target.enclosingNames.insert(std::format("v{}", reg));
-
-        for (const auto &[ref, name] : m_currentFunction->ssaOverrides)
-            if (ref.regIndex == reg)
-                target.enclosingNames.insert(name);
-        for (const auto &[ref, name] : m_currentFunction->variableNames)
-            if (ref.regIndex == reg)
-                target.enclosingNames.insert(name);
     }
+    for (const auto &[ref, name] : m_currentFunction->ssaOverrides)
+        if (m_definedRegisters.contains(ref.regIndex))
+            target.enclosingNames.insert(name);
+    for (const auto &[ref, name] : m_currentFunction->variableNames)
+        if (m_definedRegisters.contains(ref.regIndex))
+            target.enclosingNames.insert(name);
 }

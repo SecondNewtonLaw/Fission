@@ -70,7 +70,7 @@ class ClassMethodRewriter : public ASTRewriter {
                                   ? std::static_pointer_cast<FunctionDeclarationNode>(asn->right)
                                   : nullptr) {
                 fn = direct;
-            } else if (auto rhsId = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->right); rhsId && rhsId->identifier) {
+            } else if (auto rhsId = NodeCast<IdentifierExpressionNode>(asn->right); rhsId && rhsId->identifier) {
                 sourceName = rhsId->identifier->name;
                 if (!bindingSites) {
                     bindingSites.emplace();
@@ -245,18 +245,18 @@ class ClassMethodRewriter : public ASTRewriter {
             if (removed[j])
                 continue;
             const auto &s = stmts[j];
-            if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(s); fn && fn->bIsLocalDeclaration && fn->functionName == name)
+            if (auto fn = NodeCast<FunctionDeclarationNode>(s); fn && fn->bIsLocalDeclaration && fn->functionName == name)
                 return std::make_pair(j, fn);
-            if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(s)) {
-                auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier);
+            if (auto decl = NodeCast<VariableDeclarationNode>(s)) {
+                auto id = NodeCast<IdentifierExpressionNode>(decl->identifier);
                 if (id && id->identifier && id->identifier->name == name)
-                    if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(decl->value))
+                    if (auto fn = NodeCast<FunctionDeclarationNode>(decl->value))
                         return std::make_pair(j, fn);
             }
-            if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(s)) {
-                auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->left);
+            if (auto asn = NodeCast<AssignmentStatementNode>(s)) {
+                auto id = NodeCast<IdentifierExpressionNode>(asn->left);
                 if (id && id->identifier && id->identifier->name == name)
-                    if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(asn->right))
+                    if (auto fn = NodeCast<FunctionDeclarationNode>(asn->right))
                         return std::make_pair(j, fn);
             }
             // the nearest binding is not a closure; an older closure is no longer the value read
@@ -306,18 +306,18 @@ class ClassMethodRewriter : public ASTRewriter {
     static bool StatementRedefinesIdentifier(const std::shared_ptr<Statement> &stmt, const std::string &name) {
         if (!stmt)
             return false;
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && fn->functionName == name)
+        if (auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && fn->functionName == name)
             return true;
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
-            auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier);
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
+            auto id = NodeCast<IdentifierExpressionNode>(decl->identifier);
             return id && id->identifier && id->identifier->name == name;
         }
-        if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt)) {
-            auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->left);
+        if (auto asn = NodeCast<AssignmentStatementNode>(stmt)) {
+            auto id = NodeCast<IdentifierExpressionNode>(asn->left);
             return id && id->identifier && id->identifier->name == name;
         }
-        if (auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(stmt)) {
-            auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(compound->left);
+        if (auto compound = NodeCast<CompoundBinaryExpressionNode>(stmt)) {
+            auto id = NodeCast<IdentifierExpressionNode>(compound->left);
             return id && id->identifier && id->identifier->name == name;
         }
         return false;
@@ -476,7 +476,7 @@ class ClassMethodRewriter : public ASTRewriter {
         auto it = args.find(index);
         if (it == args.end() || !it->second)
             return "";
-        auto ident = std::dynamic_pointer_cast<IdentifierExpressionNode>(it->second->argumentName);
+        auto ident = NodeCast<IdentifierExpressionNode>(it->second->argumentName);
         if (!ident || !ident->identifier)
             return "";
         return ident->identifier->name;
@@ -492,119 +492,119 @@ class ClassMethodRewriter : public ASTRewriter {
     static void RenameIdentifiersInStatement(const std::shared_ptr<Statement> &stmt, const std::string &from, const std::string &to) {
         if (!stmt)
             return;
-        if (auto ifS = std::dynamic_pointer_cast<IfStatementNode>(stmt)) {
+        if (auto ifS = NodeCast<IfStatementNode>(stmt)) {
             RenameIdentifiersInExpression(ifS->condition, from, to);
             RenameIdentifiersInBlock(ifS->thenBranch, from, to);
             RenameIdentifiersInBlock(ifS->elseBranch, from, to);
             return;
         }
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt)) {
+        if (auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
             if (HasArgNamed(fn->argumentsNames, from))
                 return;
             RenameIdentifiersInBlock(fn->lpFunctionBody, from, to);
             return;
         }
-        if (auto w = std::dynamic_pointer_cast<WhileStatementNode>(stmt)) {
+        if (auto w = NodeCast<WhileStatementNode>(stmt)) {
             RenameIdentifiersInExpression(w->condition, from, to);
             RenameIdentifiersInBlock(w->body, from, to);
             return;
         }
-        if (auto r = std::dynamic_pointer_cast<RepeatStatementNode>(stmt)) {
+        if (auto r = NodeCast<RepeatStatementNode>(stmt)) {
             RenameIdentifiersInExpression(r->condition, from, to);
             RenameIdentifiersInBlock(r->body, from, to);
             return;
         }
-        if (auto fnum = std::dynamic_pointer_cast<ForNumericNode>(stmt)) {
+        if (auto fnum = NodeCast<ForNumericNode>(stmt)) {
             RenameIdentifiersInExpression(fnum->startVariable, from, to);
             RenameIdentifiersInExpression(fnum->maxIncreased, from, to);
             RenameIdentifiersInExpression(fnum->increaseBy, from, to);
             RenameIdentifiersInBlock(fnum->lpLoopBody, from, to);
             return;
         }
-        if (auto fgen = std::dynamic_pointer_cast<ForGeneralNode>(stmt)) {
+        if (auto fgen = NodeCast<ForGeneralNode>(stmt)) {
             RenameIdentifiersInExpression(fgen->generator, from, to);
             RenameIdentifiersInBlock(fgen->body, from, to);
             return;
         }
-        if (auto blk = std::dynamic_pointer_cast<BlockStatementNode>(stmt)) {
+        if (auto blk = NodeCast<BlockStatementNode>(stmt)) {
             RenameIdentifiersInBlock(blk, from, to);
             return;
         }
-        if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt)) {
+        if (auto asn = NodeCast<AssignmentStatementNode>(stmt)) {
             RenameIdentifiersInExpression(asn->left, from, to);
             RenameIdentifiersInExpression(asn->right, from, to);
             return;
         }
-        if (auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(stmt)) {
+        if (auto compound = NodeCast<CompoundBinaryExpressionNode>(stmt)) {
             RenameIdentifiersInExpression(compound->left, from, to);
             RenameIdentifiersInExpression(compound->right, from, to);
             return;
         }
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
             RenameIdentifiersInExpression(decl->value, from, to);
             return;
         }
-        if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
+        if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
             RenameIdentifiersInExpression(es->expression, from, to);
             return;
         }
-        if (auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(stmt)) {
+        if (auto ret = NodeCast<ReturnStatementNode>(stmt)) {
             for (auto &v : ret->returnValues)
                 RenameIdentifiersInExpression(v, from, to);
             return;
         }
-        if (auto expr = std::dynamic_pointer_cast<Expression>(stmt))
+        if (auto expr = NodeCast<Expression>(stmt))
             RenameIdentifiersInExpression(expr, from, to);
     }
 
     static void RenameIdentifiersInExpression(const std::shared_ptr<Expression> &expr, const std::string &from, const std::string &to) {
         if (!expr)
             return;
-        if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr)) {
+        if (auto id = NodeCast<IdentifierExpressionNode>(expr)) {
             if (id->identifier && id->identifier->name == from)
                 id->identifier->name = to;
             return;
         }
-        if (auto mem = std::dynamic_pointer_cast<MemberExpressionNode>(expr)) {
+        if (auto mem = NodeCast<MemberExpressionNode>(expr)) {
             RenameIdentifiersInExpression(mem->table, from, to);
             RenameIdentifiersInExpression(mem->key, from, to);
             return;
         }
-        if (auto idx = std::dynamic_pointer_cast<IndexExpressionNode>(expr)) {
+        if (auto idx = NodeCast<IndexExpressionNode>(expr)) {
             RenameIdentifiersInExpression(idx->left, from, to);
             RenameIdentifiersInExpression(idx->right, from, to);
             return;
         }
-        if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(expr)) {
+        if (auto call = NodeCast<CallExpressionNode>(expr)) {
             RenameIdentifiersInExpression(call->callee, from, to);
             for (auto &a : call->arguments)
                 RenameIdentifiersInExpression(a, from, to);
             return;
         }
-        if (auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(expr)) {
+        if (auto nameCall = NodeCast<NameCallExpressionNode>(expr)) {
             RenameIdentifiersInExpression(nameCall->calledOn, from, to);
             for (auto &a : nameCall->arguments)
                 RenameIdentifiersInExpression(a, from, to);
             return;
         }
-        if (auto bin = std::dynamic_pointer_cast<BinaryExpressionNode>(expr)) {
+        if (auto bin = NodeCast<BinaryExpressionNode>(expr)) {
             if (bin->op != "=")
                 RenameIdentifiersInExpression(bin->left, from, to);
             RenameIdentifiersInExpression(bin->right, from, to);
             return;
         }
-        if (auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(expr)) {
+        if (auto compound = NodeCast<CompoundBinaryExpressionNode>(expr)) {
             RenameIdentifiersInExpression(compound->left, from, to);
             RenameIdentifiersInExpression(compound->right, from, to);
             return;
         }
-        if (auto ifExpr = std::dynamic_pointer_cast<IfExpressionNode>(expr)) {
+        if (auto ifExpr = NodeCast<IfExpressionNode>(expr)) {
             RenameIdentifiersInExpression(ifExpr->condition, from, to);
             RenameIdentifiersInExpression(ifExpr->thenExpr, from, to);
             RenameIdentifiersInExpression(ifExpr->elseExpr, from, to);
             return;
         }
-        if (auto un = std::dynamic_pointer_cast<UnaryExpressionNode>(expr)) {
+        if (auto un = NodeCast<UnaryExpressionNode>(expr)) {
             RenameIdentifiersInExpression(un->operand, from, to);
             return;
         }
@@ -613,7 +613,7 @@ class ClassMethodRewriter : public ASTRewriter {
                 RenameIdentifiersInExpression(e, from, to);
             return;
         }
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(expr)) {
+        if (auto fn = NodeCast<FunctionDeclarationNode>(expr)) {
             if (HasArgNamed(fn->argumentsNames, from))
                 return;
             RenameIdentifiersInBlock(fn->lpFunctionBody, from, to);
@@ -626,7 +626,7 @@ class ClassMethodRewriter : public ASTRewriter {
     static bool FirstParamIsReceiver(const std::shared_ptr<BlockStatementNode> &block, const std::string &name) { return BlockUsesAsReceiver(block, name); }
 
     static bool IsIdent(const std::shared_ptr<Expression> &e, const std::string &name) {
-        auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(e);
+        auto id = NodeCast<IdentifierExpressionNode>(e);
         return id && id->identifier && id->identifier->name == name;
     }
 
@@ -653,7 +653,7 @@ class ClassMethodRewriter : public ASTRewriter {
     static bool StatementHasColonMethodReading(const std::shared_ptr<Statement> &stmt, const std::string &name) {
         if (!stmt)
             return false;
-        if (const auto nested = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt))
+        if (const auto nested = NodeCast<FunctionDeclarationNode>(stmt))
             return (nested->functionName.find(':') != std::string::npos && BlockReadsIdentifier(nested->lpFunctionBody, name)) ||
                    BlockHasColonMethodReading(nested->lpFunctionBody, name);
         bool found = false;
@@ -670,7 +670,7 @@ class ClassMethodRewriter : public ASTRewriter {
     static bool ExpressionHasColonMethodReading(const std::shared_ptr<Expression> &expression, const std::string &name) {
         if (!expression)
             return false;
-        if (const auto nested = std::dynamic_pointer_cast<FunctionDeclarationNode>(expression))
+        if (const auto nested = NodeCast<FunctionDeclarationNode>(expression))
             return BlockHasColonMethodReading(nested->lpFunctionBody, name);
         bool found = false;
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { found = found || ExpressionHasColonMethodReading(child, name); });
@@ -698,15 +698,15 @@ class ClassMethodRewriter : public ASTRewriter {
     static bool StatementBindsName(const std::shared_ptr<Statement> &stmt, const std::string &name, bool nestedParameters) {
         if (!stmt)
             return false;
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt); decl && IsIdent(decl->identifier, name))
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt); decl && IsIdent(decl->identifier, name))
             return true;
-        if (auto fnum = std::dynamic_pointer_cast<ForNumericNode>(stmt); fnum && IsIdent(fnum->loopVariable, name))
+        if (auto fnum = NodeCast<ForNumericNode>(stmt); fnum && IsIdent(fnum->loopVariable, name))
             return true;
-        if (auto fgen = std::dynamic_pointer_cast<ForGeneralNode>(stmt))
+        if (auto fgen = NodeCast<ForGeneralNode>(stmt))
             for (const auto &loopVariable : fgen->loopVariables)
                 if (IsIdent(loopVariable, name))
                     return true;
-        if (auto nested = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt)) {
+        if (auto nested = NodeCast<FunctionDeclarationNode>(stmt)) {
             if (nested->bIsLocalDeclaration && nested->functionName == name)
                 return true;
             // a closure taking `name` is skipped by the rename itself, unless its own parameter is the
@@ -731,7 +731,7 @@ class ClassMethodRewriter : public ASTRewriter {
     static bool ExpressionBindsName(const std::shared_ptr<Expression> &expression, const std::string &name, bool nestedParameters) {
         if (!expression)
             return false;
-        if (auto nested = std::dynamic_pointer_cast<FunctionDeclarationNode>(expression)) {
+        if (auto nested = NodeCast<FunctionDeclarationNode>(expression)) {
             if (HasArgNamed(nested->argumentsNames, name))
                 return nestedParameters;
             return BlockBindsName(nested->lpFunctionBody, name, nestedParameters);
@@ -746,17 +746,17 @@ class ClassMethodRewriter : public ASTRewriter {
     static bool ExprUsesAsReceiver(const std::shared_ptr<Expression> &expr, const std::string &name) {
         if (!expr)
             return false;
-        if (auto mem = std::dynamic_pointer_cast<MemberExpressionNode>(expr)) {
+        if (auto mem = NodeCast<MemberExpressionNode>(expr)) {
             if (IsIdent(mem->table, name))
                 return true;
             return ExprUsesAsReceiver(mem->table, name) || ExprUsesAsReceiver(mem->key, name);
         }
-        if (auto idx = std::dynamic_pointer_cast<IndexExpressionNode>(expr)) {
+        if (auto idx = NodeCast<IndexExpressionNode>(expr)) {
             if (IsIdent(idx->left, name))
                 return true;
             return ExprUsesAsReceiver(idx->left, name) || ExprUsesAsReceiver(idx->right, name);
         }
-        if (auto nc = std::dynamic_pointer_cast<NameCallExpressionNode>(expr)) {
+        if (auto nc = NodeCast<NameCallExpressionNode>(expr)) {
             if (IsIdent(nc->calledOn, name))
                 return true;
             if (ExprUsesAsReceiver(nc->calledOn, name))
@@ -766,7 +766,7 @@ class ClassMethodRewriter : public ASTRewriter {
                     return true;
             return false;
         }
-        if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(expr)) {
+        if (auto call = NodeCast<CallExpressionNode>(expr)) {
             if (ExprUsesAsReceiver(call->callee, name))
                 return true;
             for (const auto &a : call->arguments)
@@ -774,11 +774,11 @@ class ClassMethodRewriter : public ASTRewriter {
                     return true;
             return false;
         }
-        if (auto bin = std::dynamic_pointer_cast<BinaryExpressionNode>(expr))
+        if (auto bin = NodeCast<BinaryExpressionNode>(expr))
             return ExprUsesAsReceiver(bin->left, name) || ExprUsesAsReceiver(bin->right, name);
-        if (auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(expr))
+        if (auto compound = NodeCast<CompoundBinaryExpressionNode>(expr))
             return ExprUsesAsReceiver(compound->left, name) || ExprUsesAsReceiver(compound->right, name);
-        if (auto un = std::dynamic_pointer_cast<UnaryExpressionNode>(expr))
+        if (auto un = NodeCast<UnaryExpressionNode>(expr))
             return ExprUsesAsReceiver(un->operand, name);
         if (auto tbl = AsLiteral<TableLiteralNode>(expr)) {
             for (const auto &e : tbl->expressions)
@@ -786,7 +786,7 @@ class ClassMethodRewriter : public ASTRewriter {
                     return true;
             return false;
         }
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(expr)) {
+        if (auto fn = NodeCast<FunctionDeclarationNode>(expr)) {
             if (HasArgNamed(fn->argumentsNames, name))
                 return false; // shadowed by a nested function's own parameter
             return BlockUsesAsReceiver(fn->lpFunctionBody, name);
@@ -797,35 +797,35 @@ class ClassMethodRewriter : public ASTRewriter {
     static bool StmtUsesAsReceiver(const std::shared_ptr<Statement> &stmt, const std::string &name) {
         if (!stmt)
             return false;
-        if (auto ifS = std::dynamic_pointer_cast<IfStatementNode>(stmt))
+        if (auto ifS = NodeCast<IfStatementNode>(stmt))
             return ExprUsesAsReceiver(ifS->condition, name) || BlockUsesAsReceiver(ifS->thenBranch, name) || BlockUsesAsReceiver(ifS->elseBranch, name);
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt)) {
+        if (auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
             if (HasArgNamed(fn->argumentsNames, name))
                 return false;
             return BlockUsesAsReceiver(fn->lpFunctionBody, name);
         }
-        if (auto w = std::dynamic_pointer_cast<WhileStatementNode>(stmt))
+        if (auto w = NodeCast<WhileStatementNode>(stmt))
             return ExprUsesAsReceiver(w->condition, name) || BlockUsesAsReceiver(w->body, name);
-        if (auto r = std::dynamic_pointer_cast<RepeatStatementNode>(stmt))
+        if (auto r = NodeCast<RepeatStatementNode>(stmt))
             return ExprUsesAsReceiver(r->condition, name) || BlockUsesAsReceiver(r->body, name);
-        if (auto fnum = std::dynamic_pointer_cast<ForNumericNode>(stmt))
+        if (auto fnum = NodeCast<ForNumericNode>(stmt))
             return ExprUsesAsReceiver(fnum->startVariable, name) || ExprUsesAsReceiver(fnum->maxIncreased, name) ||
                    ExprUsesAsReceiver(fnum->increaseBy, name) || BlockUsesAsReceiver(fnum->lpLoopBody, name);
-        if (auto fgen = std::dynamic_pointer_cast<ForGeneralNode>(stmt))
+        if (auto fgen = NodeCast<ForGeneralNode>(stmt))
             return ExprUsesAsReceiver(fgen->generator, name) || BlockUsesAsReceiver(fgen->body, name);
-        if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt))
+        if (auto asn = NodeCast<AssignmentStatementNode>(stmt))
             return ExprUsesAsReceiver(asn->left, name) || ExprUsesAsReceiver(asn->right, name);
         // `self.field += n` is the commonest method body of all: the receiver lives in a compound
         // assignment, not a plain one.
-        if (auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(stmt))
+        if (auto compound = NodeCast<CompoundBinaryExpressionNode>(stmt))
             return ExprUsesAsReceiver(compound->left, name) || ExprUsesAsReceiver(compound->right, name);
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt))
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt))
             return ExprUsesAsReceiver(decl->value, name);
-        if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt))
+        if (auto es = NodeCast<ExpressionStatementNode>(stmt))
             return ExprUsesAsReceiver(es->expression, name);
-        if (auto blk = std::dynamic_pointer_cast<BlockStatementNode>(stmt))
+        if (auto blk = NodeCast<BlockStatementNode>(stmt))
             return BlockUsesAsReceiver(blk, name);
-        if (auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(stmt)) {
+        if (auto ret = NodeCast<ReturnStatementNode>(stmt)) {
             for (const auto &v : ret->returnValues)
                 if (ExprUsesAsReceiver(v, name))
                     return true;
@@ -847,7 +847,7 @@ class ClassMethodRewriter : public ASTRewriter {
         for (const auto &[_, arg] : args) {
             if (!arg)
                 continue;
-            auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(arg->argumentName);
+            auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName);
             if (id && id->identifier && id->identifier->name == name)
                 return true;
         }

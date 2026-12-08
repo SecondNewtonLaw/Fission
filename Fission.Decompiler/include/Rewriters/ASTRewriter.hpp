@@ -33,7 +33,7 @@ class ASTRewriter {
     std::vector<const FunctionDeclarationNode *> m_functionStack;
 
     bool IsObservableIdentifier(const std::shared_ptr<Expression> &expression) const {
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
         if (!identifier || !identifier->identifier)
             return false;
         if (identifier->identifier->bIsGlobal)

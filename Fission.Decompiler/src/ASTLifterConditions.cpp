@@ -175,8 +175,8 @@ void ASTLifter::HoistPhiLocals(
     // Names this block already declares: a second `local` of the same name would shadow the first.
     std::unordered_set<std::string> declaredInBlock;
     for (const auto &stmt : nodes)
-        if (const auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt))
-            if (const auto ident = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier); ident && ident->identifier)
+        if (const auto decl = NodeCast<VariableDeclarationNode>(stmt))
+            if (const auto ident = NodeCast<IdentifierExpressionNode>(decl->identifier); ident && ident->identifier)
                 declaredInBlock.insert(ident->identifier->name);
 
     for (const auto &phi : mergeBlock.phiNodes) {
@@ -194,8 +194,8 @@ void ASTLifter::HoistPhiLocals(
         for (auto *body : branches) {
             // A nested diamond hoisted its own `local <name>` into this arm; the outer merge owns the binding.
             std::erase_if(*body, [&](const std::shared_ptr<Statement> &stmt) {
-                const auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt);
-                const auto ident = decl ? std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier) : nullptr;
+                const auto decl = NodeCast<VariableDeclarationNode>(stmt);
+                const auto ident = decl ? NodeCast<IdentifierExpressionNode>(decl->identifier) : nullptr;
                 if (!ident || decl->value != nullptr || !ident->identifier || ident->identifier->name != name)
                     return false;
                 needsHoist = true;
@@ -204,8 +204,8 @@ void ASTLifter::HoistPhiLocals(
             for (auto &stmt : *body) {
                 // Case 1: `local <name> = <expr>` (VariableDeclarationNode). Convert to a
                 // bare assignment so the hoisted pre-declaration is the sole `local`.
-                if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt); decl && decl->value != nullptr) {
-                    auto ident = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier);
+                if (auto decl = NodeCast<VariableDeclarationNode>(stmt); decl && decl->value != nullptr) {
+                    auto ident = NodeCast<IdentifierExpressionNode>(decl->identifier);
                     if (!ident || !ident->identifier || ident->identifier->name != name)
                         continue;
 
@@ -215,17 +215,17 @@ void ASTLifter::HoistPhiLocals(
                 }
 
                 // Calls stay in place; only their local-declaration marker moves to the hoisted binding.
-                if (auto exprStmt = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
+                if (auto exprStmt = NodeCast<ExpressionStatementNode>(stmt)) {
                     auto retMatches = [&](const std::vector<std::shared_ptr<Expression>> &rets) -> bool {
                         if (rets.size() != 1)
                             return false;
-                        auto ident = std::dynamic_pointer_cast<IdentifierExpressionNode>(rets[0]);
+                        auto ident = NodeCast<IdentifierExpressionNode>(rets[0]);
                         return ident && ident->identifier && ident->identifier->name == name;
                     };
-                    if (auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(exprStmt->expression); nameCall && retMatches(nameCall->rets)) {
+                    if (auto nameCall = NodeCast<NameCallExpressionNode>(exprStmt->expression); nameCall && retMatches(nameCall->rets)) {
                         nameCall->bIsLocalDeclaration = false;
                         needsHoist = true;
-                    } else if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(exprStmt->expression); call && retMatches(call->rets)) {
+                    } else if (auto call = NodeCast<CallExpressionNode>(exprStmt->expression); call && retMatches(call->rets)) {
                         call->bIsLocalDeclaration = false;
                         needsHoist = true;
                     }
@@ -1276,14 +1276,14 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             return boolean && boolean->value == expected;
         };
         if (literal(*yes, true) && literal(*no, false)) {
-            const auto compare = std::dynamic_pointer_cast<BinaryExpressionNode>(condition);
-            const auto negation = std::dynamic_pointer_cast<UnaryExpressionNode>(condition);
+            const auto compare = NodeCast<BinaryExpressionNode>(condition);
+            const auto negation = NodeCast<UnaryExpressionNode>(condition);
             if ((compare &&
                  (compare->op == "==" || compare->op == "~=" || compare->op == "<" || compare->op == "<=" || compare->op == ">" || compare->op == ">=")) ||
                 (negation && negation->op == "not "))
                 return condition;
         }
-        if (const auto negated = std::dynamic_pointer_cast<UnaryExpressionNode>(condition); negated && negated->op == "not ")
+        if (const auto negated = NodeCast<UnaryExpressionNode>(condition); negated && negated->op == "not ")
             return Expr(Fission::MakeShared<IfExpressionNode>(negated->operand, *no, *yes));
         return Expr(Fission::MakeShared<IfExpressionNode>(condition, *yes, *no));
     };
@@ -1584,9 +1584,9 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             result = yesBool->value ? binary("or", condition, no) : binary("and", InvertCondition(condition), no);
         else if (noBool)
             result = noBool->value ? binary("or", InvertCondition(condition), yes) : binary("and", condition, yes);
-        else if (auto either = std::dynamic_pointer_cast<BinaryExpressionNode>(no); either && either->op == "or" && either->right == yes)
+        else if (auto either = NodeCast<BinaryExpressionNode>(no); either && either->op == "or" && either->right == yes)
             result = binary("or", binary("and", InvertCondition(condition), either->left), yes);
-        else if (auto either = std::dynamic_pointer_cast<BinaryExpressionNode>(yes); either && either->op == "or" && either->right == no)
+        else if (auto either = NodeCast<BinaryExpressionNode>(yes); either && either->op == "or" && either->right == no)
             result = binary("or", binary("and", condition, either->left), no);
         else
             result = Fission::MakeShared<IfExpressionNode>(condition, yes, no);

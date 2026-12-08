@@ -17,27 +17,24 @@
 class LeadingDeclarationSink : public ASTRewriter {
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
-        bool changed = true;
-        while (changed) {
-            changed = false;
-            for (size_t index = 0; index < stmts.size(); ++index) {
-                Fission::CheckDecompileDeadline();
-                if (TrySink(stmts, index)) {
-                    changed = true;
-                    break;
-                }
-            }
+        // a sink only erases its own declaration and rewrites one later write, so earlier declarations keep their outcome
+        for (size_t index = 0; index < stmts.size();) {
+            Fission::CheckDecompileDeadline();
+            if (!TrySink(stmts, index))
+                ++index;
         }
     }
 
   private:
+    DeclarationHoister::MentionCache m_mentions;
+
     static bool IsBareName(const std::shared_ptr<Expression> &expression, const std::string &name) {
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
         return identifier && identifier->identifier && identifier->identifier->name == name;
     }
 
     static bool IsCallWrite(const std::shared_ptr<Statement> &statement, const std::string &name, std::shared_ptr<Expression> &value) {
-        const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement);
+        const auto expression = NodeCast<ExpressionStatementNode>(statement);
         if (!expression)
             return false;
         const auto matches = [&](const std::vector<std::shared_ptr<Expression>> &rets, bool isDeclaration, const std::shared_ptr<Expression> &receiver,
@@ -48,14 +45,14 @@ class LeadingDeclarationSink : public ASTRewriter {
                 return false;
             return std::ranges::none_of(arguments, [&](const auto &argument) { return DeclarationHoister::ExpressionMentions(argument, name); });
         };
-        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression)) {
+        if (const auto call = NodeCast<CallExpressionNode>(expression->expression)) {
             if (!matches(call->rets, call->bIsLocalDeclaration, call->callee, call->arguments))
                 return false;
             call->bIsLocalDeclaration = true;
             value = call;
             return true;
         }
-        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression)) {
+        if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression)) {
             if (!matches(call->rets, call->bIsLocalDeclaration, call->calledOn, call->arguments))
                 return false;
             call->bIsLocalDeclaration = true;
@@ -65,31 +62,35 @@ class LeadingDeclarationSink : public ASTRewriter {
         return false;
     }
 
-    static bool TrySink(std::vector<std::shared_ptr<Statement>> &stmts, size_t index) {
-        const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
+    bool TrySink(std::vector<std::shared_ptr<Statement>> &stmts, size_t index) {
+        const auto declaration = NodeCast<VariableDeclarationNode>(stmts[index]);
         if (!declaration || declaration->value || declaration->type.has_value() || declaration->bExported)
             return false;
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier);
         // a bare `local` the bytecode loads nil into is its own statement
         if (!identifier || !identifier->identifier || identifier->identifier->bHeldRegister)
             return false;
         const std::string name = identifier->identifier->name;
         for (size_t next = index + 1; next < stmts.size(); ++next) {
+            if (!m_mentions.Mentions(stmts[next], name))
+                continue;
             if (DeclarationHoister::WritesName(stmts[next], name) && DeclarationHoister::KeepsReferenceCapture(stmts, next + 1, name))
                 return false;
-            if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[next]);
+            if (const auto assignment = NodeCast<AssignmentStatementNode>(stmts[next]);
                 assignment && IsBareName(assignment->left, name) && assignment->right && !DeclarationHoister::ExpressionMentions(assignment->right, name)) {
+                m_mentions.Forget(stmts[next].get());
+                m_mentions.Forget(stmts[index].get());
                 stmts[next] = Fission::MakeShared<VariableDeclarationNode>(assignment->left, assignment->right);
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));
                 return true;
             }
             std::shared_ptr<Expression> call;
             if (IsCallWrite(stmts[next], name, call)) {
+                m_mentions.Forget(stmts[index].get());
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));
                 return true;
             }
-            if (DeclarationHoister::Mentions(stmts[next], name))
-                return false;
+            return false;
         }
         return false;
     }

@@ -250,7 +250,7 @@ class LoopVariableRenamer {
             break;
         }
         // a `local function`/expression-function statement: recurse into its body as a fresh scope.
-        if (auto e = std::dynamic_pointer_cast<Expression>(stmt)) {
+        if (auto e = NodeCast<Expression>(stmt)) {
             WalkExpr(e, active);
             return;
         }

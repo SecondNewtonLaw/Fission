@@ -59,19 +59,19 @@ class InlineRegionMarker {
 
     static std::vector<std::string> DeclaredNames(const std::shared_ptr<Statement> &statement) {
         const auto nameOf = [](const std::shared_ptr<Expression> &target) {
-            const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(target);
+            const auto identifier = NodeCast<IdentifierExpressionNode>(target);
             return identifier && identifier->identifier ? identifier->identifier->name : std::string{};
         };
         std::vector<std::string> names;
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
             names.push_back(nameOf(declaration->identifier));
-        else if (const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(statement); function && function->bIsLocalDeclaration)
+        else if (const auto function = NodeCast<FunctionDeclarationNode>(statement); function && function->bIsLocalDeclaration)
             names.push_back(function->functionName);
-        else if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement)) {
-            if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+        else if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
+            if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
                 for (const auto &ret : call->rets)
                     names.push_back(nameOf(ret));
-            if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+            if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
                 for (const auto &ret : call->rets)
                     names.push_back(nameOf(ret));
         }
@@ -86,7 +86,7 @@ class InlineRegionMarker {
             const auto &statement = statements[i];
             if (!statement)
                 continue;
-            if (const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(statement); function && function->lpFunctionBody)
+            if (const auto function = NodeCast<FunctionDeclarationNode>(statement); function && function->lpFunctionBody)
                 Mark(function->lpFunctionBody->body, -1, nullptr);
             ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { MarkFunctions(expression); });
             origins[i] = statement->inlineSource;
@@ -95,7 +95,7 @@ class InlineRegionMarker {
                 origins[i] = kCaller;
             const int32_t inner = origins[i] >= 0 ? origins[i] : enclosing;
             // a repeat's `until` reads the body's locals
-            const auto repeat = std::dynamic_pointer_cast<RepeatStatementNode>(statement);
+            const auto repeat = NodeCast<RepeatStatementNode>(statement);
             ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { Mark(body, inner, repeat ? repeat->condition : nullptr); });
         }
 
@@ -136,7 +136,7 @@ class InlineRegionMarker {
             // bare `local x` heading the run evaluate nothing and may open before the block
             size_t body = start;
             while (body < i) {
-                const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statements[body]);
+                const auto declaration = NodeCast<VariableDeclarationNode>(statements[body]);
                 if (!declaration || declaration->value)
                     break;
                 ++body;

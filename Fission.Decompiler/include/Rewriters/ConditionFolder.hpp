@@ -40,7 +40,7 @@ class ConditionFolder : public ASTRewriter {
 
   private:
     static std::optional<std::string> IdentifierName(const std::shared_ptr<Expression> &expr) {
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(expr);
         if (!identifier || !identifier->identifier)
             return std::nullopt;
         return identifier->identifier->name;
@@ -50,16 +50,16 @@ class ConditionFolder : public ASTRewriter {
     // negated operand in a register; adjacency keeps evaluation order.
     static void FoldNegatedTemps(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t i = 0; i + 1 < stmts.size(); ++i) {
-            const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i]);
+            const auto declaration = NodeCast<VariableDeclarationNode>(stmts[i]);
             if (!declaration || !declaration->value || declaration->bExported)
                 continue;
             const auto name = IdentifierName(declaration->identifier);
             if (!name)
                 continue;
-            const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(stmts[i + 1]);
+            const auto ret = NodeCast<ReturnStatementNode>(stmts[i + 1]);
             if (!ret || ret->returnValues.size() != 1)
                 continue;
-            const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(ret->returnValues.front());
+            const auto unary = NodeCast<UnaryExpressionNode>(ret->returnValues.front());
             if (!unary || unary->op != "not ")
                 continue;
             const auto operand = IdentifierName(unary->operand);
@@ -77,7 +77,7 @@ class ConditionFolder : public ASTRewriter {
     }
 
     static std::shared_ptr<UnaryExpressionNode> AsNot(const std::shared_ptr<Expression> &expr) {
-        auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expr);
+        auto unary = NodeCast<UnaryExpressionNode>(expr);
         return unary && unary->op == "not " ? unary : nullptr;
     }
 
@@ -106,7 +106,7 @@ class ConditionFolder : public ASTRewriter {
             return nullptr;
         if (const auto unary = AsNot(expr))
             return truthiness ? unary->operand : Fission::MakeShared<UnaryExpressionNode>("not ", expr);
-        if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expr)) {
+        if (const auto binary = NodeCast<BinaryExpressionNode>(expr)) {
             if (binary->op == "and" || binary->op == "or")
                 return Fission::MakeShared<BinaryExpressionNode>(
                     binary->op == "and" ? "or" : "and", PushNegation(binary->left, truthiness), PushNegation(binary->right, truthiness)
@@ -123,7 +123,7 @@ class ConditionFolder : public ASTRewriter {
     static std::shared_ptr<Expression> InvertCondition(const std::shared_ptr<Expression> &condition) {
         if (const auto unary = AsNot(condition))
             return unary->operand;
-        if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(condition)) {
+        if (const auto binary = NodeCast<BinaryExpressionNode>(condition)) {
             if (binary->op == "==")
                 return Fission::MakeShared<BinaryExpressionNode>("~=", binary->left, binary->right);
             if (binary->op == "~=")
@@ -232,7 +232,7 @@ class ConditionFolder : public ASTRewriter {
     }
 
     static std::shared_ptr<BinaryExpressionNode> AsLogical(const std::shared_ptr<Expression> &expr, const char *op) {
-        const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expr);
+        const auto binary = NodeCast<BinaryExpressionNode>(expr);
         return binary && binary->op == op ? binary : nullptr;
     }
 
@@ -306,7 +306,7 @@ class ConditionFolder : public ASTRewriter {
     // `true and X` / `false or X` evaluate to X; `false and X` / `true or X` never evaluate X, so the
     // literal itself is the result. Both directions keep side effects and values identical.
     static std::shared_ptr<Expression> FoldBooleanLiteralOperand(const std::shared_ptr<Expression> &expr) {
-        const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expr);
+        const auto binary = NodeCast<BinaryExpressionNode>(expr);
         if (!binary || (binary->op != "and" && binary->op != "or") || !binary->left)
             return nullptr;
         bool truthy = false;
@@ -329,7 +329,7 @@ class ConditionFolder : public ASTRewriter {
         NormalizeChildren(expr, truthiness);
         // Only in conditions: value positions keep the source's short-circuit form (`true and t[""]`).
         if (truthiness) {
-            if (const auto iff = std::dynamic_pointer_cast<IfExpressionNode>(expr)) {
+            if (const auto iff = NodeCast<IfExpressionNode>(expr)) {
                 if (auto folded = FactorCommonRight(iff)) {
                     expr = std::move(folded);
                     NormalizeExpression(expr, truthiness);
@@ -427,18 +427,18 @@ class ConditionFolder : public ASTRewriter {
         for (; index < body->body.size() && body->body[index]; ++index) {
             if (body->body[index]->nodeKind == ASTNodeKind::Comment)
                 continue;
-            const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(body->body[index]);
-            const auto name = declaration && !declaration->value ? std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier) : nullptr;
+            const auto declaration = NodeCast<VariableDeclarationNode>(body->body[index]);
+            const auto name = declaration && !declaration->value ? NodeCast<IdentifierExpressionNode>(declaration->identifier) : nullptr;
             if (!name || !name->identifier)
                 break;
             declared.push_back(name->identifier->name);
         }
         if (index >= body->body.size())
             return {nullptr, index};
-        const auto branch = std::dynamic_pointer_cast<IfStatementNode>(body->body[index]);
+        const auto branch = NodeCast<IfStatementNode>(body->body[index]);
         if (!branch || branch->elseBranch || !branch->thenBranch || branch->thenBranch->body.size() != 1)
             return {nullptr, index};
-        if (!std::dynamic_pointer_cast<BreakStatementNode>(branch->thenBranch->body.front()))
+        if (!NodeCast<BreakStatementNode>(branch->thenBranch->body.front()))
             return {nullptr, index};
         if (std::ranges::any_of(declared, [&](const std::string &name) { return DeclarationHoister::ExpressionMentions(branch->condition, name); }))
             return {nullptr, index};
@@ -448,12 +448,12 @@ class ConditionFolder : public ASTRewriter {
     // `break`/`continue` owned by this loop; nested loops keep theirs.
     static bool HasOwnLoopExit(const std::vector<std::shared_ptr<Statement>> &stmts) {
         for (const auto &stmt : stmts) {
-            if (std::dynamic_pointer_cast<BreakStatementNode>(stmt) || std::dynamic_pointer_cast<ContinueStatementNode>(stmt))
+            if (NodeCast<BreakStatementNode>(stmt) || NodeCast<ContinueStatementNode>(stmt))
                 return true;
-            if (const auto branch = std::dynamic_pointer_cast<IfStatementNode>(stmt)) {
+            if (const auto branch = NodeCast<IfStatementNode>(stmt)) {
                 if ((branch->thenBranch && HasOwnLoopExit(branch->thenBranch->body)) || (branch->elseBranch && HasOwnLoopExit(branch->elseBranch->body)))
                     return true;
-            } else if (const auto block = std::dynamic_pointer_cast<BlockStatementNode>(stmt)) {
+            } else if (const auto block = NodeCast<BlockStatementNode>(stmt)) {
                 if (HasOwnLoopExit(block->body))
                     return true;
             }
@@ -466,7 +466,7 @@ class ConditionFolder : public ASTRewriter {
     // free body -> `do rest end`. A break/continue that targets the repeat would change meaning, so it
     // keeps the loop.
     static void FoldOneShotRepeat(std::shared_ptr<Statement> &stmt) {
-        const auto loop = std::dynamic_pointer_cast<RepeatStatementNode>(stmt);
+        const auto loop = NodeCast<RepeatStatementNode>(stmt);
         if (!loop || !loop->body)
             return;
         const auto literal = AsLiteral<BooleanLiteralNode>(loop->condition);
@@ -498,7 +498,7 @@ class ConditionFolder : public ASTRewriter {
     // `while a do if b then break end rest end` -> `while a and not b do rest end`
     // Only `while` is folded here: `repeat ... until true` is a one-shot block, handled above.
     static void FoldLoopGuard(const std::shared_ptr<Statement> &stmt) {
-        const auto loop = std::dynamic_pointer_cast<WhileStatementNode>(stmt);
+        const auto loop = NodeCast<WhileStatementNode>(stmt);
         if (!loop)
             return;
         const auto [guard, index] = AsLeadingBreakGuard(loop->body);

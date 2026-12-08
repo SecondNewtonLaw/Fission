@@ -30,7 +30,7 @@ class ParameterRenamer {
     }
 
     static std::string TypeName(const std::shared_ptr<Expression> &type) {
-        if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(type); identifier && identifier->identifier)
+        if (const auto identifier = NodeCast<IdentifierExpressionNode>(type); identifier && identifier->identifier)
             return identifier->identifier->name;
         return {};
     }
@@ -57,7 +57,7 @@ class ParameterRenamer {
     };
 
     static bool IsNamed(const std::shared_ptr<Expression> &expression, const std::string &name) {
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
         return identifier && identifier->identifier && identifier->identifier->name == name;
     }
 
@@ -192,7 +192,7 @@ class ParameterRenamer {
         for (const auto &[index, argument] : function->argumentsNames) {
             if (!argument)
                 continue;
-            const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(argument->argumentName);
+            const auto identifier = NodeCast<IdentifierExpressionNode>(argument->argumentName);
             if (!identifier || !identifier->identifier || !IsGeneratedArgument(identifier->identifier->name))
                 continue;
             std::string type = argument->type ? TypeName(*argument->type) : std::string{};

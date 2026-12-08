@@ -24,7 +24,7 @@ class IfExpressionToStatement : public ASTRewriter {
     }
 
     static std::shared_ptr<Expression> CopyIdentifier(const std::shared_ptr<Expression> &expression) {
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
         if (!identifier || !identifier->identifier)
             return nullptr;
         return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(identifier->identifier->name));
@@ -32,13 +32,13 @@ class IfExpressionToStatement : public ASTRewriter {
 
     static std::shared_ptr<IfStatementNode>
     Build(const std::shared_ptr<Expression> &value, const std::function<std::shared_ptr<Statement>(const std::shared_ptr<Expression> &)> &emit) {
-        const auto conditional = std::dynamic_pointer_cast<IfExpressionNode>(value);
+        const auto conditional = NodeCast<IfExpressionNode>(value);
         if (!conditional || !conditional->condition)
             return nullptr;
         auto statement = Fission::MakeShared<IfStatementNode>();
         statement->condition = conditional->condition;
         statement->thenBranch = Block(emit(conditional->thenExpr));
-        if (const auto nested = std::dynamic_pointer_cast<IfExpressionNode>(conditional->elseExpr); nested && nested->condition)
+        if (const auto nested = NodeCast<IfExpressionNode>(conditional->elseExpr); nested && nested->condition)
             statement->elseBranch = Block(Build(nested, emit));
         else if (conditional->elseExpr)
             statement->elseBranch = Block(emit(conditional->elseExpr));
@@ -75,7 +75,7 @@ class IfExpressionToStatement : public ASTRewriter {
     }
 
     static bool HasSimpleArms(const std::shared_ptr<Expression> &value) {
-        const auto conditional = std::dynamic_pointer_cast<IfExpressionNode>(value);
+        const auto conditional = NodeCast<IfExpressionNode>(value);
         if (!conditional)
             return IsSimpleArm(value);
         if (!IsSimpleArm(conditional->thenExpr))
@@ -87,7 +87,7 @@ class IfExpressionToStatement : public ASTRewriter {
         for (size_t index = 0; index < stmts.size(); ++index) {
             const auto &statement = stmts[index];
             std::shared_ptr<IfStatementNode> replacement;
-            if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement);
+            if (const auto assignment = NodeCast<AssignmentStatementNode>(statement);
                 assignment && assignment->right && assignment->right->nodeKind == ASTNodeKind::IfExpression && !IsObservableIdentifier(assignment->left)) {
                 const auto target = CopyIdentifier(assignment->left);
                 if (target && HasSimpleArms(assignment->right))
@@ -95,7 +95,7 @@ class IfExpressionToStatement : public ASTRewriter {
                         return Fission::MakeShared<AssignmentStatementNode>(CopyIdentifier(target), arm);
                     });
             } else if (
-                const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statement);
+                const auto ret = NodeCast<ReturnStatementNode>(statement);
                 ret && ret->valueRegister < 0 && ret->returnValues.size() == 1 && ret->returnValues.front() &&
                 ret->returnValues.front()->nodeKind == ASTNodeKind::IfExpression
             ) {
@@ -111,7 +111,7 @@ class IfExpressionToStatement : public ASTRewriter {
                 if (replacement->elseBranch)
                     ConvertBlock(replacement->elseBranch->body);
             }
-            if (const auto branch = std::dynamic_pointer_cast<IfStatementNode>(stmts[index])) {
+            if (const auto branch = NodeCast<IfStatementNode>(stmts[index])) {
                 if (branch->thenBranch)
                     ConvertBlock(branch->thenBranch->body);
                 if (branch->elseBranch)

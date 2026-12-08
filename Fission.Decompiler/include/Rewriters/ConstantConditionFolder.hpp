@@ -58,10 +58,10 @@ class ConstantConditionFolder {
     }
 
     static std::string CalleeName(const std::shared_ptr<Expression> &callee) {
-        if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(callee); id && id->identifier)
+        if (auto id = NodeCast<IdentifierExpressionNode>(callee); id && id->identifier)
             return id->identifier->name;
-        if (auto member = std::dynamic_pointer_cast<MemberExpressionNode>(callee); member && member->table) {
-            auto table = std::dynamic_pointer_cast<IdentifierExpressionNode>(member->table);
+        if (auto member = NodeCast<MemberExpressionNode>(callee); member && member->table) {
+            auto table = NodeCast<IdentifierExpressionNode>(member->table);
             auto key = AsLiteral<StringLiteralNode>(member->key);
             if (table && table->identifier && key)
                 return table->identifier->name + "." + key->value;
@@ -82,13 +82,13 @@ class ConstantConditionFolder {
             return Constant{literal->value};
         if (AsLiteral<NilLiteralNode>(expr))
             return Constant{std::monostate{}};
-        if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr); id && id->identifier) {
+        if (auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier) {
             if (const auto found = env.find(id->identifier->name); found != env.end())
                 return found->second;
             return std::nullopt;
         }
 
-        if (auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expr)) {
+        if (auto unary = NodeCast<UnaryExpressionNode>(expr)) {
             const auto operand = Evaluate(unary->operand, env);
             if (!operand)
                 return std::nullopt;
@@ -107,7 +107,7 @@ class ConstantConditionFolder {
             return std::nullopt;
         }
 
-        if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(expr)) {
+        if (auto call = NodeCast<CallExpressionNode>(expr)) {
             const auto name = CalleeName(call->callee);
             if (!name.empty()) {
                 std::vector<Constant> args;
@@ -187,7 +187,7 @@ class ConstantConditionFolder {
             }
         }
 
-        auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expr);
+        auto binary = NodeCast<BinaryExpressionNode>(expr);
         if (!binary)
             return std::nullopt;
 
@@ -265,7 +265,7 @@ class ConstantConditionFolder {
         for (const auto &stmt : body) {
             if (!stmt)
                 continue;
-            if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt)) {
+            if (auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
                 for (const auto &name : fn->capturedNames)
                     m_captured.insert(name);
                 if (fn->lpFunctionBody)
@@ -287,7 +287,7 @@ class ConstantConditionFolder {
     static bool MentionsBinding(const std::shared_ptr<Expression> &expr, const Environment &env) {
         if (!expr)
             return false;
-        if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr); id && id->identifier)
+        if (auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier)
             return env.contains(id->identifier->name);
         bool found = false;
         ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) {
@@ -310,12 +310,12 @@ class ConstantConditionFolder {
                 return false;
             if (stmt->nodeKind == ASTNodeKind::VariableDeclaration || stmt->nodeKind == ASTNodeKind::ReturnExpression)
                 return true;
-            if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration)
+            if (auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration)
                 return true;
-            if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
-                if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(es->expression); call && call->bIsLocalDeclaration)
+            if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
+                if (auto call = NodeCast<CallExpressionNode>(es->expression); call && call->bIsLocalDeclaration)
                     return true;
-                if (auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(es->expression); call && call->bIsLocalDeclaration)
+                if (auto call = NodeCast<NameCallExpressionNode>(es->expression); call && call->bIsLocalDeclaration)
                     return true;
             }
             return false;
@@ -329,7 +329,7 @@ class ConstantConditionFolder {
             Fission::CheckDecompileDeadline();
             if (!stmt)
                 continue;
-            if (auto ifS = std::dynamic_pointer_cast<IfStatementNode>(stmt)) {
+            if (auto ifS = NodeCast<IfStatementNode>(stmt)) {
                 // Preserve literal-only dead branches (`if not true then ...`) for source fidelity;
                 // only eliminate a branch whose constant came from a tracked immutable binding.
                 const bool fromBinding = MentionsBinding(ifS->condition, env);

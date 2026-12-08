@@ -47,11 +47,11 @@ class PropertyRenamer {
 
     // (isPropertyRead, decapitalized leaf) for a value expression.
     static std::pair<bool, std::string> PropLeaf(const std::shared_ptr<Expression> &value) {
-        if (auto mem = std::dynamic_pointer_cast<MemberExpressionNode>(value)) {
+        if (auto mem = NodeCast<MemberExpressionNode>(value)) {
             if (auto key = AsLiteral<StringLiteralNode>(mem->key))
                 return {true, Decapitalize(key->value)};
         }
-        if (auto idx = std::dynamic_pointer_cast<IndexExpressionNode>(value)) {
+        if (auto idx = NodeCast<IndexExpressionNode>(value)) {
             if (auto key = AsLiteral<StringLiteralNode>(idx->right))
                 return {true, Decapitalize(key->value)};
         }
@@ -72,27 +72,27 @@ class PropertyRenamer {
     ) {
         if (!stmt)
             return;
-        if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
+        if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
             // call-result locals are value sources too (never property reads).
-            if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(es->expression); call && call->bIsLocalDeclaration) {
+            if (auto call = NodeCast<CallExpressionNode>(es->expression); call && call->bIsLocalDeclaration) {
                 for (const auto &r : call->rets)
-                    if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(r); id && id->identifier)
+                    if (auto id = NodeCast<IdentifierExpressionNode>(r); id && id->identifier)
                         Bump(id->identifier->name, {false, ""}, srcCount, srcInfo);
-            } else if (auto nc = std::dynamic_pointer_cast<NameCallExpressionNode>(es->expression); nc && nc->bIsLocalDeclaration) {
+            } else if (auto nc = NodeCast<NameCallExpressionNode>(es->expression); nc && nc->bIsLocalDeclaration) {
                 for (const auto &r : nc->rets)
-                    if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(r); id && id->identifier)
+                    if (auto id = NodeCast<IdentifierExpressionNode>(r); id && id->identifier)
                         Bump(id->identifier->name, {false, ""}, srcCount, srcInfo);
             }
             return;
         }
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
             if (decl->value)
-                if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier); id && id->identifier)
+                if (auto id = NodeCast<IdentifierExpressionNode>(decl->identifier); id && id->identifier)
                     Bump(id->identifier->name, PropLeaf(decl->value), srcCount, srcInfo);
             return;
         }
-        if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt)) {
-            if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->left); id && id->identifier)
+        if (auto asn = NodeCast<AssignmentStatementNode>(stmt)) {
+            if (auto id = NodeCast<IdentifierExpressionNode>(asn->left); id && id->identifier)
                 Bump(id->identifier->name, PropLeaf(asn->right), srcCount, srcInfo);
             return;
         }

@@ -30,7 +30,7 @@ class IfExpressionToLogical : public ASTRewriter {
 
   private:
     static std::string IdentifierName(const std::shared_ptr<Expression> &expression) {
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
         return identifier && identifier->identifier ? identifier->identifier->name : std::string{};
     }
 
@@ -38,8 +38,8 @@ class IfExpressionToLogical : public ASTRewriter {
         for (const auto &statement : stmts) {
             if (!statement)
                 continue;
-            if (const auto loop = std::dynamic_pointer_cast<WhileStatementNode>(statement)) {
-                if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(loop->condition);
+            if (const auto loop = NodeCast<WhileStatementNode>(statement)) {
+                if (const auto binary = NodeCast<BinaryExpressionNode>(loop->condition);
                     binary && binary->op == "~=" && (!IdentifierName(binary->left).empty() || !IdentifierName(binary->right).empty()))
                     return true;
             }
@@ -78,7 +78,7 @@ class IfExpressionToLogical : public ASTRewriter {
             if (const std::string name = IdentifierName(call->callee);
                 name == "tostring" || name == "type" || name == "typeof" || name == "rawlen" || name == "newproxy")
                 return true;
-            const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(call->callee);
+            const auto member = NodeCast<MemberExpressionNode>(call->callee);
             if (!member)
                 return false;
             const std::string library = IdentifierName(member->table);
@@ -93,9 +93,9 @@ class IfExpressionToLogical : public ASTRewriter {
     // Exact negation: `==`/`~=` swap, every other test keeps its expression under `not` so NaN and
     // comparison errors behave the same.
     static std::shared_ptr<Expression> Negate(const std::shared_ptr<Expression> &condition) {
-        if (const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(condition); unary && unary->op == "not ")
+        if (const auto unary = NodeCast<UnaryExpressionNode>(condition); unary && unary->op == "not ")
             return unary->operand;
-        if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(condition); binary && (binary->op == "==" || binary->op == "~="))
+        if (const auto binary = NodeCast<BinaryExpressionNode>(condition); binary && (binary->op == "==" || binary->op == "~="))
             return Fission::MakeShared<BinaryExpressionNode>(binary->op == "==" ? "~=" : "==", binary->left, binary->right);
         return Fission::MakeShared<UnaryExpressionNode>("not ", condition);
     }
@@ -119,19 +119,19 @@ class IfExpressionToLogical : public ASTRewriter {
             return;
         ForEachSubExpression(slot, [&](const std::shared_ptr<Expression> &child) { Transform(const_cast<std::shared_ptr<Expression> &>(child)); });
 
-        auto conditional = std::dynamic_pointer_cast<IfExpressionNode>(slot);
+        auto conditional = NodeCast<IfExpressionNode>(slot);
         if (!conditional)
             return;
 
         // `if c then false else true` is exactly `not c`; and the value is a real boolean either way.
         bool thenValue = false, elseValue = false;
-        if (conditional->thenExpr && conditional->elseExpr && !std::dynamic_pointer_cast<IfExpressionNode>(conditional->elseExpr) &&
+        if (conditional->thenExpr && conditional->elseExpr && !NodeCast<IfExpressionNode>(conditional->elseExpr) &&
             BooleanValue(conditional->thenExpr, thenValue) && BooleanValue(conditional->elseExpr, elseValue) && !thenValue && elseValue) {
             slot = Negate(conditional->condition);
             return;
         }
         // a comparison read as a value is already the boolean `if c then true else false` picks
-        if (const auto compare = std::dynamic_pointer_cast<BinaryExpressionNode>(conditional->condition);
+        if (const auto compare = NodeCast<BinaryExpressionNode>(conditional->condition);
             compare && conditional->thenExpr && conditional->elseExpr && BooleanValue(conditional->thenExpr, thenValue) &&
             BooleanValue(conditional->elseExpr, elseValue) && thenValue && !elseValue &&
             (compare->op == "==" || compare->op == "~=" || compare->op == "<" || compare->op == "<=" || compare->op == ">" || compare->op == ">=")) {
@@ -140,7 +140,7 @@ class IfExpressionToLogical : public ASTRewriter {
         }
 
         // `if c then a or b else b` is `c and a or b` for any `a`
-        if (const auto either = std::dynamic_pointer_cast<BinaryExpressionNode>(conditional->thenExpr);
+        if (const auto either = NodeCast<BinaryExpressionNode>(conditional->thenExpr);
             either && either->op == "or" && conditional->elseExpr && Render(either->right) == Render(conditional->elseExpr)) {
             slot = Fission::MakeShared<BinaryExpressionNode>(
                 "or", Fission::MakeShared<BinaryExpressionNode>("and", conditional->condition, either->left), conditional->elseExpr
@@ -154,10 +154,10 @@ class IfExpressionToLogical : public ASTRewriter {
             if (!IsTruthyValue(cursor->thenExpr))
                 return;
             arms.emplace_back(cursor->condition, cursor->thenExpr);
-            cursor = std::dynamic_pointer_cast<IfExpressionNode>(cursor->elseExpr);
+            cursor = NodeCast<IfExpressionNode>(cursor->elseExpr);
         }
         auto tail = conditional;
-        while (const auto next = std::dynamic_pointer_cast<IfExpressionNode>(tail->elseExpr))
+        while (const auto next = NodeCast<IfExpressionNode>(tail->elseExpr))
             tail = next;
         std::shared_ptr<Expression> result = tail->elseExpr;
         for (auto it = arms.rbegin(); it != arms.rend(); ++it)

@@ -35,7 +35,7 @@ class PcallResultRenamer {
     }
 
     static bool IsProtectedCall(const std::shared_ptr<Expression> &callee) {
-        auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(callee);
+        auto id = NodeCast<IdentifierExpressionNode>(callee);
         if (!id || !id->identifier)
             return false;
         const std::string &n = id->identifier->name;
@@ -43,15 +43,15 @@ class PcallResultRenamer {
     }
 
     static std::string AutoNameOf(const std::shared_ptr<Expression> &e) {
-        if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(e); id && id->identifier && IsAutoName(id->identifier->name))
+        if (auto id = NodeCast<IdentifierExpressionNode>(e); id && id->identifier && IsAutoName(id->identifier->name))
             return id->identifier->name;
         return "";
     }
 
     // The ordered return-target auto-names of one pcall local-declaration (slot empty -> "").
     static bool PcallRets(const std::shared_ptr<Statement> &stmt, std::vector<std::string> &rets) {
-        if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
-            if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(es->expression);
+        if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
+            if (auto call = NodeCast<CallExpressionNode>(es->expression);
                 call && call->bIsLocalDeclaration && !call->rets.empty() && IsProtectedCall(call->callee)) {
                 for (const auto &r : call->rets)
                     rets.push_back(AutoNameOf(r));
@@ -59,8 +59,8 @@ class PcallResultRenamer {
             }
             return false;
         }
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
-            if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(decl->value); call && IsProtectedCall(call->callee)) {
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
+            if (auto call = NodeCast<CallExpressionNode>(decl->value); call && IsProtectedCall(call->callee)) {
                 rets.push_back(AutoNameOf(decl->identifier));
                 return true;
             }

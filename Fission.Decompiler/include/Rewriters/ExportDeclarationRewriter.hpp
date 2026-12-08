@@ -20,14 +20,14 @@ class ExportDeclarationRewriter {
     static void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         if (statements.empty())
             return;
-        const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statements.back());
+        const auto ret = NodeCast<ReturnStatementNode>(statements.back());
         if (!ret || ret->returnValues.size() != 1)
             return;
-        const auto call = std::dynamic_pointer_cast<CallExpressionNode>(ret->returnValues.front());
-        const auto freeze = call ? std::dynamic_pointer_cast<MemberExpressionNode>(call->callee) : nullptr;
+        const auto call = NodeCast<CallExpressionNode>(ret->returnValues.front());
+        const auto freeze = call ? NodeCast<MemberExpressionNode>(call->callee) : nullptr;
         if (!call || !freeze || !IsName(freeze->table, "table") || !IsKey(freeze->key, "freeze") || call->arguments.size() != 1)
             return;
-        const auto tableId = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->arguments.front());
+        const auto tableId = NodeCast<IdentifierExpressionNode>(call->arguments.front());
         if (!tableId || !tableId->identifier)
             return;
         const std::string tableName = tableId->identifier->name;
@@ -36,7 +36,7 @@ class ExportDeclarationRewriter {
         std::shared_ptr<TableLiteralNode> table;
         for (size_t i = 0; i + 1 < statements.size(); ++i) {
             Fission::CheckDecompileDeadline();
-            const auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(statements[i]);
+            const auto decl = NodeCast<VariableDeclarationNode>(statements[i]);
             if (decl && IsName(decl->identifier, tableName)) {
                 if (tableIndex != statements.size())
                     return;
@@ -50,8 +50,8 @@ class ExportDeclarationRewriter {
         std::unordered_map<std::string, std::shared_ptr<Expression>> entries;
         std::vector<std::string> entryOrder;
         for (const auto &entry : table->expressions) {
-            const auto pair = std::dynamic_pointer_cast<BinaryExpressionNode>(entry);
-            const auto id = pair ? std::dynamic_pointer_cast<IdentifierExpressionNode>(pair->left) : nullptr;
+            const auto pair = NodeCast<BinaryExpressionNode>(entry);
+            const auto id = pair ? NodeCast<IdentifierExpressionNode>(pair->left) : nullptr;
             if (!pair || pair->op != "=" || !id || !id->identifier || !ValidName(id->identifier->name) || !pair->right ||
                 !entries.emplace(id->identifier->name, pair->right).second)
                 return;
@@ -64,27 +64,27 @@ class ExportDeclarationRewriter {
         for (const auto &name : entryOrder)
             keys.insert(name);
         for (size_t i = tableIndex + 1; i + 1 < statements.size(); ++i) {
-            if (std::dynamic_pointer_cast<ClassDeclarationNode>(statements[i]))
+            if (NodeCast<ClassDeclarationNode>(statements[i]))
                 return;
-            if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(statements[i]); fn && fn->functionName.starts_with(tableName + ".")) {
+            if (const auto fn = NodeCast<FunctionDeclarationNode>(statements[i]); fn && fn->functionName.starts_with(tableName + ".")) {
                 const std::string key = fn->functionName.substr(tableName.size() + 1);
                 if (!ValidName(key) || !functionSources.emplace(key, i).second)
                     return;
                 keys.insert(key);
             }
-            const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statements[i]);
-            const auto member = assignment ? std::dynamic_pointer_cast<MemberExpressionNode>(assignment->left) : nullptr;
+            const auto assignment = NodeCast<AssignmentStatementNode>(statements[i]);
+            const auto member = assignment ? NodeCast<MemberExpressionNode>(assignment->left) : nullptr;
             if (!member || !IsName(member->table, tableName))
                 continue;
             const auto key = AsLiteral<StringLiteralNode>(member->key);
             if (!key || !ValidName(key->value))
                 return;
             keys.insert(key->value);
-            const auto rhs = std::dynamic_pointer_cast<IdentifierExpressionNode>(assignment->right);
+            const auto rhs = NodeCast<IdentifierExpressionNode>(assignment->right);
             if (!rhs || !rhs->identifier || functionSources.contains(key->value))
                 continue;
             for (size_t j = 0; j < i; ++j) {
-                const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(statements[j]);
+                const auto fn = NodeCast<FunctionDeclarationNode>(statements[j]);
                 if (fn && fn->bIsLocalDeclaration && fn->functionName == rhs->identifier->name) {
                     functionSources.emplace(key->value, j);
                     functionNames.emplace(key->value, rhs->identifier->name);
@@ -93,11 +93,11 @@ class ExportDeclarationRewriter {
             }
         }
         for (const auto &key : entryOrder) {
-            const auto rhs = std::dynamic_pointer_cast<IdentifierExpressionNode>(entries.at(key));
+            const auto rhs = NodeCast<IdentifierExpressionNode>(entries.at(key));
             if (!rhs || !rhs->identifier || functionSources.contains(key))
                 continue;
             for (size_t j = 0; j < tableIndex; ++j)
-                if (const auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(statements[j]);
+                if (const auto fn = NodeCast<FunctionDeclarationNode>(statements[j]);
                     fn && fn->bIsLocalDeclaration && fn->functionName == rhs->identifier->name) {
                     functionSources.emplace(key, j);
                     functionNames.emplace(key, rhs->identifier->name);
@@ -112,8 +112,8 @@ class ExportDeclarationRewriter {
 
         std::unordered_set<size_t> deadLocals;
         for (size_t i = 0; i < tableIndex; ++i) {
-            const auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(statements[i]);
-            const auto id = decl ? std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier) : nullptr;
+            const auto decl = NodeCast<VariableDeclarationNode>(statements[i]);
+            const auto id = decl ? NodeCast<IdentifierExpressionNode>(decl->identifier) : nullptr;
             if (!id || !id->identifier || !entries.contains(id->identifier->name) || functionSources.contains(id->identifier->name) ||
                 !(AsLiteral<NumberLiteralNode>(decl->value) || AsLiteral<IntegerLiteralNode>(decl->value) || AsLiteral<StringLiteralNode>(decl->value) ||
                   AsLiteral<BooleanLiteralNode>(decl->value) || AsLiteral<NilLiteralNode>(decl->value)))
@@ -133,10 +133,10 @@ class ExportDeclarationRewriter {
         std::unordered_map<std::string, std::shared_ptr<Expression>> foldedInitializers;
         std::unordered_set<size_t> foldedAssignments;
         for (size_t i = tableIndex + 1; i + 1 < statements.size(); ++i) {
-            if (std::dynamic_pointer_cast<CommentNode>(statements[i]))
+            if (NodeCast<CommentNode>(statements[i]))
                 continue;
-            const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statements[i]);
-            const auto member = assignment ? std::dynamic_pointer_cast<MemberExpressionNode>(assignment->left) : nullptr;
+            const auto assignment = NodeCast<AssignmentStatementNode>(statements[i]);
+            const auto member = assignment ? NodeCast<MemberExpressionNode>(assignment->left) : nullptr;
             const auto key = member && IsName(member->table, tableName) ? AsLiteral<StringLiteralNode>(member->key) : nullptr;
             if (!key || !entries.contains(key->value) || functionSources.contains(key->value) || !AsLiteral<NilLiteralNode>(entries.at(key->value)) ||
                 foldedInitializers.contains(key->value))
@@ -174,7 +174,7 @@ class ExportDeclarationRewriter {
                 continue;
             }
             auto stmt = statements[i];
-            if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt)) {
+            if (auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
                 for (const auto &[key, source] : functionSources)
                     if (source == i) {
                         fn->functionName = key;
@@ -184,8 +184,8 @@ class ExportDeclarationRewriter {
                         break;
                     }
             }
-            const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt);
-            const auto member = assignment ? std::dynamic_pointer_cast<MemberExpressionNode>(assignment->left) : nullptr;
+            const auto assignment = NodeCast<AssignmentStatementNode>(stmt);
+            const auto member = assignment ? NodeCast<MemberExpressionNode>(assignment->left) : nullptr;
             if (member && IsName(member->table, tableName)) {
                 const auto key = AsLiteral<StringLiteralNode>(member->key);
                 if (key && functionNames.contains(key->value) && IsName(assignment->right, key->value))
@@ -199,7 +199,7 @@ class ExportDeclarationRewriter {
                     declared.insert(key->value);
                 }
             }
-            if (auto comment = std::dynamic_pointer_cast<CommentNode>(stmt);
+            if (auto comment = NodeCast<CommentNode>(stmt);
                 comment && comment->bIsInformational && comment->comment.find(tableName) != std::string::npos)
                 continue;
             WalkStatement(stmt, tableName, keys, true);
@@ -210,7 +210,7 @@ class ExportDeclarationRewriter {
 
   private:
     static bool IsName(const std::shared_ptr<Expression> &expr, const std::string &name) {
-        const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr);
+        const auto id = NodeCast<IdentifierExpressionNode>(expr);
         return id && id->identifier && id->identifier->name == name;
     }
 
@@ -228,7 +228,7 @@ class ExportDeclarationRewriter {
     static bool WalkExpression(std::shared_ptr<Expression> &expr, const std::string &table, const std::unordered_set<std::string> &keys, bool rewrite) {
         if (!expr)
             return true;
-        if (auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expr)) {
+        if (auto member = NodeCast<MemberExpressionNode>(expr)) {
             if (IsName(member->table, table)) {
                 const auto key = AsLiteral<StringLiteralNode>(member->key);
                 if (!key || !keys.contains(key->value))
@@ -241,36 +241,36 @@ class ExportDeclarationRewriter {
         }
         if (IsName(expr, table))
             return false;
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(expr)) {
+        if (auto fn = NodeCast<FunctionDeclarationNode>(expr)) {
             for (const auto &[_, arg] : fn->argumentsNames) {
-                const auto id = arg ? std::dynamic_pointer_cast<IdentifierExpressionNode>(arg->argumentName) : nullptr;
+                const auto id = arg ? NodeCast<IdentifierExpressionNode>(arg->argumentName) : nullptr;
                 if (id && id->identifier && (id->identifier->name == table || keys.contains(id->identifier->name)))
                     return false;
             }
             return fn->lpFunctionBody && WalkBlock(fn->lpFunctionBody->body, table, keys, rewrite, true);
         }
-        if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(expr)) {
+        if (auto call = NodeCast<CallExpressionNode>(expr)) {
             if (!WalkExpression(call->callee, table, keys, rewrite))
                 return false;
             for (auto &arg : call->arguments)
                 if (!WalkExpression(arg, table, keys, rewrite))
                     return false;
-        } else if (auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expr)) {
+        } else if (auto call = NodeCast<NameCallExpressionNode>(expr)) {
             if (!WalkExpression(call->calledOn, table, keys, rewrite))
                 return false;
             for (auto &arg : call->arguments)
                 if (!WalkExpression(arg, table, keys, rewrite))
                     return false;
-        } else if (auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expr)) {
+        } else if (auto binary = NodeCast<BinaryExpressionNode>(expr)) {
             return WalkExpression(binary->left, table, keys, rewrite) && WalkExpression(binary->right, table, keys, rewrite);
-        } else if (auto binary = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(expr)) {
+        } else if (auto binary = NodeCast<CompoundBinaryExpressionNode>(expr)) {
             return WalkExpression(binary->left, table, keys, rewrite) && WalkExpression(binary->right, table, keys, rewrite);
-        } else if (auto index = std::dynamic_pointer_cast<IndexExpressionNode>(expr)) {
+        } else if (auto index = NodeCast<IndexExpressionNode>(expr)) {
             return WalkExpression(index->left, table, keys, rewrite) && WalkExpression(index->right, table, keys, rewrite);
-        } else if (auto conditional = std::dynamic_pointer_cast<IfExpressionNode>(expr)) {
+        } else if (auto conditional = NodeCast<IfExpressionNode>(expr)) {
             return WalkExpression(conditional->condition, table, keys, rewrite) && WalkExpression(conditional->thenExpr, table, keys, rewrite) &&
                    WalkExpression(conditional->elseExpr, table, keys, rewrite);
-        } else if (auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expr)) {
+        } else if (auto unary = NodeCast<UnaryExpressionNode>(expr)) {
             return WalkExpression(unary->operand, table, keys, rewrite);
         } else if (auto literal = AsLiteral<TableLiteralNode>(expr)) {
             for (auto &entry : literal->expressions)
@@ -293,42 +293,42 @@ class ExportDeclarationRewriter {
     static bool WalkStatement(
         std::shared_ptr<Statement> &stmt, const std::string &table, const std::unordered_set<std::string> &keys, bool rewrite, bool inFunction = false
     ) {
-        if (std::dynamic_pointer_cast<CommentNode>(stmt) || std::dynamic_pointer_cast<BreakStatementNode>(stmt) ||
-            std::dynamic_pointer_cast<ContinueStatementNode>(stmt))
+        if (NodeCast<CommentNode>(stmt) || NodeCast<BreakStatementNode>(stmt) ||
+            NodeCast<ContinueStatementNode>(stmt))
             return true;
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
-            const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier);
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
+            const auto id = NodeCast<IdentifierExpressionNode>(decl->identifier);
             return !IsName(decl->identifier, table) && !(inFunction && id && id->identifier && keys.contains(id->identifier->name)) &&
                    WalkExpression(decl->value, table, keys, rewrite);
         }
-        if (auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt))
+        if (auto assignment = NodeCast<AssignmentStatementNode>(stmt))
             return WalkExpression(assignment->left, table, keys, rewrite) && WalkExpression(assignment->right, table, keys, rewrite);
-        if (auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(stmt)) {
+        if (auto ret = NodeCast<ReturnStatementNode>(stmt)) {
             for (auto &value : ret->returnValues)
                 if (!WalkExpression(value, table, keys, rewrite))
                     return false;
             return true;
         }
-        if (auto block = std::dynamic_pointer_cast<BlockStatementNode>(stmt))
+        if (auto block = NodeCast<BlockStatementNode>(stmt))
             return WalkBlock(block->body, table, keys, rewrite, inFunction);
-        if (auto branch = std::dynamic_pointer_cast<IfStatementNode>(stmt))
+        if (auto branch = NodeCast<IfStatementNode>(stmt))
             return WalkExpression(branch->condition, table, keys, rewrite) &&
                    (!branch->thenBranch || WalkBlock(branch->thenBranch->body, table, keys, rewrite, inFunction)) &&
                    (!branch->elseBranch || WalkBlock(branch->elseBranch->body, table, keys, rewrite, inFunction));
-        if (auto loop = std::dynamic_pointer_cast<WhileStatementNode>(stmt))
+        if (auto loop = NodeCast<WhileStatementNode>(stmt))
             return WalkExpression(loop->condition, table, keys, rewrite) && (!loop->body || WalkBlock(loop->body->body, table, keys, rewrite, inFunction));
-        if (auto loop = std::dynamic_pointer_cast<RepeatStatementNode>(stmt))
+        if (auto loop = NodeCast<RepeatStatementNode>(stmt))
             return (!loop->body || WalkBlock(loop->body->body, table, keys, rewrite, inFunction)) && WalkExpression(loop->condition, table, keys, rewrite);
-        if (auto loop = std::dynamic_pointer_cast<ForNumericNode>(stmt))
+        if (auto loop = NodeCast<ForNumericNode>(stmt))
             return WalkExpression(loop->startVariable, table, keys, rewrite) && WalkExpression(loop->maxIncreased, table, keys, rewrite) &&
                    WalkExpression(loop->increaseBy, table, keys, rewrite) &&
                    (!loop->lpLoopBody || WalkBlock(loop->lpLoopBody->body, table, keys, rewrite, inFunction));
-        if (auto loop = std::dynamic_pointer_cast<ForGeneralNode>(stmt))
+        if (auto loop = NodeCast<ForGeneralNode>(stmt))
             return WalkExpression(loop->generator, table, keys, rewrite) && WalkExpression(loop->state, table, keys, rewrite) &&
                    WalkExpression(loop->index, table, keys, rewrite) && (!loop->body || WalkBlock(loop->body->body, table, keys, rewrite, inFunction));
-        if (auto expr = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt))
+        if (auto expr = NodeCast<ExpressionStatementNode>(stmt))
             return WalkExpression(expr->expression, table, keys, rewrite);
-        if (auto expr = std::dynamic_pointer_cast<Expression>(stmt)) {
+        if (auto expr = NodeCast<Expression>(stmt)) {
             auto copy = expr;
             return WalkExpression(copy, table, keys, rewrite);
         }

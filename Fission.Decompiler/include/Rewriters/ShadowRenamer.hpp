@@ -23,37 +23,37 @@ class ShadowRenamer {
     static void CollectDeclNames(const std::shared_ptr<Statement> &statement, std::unordered_set<std::string> &out) {
         if (!statement)
             return;
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement)) {
-            if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier); identifier && identifier->identifier)
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
+            if (const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier); identifier && identifier->identifier)
                 out.insert(identifier->identifier->name);
             return;
         }
-        if (const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(statement);
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement);
             function && function->bIsLocalDeclaration && function->functionName.find_first_of(".:") == std::string::npos)
             out.insert(function->functionName);
-        if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement)) {
+        if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
             const auto collectRets = [&](const std::vector<std::shared_ptr<Expression>> &rets, bool declares) {
                 if (!declares)
                     return;
                 for (const auto &result : rets)
-                    if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(result); identifier && identifier->identifier)
+                    if (const auto identifier = NodeCast<IdentifierExpressionNode>(result); identifier && identifier->identifier)
                         out.insert(identifier->identifier->name);
             };
-            if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression))
+            if (const auto call = NodeCast<CallExpressionNode>(expression->expression))
                 collectRets(call->rets, call->bIsLocalDeclaration);
-            else if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression))
+            else if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression))
                 collectRets(call->rets, call->bIsLocalDeclaration);
         }
     }
 
     static void CollectLoopBindings(const std::shared_ptr<Statement> &statement, std::unordered_set<std::string> &out) {
-        if (const auto loop = std::dynamic_pointer_cast<ForNumericNode>(statement)) {
-            if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(loop->loopVariable); identifier && identifier->identifier)
+        if (const auto loop = NodeCast<ForNumericNode>(statement)) {
+            if (const auto identifier = NodeCast<IdentifierExpressionNode>(loop->loopVariable); identifier && identifier->identifier)
                 out.insert(identifier->identifier->name);
         }
-        if (const auto loop = std::dynamic_pointer_cast<ForGeneralNode>(statement))
+        if (const auto loop = NodeCast<ForGeneralNode>(statement))
             for (const auto &binding : loop->loopVariables)
-                if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(binding); identifier && identifier->identifier)
+                if (const auto identifier = NodeCast<IdentifierExpressionNode>(binding); identifier && identifier->identifier)
                     out.insert(identifier->identifier->name);
     }
 
@@ -69,7 +69,7 @@ class ShadowRenamer {
     }
 
     static bool RenameBinding(const std::shared_ptr<Expression> &binding, const std::string &from, const std::string &to) {
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(binding);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(binding);
         if (!identifier || !identifier->identifier || identifier->identifier->name != from)
             return false;
         identifier->identifier->name = to;
@@ -90,9 +90,9 @@ class ShadowRenamer {
     static bool RenameDeclaration(const std::shared_ptr<Statement> &statement, const std::string &from, const std::string &to) {
         if (!statement)
             return false;
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
             return RenameBinding(declaration->identifier, from, to);
-        if (const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(statement)) {
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
             if (!function->bIsLocalDeclaration || function->functionName.find_first_of(".:") != std::string::npos || function->functionName != from)
                 return false;
             function->functionName = to;
@@ -101,7 +101,7 @@ class ShadowRenamer {
                     ScopeAwareRenamer::RenameInStatement(inner, from, to);
             return true;
         }
-        if (const auto loop = std::dynamic_pointer_cast<ForNumericNode>(statement)) {
+        if (const auto loop = NodeCast<ForNumericNode>(statement)) {
             if (!RenameBinding(loop->loopVariable, from, to))
                 return false;
             if (loop->lpLoopBody)
@@ -109,7 +109,7 @@ class ShadowRenamer {
                     ScopeAwareRenamer::RenameInStatement(inner, from, to);
             return true;
         }
-        if (const auto loop = std::dynamic_pointer_cast<ForGeneralNode>(statement)) {
+        if (const auto loop = NodeCast<ForGeneralNode>(statement)) {
             bool changed = false;
             for (const auto &binding : loop->loopVariables)
                 changed = RenameBinding(binding, from, to) || changed;
@@ -118,28 +118,45 @@ class ShadowRenamer {
                     ScopeAwareRenamer::RenameInStatement(inner, from, to);
             return changed;
         }
-        if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement)) {
-            if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+        if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
+            if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
                 return RenameRets(call->rets, true, from, to);
-            if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+            if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
                 return RenameRets(call->rets, true, from, to);
         }
         return false;
     }
 
-    static void VisitFunction(const std::shared_ptr<FunctionDeclarationNode> &function, const std::unordered_set<std::string> &visible) {
+    // names a scope added to the shared visible set, removed again when the scope closes
+    struct Scope {
+        std::unordered_set<std::string> &visible;
+        std::vector<std::string> added;
+        explicit Scope(std::unordered_set<std::string> &names) : visible(names) {}
+        Scope(const Scope &) = delete;
+        Scope &operator=(const Scope &) = delete;
+        void Add(const std::string &name) {
+            if (visible.insert(name).second)
+                added.push_back(name);
+        }
+        ~Scope() {
+            for (const auto &name : added)
+                visible.erase(name);
+        }
+    };
+
+    static void VisitFunction(const std::shared_ptr<FunctionDeclarationNode> &function, std::unordered_set<std::string> &visible) {
         if (!function || !function->lpFunctionBody)
             return;
-        std::unordered_set<std::string> scoped = visible;
+        Scope scope{visible};
         for (const auto &[index, argument] : function->argumentsNames) {
             (void)index;
             if (!argument)
                 continue;
-            const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(argument->argumentName);
+            const auto identifier = NodeCast<IdentifierExpressionNode>(argument->argumentName);
             if (!identifier || !identifier->identifier)
                 continue;
             const std::string previous = identifier->identifier->name;
-            const std::string chosen = FreeName(previous, scoped);
+            const std::string chosen = FreeName(previous, visible);
             if (chosen != previous) {
                 identifier->identifier->name = chosen;
                 for (const auto &statement : function->lpFunctionBody->body)
@@ -147,49 +164,53 @@ class ShadowRenamer {
                 function->capturedNames.erase(previous);
                 function->capturedNames.insert(chosen);
             }
-            scoped.insert(chosen);
+            scope.Add(chosen);
         }
-        WalkBlock(function->lpFunctionBody->body, scoped);
+        WalkBlock(function->lpFunctionBody->body, visible);
     }
 
-    static void VisitExpression(const std::shared_ptr<Expression> &expression, const std::unordered_set<std::string> &visible) {
+    static void VisitExpression(const std::shared_ptr<Expression> &expression, std::unordered_set<std::string> &visible) {
         if (!expression)
             return;
-        if (const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(expression)) {
+        if (const auto function = NodeCast<FunctionDeclarationNode>(expression)) {
             VisitFunction(function, visible);
             return;
         }
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { VisitExpression(child, visible); });
     }
 
-    static void VisitStatement(const std::shared_ptr<Statement> &statement, const std::unordered_set<std::string> &visible) {
+    static void VisitStatement(const std::shared_ptr<Statement> &statement, std::unordered_set<std::string> &visible) {
         if (!statement)
             return;
-        if (const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(statement)) {
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
             VisitFunction(function, visible);
             return;
         }
         ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { VisitExpression(expression, visible); });
-        std::unordered_set<std::string> scoped = visible;
-        CollectLoopBindings(statement, scoped);
+        Scope scope{visible};
+        std::unordered_set<std::string> loopBindings;
+        CollectLoopBindings(statement, loopBindings);
+        for (const auto &name : loopBindings)
+            scope.Add(name);
         // A repeat body's `until` test runs inside the body's scope, so it is part of the same block.
-        if (const auto repeat = std::dynamic_pointer_cast<RepeatStatementNode>(statement); repeat && repeat->body) {
-            WalkBlock(repeat->body->body, scoped, repeat->condition);
+        if (const auto repeat = NodeCast<RepeatStatementNode>(statement); repeat && repeat->body) {
+            WalkBlock(repeat->body->body, visible, repeat->condition);
             return;
         }
-        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { WalkBlock(body, scoped); });
+        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { WalkBlock(body, visible); });
     }
 
     static void WalkBlock(
-        const std::vector<std::shared_ptr<Statement>> &body, std::unordered_set<std::string> visible, const std::shared_ptr<Expression> &trailing = nullptr
+        const std::vector<std::shared_ptr<Statement>> &body, std::unordered_set<std::string> &visible, const std::shared_ptr<Expression> &trailing = nullptr
     ) {
+        Scope scope{visible};
         for (size_t index = 0; index < body.size(); ++index) {
             const auto &statement = body[index];
             std::unordered_set<std::string> declared;
             CollectDeclNames(statement, declared);
             for (const auto &name : declared) {
                 if (!visible.contains(name)) {
-                    visible.insert(name);
+                    scope.Add(name);
                     continue;
                 }
                 const std::string chosen = FreeName(name, visible);
@@ -198,7 +219,7 @@ class ShadowRenamer {
                     ScopeAwareRenamer::RenameInStatement(body[later], name, chosen);
                 if (trailing)
                     ScopeAwareRenamer::RenameInStatement(trailing, name, chosen);
-                visible.insert(chosen);
+                scope.Add(chosen);
             }
             // A loop variable is scoped to its body, so a sibling loop may reuse it; only rename it
             // when it hides an enclosing binding.
@@ -211,5 +232,4 @@ class ShadowRenamer {
             }
             VisitStatement(statement, visible);
         }
-    }
-};
+    }};

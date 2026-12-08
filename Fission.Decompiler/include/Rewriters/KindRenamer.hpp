@@ -182,9 +182,9 @@ class KindRenamer {
         }
         case ASTNodeKind::CallExpression:
         case ASTNodeKind::MethodCallExpression: {
-            const auto call = std::dynamic_pointer_cast<CallExpressionNode>(value);
+            const auto call = NodeCast<CallExpressionNode>(value);
             if (call) {
-                if (const auto callee = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->callee); callee && callee->identifier) {
+                if (const auto callee = NodeCast<IdentifierExpressionNode>(call->callee); callee && callee->identifier) {
                     const std::string &name = callee->identifier->name;
                     if (name == "tostring" || name == "type" || name == "typeof")
                         return "string";
@@ -196,7 +196,7 @@ class KindRenamer {
                         return "table";
                 }
             }
-            const auto member = call ? std::dynamic_pointer_cast<MemberExpressionNode>(call->callee) : nullptr;
+            const auto member = call ? NodeCast<MemberExpressionNode>(call->callee) : nullptr;
             const auto key = member ? AsLiteral<StringLiteralNode>(member->key) : nullptr;
             if (key && (key->value == "format" || key->value == "sub" || key->value == "gsub" || key->value == "lower" || key->value == "upper" ||
                         key->value == "concat" || key->value == "rep"))
@@ -221,16 +221,16 @@ class KindRenamer {
     Collect(const std::shared_ptr<Statement> &statement, std::unordered_map<std::string, std::string> &kinds, std::unordered_map<std::string, int> &sources) {
         if (!statement)
             return;
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement)) {
-            if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
+            if (const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier);
                 identifier && identifier->identifier && IsAutoName(identifier->identifier->name)) {
                 ++sources[identifier->identifier->name];
                 kinds[identifier->identifier->name] = KindOf(declaration->value);
             }
             return;
         }
-        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement)) {
-            if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(assignment->left);
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
+            if (const auto identifier = NodeCast<IdentifierExpressionNode>(assignment->left);
                 identifier && identifier->identifier && IsAutoName(identifier->identifier->name)) {
                 ++sources[identifier->identifier->name];
                 const std::string kind = KindOf(assignment->right);
@@ -242,16 +242,16 @@ class KindRenamer {
             }
             return;
         }
-        if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement)) {
+        if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
             const std::shared_ptr<Expression> call = expression->expression;
             const std::vector<std::shared_ptr<Expression>> *rets = nullptr;
-            if (const auto callNode = std::dynamic_pointer_cast<CallExpressionNode>(call); callNode && callNode->bIsLocalDeclaration)
+            if (const auto callNode = NodeCast<CallExpressionNode>(call); callNode && callNode->bIsLocalDeclaration)
                 rets = &callNode->rets;
-            else if (const auto callNode = std::dynamic_pointer_cast<NameCallExpressionNode>(call); callNode && callNode->bIsLocalDeclaration)
+            else if (const auto callNode = NodeCast<NameCallExpressionNode>(call); callNode && callNode->bIsLocalDeclaration)
                 rets = &callNode->rets;
             if (rets) {
                 for (size_t index = 0; index < rets->size(); ++index) {
-                    const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>((*rets)[index]);
+                    const auto identifier = NodeCast<IdentifierExpressionNode>((*rets)[index]);
                     if (!identifier || !identifier->identifier || !IsAutoName(identifier->identifier->name))
                         continue;
                     ++sources[identifier->identifier->name];
@@ -265,8 +265,8 @@ class KindRenamer {
             }
             return;
         }
-        if (const auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(statement)) {
-            if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(compound->left);
+        if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(statement)) {
+            if (const auto identifier = NodeCast<IdentifierExpressionNode>(compound->left);
                 identifier && identifier->identifier && IsAutoName(identifier->identifier->name)) {
                 ++sources[identifier->identifier->name];
                 const std::string kind = compound->op == "..=" ? "string" : "number";

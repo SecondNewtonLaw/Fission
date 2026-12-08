@@ -20,21 +20,21 @@ class IfExpressionFolder {
 
   private:
     static std::shared_ptr<Expression> Negate(const std::shared_ptr<Expression> &condition) {
-        if (const auto inverse = std::dynamic_pointer_cast<UnaryExpressionNode>(condition); inverse && inverse->op == "not ")
+        if (const auto inverse = NodeCast<UnaryExpressionNode>(condition); inverse && inverse->op == "not ")
             return inverse->operand;
-        if (const auto compare = std::dynamic_pointer_cast<BinaryExpressionNode>(condition); compare && (compare->op == "==" || compare->op == "~="))
+        if (const auto compare = NodeCast<BinaryExpressionNode>(condition); compare && (compare->op == "==" || compare->op == "~="))
             return Fission::MakeShared<BinaryExpressionNode>(compare->op == "==" ? "~=" : "==", compare->left, compare->right);
         return Fission::MakeShared<UnaryExpressionNode>("not ", condition);
     }
 
     static bool EndsInBareReturn(const std::shared_ptr<BlockStatementNode> &arm) {
-        const auto ret = arm && !arm->body.empty() ? std::dynamic_pointer_cast<ReturnStatementNode>(arm->body.back()) : nullptr;
+        const auto ret = arm && !arm->body.empty() ? NodeCast<ReturnStatementNode>(arm->body.back()) : nullptr;
         return ret && ret->returnValues.empty();
     }
 
     // Luau copies the function's closing `return` into the arms of its last if; falling off the end says the same.
     static void DropTailReturns(std::vector<std::shared_ptr<Statement>> &body) {
-        const auto branch = body.empty() ? nullptr : std::dynamic_pointer_cast<IfStatementNode>(body.back());
+        const auto branch = body.empty() ? nullptr : NodeCast<IfStatementNode>(body.back());
         if (!branch)
             return;
         if (branch->elseBranch && branch->elseBranch->body.size() == 1 && EndsInBareReturn(branch->elseBranch))
@@ -45,7 +45,7 @@ class IfExpressionFolder {
             branch->elseBranch.reset();
             body.insert(body.end(), rest.begin(), rest.end());
             if (!body.empty())
-                if (const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(body.back()); ret && ret->returnValues.empty() && body.size() > 1 &&
+                if (const auto ret = NodeCast<ReturnStatementNode>(body.back()); ret && ret->returnValues.empty() && body.size() > 1 &&
                                                                                                  body[body.size() - 2] != branch)
                     body.pop_back();
             DropTailReturns(body);
@@ -63,8 +63,8 @@ class IfExpressionFolder {
     // `if a then A; return end; if b then B else C end` closing a function is one chain: `if a then A elseif b ...`
     static void MergeTailGuards(std::vector<std::shared_ptr<Statement>> &body) {
         while (body.size() >= 2) {
-            const auto chain = std::dynamic_pointer_cast<IfStatementNode>(body.back());
-            const auto guard = std::dynamic_pointer_cast<IfStatementNode>(body[body.size() - 2]);
+            const auto chain = NodeCast<IfStatementNode>(body.back());
+            const auto guard = NodeCast<IfStatementNode>(body[body.size() - 2]);
             if (!chain || !guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() < 2 || !EndsInBareReturn(guard->thenBranch))
                 return;
             guard->thenBranch->body.pop_back();
@@ -77,19 +77,19 @@ class IfExpressionFolder {
     void FoldFunction(std::vector<std::shared_ptr<Statement>> &body) {
         Fold(body);
         if (!body.empty())
-            if (auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(body.back()); ret && ret->returnValues.empty())
+            if (auto ret = NodeCast<ReturnStatementNode>(body.back()); ret && ret->returnValues.empty())
                 body.pop_back();
         DropTailReturns(body);
         MergeTailGuards(body);
         for (size_t i = body.size(); i > 0; --i) {
-            auto guard = std::dynamic_pointer_cast<IfStatementNode>(body[i - 1]);
+            auto guard = NodeCast<IfStatementNode>(body[i - 1]);
             if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 || i + 1 != body.size() ||
-                !std::dynamic_pointer_cast<ExpressionStatementNode>(body.back()))
+                !NodeCast<ExpressionStatementNode>(body.back()))
                 continue;
-            auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(guard->thenBranch->body.front());
+            auto ret = NodeCast<ReturnStatementNode>(guard->thenBranch->body.front());
             if (!ret || !ret->returnValues.empty())
                 continue;
-            if (auto inverse = std::dynamic_pointer_cast<UnaryExpressionNode>(guard->condition); inverse && inverse->op == "not ")
+            if (auto inverse = NodeCast<UnaryExpressionNode>(guard->condition); inverse && inverse->op == "not ")
                 guard->condition = inverse->operand;
             else
                 guard->condition = Fission::MakeShared<UnaryExpressionNode>("not ", guard->condition);
@@ -102,17 +102,17 @@ class IfExpressionFolder {
     // `<ident> = <expr>` -> capture name + value.
     static bool
     AsSimpleAssign(const std::shared_ptr<Statement> &s, std::string &name, std::shared_ptr<Expression> &value, std::shared_ptr<Expression> *target = nullptr) {
-        auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(s);
+        auto asn = NodeCast<AssignmentStatementNode>(s);
         // `name = f()` lifts as a call statement whose single return is the target
-        if (const auto statement = std::dynamic_pointer_cast<ExpressionStatementNode>(s); statement && !asn) {
+        if (const auto statement = NodeCast<ExpressionStatementNode>(s); statement && !asn) {
             std::shared_ptr<Expression> call;
             std::vector<std::shared_ptr<Expression>> *rets = nullptr;
-            if (const auto plain = std::dynamic_pointer_cast<CallExpressionNode>(statement->expression); plain && !plain->bIsLocalDeclaration) {
+            if (const auto plain = NodeCast<CallExpressionNode>(statement->expression); plain && !plain->bIsLocalDeclaration) {
                 auto copy = Fission::MakeShared<CallExpressionNode>(*plain);
                 copy->inlineCall = true;
                 rets = &copy->rets;
                 call = copy;
-            } else if (const auto method = std::dynamic_pointer_cast<NameCallExpressionNode>(statement->expression); method && !method->bIsLocalDeclaration) {
+            } else if (const auto method = NodeCast<NameCallExpressionNode>(statement->expression); method && !method->bIsLocalDeclaration) {
                 auto copy = Fission::MakeShared<NameCallExpressionNode>(*method);
                 copy->inlineCall = true;
                 rets = &copy->rets;
@@ -121,7 +121,7 @@ class IfExpressionFolder {
             if (!rets || rets->size() != 1)
                 return false;
             const auto ret = rets->front();
-            const auto retId = std::dynamic_pointer_cast<IdentifierExpressionNode>(ret);
+            const auto retId = NodeCast<IdentifierExpressionNode>(ret);
             if (!retId || !retId->identifier)
                 return false;
             rets->clear();
@@ -133,7 +133,7 @@ class IfExpressionFolder {
         }
         if (!asn)
             return false;
-        auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->left);
+        auto id = NodeCast<IdentifierExpressionNode>(asn->left);
         if (!id || !id->identifier)
             return false;
         name = id->identifier->name;
@@ -146,19 +146,19 @@ class IfExpressionFolder {
     static bool Calls(const std::shared_ptr<Expression> &expr) {
         if (!expr)
             return false;
-        if (std::dynamic_pointer_cast<CallExpressionNode>(expr) || std::dynamic_pointer_cast<NameCallExpressionNode>(expr))
+        if (NodeCast<CallExpressionNode>(expr) || NodeCast<NameCallExpressionNode>(expr))
             return true;
-        if (auto bin = std::dynamic_pointer_cast<BinaryExpressionNode>(expr))
+        if (auto bin = NodeCast<BinaryExpressionNode>(expr))
             return Calls(bin->left) || Calls(bin->right);
-        if (auto un = std::dynamic_pointer_cast<UnaryExpressionNode>(expr))
+        if (auto un = NodeCast<UnaryExpressionNode>(expr))
             return Calls(un->operand);
-        if (auto index = std::dynamic_pointer_cast<IndexExpressionNode>(expr))
+        if (auto index = NodeCast<IndexExpressionNode>(expr))
             return Calls(index->left) || Calls(index->right);
-        if (auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expr))
+        if (auto member = NodeCast<MemberExpressionNode>(expr))
             return Calls(member->table) || Calls(member->key);
         if (auto table = AsLiteral<TableLiteralNode>(expr))
             return std::ranges::any_of(table->expressions, [](const auto &value) { return Calls(value); });
-        if (auto iff = std::dynamic_pointer_cast<IfExpressionNode>(expr))
+        if (auto iff = NodeCast<IfExpressionNode>(expr))
             return Calls(iff->condition) || Calls(iff->thenExpr) || Calls(iff->elseExpr);
         return false;
     }
@@ -190,7 +190,7 @@ class IfExpressionFolder {
             if (en != tn)
                 return nullptr;
             elseExpr = ev;
-        } else if (auto nestedIf = std::dynamic_pointer_cast<IfStatementNode>(elseOnly)) {
+        } else if (auto nestedIf = NodeCast<IfStatementNode>(elseOnly)) {
             std::string nn;
             auto nested = AsIfExpr(nestedIf, nn);
             if (!nested || nn != tn)
@@ -203,8 +203,8 @@ class IfExpressionFolder {
         name = tn;
         if (target)
             *target = thenTarget;
-        if (auto inverse = std::dynamic_pointer_cast<UnaryExpressionNode>(ifStmt->condition);
-            inverse && inverse->op == "not " && !std::dynamic_pointer_cast<IfExpressionNode>(elseExpr))
+        if (auto inverse = NodeCast<UnaryExpressionNode>(ifStmt->condition);
+            inverse && inverse->op == "not " && !NodeCast<IfExpressionNode>(elseExpr))
             return Fission::MakeShared<IfExpressionNode>(inverse->operand, elseExpr, tv);
         return Fission::MakeShared<IfExpressionNode>(ifStmt->condition, tv, elseExpr);
     }
@@ -226,26 +226,26 @@ class IfExpressionFolder {
     static bool SameOperand(const std::shared_ptr<Expression> &a, const std::shared_ptr<Expression> &b) {
         if (a == b)
             return true;
-        const auto ia = std::dynamic_pointer_cast<IdentifierExpressionNode>(a);
-        const auto ib = std::dynamic_pointer_cast<IdentifierExpressionNode>(b);
+        const auto ia = NodeCast<IdentifierExpressionNode>(a);
+        const auto ib = NodeCast<IdentifierExpressionNode>(b);
         if (ia || ib)
             return ia && ib && ia->identifier && ib->identifier && ia->identifier->name == ib->identifier->name;
-        const auto fa = std::dynamic_pointer_cast<FunctionDeclarationNode>(a);
-        const auto fb = std::dynamic_pointer_cast<FunctionDeclarationNode>(b);
+        const auto fa = NodeCast<FunctionDeclarationNode>(a);
+        const auto fb = NodeCast<FunctionDeclarationNode>(b);
         if (fa || fb)
             return fa && fb && RenderExpression(a) == RenderExpression(b);
         return false;
     }
 
     static std::shared_ptr<BinaryExpressionNode> AsLogical(const std::shared_ptr<Expression> &expr, const char *op) {
-        const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expr);
+        const auto binary = NodeCast<BinaryExpressionNode>(expr);
         return binary && binary->op == op ? binary : nullptr;
     }
 
     // Exact rewrites; each operand is still read at most once per path:
     // `if c then x or y else y` == `c and x or y`, `if c then y else x and y` == `(c or x) and y`.
     static std::shared_ptr<Expression> Simplify(const std::shared_ptr<Expression> &expr) {
-        const auto iff = std::dynamic_pointer_cast<IfExpressionNode>(expr);
+        const auto iff = NodeCast<IfExpressionNode>(expr);
         if (!iff)
             return expr;
         const auto thenExpr = Simplify(iff->thenExpr);
@@ -261,11 +261,11 @@ class IfExpressionFolder {
     static void InlineReturnedValue(std::vector<std::shared_ptr<Statement>> &stmts) {
         if (stmts.size() < 2)
             return;
-        const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(stmts.back());
-        const auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[stmts.size() - 2]);
+        const auto ret = NodeCast<ReturnStatementNode>(stmts.back());
+        const auto decl = NodeCast<VariableDeclarationNode>(stmts[stmts.size() - 2]);
         if (!ret || ret->returnValues.size() != 1 || !decl || !decl->value || !SameOperand(decl->identifier, ret->returnValues.front()))
             return;
-        if (!std::dynamic_pointer_cast<IfExpressionNode>(decl->value) && !AsLogical(decl->value, "and") && !AsLogical(decl->value, "or"))
+        if (!NodeCast<IfExpressionNode>(decl->value) && !AsLogical(decl->value, "and") && !AsLogical(decl->value, "or"))
             return;
         ret->returnValues.front() = decl->value;
         stmts.erase(stmts.end() - 2);
@@ -277,8 +277,8 @@ class IfExpressionFolder {
 
     // a returned local leaves from its own register whichever form tested it
     static std::shared_ptr<ReturnStatementNode> ValueReturn(const std::shared_ptr<Statement> &statement) {
-        const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statement);
-        const auto local = ret && ret->returnValues.size() == 1 ? std::dynamic_pointer_cast<IdentifierExpressionNode>(ret->returnValues.front()) : nullptr;
+        const auto ret = NodeCast<ReturnStatementNode>(statement);
+        const auto local = ret && ret->returnValues.size() == 1 ? NodeCast<IdentifierExpressionNode>(ret->returnValues.front()) : nullptr;
         if (!ret || ret->returnValues.size() != 1 || ret->valueRegister < 0 || (local && local->identifier && !local->identifier->bIsGlobal))
             return nullptr;
         return ret;
@@ -287,7 +287,7 @@ class IfExpressionFolder {
     // `return if c then a else b` tests in a temporary above the returned register; the statement form tests in that register
     static void FoldReturnChoice(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t i = stmts.size(); i-- > 0;) {
-            const auto ifStmt = std::dynamic_pointer_cast<IfStatementNode>(stmts[i]);
+            const auto ifStmt = NodeCast<IfStatementNode>(stmts[i]);
             const auto yes = ifStmt ? SingleReturn(ifStmt->thenBranch) : nullptr;
             if (!yes || ifStmt->conditionTemp <= yes->valueRegister)
                 continue;
@@ -306,12 +306,12 @@ class IfExpressionFolder {
 
     static void FoldBooleanOrValue(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t i = 0; i + 2 < stmts.size(); ++i) {
-            const auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i]);
-            const auto temp = decl ? std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier) : nullptr;
+            const auto decl = NodeCast<VariableDeclarationNode>(stmts[i]);
+            const auto temp = decl ? NodeCast<IdentifierExpressionNode>(decl->identifier) : nullptr;
             const auto initial = decl ? AsLiteral<BooleanLiteralNode>(decl->value) : nullptr;
-            const auto guard = std::dynamic_pointer_cast<IfStatementNode>(stmts[i + 1]);
-            const auto negated = guard ? std::dynamic_pointer_cast<UnaryExpressionNode>(guard->condition) : nullptr;
-            const auto first = negated ? std::dynamic_pointer_cast<BinaryExpressionNode>(negated->operand) : nullptr;
+            const auto guard = NodeCast<IfStatementNode>(stmts[i + 1]);
+            const auto negated = guard ? NodeCast<UnaryExpressionNode>(guard->condition) : nullptr;
+            const auto first = negated ? NodeCast<BinaryExpressionNode>(negated->operand) : nullptr;
             if (!temp || !temp->identifier || temp->identifier->bIsGlobal || !initial || !initial->value || decl->type || !guard || guard->elseBranch ||
                 !guard->thenBranch || guard->thenBranch->body.size() != 1 || !negated || negated->op != "not " || !first ||
                 (first->op != "==" && first->op != "~=" && first->op != "<" && first->op != "<=" && first->op != ">" && first->op != ">="))
@@ -323,10 +323,10 @@ class IfExpressionFolder {
                 !AsSimpleAssign(stmts[i + 2], destinationName, destinationValue) || destinationName == branchName ||
                 !SameOperand(decl->identifier, destinationValue))
                 continue;
-            const auto choice = std::dynamic_pointer_cast<IfExpressionNode>(branchValue);
+            const auto choice = NodeCast<IfExpressionNode>(branchValue);
             const auto yes = choice ? AsLiteral<BooleanLiteralNode>(choice->thenExpr) : nullptr;
             const auto no = choice ? AsLiteral<BooleanLiteralNode>(choice->elseExpr) : nullptr;
-            const auto second = choice ? std::dynamic_pointer_cast<BinaryExpressionNode>(choice->condition) : nullptr;
+            const auto second = choice ? NodeCast<BinaryExpressionNode>(choice->condition) : nullptr;
             if (!yes || !no || yes->value == no->value || !second || (second->op != "==" && second->op != "~="))
                 continue;
             std::unordered_set<std::string> names;
@@ -358,13 +358,13 @@ class IfExpressionFolder {
 
     // a bare `local` the bytecode loads nil into keeps arms that store to it as statements; arms that declare were lifted apart from it
     static bool AssignsArms(const std::shared_ptr<IfStatementNode> &ifStmt) {
-        return ifStmt->thenBranch && !ifStmt->thenBranch->body.empty() && std::dynamic_pointer_cast<AssignmentStatementNode>(ifStmt->thenBranch->body.back());
+        return ifStmt->thenBranch && !ifStmt->thenBranch->body.empty() && NodeCast<AssignmentStatementNode>(ifStmt->thenBranch->body.back());
     }
 
     void FoldLevel(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t i = 0; i < stmts.size(); ++i) {
             Fission::CheckDecompileDeadline();
-            auto ifStmt = std::dynamic_pointer_cast<IfStatementNode>(stmts[i]);
+            auto ifStmt = NodeCast<IfStatementNode>(stmts[i]);
             if (!ifStmt)
                 continue;
             std::string name;
@@ -375,15 +375,15 @@ class IfExpressionFolder {
 
             // Merge with an immediately-preceding bare `local <name>` -> `local <name> = <ifexpr>`.
             if (i > 0) {
-                if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i - 1]); decl && !decl->value) {
-                    if (auto did = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier);
+                if (auto decl = NodeCast<VariableDeclarationNode>(stmts[i - 1]); decl && !decl->value) {
+                    if (auto did = NodeCast<IdentifierExpressionNode>(decl->identifier);
                         did && did->identifier && did->identifier->name == name && !(did->identifier->bHeldRegister && AssignsArms(ifStmt))) {
                         std::unordered_set<std::string> names;
                         ScopeAwareRenamer::CollectIdentifierNames(Fission::MakeShared<ExpressionStatementNode>(ifExpr), names);
                         const bool shadowsEarlierBinding =
                             names.contains(name) && std::any_of(stmts.begin(), stmts.begin() + static_cast<std::ptrdiff_t>(i - 1), [&](const auto &statement) {
-                                auto earlier = std::dynamic_pointer_cast<VariableDeclarationNode>(statement);
-                                auto id = earlier ? std::dynamic_pointer_cast<IdentifierExpressionNode>(earlier->identifier) : nullptr;
+                                auto earlier = NodeCast<VariableDeclarationNode>(statement);
+                                auto id = earlier ? NodeCast<IdentifierExpressionNode>(earlier->identifier) : nullptr;
                                 return id && id->identifier && id->identifier->name == name;
                             });
                         if (!names.contains(name) || shadowsEarlierBinding) {
@@ -399,8 +399,8 @@ class IfExpressionFolder {
             // stay statements, as a chain assigning an existing local reads.
             if (Calls(ifExpr))
                 continue;
-            if (const auto decl = i > 0 ? std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i - 1]) : nullptr; decl && !decl->value)
-                if (const auto did = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier);
+            if (const auto decl = i > 0 ? NodeCast<VariableDeclarationNode>(stmts[i - 1]) : nullptr; decl && !decl->value)
+                if (const auto did = NodeCast<IdentifierExpressionNode>(decl->identifier);
                     did && did->identifier && did->identifier->name == name && did->identifier->bHeldRegister && AssignsArms(ifStmt))
                     continue;
             // keep the folded arm's own target: rebuilding it drops flags such as bIsGlobal, which
@@ -411,7 +411,7 @@ class IfExpressionFolder {
     }
 
     void FoldChildren(const std::shared_ptr<Statement> &s) {
-        if (auto fdn = std::dynamic_pointer_cast<FunctionDeclarationNode>(s)) {
+        if (auto fdn = NodeCast<FunctionDeclarationNode>(s)) {
             if (fdn->lpFunctionBody)
                 FoldFunction(fdn->lpFunctionBody->body);
             return;
@@ -423,7 +423,7 @@ class IfExpressionFolder {
     void FoldExpression(const std::shared_ptr<Expression> &expr) {
         if (!expr)
             return;
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(expr); fn && fn->lpFunctionBody)
+        if (auto fn = NodeCast<FunctionDeclarationNode>(expr); fn && fn->lpFunctionBody)
             FoldFunction(fn->lpFunctionBody->body);
         else
             ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { FoldExpression(child); });

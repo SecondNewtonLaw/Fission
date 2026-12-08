@@ -9,7 +9,10 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 class LocalDeclarationSplitter : public ASTRewriter {
@@ -24,8 +27,13 @@ class LocalDeclarationSplitter : public ASTRewriter {
     };
     using Plan = std::vector<Replacement>;
 
+    // planning rescans the same tails once per bare declaration
+    DeclarationHoister::MentionCache m_mentions;
+
+    bool Mentions(const std::shared_ptr<Statement> &statement, const std::string &name) { return m_mentions.Mentions(statement, name); }
+
     static std::string IdentifierName(const std::shared_ptr<Expression> &expression) {
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
         return identifier && identifier->identifier ? identifier->identifier->name : std::string{};
     }
 
@@ -35,54 +43,64 @@ class LocalDeclarationSplitter : public ASTRewriter {
 
     // A closure that captures the name pins it to one binding; splitting would give each branch its
     // own upvalue. Conservative: any nested function mentioning the name rejects the split.
-    static bool ClosureMentions(const std::shared_ptr<Expression> &expression, const std::string &name) {
-        if (!expression)
-            return false;
-        if (const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(expression)) {
+    using NameSet = std::optional<std::unordered_set<std::string>>; // nullopt: may mention any name
+    std::unordered_map<const Statement *, NameSet> m_closureNames;
+
+    static void Merge(NameSet &into, const NameSet &from) {
+        if (!into)
+            return;
+        if (!from)
+            into.reset();
+        else
+            into->insert(from->begin(), from->end());
+    }
+
+    static void CollectClosureNames(const std::shared_ptr<Expression> &expression, NameSet &out) {
+        if (!expression || !out)
+            return;
+        if (const auto function = NodeCast<FunctionDeclarationNode>(expression)) {
             // `capturedNames` is a broad metadata set; only a real textual read pins the binding.
             if (function->lpFunctionBody)
                 for (const auto &statement : function->lpFunctionBody->body)
-                    if (DeclarationHoister::Mentions(statement, name))
-                        return true;
-            return false;
+                    Merge(out, DeclarationHoister::MentionedNames(statement));
+            return;
         }
-        bool found = false;
-        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
-            if (!found)
-                found = ClosureMentions(child, name);
-        });
-        return found;
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectClosureNames(child, out); });
     }
 
-    static bool StatementHasClosure(const std::shared_ptr<Statement> &statement, const std::string &name) {
-        if (!statement)
-            return false;
-        if (const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(statement))
-            return ClosureMentions(function, name);
-        bool found = false;
-        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) {
-            if (!found)
-                found = ClosureMentions(expression, name);
-        });
-        if (found)
-            return true;
+    static void CollectStatementClosureNames(const std::shared_ptr<Statement> &statement, NameSet &out) {
+        if (!statement || !out)
+            return;
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
+            CollectClosureNames(function, out);
+            return;
+        }
+        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CollectClosureNames(expression, out); });
         ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
             for (const auto &inner : body)
-                if (!found)
-                    found = StatementHasClosure(inner, name);
+                CollectStatementClosureNames(inner, out);
         });
-        return found;
     }
 
+    bool StatementHasClosure(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        if (!statement)
+            return false;
+        auto [entry, fresh] = m_closureNames.try_emplace(statement.get());
+        if (fresh) {
+            entry->second.emplace();
+            CollectStatementClosureNames(statement, entry->second);
+        }
+        return !entry->second || entry->second->contains(name);
+    }
     // Validates a statement list (from `start`) and records replacements. Returns false when any path
     // can read the name before a write, or a use is reachable outside the branch that declares it.
-    static bool PlanBlock(
+    bool PlanBlock(
         std::vector<std::shared_ptr<Statement>> &body, const size_t start, const std::string &name, Plan &plan,
         const std::shared_ptr<Expression> &tailExpr = nullptr
     ) {
         std::vector<size_t> mentions;
         for (size_t index = start; index < body.size(); ++index)
-            if (DeclarationHoister::Mentions(body[index], name))
+            if (Mentions(body[index], name))
                 mentions.push_back(index);
         // No use at this level: recursion reached a block that does not need the binding.
         if (mentions.empty())
@@ -94,7 +112,7 @@ class LocalDeclarationSplitter : public ASTRewriter {
 
         // A write that is the first thing at this level declares the binding here; every later use in
         // this block resolves to it.
-        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(body[mentions.front()]);
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(body[mentions.front()]);
             assignment && IdentifierName(assignment->left) == name) {
             if (DeclarationHoister::Mentions(assignment->right, name)) {
                 return false;
@@ -111,14 +129,14 @@ class LocalDeclarationSplitter : public ASTRewriter {
         // name, and each using body must itself be dominated by a write. Loops are safe when the
         // value does not carry out of the body: the prologue binding then becomes a per-iteration one.
         for (const size_t index : mentions) {
-            if (const auto branch = std::dynamic_pointer_cast<IfStatementNode>(body[index]); branch && branch->thenBranch) {
+            if (const auto branch = NodeCast<IfStatementNode>(body[index]); branch && branch->thenBranch) {
                 if (DeclarationHoister::Mentions(branch->condition, name))
                     return false;
                 bool anyArm = false;
                 for (auto *arm : {&branch->thenBranch, &branch->elseBranch}) {
                     if (!*arm)
                         continue;
-                    const bool uses = std::ranges::any_of((*arm)->body, [&](const auto &statement) { return DeclarationHoister::Mentions(statement, name); });
+                    const bool uses = std::ranges::any_of((*arm)->body, [&](const auto &statement) { return Mentions(statement, name); });
                     if (!uses)
                         continue;
                     if (!PlanBlock((*arm)->body, 0, name, plan))
@@ -129,24 +147,24 @@ class LocalDeclarationSplitter : public ASTRewriter {
                     return false;
                 continue;
             }
-            if (const auto loop = std::dynamic_pointer_cast<WhileStatementNode>(body[index]); loop && loop->body) {
+            if (const auto loop = NodeCast<WhileStatementNode>(body[index]); loop && loop->body) {
                 if (DeclarationHoister::Mentions(loop->condition, name) || !PlanBlock(loop->body->body, 0, name, plan))
                     return false;
                 continue;
             }
-            if (const auto loop = std::dynamic_pointer_cast<ForNumericNode>(body[index]); loop && loop->lpLoopBody) {
+            if (const auto loop = NodeCast<ForNumericNode>(body[index]); loop && loop->lpLoopBody) {
                 if (DeclarationHoister::Mentions(loop->startVariable, name) || DeclarationHoister::Mentions(loop->increaseBy, name) ||
                     DeclarationHoister::Mentions(loop->maxIncreased, name) || !PlanBlock(loop->lpLoopBody->body, 0, name, plan))
                     return false;
                 continue;
             }
-            if (const auto loop = std::dynamic_pointer_cast<ForGeneralNode>(body[index]); loop && loop->body) {
+            if (const auto loop = NodeCast<ForGeneralNode>(body[index]); loop && loop->body) {
                 if (DeclarationHoister::Mentions(loop->generator, name) || DeclarationHoister::Mentions(loop->state, name) ||
                     DeclarationHoister::Mentions(loop->index, name) || !PlanBlock(loop->body->body, 0, name, plan))
                     return false;
                 continue;
             }
-            if (const auto block = std::dynamic_pointer_cast<BlockStatementNode>(body[index]))
+            if (const auto block = NodeCast<BlockStatementNode>(body[index]))
                 if (PlanBlock(block->body, 0, name, plan))
                     continue;
             return false;
@@ -154,22 +172,28 @@ class LocalDeclarationSplitter : public ASTRewriter {
         return true;
     }
 
-    static void SplitBlock(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tailExpr) {
+    void SplitBlock(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tailExpr) {
         for (size_t index = 0; index < stmts.size(); ++index) {
-            const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
+            const auto declaration = NodeCast<VariableDeclarationNode>(stmts[index]);
             if (!declaration || declaration->value || declaration->bExported)
                 continue;
             const std::string name = IdentifierName(declaration->identifier);
             // the bytecode loads nil into a held declaration: folding it into its first write drops that load
-            if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
+            if (const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier);
                 name.empty() || (identifier->identifier && identifier->identifier->bHeldRegister))
                 continue;
 
             Plan plan;
             if (!PlanBlock(stmts, index + 1, name, plan, tailExpr) || plan.empty())
                 continue;
-            for (const auto &replacement : plan)
+            // a replacement mentions what the assignment it replaces did, so enclosing statements' sets stay valid
+            for (const auto &replacement : plan) {
+                m_mentions.Forget((*replacement.body)[replacement.index].get());
+                m_closureNames.erase((*replacement.body)[replacement.index].get());
                 (*replacement.body)[replacement.index] = replacement.value;
+            }
+            m_mentions.Forget(stmts[index].get());
+            m_closureNames.erase(stmts[index].get());
             stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));
             --index;
         }

@@ -44,11 +44,11 @@ class ReverseFieldRenamer {
 
     // The field name written to: `obj.field` / `obj["field"]`.
     static std::string FieldKey(const std::shared_ptr<Expression> &lhs) {
-        if (auto mem = std::dynamic_pointer_cast<MemberExpressionNode>(lhs)) {
+        if (auto mem = NodeCast<MemberExpressionNode>(lhs)) {
             if (auto key = AsLiteral<StringLiteralNode>(mem->key))
                 return key->value;
         }
-        if (auto idx = std::dynamic_pointer_cast<IndexExpressionNode>(lhs)) {
+        if (auto idx = NodeCast<IndexExpressionNode>(lhs)) {
             if (auto key = AsLiteral<StringLiteralNode>(idx->right))
                 return key->value;
         }
@@ -57,11 +57,11 @@ class ReverseFieldRenamer {
 
     static std::string FieldOwner(const std::shared_ptr<Expression> &lhs) {
         std::shared_ptr<Expression> owner;
-        if (auto mem = std::dynamic_pointer_cast<MemberExpressionNode>(lhs))
+        if (auto mem = NodeCast<MemberExpressionNode>(lhs))
             owner = mem->table;
-        else if (auto idx = std::dynamic_pointer_cast<IndexExpressionNode>(lhs))
+        else if (auto idx = NodeCast<IndexExpressionNode>(lhs))
             owner = idx->left;
-        auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(owner);
+        auto id = NodeCast<IdentifierExpressionNode>(owner);
         return id && id->identifier ? id->identifier->name : "";
     }
 
@@ -69,9 +69,9 @@ class ReverseFieldRenamer {
     static void CollectTableFields(const std::shared_ptr<Expression> &expression, std::vector<std::pair<std::string, std::string>> &candidates) {
         if (const auto table = AsLiteral<TableLiteralNode>(expression))
             for (const auto &entry : table->expressions)
-                if (const auto field = std::dynamic_pointer_cast<BinaryExpressionNode>(entry); field && field->op == "=")
-                    if (const auto key = std::dynamic_pointer_cast<IdentifierExpressionNode>(field->left); key && key->identifier)
-                        if (const auto value = std::dynamic_pointer_cast<IdentifierExpressionNode>(field->right);
+                if (const auto field = NodeCast<BinaryExpressionNode>(entry); field && field->op == "=")
+                    if (const auto key = NodeCast<IdentifierExpressionNode>(field->left); key && key->identifier)
+                        if (const auto value = NodeCast<IdentifierExpressionNode>(field->right);
                             value && value->identifier && IsAutoName(value->identifier->name) && ScopeAwareRenamer::IsBareIdentifier(key->identifier->name))
                             candidates.emplace_back(value->identifier->name, ScopeAwareRenamer::LowerFirst(key->identifier->name));
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectTableFields(child, candidates); });
@@ -79,10 +79,10 @@ class ReverseFieldRenamer {
 
     static void CollectCandidate(const std::shared_ptr<Statement> &stmt, std::vector<std::pair<std::string, std::string>> &candidates) {
         ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expression) { CollectTableFields(expression, candidates); });
-        auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt);
+        auto asn = NodeCast<AssignmentStatementNode>(stmt);
         if (!asn)
             return;
-        auto rhs = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->right);
+        auto rhs = NodeCast<IdentifierExpressionNode>(asn->right);
         if (!rhs || !rhs->identifier || !IsAutoName(rhs->identifier->name))
             return;
         const std::string key = FieldKey(asn->left);

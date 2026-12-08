@@ -39,11 +39,11 @@ class ShortCircuitFolder : public ASTRewriter {
     // skips it; requiring it first on every path (and into a constant) proves that.
     static bool EveryPathAssignsFirst(const std::vector<std::shared_ptr<Statement>> &body, const std::string &name) {
         for (const auto &stmt : body) {
-            if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt))
+            if (auto asn = NodeCast<AssignmentStatementNode>(stmt))
                 return SimpleIdentName(asn->left).value_or("") == name && AsConstant(asn->right);
-            if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt))
+            if (auto decl = NodeCast<VariableDeclarationNode>(stmt))
                 return decl->value && SimpleIdentName(decl->identifier).value_or("") == name && AsConstant(decl->value);
-            if (auto nested = std::dynamic_pointer_cast<IfStatementNode>(stmt))
+            if (auto nested = NodeCast<IfStatementNode>(stmt))
                 return nested->thenBranch && nested->elseBranch && EveryPathAssignsFirst(nested->thenBranch->body, name) &&
                        EveryPathAssignsFirst(nested->elseBranch->body, name);
             return false;
@@ -57,7 +57,7 @@ class ShortCircuitFolder : public ASTRewriter {
     // stores a constant that T always overwrites first, collapsing the two tests preserves the
     // store on every path that can observe it: `if C1 and C2 then A else T end`.
     static bool TryFoldSharedTailIf(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
-        auto outer = std::dynamic_pointer_cast<IfStatementNode>(stmts[i]);
+        auto outer = NodeCast<IfStatementNode>(stmts[i]);
         if (!outer || !outer->thenBranch || !outer->elseBranch)
             return false;
         if (TryFoldArm(*outer, false))
@@ -73,14 +73,14 @@ class ShortCircuitFolder : public ASTRewriter {
         auto &body = actionArm->body;
         if (body.size() != 2)
             return false;
-        auto stored = std::dynamic_pointer_cast<AssignmentStatementNode>(body[0]);
-        auto guard = std::dynamic_pointer_cast<IfStatementNode>(body[1]);
+        auto stored = NodeCast<AssignmentStatementNode>(body[0]);
+        auto guard = NodeCast<IfStatementNode>(body[1]);
         if (!stored || !guard || guard->elseBranch || !guard->thenBranch)
             return false;
         const auto storedName = SimpleIdentName(stored->left);
         if (!storedName || !AsConstant(stored->right))
             return false;
-        auto innerNot = std::dynamic_pointer_cast<UnaryExpressionNode>(guard->condition);
+        auto innerNot = NodeCast<UnaryExpressionNode>(guard->condition);
         if (!innerNot || innerNot->op != "not ")
             return false;
         // folding evaluates the guard before the store, so the guard cannot read what the store writes
@@ -95,7 +95,7 @@ class ShortCircuitFolder : public ASTRewriter {
 
         std::shared_ptr<Expression> outerCondition = outer.condition;
         if (negated) {
-            auto outerNot = std::dynamic_pointer_cast<UnaryExpressionNode>(outerCondition);
+            auto outerNot = NodeCast<UnaryExpressionNode>(outerCondition);
             if (!outerNot || outerNot->op != "not ")
                 return false;
             outerCondition = outerNot->operand;
@@ -115,21 +115,21 @@ class ShortCircuitFolder : public ASTRewriter {
     }
 
     static std::optional<std::string> SimpleIdentName(const std::shared_ptr<Expression> &expr) {
-        if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr); id && id->identifier)
+        if (auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier)
             return id->identifier->name;
         return std::nullopt;
     }
 
     // value written to `v` by `stmt` (`v = rhs`, or a Call/NameCall whose single ret is v), else null.
     static std::shared_ptr<Expression> AsAssignToVar(const std::shared_ptr<Statement> &stmt, const std::string &v) {
-        if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt))
+        if (auto asn = NodeCast<AssignmentStatementNode>(stmt))
             if (auto name = SimpleIdentName(asn->left); name && *name == v)
                 return asn->right;
-        if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
-            if (auto nc = std::dynamic_pointer_cast<NameCallExpressionNode>(es->expression))
+        if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
+            if (auto nc = NodeCast<NameCallExpressionNode>(es->expression))
                 if (nc->rets.size() == 1 && SimpleIdentName(nc->rets[0]).value_or("") == v)
                     return nc;
-            if (auto c = std::dynamic_pointer_cast<CallExpressionNode>(es->expression))
+            if (auto c = NodeCast<CallExpressionNode>(es->expression))
                 if (c->rets.size() == 1 && SimpleIdentName(c->rets[0]).value_or("") == v)
                     return c;
         }
@@ -138,10 +138,10 @@ class ShortCircuitFolder : public ASTRewriter {
 
     // a Call/NameCall pulled into a sub-expression must render inline (no `local x =` prefix).
     static void InlineifyValue(const std::shared_ptr<Expression> &e) {
-        if (auto nc = std::dynamic_pointer_cast<NameCallExpressionNode>(e)) {
+        if (auto nc = NodeCast<NameCallExpressionNode>(e)) {
             nc->rets.clear();
             nc->inlineCall = true;
-        } else if (auto c = std::dynamic_pointer_cast<CallExpressionNode>(e)) {
+        } else if (auto c = NodeCast<CallExpressionNode>(e)) {
             c->rets.clear();
             c->inlineCall = true;
         }
@@ -161,19 +161,19 @@ class ShortCircuitFolder : public ASTRewriter {
   protected:
     // `v = X; if v then v = Y end` is `v = X and Y`; with `if not v` it is `v = X or Y`
     static bool TryFoldGuardedValue(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
-        auto guard = std::dynamic_pointer_cast<IfStatementNode>(stmts[i + 1]);
+        auto guard = NodeCast<IfStatementNode>(stmts[i + 1]);
         if (!guard || !guard->thenBranch || guard->thenBranch->body.size() != 1 || (guard->elseBranch && !guard->elseBranch->body.empty()))
             return false;
         std::string op = "and";
         auto tested = guard->condition;
-        if (auto negated = std::dynamic_pointer_cast<UnaryExpressionNode>(tested); negated && negated->op == "not ") {
+        if (auto negated = NodeCast<UnaryExpressionNode>(tested); negated && negated->op == "not ") {
             op = "or";
             tested = negated->operand;
         }
         const auto name = SimpleIdentName(tested);
         if (!name)
             return false;
-        auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i]);
+        auto decl = NodeCast<VariableDeclarationNode>(stmts[i]);
         std::shared_ptr<Expression> first;
         if (decl && decl->value && SimpleIdentName(decl->identifier).value_or("") == *name)
             first = decl->value;
@@ -186,21 +186,21 @@ class ShortCircuitFolder : public ASTRewriter {
                 return DeclarationHoister::ExpressionMentions(callee, *name) ||
                        std::ranges::any_of(arguments, [&](const auto &argument) { return DeclarationHoister::ExpressionMentions(argument, *name); });
             };
-            if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(value))
+            if (const auto call = NodeCast<CallExpressionNode>(value))
                 return any(call->callee, call->arguments);
-            if (const auto method = std::dynamic_pointer_cast<NameCallExpressionNode>(value))
+            if (const auto method = NodeCast<NameCallExpressionNode>(value))
                 return any(method->calledOn, method->arguments);
             return DeclarationHoister::ExpressionMentions(value, *name);
         };
         if (!first || !second || reads(second))
             return false;
         const bool declares = decl || [&] {
-            const auto statement = std::dynamic_pointer_cast<ExpressionStatementNode>(stmts[i]);
-            const auto call = statement ? std::dynamic_pointer_cast<CallExpressionNode>(statement->expression) : nullptr;
-            const auto method = statement ? std::dynamic_pointer_cast<NameCallExpressionNode>(statement->expression) : nullptr;
+            const auto statement = NodeCast<ExpressionStatementNode>(stmts[i]);
+            const auto call = statement ? NodeCast<CallExpressionNode>(statement->expression) : nullptr;
+            const auto method = statement ? NodeCast<NameCallExpressionNode>(statement->expression) : nullptr;
             return (call && call->bIsLocalDeclaration) || (method && method->bIsLocalDeclaration);
         }();
-        if (const auto assigned = std::dynamic_pointer_cast<AssignmentStatementNode>(guard->thenBranch->body.front()); declares && assigned && assigned->bFromCallTemp)
+        if (const auto assigned = NodeCast<AssignmentStatementNode>(guard->thenBranch->body.front()); declares && assigned && assigned->bFromCallTemp)
             return false;
         InlineifyValue(first);
         InlineifyValue(second);
@@ -220,9 +220,9 @@ class ShortCircuitFolder : public ASTRewriter {
     static bool IsBoolean(const std::shared_ptr<Expression> &expr) {
         if (AsLiteral<BooleanLiteralNode>(expr))
             return true;
-        if (const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expr))
+        if (const auto unary = NodeCast<UnaryExpressionNode>(expr))
             return unary->op == "not ";
-        const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expr);
+        const auto binary = NodeCast<BinaryExpressionNode>(expr);
         if (!binary)
             return false;
         if (binary->op == "and" || binary->op == "or")
@@ -231,9 +231,9 @@ class ShortCircuitFolder : public ASTRewriter {
     }
 
     static std::shared_ptr<Expression> NegateBoolean(const std::shared_ptr<Expression> &condition) {
-        if (const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(condition); unary && unary->op == "not ")
+        if (const auto unary = NodeCast<UnaryExpressionNode>(condition); unary && unary->op == "not ")
             return unary->operand;
-        if (const auto compare = std::dynamic_pointer_cast<BinaryExpressionNode>(condition); compare && (compare->op == "==" || compare->op == "~="))
+        if (const auto compare = NodeCast<BinaryExpressionNode>(condition); compare && (compare->op == "==" || compare->op == "~="))
             return Fission::MakeShared<BinaryExpressionNode>(compare->op == "==" ? "~=" : "==", compare->left, compare->right);
         return Fission::MakeShared<UnaryExpressionNode>("not ", condition);
     }
@@ -241,26 +241,26 @@ class ShortCircuitFolder : public ASTRewriter {
     // `v = false; if K then v = E end` is `v = K and E`, and `v = true; if K then v = E end` is `v = not K or E`, when K
     // can only be true or false: the preset is exactly what the skipped test leaves behind
     static bool TryFoldPresetBoolean(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
-        auto guard = std::dynamic_pointer_cast<IfStatementNode>(stmts[i + 1]);
+        auto guard = NodeCast<IfStatementNode>(stmts[i + 1]);
         if (!guard || !guard->thenBranch || guard->thenBranch->body.size() != 1 || (guard->elseBranch && !guard->elseBranch->body.empty()) ||
             !IsBoolean(guard->condition))
             return false;
-        auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i]);
-        auto assign = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[i]);
+        auto decl = NodeCast<VariableDeclarationNode>(stmts[i]);
+        auto assign = NodeCast<AssignmentStatementNode>(stmts[i]);
         const auto name = decl ? SimpleIdentName(decl->identifier) : assign ? SimpleIdentName(assign->left) : std::nullopt;
         const auto preset = AsLiteral<BooleanLiteralNode>(decl ? decl->value : assign ? assign->right : nullptr);
         if (!name || !preset)
             return false;
-        const auto stored = std::dynamic_pointer_cast<AssignmentStatementNode>(guard->thenBranch->body.front());
+        const auto stored = NodeCast<AssignmentStatementNode>(guard->thenBranch->body.front());
         if (!stored || SimpleIdentName(stored->left).value_or("") != *name || stored->bFromCallTemp)
             return false;
         auto value = stored->right;
         if (DeclarationHoister::ExpressionMentions(value, *name) || DeclarationHoister::ExpressionMentions(guard->condition, *name))
             return false;
         // `X and true or false` over a boolean X is X itself
-        if (const auto either = std::dynamic_pointer_cast<BinaryExpressionNode>(value); either && either->op == "or" && AsLiteral<BooleanLiteralNode>(either->right) &&
+        if (const auto either = NodeCast<BinaryExpressionNode>(value); either && either->op == "or" && AsLiteral<BooleanLiteralNode>(either->right) &&
                                                                                           !AsLiteral<BooleanLiteralNode>(either->right)->value)
-            if (const auto both = std::dynamic_pointer_cast<BinaryExpressionNode>(either->left);
+            if (const auto both = NodeCast<BinaryExpressionNode>(either->left);
                 both && both->op == "and" && AsLiteral<BooleanLiteralNode>(both->right) && AsLiteral<BooleanLiteralNode>(both->right)->value && IsBoolean(both->left))
                 value = both->left;
         InlineifyValue(value);
@@ -275,19 +275,19 @@ class ShortCircuitFolder : public ASTRewriter {
     }
   private:
     static bool TryFoldAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
-        auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i]);
+        auto decl = NodeCast<VariableDeclarationNode>(stmts[i]);
         std::string vname;
         if (decl && decl->value == nullptr)
-            if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier); id && id->identifier)
+            if (auto id = NodeCast<IdentifierExpressionNode>(decl->identifier); id && id->identifier)
                 vname = id->identifier->name;
         if (vname.empty())
             return false;
 
-        auto ifS = std::dynamic_pointer_cast<IfStatementNode>(stmts[i + 1]);
+        auto ifS = NodeCast<IfStatementNode>(stmts[i + 1]);
         if (!ifS || !ifS->thenBranch || !ifS->elseBranch)
             return false;
 
-        auto un = std::dynamic_pointer_cast<UnaryExpressionNode>(ifS->condition);
+        auto un = NodeCast<UnaryExpressionNode>(ifS->condition);
         auto &thenB = ifS->thenBranch->body;
         auto &elseB = ifS->elseBranch->body;
         if (!un || un->op != "not " || thenB.empty() || elseB.empty())
@@ -296,7 +296,7 @@ class ShortCircuitFolder : public ASTRewriter {
         auto fallback = AsAssignToVar(thenB[0], vname);
         auto primary = AsAssignToVar(elseB[0], vname);
         if (fallback && primary && thenB.size() == 1 && elseB.size() <= 2) {
-            auto selected = std::dynamic_pointer_cast<BinaryExpressionNode>(AsAssignToVar(elseB.back(), vname));
+            auto selected = NodeCast<BinaryExpressionNode>(AsAssignToVar(elseB.back(), vname));
             const auto fallbackName = SimpleIdentName(fallback);
             const bool plainFallback = (fallbackName && *fallbackName != vname) || AsLiteral<NilLiteralNode>(fallback) ||
                                        AsLiteral<BooleanLiteralNode>(fallback) || AsLiteral<NumberLiteralNode>(fallback) ||
@@ -315,7 +315,7 @@ class ShortCircuitFolder : public ASTRewriter {
         }
         if (elseB.size() != 2)
             return false;
-        auto innerIf = std::dynamic_pointer_cast<IfStatementNode>(elseB[1]);
+        auto innerIf = NodeCast<IfStatementNode>(elseB[1]);
         const bool innerOk = innerIf && innerIf->thenBranch && !innerIf->elseBranch && SimpleIdentName(innerIf->condition).value_or("") == vname;
         if (!fallback || !primary || !innerOk)
             return false;

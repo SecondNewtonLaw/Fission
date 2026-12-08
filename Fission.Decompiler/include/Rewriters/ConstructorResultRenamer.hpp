@@ -65,13 +65,13 @@ class ConstructorResultRenamer {
 
     // From a `<Type>.new(...)` / `<Type>.from*(...)` call, return the local name to use (or "").
     static std::string ConstructorLeaf(const std::shared_ptr<Expression> &expr) {
-        auto call = std::dynamic_pointer_cast<CallExpressionNode>(expr);
+        auto call = NodeCast<CallExpressionNode>(expr);
         if (!call)
             return "";
-        auto mem = std::dynamic_pointer_cast<MemberExpressionNode>(call->callee);
+        auto mem = NodeCast<MemberExpressionNode>(call->callee);
         if (!mem)
             return "";
-        auto base = std::dynamic_pointer_cast<IdentifierExpressionNode>(mem->table);
+        auto base = NodeCast<IdentifierExpressionNode>(mem->table);
         if (!base || !base->identifier)
             return "";
         const std::string &type = base->identifier->name;
@@ -91,23 +91,23 @@ class ConstructorResultRenamer {
         if (!stmt)
             return;
         // `local v = Type.new(...)` as a VariableDeclaration (value is the call).
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
-            if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier); id && id->identifier && IsAutoName(id->identifier->name))
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
+            if (auto id = NodeCast<IdentifierExpressionNode>(decl->identifier); id && id->identifier && IsAutoName(id->identifier->name))
                 if (const std::string leaf = ConstructorLeaf(decl->value); !leaf.empty())
                     candidates.emplace_back(id->identifier->name, leaf);
             return;
         }
         // `local v = Type.new(...)` rendered as a call-with-return ExpressionStatement.
-        if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
-            if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(es->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1)
-                if (auto rid = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->rets[0]); rid && rid->identifier && IsAutoName(rid->identifier->name))
+        if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
+            if (auto call = NodeCast<CallExpressionNode>(es->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1)
+                if (auto rid = NodeCast<IdentifierExpressionNode>(call->rets[0]); rid && rid->identifier && IsAutoName(rid->identifier->name))
                     if (const std::string leaf = ConstructorLeaf(es->expression); !leaf.empty())
                         candidates.emplace_back(rid->identifier->name, leaf);
             return;
         }
         // split form: `v = Type.new(...)`.
-        if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt)) {
-            if (auto lid = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->left); lid && lid->identifier && IsAutoName(lid->identifier->name))
+        if (auto asn = NodeCast<AssignmentStatementNode>(stmt)) {
+            if (auto lid = NodeCast<IdentifierExpressionNode>(asn->left); lid && lid->identifier && IsAutoName(lid->identifier->name))
                 if (const std::string leaf = ConstructorLeaf(asn->right); !leaf.empty())
                     candidates.emplace_back(lid->identifier->name, leaf);
             return;

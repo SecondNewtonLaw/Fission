@@ -24,15 +24,15 @@ class TableConstructorRebuilder : public ASTRewriter {
 
     static std::shared_ptr<Expression> FieldKey(const std::shared_ptr<Expression> &target, const std::string &name, bool &matches) {
         matches = false;
-        if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(target)) {
-            const auto table = std::dynamic_pointer_cast<IdentifierExpressionNode>(member->table);
+        if (const auto member = NodeCast<MemberExpressionNode>(target)) {
+            const auto table = NodeCast<IdentifierExpressionNode>(member->table);
             if (!table || !table->identifier || table->identifier->name != name || !member->key)
                 return nullptr;
             matches = true;
             return member->key;
         }
-        if (const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(target)) {
-            const auto table = std::dynamic_pointer_cast<IdentifierExpressionNode>(index->left);
+        if (const auto index = NodeCast<IndexExpressionNode>(target)) {
+            const auto table = NodeCast<IdentifierExpressionNode>(index->left);
             if (!table || !table->identifier || table->identifier->name != name || !index->right)
                 return nullptr;
             matches = true;
@@ -53,7 +53,7 @@ class TableConstructorRebuilder : public ASTRewriter {
     static std::optional<std::string> KeyText(const std::shared_ptr<Expression> &key) {
         if (const auto text = AsLiteral<StringLiteralNode>(key))
             return text->value;
-        if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(key); identifier && identifier->identifier)
+        if (const auto identifier = NodeCast<IdentifierExpressionNode>(key); identifier && identifier->identifier)
             return identifier->identifier->name;
         return std::nullopt;
     }
@@ -67,14 +67,14 @@ class TableConstructorRebuilder : public ASTRewriter {
     // after it is that field. Later fields must be literals, which the source evaluated after it for free.
     static void FillTemplateSlots(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t index = 0; index + 1 < stmts.size(); ++index) {
-            const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
+            const auto declaration = NodeCast<VariableDeclarationNode>(stmts[index]);
             const auto table = declaration ? AsLiteral<TableLiteralNode>(declaration->value) : nullptr;
-            const auto identifier = declaration ? std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier) : nullptr;
+            const auto identifier = declaration ? NodeCast<IdentifierExpressionNode>(declaration->identifier) : nullptr;
             if (!table || table->expressions.empty() || !identifier || !identifier->identifier)
                 continue;
             const std::string name = identifier->identifier->name;
             while (index + 1 < stmts.size()) {
-                const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[index + 1]);
+                const auto assignment = NodeCast<AssignmentStatementNode>(stmts[index + 1]);
                 bool matches = false;
                 const auto key = assignment ? FieldKey(assignment->left, name, matches) : nullptr;
                 const auto text = matches ? KeyText(key) : std::nullopt;
@@ -82,11 +82,11 @@ class TableConstructorRebuilder : public ASTRewriter {
                     break;
                 auto &entries = table->expressions;
                 const auto slot = std::ranges::find_if(entries, [&](const std::shared_ptr<Expression> &entry) {
-                    const auto field = std::dynamic_pointer_cast<BinaryExpressionNode>(entry);
+                    const auto field = NodeCast<BinaryExpressionNode>(entry);
                     return field && field->op == "=" && KeyText(field->left) == text && AsLiteral<NilLiteralNode>(field->right);
                 });
                 if (slot == entries.end() || !std::all_of(slot + 1, entries.end(), [](const std::shared_ptr<Expression> &entry) {
-                        const auto field = std::dynamic_pointer_cast<BinaryExpressionNode>(entry);
+                        const auto field = NodeCast<BinaryExpressionNode>(entry);
                         return field && IsPlainLiteral(field->right);
                     }))
                     break;
@@ -99,10 +99,10 @@ class TableConstructorRebuilder : public ASTRewriter {
     static void RebuildBlock(std::vector<std::shared_ptr<Statement>> &stmts) {
         FillTemplateSlots(stmts);
         for (size_t index = 0; index < stmts.size(); ++index) {
-            const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
+            const auto declaration = NodeCast<VariableDeclarationNode>(stmts[index]);
             if (!declaration || !IsEmptyTable(declaration->value))
                 continue;
-            const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
+            const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier);
             if (!identifier || !identifier->identifier)
                 continue;
             const std::string name = identifier->identifier->name;
@@ -111,7 +111,7 @@ class TableConstructorRebuilder : public ASTRewriter {
             std::vector<size_t> removed;
             size_t next = index + 1;
             while (next < stmts.size()) {
-                if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[next])) {
+                if (const auto assignment = NodeCast<AssignmentStatementNode>(stmts[next])) {
                     bool matches = false;
                     const auto key = FieldKey(assignment->left, name, matches);
                     if (!matches || !key || !assignment->right)
@@ -124,16 +124,16 @@ class TableConstructorRebuilder : public ASTRewriter {
                     continue;
                 }
                 // `local v = expr; t.k = v` is the same field as `t.k = expr`; inline the temporary.
-                const auto temporary = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[next]);
+                const auto temporary = NodeCast<VariableDeclarationNode>(stmts[next]);
                 if (!temporary || !temporary->value || next + 1 >= stmts.size())
                     break;
-                const auto temporaryIdentifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(temporary->identifier);
-                const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[next + 1]);
+                const auto temporaryIdentifier = NodeCast<IdentifierExpressionNode>(temporary->identifier);
+                const auto assignment = NodeCast<AssignmentStatementNode>(stmts[next + 1]);
                 if (!temporaryIdentifier || !temporaryIdentifier->identifier || !assignment || !assignment->right)
                     break;
                 bool matches = false;
                 const auto key = FieldKey(assignment->left, name, matches);
-                const auto value = std::dynamic_pointer_cast<IdentifierExpressionNode>(assignment->right);
+                const auto value = NodeCast<IdentifierExpressionNode>(assignment->right);
                 if (!matches || !key || !value || !value->identifier || value->identifier->name != temporaryIdentifier->identifier->name)
                     break;
                 if (DeclarationHoister::ExpressionMentions(key, name) || DeclarationHoister::ExpressionMentions(temporary->value, name))

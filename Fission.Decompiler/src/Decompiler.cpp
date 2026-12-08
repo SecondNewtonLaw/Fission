@@ -117,7 +117,7 @@ static bool ProgramUsesRobloxGlobals(const LiftedFunction &function) {
 static bool StatementsDeclareName(const std::vector<std::shared_ptr<Statement>> &body, std::string_view name);
 
 static bool IdentifierNamed(const std::shared_ptr<Expression> &expression, std::string_view name) {
-    const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression);
+    const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
     return identifier && identifier->identifier && identifier->identifier->name == name;
 }
 
@@ -207,14 +207,14 @@ static bool ProgramUsesEnvironmentSensitiveCalls(const DeserializedBytecode &byt
 
 static bool StatementsAssignName(const std::vector<std::shared_ptr<Statement>> &body, std::string_view name) {
     const auto targetIsName = [&](const std::shared_ptr<Expression> &target) {
-        if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(target); identifier && identifier->identifier)
+        if (const auto identifier = NodeCast<IdentifierExpressionNode>(target); identifier && identifier->identifier)
             return identifier->identifier->name == name;
-        const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(target);
+        const auto member = NodeCast<MemberExpressionNode>(target);
         if (member && IdentifierNamed(member->table, "_G")) {
             const auto key = AsLiteral<StringLiteralNode>(member->key);
             return key && key->value == name;
         }
-        const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(target);
+        const auto index = NodeCast<IndexExpressionNode>(target);
         if (index && IdentifierNamed(index->left, "_G")) {
             const auto key = AsLiteral<StringLiteralNode>(index->right);
             return key && key->value == name;
@@ -224,9 +224,9 @@ static bool StatementsAssignName(const std::vector<std::shared_ptr<Statement>> &
     for (const auto &statement : body) {
         if (!statement)
             continue;
-        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement); assignment && targetIsName(assignment->left))
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement); assignment && targetIsName(assignment->left))
             return true;
-        if (const auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(statement); compound && targetIsName(compound->left))
+        if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(statement); compound && targetIsName(compound->left))
             return true;
         bool found = false;
         ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &child) { found = found || StatementsAssignName(child, name); });
@@ -442,7 +442,7 @@ static std::string FormatDecompilerOptions(DecompilerFlags flags) {
 static void AddDecompilerOptionsToHeader(ASTFunction &ast, DecompilerFlags flags) {
     if (ast.statements.empty())
         return;
-    auto header = std::dynamic_pointer_cast<CommentNode>(ast.statements.front());
+    auto header = NodeCast<CommentNode>(ast.statements.front());
     if (!header)
         return;
     if ((flags & DecompilerFlags::OmitFissionComments) == DecompilerFlags::OmitFissionComments) {
@@ -460,9 +460,9 @@ static std::shared_ptr<Expression> MakeTypeAnnotation(const std::string &typeNam
 }
 
 static std::optional<std::string> GetSimpleIdentifierName(const std::shared_ptr<Expression> &expr) {
-    if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr); id && id->identifier)
+    if (auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier)
         return id->identifier->name;
-    if (auto id = std::dynamic_pointer_cast<Identifier>(expr))
+    if (auto id = NodeCast<Identifier>(expr))
         return id->name;
     return std::nullopt;
 }
@@ -480,15 +480,15 @@ static std::optional<std::string> InferExpressionType(const std::shared_ptr<Expr
         return "string";
     if (AsLiteral<TableLiteralNode>(expr))
         return "table";
-    if (std::dynamic_pointer_cast<FunctionDeclarationNode>(expr))
+    if (NodeCast<FunctionDeclarationNode>(expr))
         return "function";
-    if (auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expr)) {
+    if (auto unary = NodeCast<UnaryExpressionNode>(expr)) {
         if (unary->op == "not ")
             return "boolean";
         if (unary->op == "-" || unary->op == "#")
             return "number";
     }
-    if (auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expr)) {
+    if (auto binary = NodeCast<BinaryExpressionNode>(expr)) {
         if (binary->op == "<" || binary->op == ">" || binary->op == "<=" || binary->op == ">=" || binary->op == "==" || binary->op == "~=")
             return "boolean";
         if (binary->op == "..")
@@ -567,7 +567,7 @@ static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> 
     if (!expr)
         return;
 
-    if (auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expr)) {
+    if (auto binary = NodeCast<BinaryExpressionNode>(expr)) {
         if (binary->op == "+" || binary->op == "-" || binary->op == "*" || binary->op == "/" || binary->op == "//" || binary->op == "%" || binary->op == "^") {
             AddIdentifierUseFact(binary->left, argName, "number", fact);
             AddIdentifierUseFact(binary->right, argName, "number", fact);
@@ -578,16 +578,16 @@ static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> 
             AddIdentifierUseFact(binary->left, argName, InferExpressionType(binary->right).value_or("unknown"), fact);
             AddIdentifierUseFact(binary->right, argName, InferExpressionType(binary->left).value_or("unknown"), fact);
         }
-    } else if (auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expr)) {
+    } else if (auto unary = NodeCast<UnaryExpressionNode>(expr)) {
         if (unary->op == "not ")
             AddIdentifierUseFact(unary->operand, argName, "boolean", fact);
         else if (unary->op == "-" || unary->op == "#")
             AddIdentifierUseFact(unary->operand, argName, "number", fact);
-    } else if (auto index = std::dynamic_pointer_cast<IndexExpressionNode>(expr)) {
+    } else if (auto index = NodeCast<IndexExpressionNode>(expr)) {
         AddIdentifierUseFact(index->left, argName, "table", fact);
-    } else if (auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expr)) {
+    } else if (auto member = NodeCast<MemberExpressionNode>(expr)) {
         AddIdentifierUseFact(member->table, argName, "table", fact);
-    } else if (auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(expr)) {
+    } else if (auto nameCall = NodeCast<NameCallExpressionNode>(expr)) {
         AddIdentifierUseFact(nameCall->calledOn, argName, "table", fact);
     }
     ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectBodyUseFactsFromExpression(child, argName, fact); });
@@ -595,13 +595,13 @@ static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> 
 
 static void CollectBodyUseFactsFromStatements(const std::vector<std::shared_ptr<Statement>> &stmts, const std::string &argName, TypeFact &fact) {
     for (const auto &stmt : stmts) {
-        if (std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt))
+        if (NodeCast<FunctionDeclarationNode>(stmt))
             continue;
-        if (auto ifStmt = std::dynamic_pointer_cast<IfStatementNode>(stmt))
+        if (auto ifStmt = NodeCast<IfStatementNode>(stmt))
             AddIdentifierUseFact(ifStmt->condition, argName, "boolean", fact);
-        else if (auto whileStmt = std::dynamic_pointer_cast<WhileStatementNode>(stmt))
+        else if (auto whileStmt = NodeCast<WhileStatementNode>(stmt))
             AddIdentifierUseFact(whileStmt->condition, argName, "boolean", fact);
-        else if (auto repeatStmt = std::dynamic_pointer_cast<RepeatStatementNode>(stmt))
+        else if (auto repeatStmt = NodeCast<RepeatStatementNode>(stmt))
             AddIdentifierUseFact(repeatStmt->condition, argName, "boolean", fact);
         ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectBodyUseFactsFromExpression(expr, argName, fact); });
         ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectBodyUseFactsFromStatements(body, argName, fact); });
@@ -663,11 +663,11 @@ static void CollectCallFactsFromStatements(const std::vector<std::shared_ptr<Sta
 
 static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &stmts) {
     for (auto &stmt : stmts) {
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
             auto type = InferExpressionType(decl->value);
             if (type && *type != "nil" && *type != "table")
                 decl->type = MakeTypeAnnotation(*type);
-        } else if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmt); fn && fn->lpFunctionBody) {
+        } else if (auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->lpFunctionBody) {
             AnnotateLocalDeclarations(fn->lpFunctionBody->body);
         } else {
             ForEachChildBlock(stmt, AnnotateLocalDeclarations);
@@ -682,12 +682,12 @@ static std::optional<bool> EvaluateBooleanConstant(const std::shared_ptr<Express
         (void)nil;
         return false;
     }
-    if (auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expr); unary && unary->op == "not ") {
+    if (auto unary = NodeCast<UnaryExpressionNode>(expr); unary && unary->op == "not ") {
         auto value = EvaluateBooleanConstant(unary->operand);
         if (value)
             return !*value;
     }
-    if (auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expr)) {
+    if (auto binary = NodeCast<BinaryExpressionNode>(expr)) {
         const auto compare = [&](const auto left, const auto right) -> std::optional<bool> {
             if (binary->op == "==")
                 return left == right;
@@ -715,10 +715,10 @@ static std::optional<bool> EvaluateBooleanConstant(const std::shared_ptr<Express
 
 static void OptimizeStatements(std::vector<std::shared_ptr<Statement>> &stmts) {
     for (size_t i = 0; i < stmts.size();) {
-        if (auto fn = std::dynamic_pointer_cast<FunctionDeclarationNode>(stmts[i]); fn && fn->lpFunctionBody)
+        if (auto fn = NodeCast<FunctionDeclarationNode>(stmts[i]); fn && fn->lpFunctionBody)
             OptimizeStatements(fn->lpFunctionBody->body);
         ForEachChildBlock(stmts[i], OptimizeStatements);
-        if (auto ifStmt = std::dynamic_pointer_cast<IfStatementNode>(stmts[i])) {
+        if (auto ifStmt = NodeCast<IfStatementNode>(stmts[i])) {
             auto cond = EvaluateBooleanConstant(ifStmt->condition);
             if (cond) {
                 std::vector<std::shared_ptr<Statement>> replacement;
@@ -727,15 +727,15 @@ static void OptimizeStatements(std::vector<std::shared_ptr<Statement>> &stmts) {
                 else if (!*cond && ifStmt->elseBranch)
                     replacement = ifStmt->elseBranch->body;
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i));
-                if (!replacement.empty() && (std::dynamic_pointer_cast<ReturnStatementNode>(replacement.back()) ||
-                                             std::dynamic_pointer_cast<BreakStatementNode>(replacement.back()) ||
-                                             std::dynamic_pointer_cast<ContinueStatementNode>(replacement.back())))
+                if (!replacement.empty() && (NodeCast<ReturnStatementNode>(replacement.back()) ||
+                                             NodeCast<BreakStatementNode>(replacement.back()) ||
+                                             NodeCast<ContinueStatementNode>(replacement.back())))
                     stmts.resize(i);
                 stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(i), replacement.begin(), replacement.end());
                 i += replacement.size();
                 continue;
             }
-        } else if (auto whileStmt = std::dynamic_pointer_cast<WhileStatementNode>(stmts[i])) {
+        } else if (auto whileStmt = NodeCast<WhileStatementNode>(stmts[i])) {
             auto cond = EvaluateBooleanConstant(whileStmt->condition);
             if (cond && !*cond) {
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i));

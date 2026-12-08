@@ -36,10 +36,10 @@ class NameFieldRenamer {
     static void CollectCandidates(const std::shared_ptr<Statement> &statement, std::vector<std::pair<std::string, std::string>> &candidates) {
         if (!statement)
             return;
-        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement)) {
-            const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(assignment->left);
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
+            const auto member = NodeCast<MemberExpressionNode>(assignment->left);
             const auto key = member ? AsLiteral<StringLiteralNode>(member->key) : nullptr;
-            const auto table = member ? std::dynamic_pointer_cast<IdentifierExpressionNode>(member->table) : nullptr;
+            const auto table = member ? NodeCast<IdentifierExpressionNode>(member->table) : nullptr;
             const auto value = AsLiteral<StringLiteralNode>(assignment->right);
             if (key && key->value == "Name" && table && table->identifier && value && ScopeAwareRenamer::IsBareIdentifier(value->value))
                 if (IsAutoName(table->identifier->name))

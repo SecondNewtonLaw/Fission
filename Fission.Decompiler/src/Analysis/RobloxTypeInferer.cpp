@@ -12,9 +12,9 @@ std::shared_ptr<Expression> RobloxTypeInferer::MakeTypeAnnotation(const std::str
 }
 
 std::optional<std::string> RobloxTypeInferer::IdentifierName(const std::shared_ptr<Expression> &expr) {
-    if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr); id && id->identifier)
+    if (auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier)
         return id->identifier->name;
-    if (auto id = std::dynamic_pointer_cast<Identifier>(expr))
+    if (auto id = NodeCast<Identifier>(expr))
         return id->name;
     return std::nullopt;
 }
@@ -337,7 +337,7 @@ std::optional<std::string> RobloxTypeInferer::ExpressionType(const std::shared_p
             return env.at(*name);
     }
 
-    if (auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expr)) {
+    if (auto member = NodeCast<MemberExpressionNode>(expr)) {
         auto tableName = IdentifierName(member->table);
         auto keyName = MemberKeyName(member->key);
         if (tableName && keyName) {
@@ -348,7 +348,7 @@ std::optional<std::string> RobloxTypeInferer::ExpressionType(const std::shared_p
         }
     }
 
-    if (auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(expr)) {
+    if (auto nameCall = NodeCast<NameCallExpressionNode>(expr)) {
         if (auto methodName = IdentifierName(nameCall->callWhat)) {
             if (auto result = CallReturnType(*methodName, nameCall->arguments, 0))
                 return result;
@@ -358,8 +358,8 @@ std::optional<std::string> RobloxTypeInferer::ExpressionType(const std::shared_p
         }
     }
 
-    if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(expr)) {
-        if (auto member = std::dynamic_pointer_cast<MemberExpressionNode>(call->callee)) {
+    if (auto call = NodeCast<CallExpressionNode>(expr)) {
+        if (auto member = NodeCast<MemberExpressionNode>(call->callee)) {
             if (auto methodName = MemberKeyName(member->key)) {
                 if (auto libName = IdentifierName(member->table))
                     if (auto result = LibraryFunctionType(*libName, *methodName))
@@ -368,7 +368,7 @@ std::optional<std::string> RobloxTypeInferer::ExpressionType(const std::shared_p
                     return result;
             }
         }
-        if (auto globalId = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->callee)) {
+        if (auto globalId = NodeCast<IdentifierExpressionNode>(call->callee)) {
             if (auto gname = IdentifierName(globalId))
                 if (auto result = GlobalFunctionType(*gname, call->arguments))
                     return result;
@@ -379,14 +379,14 @@ std::optional<std::string> RobloxTypeInferer::ExpressionType(const std::shared_p
 }
 
 std::optional<std::string> RobloxTypeInferer::ExpressionAutoName(const std::shared_ptr<Expression> &expr) {
-    if (auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(expr)) {
+    if (auto nameCall = NodeCast<NameCallExpressionNode>(expr)) {
         if (auto methodName = IdentifierName(nameCall->callWhat))
             if (auto result = CallAutoName(*methodName, nameCall->arguments, 0))
                 return result;
     }
 
-    if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(expr)) {
-        if (auto member = std::dynamic_pointer_cast<MemberExpressionNode>(call->callee)) {
+    if (auto call = NodeCast<CallExpressionNode>(expr)) {
+        if (auto member = NodeCast<MemberExpressionNode>(call->callee)) {
             if (auto methodName = MemberKeyName(member->key))
                 if (auto result = CallAutoName(*methodName, call->arguments, 1))
                     return result;
@@ -423,23 +423,23 @@ std::string RobloxTypeInferer::ResolveAutoName(const std::string &currentName, c
 }
 
 void RobloxTypeInferer::RenameIdentifier(const std::shared_ptr<Expression> &expr, const std::string &name) {
-    if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr); id && id->identifier)
+    if (auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier)
         id->identifier->name = name;
-    else if (auto identifier = std::dynamic_pointer_cast<Identifier>(expr))
+    else if (auto identifier = NodeCast<Identifier>(expr))
         identifier->name = name;
 }
 
 void RobloxTypeInferer::RegisterExistingNames(const std::vector<std::shared_ptr<Statement>> &stmts) {
     for (const auto &stmt : stmts) {
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
             if (auto name = IdentifierName(decl->identifier))
                 m_names.insert(*name);
-        } else if (auto exprStmt = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
-            if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(exprStmt->expression)) {
+        } else if (auto exprStmt = NodeCast<ExpressionStatementNode>(stmt)) {
+            if (auto call = NodeCast<CallExpressionNode>(exprStmt->expression)) {
                 for (const auto &ret : call->rets)
                     if (auto name = IdentifierName(ret))
                         m_names.insert(*name);
-            } else if (auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(exprStmt->expression)) {
+            } else if (auto nameCall = NodeCast<NameCallExpressionNode>(exprStmt->expression)) {
                 for (const auto &ret : nameCall->rets)
                     if (auto name = IdentifierName(ret))
                         m_names.insert(*name);
@@ -546,7 +546,7 @@ void RobloxTypeInferer::Visit(ReturnStatementNode *lpNode) {
 void RobloxTypeInferer::Visit(ExpressionStatementNode *lpNode) {
     // the call's arguments read the bindings its declared results shadow
     VisitNode(lpNode->expression);
-    if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(lpNode->expression)) {
+    if (auto call = NodeCast<CallExpressionNode>(lpNode->expression)) {
         if (m_inferTypes)
             AnnotateCallReturn(call.get(), ExpressionType(call, m_env), m_env);
         if (m_autoNameVariables && call->bIsLocalDeclaration)
@@ -564,7 +564,7 @@ void RobloxTypeInferer::Visit(ExpressionStatementNode *lpNode) {
                             m_env[resolved] = m_env.at(*current);
                     }
                 }
-    } else if (auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(lpNode->expression)) {
+    } else if (auto nameCall = NodeCast<NameCallExpressionNode>(lpNode->expression)) {
         if (m_inferTypes)
             AnnotateCallReturn(nameCall.get(), ExpressionType(nameCall, m_env), m_env);
         if (m_autoNameVariables && nameCall->bIsLocalDeclaration)

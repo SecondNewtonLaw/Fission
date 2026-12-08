@@ -43,18 +43,18 @@ class GlobalAssignmentRenamer {
     }
 
     static void CollectCandidate(const std::shared_ptr<Statement> &stmt, std::vector<std::pair<std::string, std::string>> &candidates) {
-        auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt);
+        auto asn = NodeCast<AssignmentStatementNode>(stmt);
         if (!asn)
             return;
         // LHS is a bare identifier (`Global = ...`), not a field / index store and not itself an auto-name.
-        auto lhs = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->left);
+        auto lhs = NodeCast<IdentifierExpressionNode>(asn->left);
         if (!lhs || !lhs->identifier)
             return;
         const std::string &globalName = lhs->identifier->name;
         if (!ScopeAwareRenamer::IsBareIdentifier(globalName) || IsAutoName(globalName))
             return;
         // RHS is an auto-named local being stored into the global.
-        auto rhs = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->right);
+        auto rhs = NodeCast<IdentifierExpressionNode>(asn->right);
         if (!rhs || !rhs->identifier || !IsAutoName(rhs->identifier->name))
             return;
         candidates.emplace_back(rhs->identifier->name, ScopeAwareRenamer::LowerFirst(globalName));

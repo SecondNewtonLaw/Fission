@@ -94,7 +94,7 @@ class LocalFusion : public ASTRewriter {
     }
 
     static std::string IdentifierName(const std::shared_ptr<Expression> &expression) {
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
         if (!identifier || !identifier->identifier)
             return {};
         return identifier->identifier->name;
@@ -106,7 +106,7 @@ class LocalFusion : public ASTRewriter {
     static bool IsSimpleTableValue(const std::shared_ptr<Expression> &expression) {
         if (!expression)
             return false;
-        if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expression); binary && binary->op == "=") {
+        if (const auto binary = NodeCast<BinaryExpressionNode>(expression); binary && binary->op == "=") {
             const bool plainKey = AsLiteral<StringLiteralNode>(binary->left) != nullptr || binary->left->nodeKind == ASTNodeKind::IdentifierExpression;
             if (!plainKey)
                 return false;
@@ -272,14 +272,14 @@ class LocalFusion : public ASTRewriter {
 
     // a value bound by `local x = f()` kept one result; in a slot that would spread every result it needs `(f())`
     static std::shared_ptr<Expression> AdjustedToOne(const std::shared_ptr<Expression> &value) {
-        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(value)) {
+        if (const auto call = NodeCast<CallExpressionNode>(value)) {
             if (call->bReturnsOne)
                 return value;
             auto copy = Fission::MakeShared<CallExpressionNode>(*call);
             copy->bAdjustToOne = true;
             return copy;
         }
-        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(value)) {
+        if (const auto call = NodeCast<NameCallExpressionNode>(value)) {
             auto copy = Fission::MakeShared<NameCallExpressionNode>(*call);
             copy->bAdjustToOne = true;
             return copy;
@@ -391,11 +391,11 @@ class LocalFusion : public ASTRewriter {
     // `name = expr` or `name = f(...)` with no self-reference: the binding is definitely replaced
     // here, so any later use observes the new value, not the declaration being fused.
     static bool RedeclaresName(const std::shared_ptr<Statement> &statement, const std::string &name) {
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
             return IdentifierName(declaration->identifier) == name;
-        const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement);
-        const auto call = expression ? std::dynamic_pointer_cast<CallExpressionNode>(expression->expression) : nullptr;
-        const auto method = expression ? std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression) : nullptr;
+        const auto expression = NodeCast<ExpressionStatementNode>(statement);
+        const auto call = expression ? NodeCast<CallExpressionNode>(expression->expression) : nullptr;
+        const auto method = expression ? NodeCast<NameCallExpressionNode>(expression->expression) : nullptr;
         const auto declares = [&](const std::vector<std::shared_ptr<Expression>> &rets, bool local) {
             return local && std::ranges::any_of(rets, [&](const auto &result) { return IdentifierName(result) == name; });
         };
@@ -408,9 +408,9 @@ class LocalFusion : public ASTRewriter {
             CountExpression(expression, name, usage, true);
             return usage.reads != 0;
         };
-        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement))
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement))
             return IdentifierName(assignment->left) == name && !readsName(assignment->right);
-        const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement);
+        const auto expression = NodeCast<ExpressionStatementNode>(statement);
         if (!expression)
             return false;
         const auto isCallWrite = [&](const std::vector<std::shared_ptr<Expression>> &rets, bool isDeclaration, const std::shared_ptr<Expression> &receiver,
@@ -421,9 +421,9 @@ class LocalFusion : public ASTRewriter {
                 return false;
             return std::ranges::none_of(arguments, readsName);
         };
-        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression))
+        if (const auto call = NodeCast<CallExpressionNode>(expression->expression))
             return isCallWrite(call->rets, call->bIsLocalDeclaration, call->callee, call->arguments);
-        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression))
+        if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression))
             return isCallWrite(call->rets, call->bIsLocalDeclaration, call->calledOn, call->arguments);
         return false;
     }
@@ -432,7 +432,7 @@ class LocalFusion : public ASTRewriter {
     // source idiom is `typeof(object.field)`, so fusing a same-named reused temporary into it is
     // safe even when a later assignment rebinds the name.
     static bool IsInspectionCallee(const std::shared_ptr<Expression> &callee) {
-        const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(callee);
+        const auto identifier = NodeCast<IdentifierExpressionNode>(callee);
         if (!identifier || !identifier->identifier)
             return false;
         const auto &name = identifier->identifier->name;
@@ -442,7 +442,7 @@ class LocalFusion : public ASTRewriter {
     static bool InspectsName(const std::shared_ptr<Expression> &expression, const std::string &name) {
         if (!expression)
             return false;
-        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression); call && IsInspectionCallee(call->callee)) {
+        if (const auto call = NodeCast<CallExpressionNode>(expression); call && IsInspectionCallee(call->callee)) {
             if (std::ranges::any_of(call->arguments, [&](const auto &argument) { return IdentifierName(argument) == name; }))
                 return true;
         }
@@ -485,14 +485,14 @@ class LocalFusion : public ASTRewriter {
         if (IsIdentifierExpression(expression))
             return !IsObservableIdentifier(expression);
         // a global-rooted member read (`math.sqrt`) is stdlib access, not user code
-        if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expression)) {
-            const auto root = std::dynamic_pointer_cast<IdentifierExpressionNode>(member->table);
+        if (const auto member = NodeCast<MemberExpressionNode>(expression)) {
+            const auto root = NodeCast<IdentifierExpressionNode>(member->table);
             return root && root->identifier && root->identifier->bIsGlobal;
         }
         // table constructors run no user code themselves; only their elements can
         if (const auto table = AsLiteral<TableLiteralNode>(expression))
             return std::ranges::all_of(table->expressions, [&](const auto &element) { return IsPureForOrdering(element); });
-        if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expression); binary && binary->op == "=")
+        if (const auto binary = NodeCast<BinaryExpressionNode>(expression); binary && binary->op == "=")
             return IsPureForOrdering(binary->left) && IsPureForOrdering(binary->right);
         // creating a closure captures values but runs no user code
         if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode)
@@ -524,24 +524,24 @@ class LocalFusion : public ASTRewriter {
             return false;
         if (expression->nodeKind == ASTNodeKind::IdentifierExpression)
             return false;
-        if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expression)) {
+        if (const auto binary = NodeCast<BinaryExpressionNode>(expression)) {
             if (ContainsName(binary->left, name))
                 return PrecededInExpression(binary->left, name);
             return !IsPureForOrdering(binary->left) || PrecededInExpression(binary->right, name);
         }
-        if (const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expression))
+        if (const auto unary = NodeCast<UnaryExpressionNode>(expression))
             return PrecededInExpression(unary->operand, name);
-        if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expression)) {
+        if (const auto member = NodeCast<MemberExpressionNode>(expression)) {
             if (ContainsName(member->table, name))
                 return PrecededInExpression(member->table, name);
             return !IsPureForOrdering(member->table) || PrecededInExpression(member->key, name);
         }
-        if (const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(expression)) {
+        if (const auto index = NodeCast<IndexExpressionNode>(expression)) {
             if (ContainsName(index->left, name))
                 return PrecededInExpression(index->left, name);
             return !IsPureForOrdering(index->left) || PrecededInExpression(index->right, name);
         }
-        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression)) {
+        if (const auto call = NodeCast<CallExpressionNode>(expression)) {
             if (ContainsName(call->callee, name))
                 return PrecededInExpression(call->callee, name);
             // The callee binding is read before the arguments, but standard/library callees are not
@@ -556,7 +556,7 @@ class LocalFusion : public ASTRewriter {
             }
             return false;
         }
-        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression)) {
+        if (const auto call = NodeCast<NameCallExpressionNode>(expression)) {
             if (ContainsName(call->calledOn, name))
                 return PrecededInExpression(call->calledOn, name);
             bool prior = !IsPureForOrdering(call->calledOn);
@@ -568,7 +568,7 @@ class LocalFusion : public ASTRewriter {
             }
             return false;
         }
-        if (const auto conditional = std::dynamic_pointer_cast<IfExpressionNode>(expression)) {
+        if (const auto conditional = NodeCast<IfExpressionNode>(expression)) {
             if (ContainsName(conditional->condition, name))
                 return PrecededInExpression(conditional->condition, name);
             bool prior = !IsPureForOrdering(conditional->condition);
@@ -592,7 +592,7 @@ class LocalFusion : public ASTRewriter {
     bool PrecededByObservable(const std::shared_ptr<Statement> &statement, const std::string &name) const {
         if (!statement)
             return false;
-        if (const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statement)) {
+        if (const auto ret = NodeCast<ReturnStatementNode>(statement)) {
             bool prior = false;
             for (const auto &value : ret->returnValues) {
                 if (ContainsName(value, name))
@@ -602,17 +602,17 @@ class LocalFusion : public ASTRewriter {
             }
             return false;
         }
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
             return PrecededInExpression(declaration->value, name);
-        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement)) {
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
             // `t[k] = v` evaluates t and k before v; reading a named table observes nothing
             const auto observes = [&](const std::shared_ptr<Expression> &part) { return !IsIdentifierExpression(part) && !IsPureForOrdering(part); };
-            if (const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(assignment->left)) {
+            if (const auto index = NodeCast<IndexExpressionNode>(assignment->left)) {
                 if (ContainsName(index->left, name) || ContainsName(index->right, name))
                     return PrecededInExpression(index, name);
                 if (observes(index->left) || observes(index->right))
                     return true;
-            } else if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(assignment->left)) {
+            } else if (const auto member = NodeCast<MemberExpressionNode>(assignment->left)) {
                 if (ContainsName(member->table, name))
                     return PrecededInExpression(member->table, name);
                 if (observes(member->table))
@@ -620,17 +620,17 @@ class LocalFusion : public ASTRewriter {
             }
             return PrecededInExpression(assignment->right, name);
         }
-        if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement))
+        if (const auto expression = NodeCast<ExpressionStatementNode>(statement))
             return PrecededInExpression(expression->expression, name);
-        if (const auto iff = std::dynamic_pointer_cast<IfStatementNode>(statement))
+        if (const auto iff = NodeCast<IfStatementNode>(statement))
             return PrecededInExpression(iff->condition, name);
-        if (const auto loop = std::dynamic_pointer_cast<WhileStatementNode>(statement))
+        if (const auto loop = NodeCast<WhileStatementNode>(statement))
             return PrecededInExpression(loop->condition, name);
-        if (const auto loop = std::dynamic_pointer_cast<RepeatStatementNode>(statement))
+        if (const auto loop = NodeCast<RepeatStatementNode>(statement))
             return PrecededInExpression(loop->condition, name);
-        if (const auto loop = std::dynamic_pointer_cast<ForGeneralNode>(statement))
+        if (const auto loop = NodeCast<ForGeneralNode>(statement))
             return PrecededInExpression(loop->generator, name);
-        if (const auto loop = std::dynamic_pointer_cast<ForNumericNode>(statement)) {
+        if (const auto loop = NodeCast<ForNumericNode>(statement)) {
             bool prior = false;
             for (const auto &bound : {loop->startVariable, loop->maxIncreased, loop->increaseBy}) {
                 if (ContainsName(bound, name))
@@ -644,19 +644,19 @@ class LocalFusion : public ASTRewriter {
     }
 
     static bool IsTableFreezeCall(const std::shared_ptr<Expression> &expression) {
-        const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression);
+        const auto call = NodeCast<CallExpressionNode>(expression);
         if (!call)
             return false;
-        const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(call->callee);
+        const auto member = NodeCast<MemberExpressionNode>(call->callee);
         if (!member)
             return false;
-        const auto root = std::dynamic_pointer_cast<IdentifierExpressionNode>(member->table);
+        const auto root = NodeCast<IdentifierExpressionNode>(member->table);
         const auto key = AsLiteral<StringLiteralNode>(member->key);
         return root && root->identifier && root->identifier->name == "table" && key && key->value == "freeze";
     }
 
     static bool ReturnValuesTableFreeze(const std::shared_ptr<Statement> &statement) {
-        const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statement);
+        const auto ret = NodeCast<ReturnStatementNode>(statement);
         return ret && ret->returnValues.size() == 1 && IsTableFreezeCall(ret->returnValues.front());
     }
 
@@ -667,15 +667,15 @@ class LocalFusion : public ASTRewriter {
             return false;
         if (expression->nodeKind == ASTNodeKind::IdentifierExpression)
             return IdentifierName(expression) == name;
-        if (const auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expression))
+        if (const auto unary = NodeCast<UnaryExpressionNode>(expression))
             return ExprFirstEvaluatesName(unary->operand, name);
-        if (const auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(expression))
+        if (const auto binary = NodeCast<BinaryExpressionNode>(expression))
             return ContainsName(binary->left, name) && ExprFirstEvaluatesName(binary->left, name);
-        if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expression))
+        if (const auto member = NodeCast<MemberExpressionNode>(expression))
             return ExprFirstEvaluatesName(member->table, name);
-        if (const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(expression))
+        if (const auto index = NodeCast<IndexExpressionNode>(expression))
             return ExprFirstEvaluatesName(index->left, name);
-        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression)) {
+        if (const auto call = NodeCast<CallExpressionNode>(expression)) {
             if (ContainsName(call->callee, name))
                 return ExprFirstEvaluatesName(call->callee, name);
             if (IdentifierName(call->callee).empty())
@@ -689,7 +689,7 @@ class LocalFusion : public ASTRewriter {
             }
             return false;
         }
-        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expression))
+        if (const auto call = NodeCast<NameCallExpressionNode>(expression))
             return ContainsName(call->calledOn, name) && ExprFirstEvaluatesName(call->calledOn, name);
         return false;
     }
@@ -698,28 +698,28 @@ class LocalFusion : public ASTRewriter {
     bool IsFirstEvaluatedRead(const std::shared_ptr<Statement> &statement, const std::string &name) const {
         if (!statement)
             return false;
-        if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement))
+        if (const auto expression = NodeCast<ExpressionStatementNode>(statement))
             return ExprFirstEvaluatesName(expression->expression, name);
-        if (const auto branch = std::dynamic_pointer_cast<IfStatementNode>(statement))
+        if (const auto branch = NodeCast<IfStatementNode>(statement))
             return ExprFirstEvaluatesName(branch->condition, name);
-        if (const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statement))
+        if (const auto ret = NodeCast<ReturnStatementNode>(statement))
             return !ret->returnValues.empty() && ExprFirstEvaluatesName(ret->returnValues.front(), name);
-        if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(statement)) {
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
             // a store into a local's field evaluates nothing before its value
             bool plainTarget = !IdentifierName(assignment->left).empty();
-            if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(assignment->left))
+            if (const auto member = NodeCast<MemberExpressionNode>(assignment->left))
                 plainTarget = IsEffectFreeValue(member->table) && !ContainsName(member->table, name);
-            else if (const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(assignment->left))
+            else if (const auto index = NodeCast<IndexExpressionNode>(assignment->left))
                 plainTarget = IsEffectFreeValue(index->left) && IsEffectFreeValue(index->right) && !ContainsName(index->left, name) &&
                               !ContainsName(index->right, name);
             return plainTarget && ExprFirstEvaluatesName(assignment->right, name);
         }
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
             return ExprFirstEvaluatesName(declaration->value, name);
-        if (const auto compound = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(statement))
+        if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(statement))
             return ExprFirstEvaluatesName(compound->left, name);
         // Luau evaluates a numeric for's start, limit and step once, in that order
-        if (const auto loop = std::dynamic_pointer_cast<ForNumericNode>(statement))
+        if (const auto loop = NodeCast<ForNumericNode>(statement))
             for (const auto &bound : {loop->startVariable, loop->maxIncreased, loop->increaseBy}) {
                 if (ContainsName(bound, name))
                     return ExprFirstEvaluatesName(bound, name);
@@ -733,30 +733,30 @@ class LocalFusion : public ASTRewriter {
         std::string name;
         std::shared_ptr<Expression> sourceValue;
         bool fromAssignment = false;
-        if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index])) {
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(stmts[index])) {
             if (!declaration->value || declaration->type.has_value() || declaration->bExported)
                 return false;
             name = IdentifierName(declaration->identifier);
             sourceValue = declaration->value;
-        } else if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[index])) {
+        } else if (const auto assignment = NodeCast<AssignmentStatementNode>(stmts[index])) {
             // A generated temp whose declaration was already fused can still receive its value in a
             // later statement (`local x = ...` removed, then `x = ...`). Treat that first write as a
             // definition, but never move a source binding.
             name = IdentifierName(assignment->left);
             // a store filling a bare `local` the bytecode declared is that local's value, not a temporary
-            if (const auto target = std::dynamic_pointer_cast<IdentifierExpressionNode>(assignment->left); target && target->identifier && target->identifier->bHeldRegister)
+            if (const auto target = NodeCast<IdentifierExpressionNode>(assignment->left); target && target->identifier && target->identifier->bHeldRegister)
                 return false;
             sourceValue = assignment->right;
             fromAssignment = true;
             if (!sourceValue)
                 return false;
-        } else if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmts[index]);
+        } else if (const auto expression = NodeCast<ExpressionStatementNode>(stmts[index]);
                    expression && stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric) {
             // `local n = f()` read once by the bounds of the loop that follows
-            const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression);
+            const auto call = NodeCast<CallExpressionNode>(expression->expression);
             if (!call || !call->bIsLocalDeclaration || call->rets.size() != 1)
                 return false;
-            if (const auto result = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->rets.front());
+            if (const auto result = NodeCast<IdentifierExpressionNode>(call->rets.front());
                 result && result->identifier && result->identifier->bHeldRegister)
                 return false;
             name = IdentifierName(call->rets.front());
@@ -769,8 +769,8 @@ class LocalFusion : public ASTRewriter {
         } else {
             return false;
         }
-        const auto declared = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[index]);
-        const auto declaredIdentifier = declared ? std::dynamic_pointer_cast<IdentifierExpressionNode>(declared->identifier) : nullptr;
+        const auto declared = NodeCast<VariableDeclarationNode>(stmts[index]);
+        const auto declaredIdentifier = declared ? NodeCast<IdentifierExpressionNode>(declared->identifier) : nullptr;
         if (!IsGeneratedTemp(name) && !(declaredIdentifier && declaredIdentifier->identifier && declaredIdentifier->identifier->bSynthetic))
             return false;
         if (declaredIdentifier && declaredIdentifier->identifier && (declaredIdentifier->identifier->bHeldRegister || declaredIdentifier->identifier->bCopiedMerge))
@@ -792,7 +792,7 @@ class LocalFusion : public ASTRewriter {
             // An assignment to a temp that still has a declaration in this block is a rebind of that
             // local, not a fresh temporary: the source declared it and the store is its use.
             for (const auto &statement : stmts)
-                if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement);
+                if (const auto declaration = NodeCast<VariableDeclarationNode>(statement);
                     declaration && IdentifierName(declaration->identifier) == name)
                     return false;
         }
@@ -847,7 +847,7 @@ class LocalFusion : public ASTRewriter {
             // not a read of this binding. Other consumers keep the no-other-mention rule: a declaration
             // that a source local used once should stay a declaration.
             bool consumerStoresTemp = false;
-            if (const auto nextAssignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[index + 1]); nextAssignment && nextAssignment->right)
+            if (const auto nextAssignment = NodeCast<AssignmentStatementNode>(stmts[index + 1]); nextAssignment && nextAssignment->right)
                 consumerStoresTemp = IdentifierName(nextAssignment->right) == name;
             const bool allowRebind = fromAssignment || consumerStoresTemp;
             for (size_t other = 0; other < stmts.size(); ++other) {
@@ -873,12 +873,12 @@ class LocalFusion : public ASTRewriter {
             return false;
         // the declaration moved into its reader, so the later rebind now introduces the local
         if (!fromAssignment && rebind != 0) {
-            if (const auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(stmts[rebind])) {
+            if (const auto assignment = NodeCast<AssignmentStatementNode>(stmts[rebind])) {
                 stmts[rebind] = Fission::MakeShared<VariableDeclarationNode>(assignment->left, assignment->right);
-            } else if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(stmts[rebind])) {
-                if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression))
+            } else if (const auto expression = NodeCast<ExpressionStatementNode>(stmts[rebind])) {
+                if (const auto call = NodeCast<CallExpressionNode>(expression->expression))
                     call->bIsLocalDeclaration = true;
-                else if (const auto method = std::dynamic_pointer_cast<NameCallExpressionNode>(expression->expression))
+                else if (const auto method = NodeCast<NameCallExpressionNode>(expression->expression))
                     method->bIsLocalDeclaration = true;
             }
         }

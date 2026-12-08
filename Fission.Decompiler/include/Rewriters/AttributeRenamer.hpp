@@ -42,7 +42,7 @@ class AttributeRenamer {
   private:
     // Method name of a `obj:Method(...)` namecall.
     static std::string NameCallMethod(const std::shared_ptr<NameCallExpressionNode> &nc) {
-        if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(nc->callWhat); id && id->identifier)
+        if (auto id = NodeCast<IdentifierExpressionNode>(nc->callWhat); id && id->identifier)
             return id->identifier->name;
         return "";
     }
@@ -128,7 +128,7 @@ class AttributeRenamer {
 
     // If `expr` is `obj:GetAttribute("Name")`, return the leaf name; else "".
     static std::string GetAttributeLeaf(const std::shared_ptr<Expression> &expr) {
-        auto nc = std::dynamic_pointer_cast<NameCallExpressionNode>(expr);
+        auto nc = NodeCast<NameCallExpressionNode>(expr);
         if (!nc || NameCallMethod(nc) != "GetAttribute" || nc->arguments.empty())
             return "";
         return AttrLeaf(nc->arguments[0]);
@@ -136,7 +136,7 @@ class AttributeRenamer {
 
     // The identifier name of an expression, if it is a plain identifier read; else "".
     static std::string IdentifierName(const std::shared_ptr<Expression> &e) {
-        if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(e); id && id->identifier)
+        if (auto id = NodeCast<IdentifierExpressionNode>(e); id && id->identifier)
             return id->identifier->name;
         return "";
     }
@@ -149,8 +149,8 @@ class AttributeRenamer {
             return;
         // `local v = obj:GetAttribute("X")` as an ExpressionStatement (namecall carrying its own return),
         // and `obj:SetAttribute("X", v)` as a bare method-call statement.
-        if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
-            auto nc = std::dynamic_pointer_cast<NameCallExpressionNode>(es->expression);
+        if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
+            auto nc = NodeCast<NameCallExpressionNode>(es->expression);
             if (!nc)
                 return;
             const std::string method = NameCallMethod(nc);
@@ -166,14 +166,14 @@ class AttributeRenamer {
             return;
         }
         // `local v = obj:GetAttribute("X")` as a VariableDeclaration.
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
             if (const std::string leaf = GetAttributeLeaf(decl->value); !leaf.empty())
                 if (const std::string name = IdentifierName(decl->identifier); !name.empty())
                     getCandidates.emplace_back(name, leaf);
             return;
         }
         // split form: `v = obj:GetAttribute("X")`.
-        if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt)) {
+        if (auto asn = NodeCast<AssignmentStatementNode>(stmt)) {
             if (const std::string leaf = GetAttributeLeaf(asn->right); !leaf.empty())
                 if (const std::string name = IdentifierName(asn->left); !name.empty())
                     getCandidates.emplace_back(name, leaf);

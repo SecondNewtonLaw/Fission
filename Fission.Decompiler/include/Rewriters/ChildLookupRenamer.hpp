@@ -24,9 +24,9 @@ class ChildLookupRenamer {
             for (size_t i = 0; i < scope.size(); ++i) {
                 std::string alias;
                 if (i > 0)
-                    if (const auto previous = std::dynamic_pointer_cast<VariableDeclarationNode>(scope[i - 1])) {
-                        const auto name = std::dynamic_pointer_cast<IdentifierExpressionNode>(previous->identifier);
-                        const auto value = std::dynamic_pointer_cast<IdentifierExpressionNode>(previous->value);
+                    if (const auto previous = NodeCast<VariableDeclarationNode>(scope[i - 1])) {
+                        const auto name = NodeCast<IdentifierExpressionNode>(previous->identifier);
+                        const auto value = NodeCast<IdentifierExpressionNode>(previous->value);
                         if (name && name->identifier && value && value->identifier && value->identifier->name == "require")
                             alias = name->identifier->name;
                     }
@@ -48,7 +48,7 @@ class ChildLookupRenamer {
     }
 
     static std::string MethodName(const std::shared_ptr<NameCallExpressionNode> &call) {
-        const auto method = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->callWhat);
+        const auto method = NodeCast<IdentifierExpressionNode>(call->callWhat);
         return method && method->identifier ? method->identifier->name : "";
     }
 
@@ -60,16 +60,16 @@ class ChildLookupRenamer {
     }
 
     static std::string ChildName(const std::shared_ptr<Expression> &value, std::string_view requireAlias) {
-        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(value)) {
+        if (const auto call = NodeCast<NameCallExpressionNode>(value)) {
             const auto method = MethodName(call);
             return method == "GetService" || method == "FindFirstChild" || method == "WaitForChild" ? LiteralArgument(call->arguments) : "";
         }
-        const auto call = std::dynamic_pointer_cast<CallExpressionNode>(value);
-        const auto callee = call ? std::dynamic_pointer_cast<IdentifierExpressionNode>(call->callee) : nullptr;
+        const auto call = NodeCast<CallExpressionNode>(value);
+        const auto callee = call ? NodeCast<IdentifierExpressionNode>(call->callee) : nullptr;
         if (!callee || !callee->identifier || (callee->identifier->name != "require" && callee->identifier->name != requireAlias) ||
             call->arguments.size() != 1)
             return "";
-        const auto lookup = std::dynamic_pointer_cast<NameCallExpressionNode>(call->arguments[0]);
+        const auto lookup = NodeCast<NameCallExpressionNode>(call->arguments[0]);
         if (!lookup)
             return "";
         const auto method = MethodName(lookup);
@@ -79,21 +79,21 @@ class ChildLookupRenamer {
     static void
     CollectCandidate(const std::shared_ptr<Statement> &stmt, std::vector<std::pair<std::string, std::string>> &candidates, std::string_view requireAlias) {
         const auto propose = [&](const std::shared_ptr<Expression> &target, const std::shared_ptr<Expression> &value) {
-            const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(target);
+            const auto id = NodeCast<IdentifierExpressionNode>(target);
             if (!id || !id->identifier)
                 return;
             if (const auto child = ChildName(value, requireAlias); !child.empty())
                 candidates.emplace_back(id->identifier->name, child);
         };
-        if (const auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmt)) {
-            if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(es->expression);
+        if (const auto es = NodeCast<ExpressionStatementNode>(stmt)) {
+            if (const auto call = NodeCast<NameCallExpressionNode>(es->expression);
                 call && call->bIsLocalDeclaration && call->rets.size() == 1)
                 propose(call->rets[0], call);
             else if (
-                const auto call = std::dynamic_pointer_cast<CallExpressionNode>(es->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1
+                const auto call = NodeCast<CallExpressionNode>(es->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1
             )
                 propose(call->rets[0], call);
-        } else if (const auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
+        } else if (const auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
             propose(decl->identifier, decl->value);
         }
     }

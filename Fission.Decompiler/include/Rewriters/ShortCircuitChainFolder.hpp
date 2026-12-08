@@ -89,11 +89,11 @@ class ShortCircuitChainFolder : public ASTRewriter {
         // strip the CommentNode siblings the MOVE handler injects so the body matches.
         std::shared_ptr<AssignmentStatementNode> assign;
         for (const auto &stmt : ifStmt->thenBranch->body) {
-            if (std::dynamic_pointer_cast<CommentNode>(stmt))
+            if (NodeCast<CommentNode>(stmt))
                 continue;
             if (assign)
                 return nullptr; // more than one effective statement: not the fold pattern.
-            assign = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt);
+            assign = NodeCast<AssignmentStatementNode>(stmt);
             if (!assign)
                 return nullptr; // non-assignment effective statement: bail.
         }
@@ -106,7 +106,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
 
         std::string op;
         std::shared_ptr<Expression> conditionRef;
-        if (auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(ifStmt->condition); unary && unary->op == "not ") {
+        if (auto unary = NodeCast<UnaryExpressionNode>(ifStmt->condition); unary && unary->op == "not ") {
             conditionRef = unary->operand;
             op = "or";
         } else {
@@ -128,7 +128,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         for (size_t i = 0; i < stmts.size(); ++i)
-            if (auto ifStmt = std::dynamic_pointer_cast<IfStatementNode>(stmts[i]))
+            if (auto ifStmt = NodeCast<IfStatementNode>(stmts[i]))
                 if (auto rewritten = TryRewriteShortCircuitAssignment(ifStmt)) {
                     // `local v = X; if not v then v = f() end` cannot fold into the declaration; keep the source's if
                     const auto previous = i ? AsAssignmentForm(stmts[i - 1]) : std::nullopt;
@@ -146,15 +146,15 @@ class ShortCircuitChainFolder : public ASTRewriter {
     static std::optional<std::string> ExtractIdentifierName(const std::shared_ptr<Expression> &expr) {
         if (!expr)
             return std::nullopt;
-        if (auto idExpr = std::dynamic_pointer_cast<IdentifierExpressionNode>(expr); idExpr && idExpr->identifier && !idExpr->identifier->bIsGlobal)
+        if (auto idExpr = NodeCast<IdentifierExpressionNode>(expr); idExpr && idExpr->identifier && !idExpr->identifier->bIsGlobal)
             return idExpr->identifier->name;
-        if (auto id = std::dynamic_pointer_cast<Identifier>(expr); id && !id->bIsGlobal)
+        if (auto id = NodeCast<Identifier>(expr); id && !id->bIsGlobal)
             return id->name;
         return std::nullopt;
     }
 
     static bool IsSelfAssign(const std::shared_ptr<Statement> &stmt) {
-        auto assign = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt);
+        auto assign = NodeCast<AssignmentStatementNode>(stmt);
         if (!assign)
             return false;
         auto lhsName = ExtractIdentifierName(assign->left);
@@ -192,14 +192,14 @@ class ShortCircuitChainFolder : public ASTRewriter {
     };
 
     static std::optional<AssignmentForm> AsAssignmentForm(const std::shared_ptr<Statement> &stmt) {
-        if (auto assign = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt)) {
+        if (auto assign = NodeCast<AssignmentStatementNode>(stmt)) {
             auto lhsName = ExtractIdentifierName(assign->left);
             if (!lhsName || !assign->right)
                 return std::nullopt;
             return AssignmentForm{*lhsName, assign->left, assign->right, false};
         }
 
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
             auto lhsName = ExtractIdentifierName(decl->identifier);
             if (!lhsName || !decl->value)
                 return std::nullopt;
@@ -210,7 +210,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
     }
 
     static std::optional<ShortCircuitForm> AsShortCircuitAssign(const std::shared_ptr<Statement> &stmt) {
-        auto assign = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt);
+        auto assign = NodeCast<AssignmentStatementNode>(stmt);
         if (!assign)
             return std::nullopt;
 
@@ -218,7 +218,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
         if (!leftName)
             return std::nullopt;
 
-        auto binary = std::dynamic_pointer_cast<BinaryExpressionNode>(assign->right);
+        auto binary = NodeCast<BinaryExpressionNode>(assign->right);
         if (!binary || (binary->op != "or" && binary->op != "and"))
             return std::nullopt;
 
@@ -247,13 +247,13 @@ class ShortCircuitChainFolder : public ASTRewriter {
                 return false;
             }
         }
-        if (auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(expr); unary && unary->op == "not ")
+        if (auto unary = NodeCast<UnaryExpressionNode>(expr); unary && unary->op == "not ")
             return IsSideEffectFreeRead(unary->operand);
         return false;
     }
 
     static bool IsTriviallyDeadIf(const std::shared_ptr<Statement> &stmt) {
-        auto ifStmt = std::dynamic_pointer_cast<IfStatementNode>(stmt);
+        auto ifStmt = NodeCast<IfStatementNode>(stmt);
         if (!ifStmt)
             return false;
         const bool thenEmpty = !ifStmt->thenBranch || ifStmt->thenBranch->body.empty();
@@ -266,7 +266,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
     }
 
     static bool IsEmptyReturn(const std::shared_ptr<Statement> &stmt) {
-        auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(stmt);
+        auto ret = NodeCast<ReturnStatementNode>(stmt);
         return ret && ret->returnValues.empty();
     }
 
@@ -297,8 +297,8 @@ class ShortCircuitChainFolder : public ASTRewriter {
         }
         if (AsLiteral<NilLiteralNode>(lhs) || AsLiteral<NilLiteralNode>(rhs))
             return AsLiteral<NilLiteralNode>(lhs) && AsLiteral<NilLiteralNode>(rhs);
-        if (auto l = std::dynamic_pointer_cast<MemberExpressionNode>(lhs)) {
-            auto r = std::dynamic_pointer_cast<MemberExpressionNode>(rhs);
+        if (auto l = NodeCast<MemberExpressionNode>(lhs)) {
+            auto r = NodeCast<MemberExpressionNode>(rhs);
             return r && ExpressionsEquivalent(l->table, r->table) && ExpressionsEquivalent(l->key, r->key);
         }
 
@@ -314,7 +314,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
             bool intoIndexKey = false;
             if (auto argName = ExtractIdentifierName(args[i]); argName && *argName == name) {
                 match = true;
-            } else if (auto index = std::dynamic_pointer_cast<IndexExpressionNode>(args[i])) {
+            } else if (auto index = NodeCast<IndexExpressionNode>(args[i])) {
                 // `f(tbl[name])`: the temp is the computed index (right child); the table (left) is preserved.
                 if (auto keyName = ExtractIdentifierName(index->right); keyName && *keyName == name) {
                     match = true;
@@ -334,22 +334,22 @@ class ShortCircuitChainFolder : public ASTRewriter {
         if (offset >= stmts.size())
             return std::nullopt;
 
-        if (auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(stmts[offset]); ret && ret->returnValues.size() == 1) {
+        if (auto ret = NodeCast<ReturnStatementNode>(stmts[offset]); ret && ret->returnValues.size() == 1) {
             auto retName = ExtractIdentifierName(ret->returnValues.front());
             if (retName && *retName == tmpName)
                 return TerminalUse{TerminalUseKind::ReturnValue, 1, 0, nullptr, nullptr};
         }
 
-        auto exprStmt = std::dynamic_pointer_cast<ExpressionStatementNode>(stmts[offset]);
+        auto exprStmt = NodeCast<ExpressionStatementNode>(stmts[offset]);
         if (!exprStmt || offset + 1 >= stmts.size() || !IsEmptyReturn(stmts[offset + 1]))
             return std::nullopt;
 
-        if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(exprStmt->expression)) {
+        if (auto call = NodeCast<CallExpressionNode>(exprStmt->expression)) {
             auto arg = FindTempArgument(call->arguments, tmpName);
             if (arg)
                 return TerminalUse{TerminalUseKind::CallThenReturn, 2, arg->first, call, nullptr, arg->second};
         }
-        if (auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(exprStmt->expression)) {
+        if (auto nameCall = NodeCast<NameCallExpressionNode>(exprStmt->expression)) {
             auto arg = FindTempArgument(nameCall->arguments, tmpName);
             if (arg)
                 return TerminalUse{TerminalUseKind::CallThenReturn, 2, arg->first, nullptr, nameCall, arg->second};
@@ -372,8 +372,8 @@ class ShortCircuitChainFolder : public ASTRewriter {
                 return false;
             if (lhs.intoIndexKey) {
                 // index targets must index the same table to be the same consumer.
-                auto lm = std::dynamic_pointer_cast<IndexExpressionNode>(lhs.call->arguments[lhs.argIndex]);
-                auto rm = std::dynamic_pointer_cast<IndexExpressionNode>(rhs.call->arguments[rhs.argIndex]);
+                auto lm = NodeCast<IndexExpressionNode>(lhs.call->arguments[lhs.argIndex]);
+                auto rm = NodeCast<IndexExpressionNode>(rhs.call->arguments[rhs.argIndex]);
                 if (!lm || !rm || !ExpressionsEquivalent(lm->left, rm->left))
                     return false;
             }
@@ -384,8 +384,8 @@ class ShortCircuitChainFolder : public ASTRewriter {
         if (!ExpressionsEquivalent(lhs.nameCall->calledOn, rhs.nameCall->calledOn) || !ExpressionsEquivalent(lhs.nameCall->callWhat, rhs.nameCall->callWhat))
             return false;
         if (lhs.intoIndexKey) {
-            auto lm = std::dynamic_pointer_cast<IndexExpressionNode>(lhs.nameCall->arguments[lhs.argIndex]);
-            auto rm = std::dynamic_pointer_cast<IndexExpressionNode>(rhs.nameCall->arguments[rhs.argIndex]);
+            auto lm = NodeCast<IndexExpressionNode>(lhs.nameCall->arguments[lhs.argIndex]);
+            auto rm = NodeCast<IndexExpressionNode>(rhs.nameCall->arguments[rhs.argIndex]);
             if (!lm || !rm || !ExpressionsEquivalent(lm->left, rm->left))
                 return false;
         }
@@ -425,7 +425,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
         if (offset >= stmts.size())
             return std::nullopt;
         if (shape.kind == TerminalUseKind::ReturnValue) {
-            auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(stmts[offset]);
+            auto ret = NodeCast<ReturnStatementNode>(stmts[offset]);
             if (ret && ret->returnValues.size() == 1)
                 return std::pair{TerminalUse{TerminalUseKind::ReturnValue, 1, 0, nullptr, nullptr}, ret->returnValues.front()};
             return std::nullopt;
@@ -435,19 +435,19 @@ class ShortCircuitChainFolder : public ASTRewriter {
         if (shape.intoIndexKey)
             return std::nullopt;
 
-        auto exprStmt = std::dynamic_pointer_cast<ExpressionStatementNode>(stmts[offset]);
+        auto exprStmt = NodeCast<ExpressionStatementNode>(stmts[offset]);
         if (!exprStmt)
             return std::nullopt;
 
         size_t consumed = (offset + 1 < stmts.size() && IsEmptyReturn(stmts[offset + 1])) ? 2 : 1;
-        if (auto call = std::dynamic_pointer_cast<CallExpressionNode>(exprStmt->expression)) {
+        if (auto call = NodeCast<CallExpressionNode>(exprStmt->expression)) {
             if (shape.argIndex >= call->arguments.size())
                 return std::nullopt;
             TerminalUse candidate{TerminalUseKind::CallThenReturn, consumed, shape.argIndex, call, nullptr};
             if (SameTerminalTarget(shape, candidate))
                 return std::pair{candidate, call->arguments[shape.argIndex]};
         }
-        if (auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(exprStmt->expression)) {
+        if (auto nameCall = NodeCast<NameCallExpressionNode>(exprStmt->expression)) {
             if (shape.argIndex >= nameCall->arguments.size())
                 return std::nullopt;
             TerminalUse candidate{TerminalUseKind::CallThenReturn, consumed, shape.argIndex, nullptr, nameCall};
@@ -476,11 +476,11 @@ class ShortCircuitChainFolder : public ASTRewriter {
     static bool IsMultiResultExpression(const std::shared_ptr<Expression> &expr) {
         if (!expr)
             return false;
-        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expr))
+        if (const auto call = NodeCast<CallExpressionNode>(expr))
             return !call->bAdjustToOne;
-        if (const auto call = std::dynamic_pointer_cast<NameCallExpressionNode>(expr))
+        if (const auto call = NodeCast<NameCallExpressionNode>(expr))
             return !call->bAdjustToOne;
-        if (const auto vararg = std::dynamic_pointer_cast<VarArgExpression>(expr))
+        if (const auto vararg = NodeCast<VarArgExpression>(expr))
             return !vararg->bAdjustToOne;
         return false;
     }
@@ -508,16 +508,16 @@ class ShortCircuitChainFolder : public ASTRewriter {
         // guard; after an assignment to the binding the terminal may simply discard that assignment.
         bool endedOnGuard = false;
         while (cursor < stmts.size()) {
-            auto ifStmt = std::dynamic_pointer_cast<IfStatementNode>(stmts[cursor]);
+            auto ifStmt = NodeCast<IfStatementNode>(stmts[cursor]);
             if (!ifStmt || ifStmt->elseBranch || !ifStmt->thenBranch || ifStmt->thenBranch->body.size() != 1)
                 break;
-            auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(ifStmt->condition);
+            auto unary = NodeCast<UnaryExpressionNode>(ifStmt->condition);
             if (!unary || unary->op != "not ")
                 break;
             auto condName = ExtractIdentifierName(unary->operand);
             if (!condName || *condName != first->lhsName)
                 break;
-            auto guardRet = std::dynamic_pointer_cast<ReturnStatementNode>(ifStmt->thenBranch->body.front());
+            auto guardRet = NodeCast<ReturnStatementNode>(ifStmt->thenBranch->body.front());
             if (!guardRet || guardRet->returnValues.size() != 1)
                 break;
             auto guardName = ExtractIdentifierName(guardRet->returnValues.front());
@@ -543,7 +543,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
 
         if (!sawGuard || cursor >= stmts.size())
             return false;
-        auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(stmts[cursor]);
+        auto ret = NodeCast<ReturnStatementNode>(stmts[cursor]);
         if (!ret || ret->returnValues.size() != 1)
             return false;
         auto retName = ExtractIdentifierName(ret->returnValues.front());
@@ -585,7 +585,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
             return Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{chain});
         if (terminal.call) {
             if (terminal.intoIndexKey) {
-                if (auto index = std::dynamic_pointer_cast<IndexExpressionNode>(terminal.call->arguments[terminal.argIndex]))
+                if (auto index = NodeCast<IndexExpressionNode>(terminal.call->arguments[terminal.argIndex]))
                     index->right = chain;
             } else {
                 terminal.call->arguments[terminal.argIndex] = chain;
@@ -593,7 +593,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
             return Fission::MakeShared<ExpressionStatementNode>(terminal.call);
         }
         if (terminal.intoIndexKey) {
-            if (auto index = std::dynamic_pointer_cast<IndexExpressionNode>(terminal.nameCall->arguments[terminal.argIndex]))
+            if (auto index = NodeCast<IndexExpressionNode>(terminal.nameCall->arguments[terminal.argIndex]))
                 index->right = chain;
         } else {
             terminal.nameCall->arguments[terminal.argIndex] = chain;
@@ -613,7 +613,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
         // a phi-hoisted bare `local V` may precede the pair; skip it, erase on success.
         size_t base = start;
         std::optional<std::string> hoistedLocalName;
-        if (auto leadDecl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[start]); leadDecl && leadDecl->value == nullptr) {
+        if (auto leadDecl = NodeCast<VariableDeclarationNode>(stmts[start]); leadDecl && leadDecl->value == nullptr) {
             if (auto leadName = ExtractIdentifierName(leadDecl->identifier)) {
                 hoistedLocalName = *leadName;
                 base = start + 1;
@@ -622,11 +622,11 @@ class ShortCircuitChainFolder : public ASTRewriter {
         if (stmts.size() < base + 2)
             return false;
 
-        auto outerIf = std::dynamic_pointer_cast<IfStatementNode>(stmts[base]);
+        auto outerIf = NodeCast<IfStatementNode>(stmts[base]);
         if (!outerIf || !outerIf->thenBranch || !outerIf->elseBranch)
             return false;
 
-        auto retStmt = std::dynamic_pointer_cast<ReturnStatementNode>(stmts[base + 1]);
+        auto retStmt = NodeCast<ReturnStatementNode>(stmts[base + 1]);
         if (!retStmt || retStmt->returnValues.size() != 1)
             return false;
         auto retName = ExtractIdentifierName(retStmt->returnValues.front());
@@ -638,7 +638,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
         if (hoistedLocalName && *hoistedLocalName != V)
             return false;
 
-        auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(outerIf->condition);
+        auto unary = NodeCast<UnaryExpressionNode>(outerIf->condition);
         if (!unary || unary->op != "not ")
             return false;
         auto COND = unary->operand;
@@ -647,7 +647,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
         std::shared_ptr<Expression> fallbackValue;
 
         if (thenBody.size() == 1) {
-            auto thenRet = std::dynamic_pointer_cast<ReturnStatementNode>(thenBody[0]);
+            auto thenRet = NodeCast<ReturnStatementNode>(thenBody[0]);
             if (!thenRet || thenRet->returnValues.size() != 1)
                 return false;
             auto thenRetName = ExtractIdentifierName(thenRet->returnValues.front());
@@ -659,7 +659,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
             if (!thenAsgn || thenAsgn->lhsName != V)
                 return false;
             fallbackValue = thenAsgn->rhs;
-            auto thenRet = std::dynamic_pointer_cast<ReturnStatementNode>(thenBody[1]);
+            auto thenRet = NodeCast<ReturnStatementNode>(thenBody[1]);
             if (!thenRet || thenRet->returnValues.size() != 1)
                 return false;
             auto thenRetName = ExtractIdentifierName(thenRet->returnValues.front());
@@ -681,7 +681,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
             return false;
         auto primaryValue = elseAsgn->rhs;
 
-        auto elseIf = std::dynamic_pointer_cast<IfStatementNode>(elseBody[1]);
+        auto elseIf = NodeCast<IfStatementNode>(elseBody[1]);
         if (!elseIf || elseIf->elseBranch || !elseIf->thenBranch)
             return false;
         auto elseIfCondName = ExtractIdentifierName(elseIf->condition);
@@ -690,7 +690,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
         // guard body size before indexing body[0] (CreateBlock can yield an empty body).
         if (elseIf->thenBranch->body.size() != 1)
             return false;
-        auto elseIfRet = std::dynamic_pointer_cast<ReturnStatementNode>(elseIf->thenBranch->body[0]);
+        auto elseIfRet = NodeCast<ReturnStatementNode>(elseIf->thenBranch->body[0]);
         if (!elseIfRet || elseIfRet->returnValues.size() != 1)
             return false;
         auto elseIfRetName = ExtractIdentifierName(elseIfRet->returnValues.front());
@@ -718,14 +718,14 @@ class ShortCircuitChainFolder : public ASTRewriter {
             size_t cursor = i + 1;
 
             while (cursor + 1 < stmts.size()) {
-                auto ifStmt = std::dynamic_pointer_cast<IfStatementNode>(stmts[cursor]);
+                auto ifStmt = NodeCast<IfStatementNode>(stmts[cursor]);
                 if (!ifStmt || ifStmt->elseBranch || !ifStmt->thenBranch)
                     break;
                 auto condName = ExtractIdentifierName(ifStmt->condition);
                 bool negativeArm = false;
                 if (!condName || *condName != first->lhsName) {
                     // trailing `and` term: `if not V then USE end`; V is the and-left, the next assign the and-right.
-                    auto unary = std::dynamic_pointer_cast<UnaryExpressionNode>(ifStmt->condition);
+                    auto unary = NodeCast<UnaryExpressionNode>(ifStmt->condition);
                     if (!unary || unary->op != "not ")
                         break;
                     auto innerName = ExtractIdentifierName(unary->operand);

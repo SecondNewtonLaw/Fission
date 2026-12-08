@@ -22,11 +22,11 @@ class SelfAssignmentEliminator : public ASTRewriter {
 
   private:
     static bool IsSelfAssign(const std::shared_ptr<Statement> &stmt) {
-        auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt);
+        auto asn = NodeCast<AssignmentStatementNode>(stmt);
         if (!asn)
             return false;
-        auto l = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->left);
-        auto r = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->right);
+        auto l = NodeCast<IdentifierExpressionNode>(asn->left);
+        auto r = NodeCast<IdentifierExpressionNode>(asn->right);
         return l && r && l->identifier && r->identifier && !l->identifier->bIsGlobal && !r->identifier->bIsGlobal && l->identifier->name == r->identifier->name;
     }
 };

@@ -43,21 +43,21 @@ class LengthCountRenamer {
 
     // A `#expr` length unary.
     static bool IsLength(const std::shared_ptr<Expression> &expr) {
-        auto un = std::dynamic_pointer_cast<UnaryExpressionNode>(expr);
+        auto un = NodeCast<UnaryExpressionNode>(expr);
         return un && un->op == "#";
     }
 
     static void CollectCandidate(const std::shared_ptr<Statement> &stmt, std::vector<std::pair<std::string, std::string>> &candidates) {
         if (!stmt)
             return;
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmt)) {
-            if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(decl->identifier); id && id->identifier && IsAutoName(id->identifier->name))
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
+            if (auto id = NodeCast<IdentifierExpressionNode>(decl->identifier); id && id->identifier && IsAutoName(id->identifier->name))
                 if (IsLength(decl->value))
                     candidates.emplace_back(id->identifier->name, "count");
             return;
         }
-        if (auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(stmt)) {
-            if (auto lid = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->left); lid && lid->identifier && IsAutoName(lid->identifier->name))
+        if (auto asn = NodeCast<AssignmentStatementNode>(stmt)) {
+            if (auto lid = NodeCast<IdentifierExpressionNode>(asn->left); lid && lid->identifier && IsAutoName(lid->identifier->name))
                 if (IsLength(asn->right))
                     candidates.emplace_back(lid->identifier->name, "count");
             return;

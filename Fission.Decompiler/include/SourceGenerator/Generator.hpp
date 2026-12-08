@@ -100,30 +100,30 @@ class SourceGenerator : public Visitor {
 
     // Parenthesize non-prefix expressions before index, member, call, or method suffixes.
     static bool IsPrefixSafe(const std::shared_ptr<Expression> &e) {
-        return std::dynamic_pointer_cast<IdentifierExpressionNode>(e) != nullptr || std::dynamic_pointer_cast<IndexExpressionNode>(e) != nullptr ||
-               std::dynamic_pointer_cast<MemberExpressionNode>(e) != nullptr || std::dynamic_pointer_cast<CallExpressionNode>(e) != nullptr ||
-               std::dynamic_pointer_cast<NameCallExpressionNode>(e) != nullptr;
+        return NodeCast<IdentifierExpressionNode>(e) != nullptr || NodeCast<IndexExpressionNode>(e) != nullptr ||
+               NodeCast<MemberExpressionNode>(e) != nullptr || NodeCast<CallExpressionNode>(e) != nullptr ||
+               NodeCast<NameCallExpressionNode>(e) != nullptr;
     }
 
     static bool ShouldEmitTypeAnnotation(const std::shared_ptr<Expression> &type) {
-        auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(type);
+        auto id = NodeCast<IdentifierExpressionNode>(type);
         return !id || !id->identifier || id->identifier->name != "nil";
     }
     // `("a%*b"):format(x)` renders as an interpolated string literal, which is not a prefix
     // expression: as a method/call receiver it must be parenthesized (`` `a{x}b`:m() `` is invalid).
     static bool RendersAsInterpolation(const std::shared_ptr<Expression> &e) {
-        auto nameCall = std::dynamic_pointer_cast<NameCallExpressionNode>(e);
+        auto nameCall = NodeCast<NameCallExpressionNode>(e);
         if (!nameCall || nameCall->bIsVariadicCall || nameCall->arguments.empty())
             return false;
         if (!AsLiteral<StringLiteralNode>(nameCall->calledOn))
             return false;
-        auto method = std::dynamic_pointer_cast<IdentifierExpressionNode>(nameCall->callWhat);
+        auto method = NodeCast<IdentifierExpressionNode>(nameCall->callWhat);
         return method && method->identifier && method->identifier->name == "format";
     }
 
     void EmitPrefix(const std::shared_ptr<Expression> &e) {
         // A truncated vararg already renders as `(...)`; wrapping it again gives `((...))`.
-        if (const auto vararg = std::dynamic_pointer_cast<VarArgExpression>(e); vararg && vararg->bAdjustToOne) {
+        if (const auto vararg = NodeCast<VarArgExpression>(e); vararg && vararg->bAdjustToOne) {
             vararg->Accept(this);
             return;
         }
@@ -143,13 +143,13 @@ class SourceGenerator : public Visitor {
             return false;
         if (!IsPrefixSafe(e))
             return true;
-        if (auto m = std::dynamic_pointer_cast<MemberExpressionNode>(e))
+        if (auto m = NodeCast<MemberExpressionNode>(e))
             return StartsWithOpenParen(m->table);
-        if (auto i = std::dynamic_pointer_cast<IndexExpressionNode>(e))
+        if (auto i = NodeCast<IndexExpressionNode>(e))
             return StartsWithOpenParen(i->left);
-        if (auto c = std::dynamic_pointer_cast<CallExpressionNode>(e))
+        if (auto c = NodeCast<CallExpressionNode>(e))
             return StartsWithOpenParen(c->callee);
-        if (auto n = std::dynamic_pointer_cast<NameCallExpressionNode>(e))
+        if (auto n = NodeCast<NameCallExpressionNode>(e))
             return StartsWithOpenParen(n->calledOn);
         return false;
     }
@@ -268,7 +268,7 @@ class SourceGenerator : public Visitor {
     // Luau lowers `` `a{x}b` `` to `("a%*b"):format(x)` with literal `%` doubled; read that call back as the interpolation.
     bool TryEmitInterpolation(NameCallExpressionNode *lpNode) {
         const auto format = AsLiteral<StringLiteralNode>(lpNode->calledOn);
-        const auto method = std::dynamic_pointer_cast<IdentifierExpressionNode>(lpNode->callWhat);
+        const auto method = NodeCast<IdentifierExpressionNode>(lpNode->callWhat);
         if (!format || !method || !method->identifier || method->identifier->name != "format" || lpNode->bIsVariadicCall || lpNode->arguments.empty())
             return false;
         std::vector<std::string> texts(1);
@@ -311,13 +311,13 @@ class SourceGenerator : public Visitor {
         // Header comments do not end first-statement context.
         bool first = true;
         for (const auto &body : lpNode->programBody) {
-            if (first && !m_vectorConstructorAlias.empty() && !std::dynamic_pointer_cast<CommentNode>(body)) {
+            if (first && !m_vectorConstructorAlias.empty() && !NodeCast<CommentNode>(body)) {
                 buffer << "local " << m_vectorConstructorAlias << " = " << vectorConstructor << "\n";
                 first = false;
             }
             m_firstStmtInBlock = first;
             body->Accept(this);
-            if (!std::dynamic_pointer_cast<CommentNode>(body))
+            if (!NodeCast<CommentNode>(body))
                 first = false;
         }
     }
@@ -381,11 +381,11 @@ class SourceGenerator : public Visitor {
     // `extends` accepts a class-reference expression (a name, with member/index suffixes), not an
     // arbitrary expression. Anything else is bound to a local first.
     static bool IsClassReference(const std::shared_ptr<Expression> &expression) {
-        if (const auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(expression); id && id->identifier)
+        if (const auto id = NodeCast<IdentifierExpressionNode>(expression); id && id->identifier)
             return true;
-        if (const auto member = std::dynamic_pointer_cast<MemberExpressionNode>(expression))
+        if (const auto member = NodeCast<MemberExpressionNode>(expression))
             return IsClassReference(member->table);
-        if (const auto index = std::dynamic_pointer_cast<IndexExpressionNode>(expression))
+        if (const auto index = NodeCast<IndexExpressionNode>(expression))
             return IsClassReference(index->left);
         return false;
     }
@@ -582,7 +582,7 @@ class SourceGenerator : public Visitor {
         MemberExpressionNode *cur = lpNode;
         while (cur != nullptr) {
             chain.push_back(cur);
-            auto inner = std::dynamic_pointer_cast<MemberExpressionNode>(cur->table);
+            auto inner = NodeCast<MemberExpressionNode>(cur->table);
             if (!inner)
                 break;
             cur = inner.get();
@@ -657,11 +657,11 @@ class SourceGenerator : public Visitor {
         for (const auto &node : lpNode->body) {
             m_firstStmtInBlock = first;
             node->Accept(this);
-            if (!std::dynamic_pointer_cast<CommentNode>(node))
+            if (!NodeCast<CommentNode>(node))
                 first = false;
             // a block must end at break/continue/return; anything after is unreachable
             if (node->nodeKind == ASTNodeKind::BreakStatement || node->nodeKind == ASTNodeKind::ContinueStatement ||
-                std::dynamic_pointer_cast<ReturnStatementNode>(node))
+                NodeCast<ReturnStatementNode>(node))
                 break;
         }
         if (asDo) {
@@ -723,7 +723,7 @@ class SourceGenerator : public Visitor {
 
             IfStatementNode *nextIf = nullptr;
             if (cur->elseBranch != nullptr && cur->elseBranch->body.size() == 1)
-                if (auto n = std::dynamic_pointer_cast<IfStatementNode>(cur->elseBranch->body[0]); n && n->thenBranch != nullptr)
+                if (auto n = NodeCast<IfStatementNode>(cur->elseBranch->body[0]); n && n->thenBranch != nullptr)
                     nextIf = n.get();
 
             if (nextIf != nullptr) {
@@ -776,14 +776,14 @@ class SourceGenerator : public Visitor {
             int leftMin = rightAssoc ? prec + 1 : prec;
             int rightMin = rightAssoc ? prec : prec + 1;
             if (IsAssociative(cur->op)) {
-                if (auto rb = std::dynamic_pointer_cast<BinaryExpressionNode>(cur->right); rb && rb->op == cur->op)
+                if (auto rb = NodeCast<BinaryExpressionNode>(cur->right); rb && rb->op == cur->op)
                     rightMin = prec;
                 // `(a .. b) .. c` concatenates `a .. b` first; without parentheses it would reparse as `a .. (b .. c)`
-                if (auto lb = std::dynamic_pointer_cast<BinaryExpressionNode>(cur->left); lb && lb->op == cur->op && !rightAssoc)
+                if (auto lb = NodeCast<BinaryExpressionNode>(cur->left); lb && lb->op == cur->op && !rightAssoc)
                     leftMin = prec;
             }
             spine.push_back({cur, leftMin, rightMin, wrap});
-            auto lb = std::dynamic_pointer_cast<BinaryExpressionNode>(cur->left);
+            auto lb = NodeCast<BinaryExpressionNode>(cur->left);
             if (!lb)
                 break;
             // Match recursive precedence propagation.
@@ -818,7 +818,7 @@ class SourceGenerator : public Visitor {
         EmitWithPrecedence(1, cur->condition.get());
         buffer << " then ";
         EmitWithPrecedence(1, cur->thenExpr.get());
-        while (auto elseIf = std::dynamic_pointer_cast<IfExpressionNode>(cur->elseExpr)) {
+        while (auto elseIf = NodeCast<IfExpressionNode>(cur->elseExpr)) {
             buffer << " elseif ";
             EmitWithPrecedence(1, elseIf->condition.get());
             buffer << " then ";
@@ -929,7 +929,7 @@ class SourceGenerator : public Visitor {
     // Table entries use primary-expression precedence.
     void EmitTableEntry(const std::shared_ptr<Expression> &entry) {
         // Only assignment nodes encode keyed entries; other binary expressions remain values.
-        if (auto lpBinExpr = std::dynamic_pointer_cast<BinaryExpressionNode>(entry); lpBinExpr && lpBinExpr->op == "=") {
+        if (auto lpBinExpr = NodeCast<BinaryExpressionNode>(entry); lpBinExpr && lpBinExpr->op == "=") {
             if (auto str = AsLiteral<StringLiteralNode>(lpBinExpr->left)) {
                 buffer << "[";
                 EmitQuotedString(str->value);

@@ -687,3 +687,54 @@ class ForGeneralNode : public Statement {
     ~ForGeneralNode() override = default;
     void Accept(Visitor *visitor) override { visitor->Visit(this); }
 };
+
+// Kind tags answer node-type checks without RTTI; a type with no tag falls back to dynamic_pointer_cast.
+template <typename T> struct NodeKindMatch;
+#define FISSION_NODE_KIND(Type, Test)                                                                                                                          \
+    template <> struct NodeKindMatch<Type> {                                                                                                                   \
+        static bool Matches(const ASTNode &node) { return Test; }                                                                                              \
+    };
+FISSION_NODE_KIND(FunctionArgumentExpression, node.nodeKind == ASTNodeKind::FunctionArgument)
+FISSION_NODE_KIND(Identifier, node.nodeKind == ASTNodeKind::Identifier)
+FISSION_NODE_KIND(BlockStatementNode, node.nodeKind == ASTNodeKind::BlockStatement)
+FISSION_NODE_KIND(AssignmentStatementNode, node.nodeKind == ASTNodeKind::AssignmentStatement)
+FISSION_NODE_KIND(IfStatementNode, node.nodeKind == ASTNodeKind::IfStatement)
+FISSION_NODE_KIND(WhileStatementNode, node.nodeKind == ASTNodeKind::WhileStatement)
+FISSION_NODE_KIND(RepeatStatementNode, node.nodeKind == ASTNodeKind::RepeatStatement)
+FISSION_NODE_KIND(CompoundBinaryExpressionNode, node.nodeKind == ASTNodeKind::CompoundAssignment)
+FISSION_NODE_KIND(BinaryExpressionNode, node.nodeKind == ASTNodeKind::BinaryExpression || node.nodeKind == ASTNodeKind::TableBinaryExpression)
+FISSION_NODE_KIND(TableBinaryExpressionNode, node.nodeKind == ASTNodeKind::TableBinaryExpression)
+FISSION_NODE_KIND(IfExpressionNode, node.nodeKind == ASTNodeKind::IfExpression)
+FISSION_NODE_KIND(UnaryExpressionNode, node.nodeKind == ASTNodeKind::UnaryExpression)
+FISSION_NODE_KIND(IndexExpressionNode, node.nodeKind == ASTNodeKind::IndexExpression)
+FISSION_NODE_KIND(MemberExpressionNode, node.nodeKind == ASTNodeKind::MemberExpression)
+FISSION_NODE_KIND(IdentifierExpressionNode, node.nodeKind == ASTNodeKind::IdentifierExpression)
+FISSION_NODE_KIND(VariableDeclarationNode, node.nodeKind == ASTNodeKind::VariableDeclaration)
+FISSION_NODE_KIND(LiteralNode, node.nodeKind == ASTNodeKind::LiteralValue)
+FISSION_NODE_KIND(NilLiteralNode, node.nodeKind == ASTNodeKind::LiteralValue && node.literalKind == LiteralNodeKind::Nil)
+FISSION_NODE_KIND(BooleanLiteralNode, node.nodeKind == ASTNodeKind::LiteralValue && node.literalKind == LiteralNodeKind::Boolean)
+FISSION_NODE_KIND(NumberLiteralNode, node.nodeKind == ASTNodeKind::LiteralValue && node.literalKind == LiteralNodeKind::Number)
+FISSION_NODE_KIND(IntegerLiteralNode, node.nodeKind == ASTNodeKind::LiteralValue && node.literalKind == LiteralNodeKind::Integer)
+FISSION_NODE_KIND(StringLiteralNode, node.nodeKind == ASTNodeKind::LiteralValue && node.literalKind == LiteralNodeKind::String)
+FISSION_NODE_KIND(TableLiteralNode, node.nodeKind == ASTNodeKind::LiteralValue && node.literalKind == LiteralNodeKind::Table)
+FISSION_NODE_KIND(VectorNode, node.nodeKind == ASTNodeKind::LiteralValue && node.literalKind == LiteralNodeKind::Vector)
+FISSION_NODE_KIND(FunctionDeclarationNode, node.nodeKind == ASTNodeKind::FunctionDeclarationNode)
+FISSION_NODE_KIND(ClassDeclarationNode, node.nodeKind == ASTNodeKind::ClassDeclaration)
+FISSION_NODE_KIND(NoExpressionNode, node.nodeKind == ASTNodeKind::NoExpression)
+FISSION_NODE_KIND(NameCallExpressionNode, node.nodeKind == ASTNodeKind::MethodCallExpression)
+FISSION_NODE_KIND(CallExpressionNode, node.nodeKind == ASTNodeKind::CallExpression)
+FISSION_NODE_KIND(VarArgExpression, node.nodeKind == ASTNodeKind::VarArgExpression)
+FISSION_NODE_KIND(ExpressionStatementNode, node.nodeKind == ASTNodeKind::ExpressionStatement)
+FISSION_NODE_KIND(ReturnStatementNode, node.nodeKind == ASTNodeKind::ReturnExpression)
+FISSION_NODE_KIND(BreakStatementNode, node.nodeKind == ASTNodeKind::BreakStatement)
+FISSION_NODE_KIND(ContinueStatementNode, node.nodeKind == ASTNodeKind::ContinueStatement)
+FISSION_NODE_KIND(ForNumericNode, node.nodeKind == ASTNodeKind::ForNumeric)
+FISSION_NODE_KIND(ForGeneralNode, node.nodeKind == ASTNodeKind::ForGeneral)
+#undef FISSION_NODE_KIND
+
+template <typename T, typename U> std::shared_ptr<T> NodeCast(const std::shared_ptr<U> &node) {
+    if constexpr (requires(const ASTNode &n) { NodeKindMatch<T>::Matches(n); })
+        return node && NodeKindMatch<T>::Matches(*node) ? std::static_pointer_cast<T>(std::static_pointer_cast<ASTNode>(node)) : nullptr;
+    else
+        return std::dynamic_pointer_cast<T>(node);
+}

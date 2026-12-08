@@ -51,9 +51,9 @@ class DeadLocalEliminator : public ASTRewriter {
                 later[mentioned] = true;
             if (namedLocal)
                 later[name] = references.initializerReadsName;
-            else if (auto es = std::dynamic_pointer_cast<ExpressionStatementNode>(stmts[i])) {
-                RecordCallShadows(std::dynamic_pointer_cast<CallExpressionNode>(es->expression), later);
-                RecordCallShadows(std::dynamic_pointer_cast<NameCallExpressionNode>(es->expression), later);
+            else if (auto es = NodeCast<ExpressionStatementNode>(stmts[i])) {
+                RecordCallShadows(NodeCast<CallExpressionNode>(es->expression), later);
+                RecordCallShadows(NodeCast<NameCallExpressionNode>(es->expression), later);
             }
         }
         size_t write = 0;
@@ -121,9 +121,9 @@ class DeadLocalEliminator : public ASTRewriter {
             return Ty::Table;
         if (AsLiteral<VectorNode>(e))
             return Ty::Vector;
-        if (std::dynamic_pointer_cast<FunctionDeclarationNode>(e))
+        if (NodeCast<FunctionDeclarationNode>(e))
             return Ty::Function;
-        if (auto un = std::dynamic_pointer_cast<UnaryExpressionNode>(e); un && un->op == "not ") // emitters use the trailing-space form
+        if (auto un = NodeCast<UnaryExpressionNode>(e); un && un->op == "not ") // emitters use the trailing-space form
             return Ty::Bool;
         return Ty::Unknown;
     }
@@ -138,11 +138,11 @@ class DeadLocalEliminator : public ASTRewriter {
         if (AsLiteral<NilLiteralNode>(e) || AsLiteral<BooleanLiteralNode>(e) || AsLiteral<NumberLiteralNode>(e) || AsLiteral<IntegerLiteralNode>(e) ||
             AsLiteral<StringLiteralNode>(e) || AsLiteral<VectorNode>(e))
             return true;
-        if (auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(e))
+        if (auto id = NodeCast<IdentifierExpressionNode>(e))
             return id->identifier && !id->identifier->bIsGlobal;
-        if (auto id = std::dynamic_pointer_cast<Identifier>(e))
+        if (auto id = NodeCast<Identifier>(e))
             return !id->bIsGlobal;
-        if (auto un = std::dynamic_pointer_cast<UnaryExpressionNode>(e)) {
+        if (auto un = NodeCast<UnaryExpressionNode>(e)) {
             if (!IsPure(un->operand))
                 return false;
             const Ty t = TypeOf(un->operand);
@@ -156,16 +156,16 @@ class DeadLocalEliminator : public ASTRewriter {
         }
         // table constructor key=value entry: the store into a fresh table cannot run metamethods,
         // but a nil (or unknown-and-possibly-nil) key raises "table index is nil".
-        if (auto tentry = std::dynamic_pointer_cast<TableBinaryExpressionNode>(e)) {
+        if (auto tentry = NodeCast<TableBinaryExpressionNode>(e)) {
             if (auto key = AsLiteral<NumberLiteralNode>(tentry->left);
                 key && (std::bit_cast<uint64_t>(key->value) & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL)
                 return false;
             const Ty kt = TypeOf(tentry->left);
             return (kt == Ty::Number || kt == Ty::String || kt == Ty::Bool) && IsPure(tentry->left) && IsPure(tentry->right);
         }
-        if (auto bin = std::dynamic_pointer_cast<BinaryExpressionNode>(e))
+        if (auto bin = NodeCast<BinaryExpressionNode>(e))
             return IsPure(bin->left) && IsPure(bin->right) && OpIsThrowFree(bin->op, bin->left, bin->right);
-        if (auto cbin = std::dynamic_pointer_cast<CompoundBinaryExpressionNode>(e))
+        if (auto cbin = NodeCast<CompoundBinaryExpressionNode>(e))
             return IsPure(cbin->left) && IsPure(cbin->right) && OpIsThrowFree(cbin->op, cbin->left, cbin->right);
         if (auto tbl = AsLiteral<TableLiteralNode>(e)) {
             for (const auto &entry : tbl->expressions)
@@ -173,7 +173,7 @@ class DeadLocalEliminator : public ASTRewriter {
                     return false;
             return true;
         }
-        if (std::dynamic_pointer_cast<FunctionDeclarationNode>(e))
+        if (NodeCast<FunctionDeclarationNode>(e))
             return true; // closure creation
         return false;
     }
@@ -206,7 +206,7 @@ class DeadLocalEliminator : public ASTRewriter {
         if (auto id = e && e->nodeKind == ASTNodeKind::IdentifierExpression ? std::static_pointer_cast<IdentifierExpressionNode>(e) : nullptr) {
             if (id->identifier)
                 out.insert(id->identifier->name);
-        } else if (auto identifier = std::dynamic_pointer_cast<Identifier>(e)) {
+        } else if (auto identifier = NodeCast<Identifier>(e)) {
             out.insert(identifier->name);
         } else if (auto fn = e && e->nodeKind == ASTNodeKind::FunctionDeclarationNode ? std::static_pointer_cast<FunctionDeclarationNode>(e) : nullptr) {
             CollectBlock(fn->lpFunctionBody, out);
@@ -246,13 +246,13 @@ class DeadLocalEliminator : public ASTRewriter {
     void CollectStatementUncached(const std::shared_ptr<Statement> &s, std::unordered_set<std::string> &out) {
         if (!s)
             return;
-        if (auto fd = std::dynamic_pointer_cast<FunctionDeclarationNode>(s)) {
+        if (auto fd = NodeCast<FunctionDeclarationNode>(s)) {
             if (const size_t receiverEnd = fd->functionName.find_first_of(".:"); receiverEnd != std::string::npos)
                 out.insert(fd->functionName.substr(0, receiverEnd));
             CollectBlock(fd->lpFunctionBody, out);
             return;
         }
-        if (auto cls = std::dynamic_pointer_cast<ClassDeclarationNode>(s)) {
+        if (auto cls = NodeCast<ClassDeclarationNode>(s)) {
             CollectExpression(cls->superclass, out);
             for (const auto &method : cls->methods)
                 CollectExpression(method, out);
@@ -260,13 +260,13 @@ class DeadLocalEliminator : public ASTRewriter {
         }
         const auto collect = [&](const std::shared_ptr<Expression> &e) { CollectExpression(e, out); };
         ForEachStatementExpression(s, collect);
-        if (auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(s); decl && decl->type)
+        if (auto decl = NodeCast<VariableDeclarationNode>(s); decl && decl->type)
             collect(*decl->type);
-        else if (auto fn = std::dynamic_pointer_cast<ForNumericNode>(s))
+        else if (auto fn = NodeCast<ForNumericNode>(s))
             collect(fn->loopVariable);
-        else if (auto fg = std::dynamic_pointer_cast<ForGeneralNode>(s))
+        else if (auto fg = NodeCast<ForGeneralNode>(s))
             std::ranges::for_each(fg->loopVariables, collect);
-        else if (auto e = std::dynamic_pointer_cast<Expression>(s))
+        else if (auto e = NodeCast<Expression>(s))
             collect(e);
         ForEachChildBlock(s, [&](const std::vector<std::shared_ptr<Statement>> &body) {
             for (const auto &child : body)

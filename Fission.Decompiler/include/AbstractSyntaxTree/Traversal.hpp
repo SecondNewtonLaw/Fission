@@ -30,7 +30,7 @@ inline std::shared_ptr<Expression> AsExpression(const std::shared_ptr<Statement>
         return std::static_pointer_cast<Expression>(statement);
     case ASTNodeKind::FunctionExpression:
     case ASTNodeKind::Unknown:
-        return std::dynamic_pointer_cast<Expression>(statement);
+        return NodeCast<Expression>(statement);
     default:
         return {};
     }
