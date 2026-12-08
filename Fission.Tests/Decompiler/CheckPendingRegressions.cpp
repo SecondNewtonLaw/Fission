@@ -928,3 +928,12 @@ TEST_CASE("A returned if-expression tests above the returned register", "[Decomp
     CHECK_FALSE(lifting_semantics_test::Contains(DecompileWith(returnsLocal, 1, 1, flags), "return if "));
     CheckRecompilesIdentically(returnsLocal, 1);
 }
+TEST_CASE("A compound test whose body falls into the returned local stays one if", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local function g(o, f)\n    if o and f == \"x\" then\n        print(o)\n    end\n    return o\nend\n"
+                               "local function k(o, f)\n    if o and f then\n        for _, v in o do\n            print(v)\n        end\n    end\n    return o\nend\n"
+                               "print(g({}, \"x\"), k({ 1 }, true))";
+    const auto output = DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "if not ("));
+    CheckRecompilesIdentically(source, 1);
+}

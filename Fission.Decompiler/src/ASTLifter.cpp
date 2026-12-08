@@ -3359,7 +3359,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         else if (!armTerminatesInReturn(falseIdx, trueIdx, true))
                             mergeIdx = falseIdx;
                     } else if (!trueIsReturn && falseIsReturn) {
-                        if (!armTerminatesInReturn(trueIdx, falseIdx, true))
+                        if (CanReach(trueIdx, falseIdx, stopBlockId, {currentBlockId}))
+                            mergeIdx = falseIdx;
+                        else if (!armTerminatesInReturn(trueIdx, falseIdx, true))
                             mergeIdx = trueIdx;
                     } else if (trueIsReturn && falseIsReturn) {
                         // both arms end in a bare `return`, so `if`/`else` and a guard compile alike; a compound test reads as a guard
