@@ -337,14 +337,21 @@ bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOpe
     for (const uint32_t loopIndex : m_loopsOfBlock[block]) {
         if (loopIndex >= m_loops.size() || m_loops[loopIndex].members.size() >= innermost)
             continue;
-        int32_t first = std::numeric_limits<int32_t>::max(), last = -1;
-        for (const uint32_t member : m_loops[loopIndex].members)
+        const auto &members = m_loops[loopIndex].members;
+        int32_t first = std::numeric_limits<int32_t>::max(), last = -1, exitHead = std::numeric_limits<int32_t>::max();
+        for (const uint32_t member : members)
             if (member < blocks.size() && blocks[member].lpHead && blocks[member].lpTail) {
                 first = std::min(first, blocks[member].lpHead->instructionIndex);
                 last = std::max(last, blocks[member].lpTail->instructionIndex);
+                for (const uint32_t successor : blocks[member].successors)
+                    if (successor < blocks.size() && blocks[successor].lpHead && !std::ranges::contains(members, successor))
+                        exitHead = std::min(exitHead, blocks[successor].lpHead->instructionIndex);
             }
         if (last < 0)
             continue;
+        // a repeat's back edge follows its `until` test; the close before that jump sits in a block of NOPs
+        if (exitHead != std::numeric_limits<int32_t>::max())
+            last = std::max(last, exitHead - 1);
         innermost = m_loops[loopIndex].members.size();
         loop.emplace(first, last);
     }

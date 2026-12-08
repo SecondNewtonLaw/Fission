@@ -4043,7 +4043,10 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 uint32_t exitIdx = block.loopLatch.value();
                 // a by-reference captured cell no CLOSEUPVALS ends inside the loop is shared by every iteration
                 if (latchIdx < m_currentFunction->basicBlocks.size() && m_currentFunction->basicBlocks[latchIdx].lpTail) {
-                    const int32_t loopEnd = m_currentFunction->basicBlocks[latchIdx].lpTail->instructionIndex;
+                    int32_t loopEnd = m_currentFunction->basicBlocks[latchIdx].lpTail->instructionIndex;
+                    // a repeat's back edge follows its `until` test; the close before that jump sits in a block of NOPs
+                    if (block.loopExit && *block.loopExit < m_currentFunction->basicBlocks.size() && m_currentFunction->basicBlocks[*block.loopExit].lpHead)
+                        loopEnd = std::max(loopEnd, m_currentFunction->basicBlocks[*block.loopExit].lpHead->instructionIndex - 1);
                     for (const uint32_t b : NaturalLoopBlocks(m_currentFunction->basicBlocks, currentBlockId, latchIdx)) {
                         const auto &member = m_currentFunction->basicBlocks[b];
                         if (!member.lpHead || !member.lpTail)

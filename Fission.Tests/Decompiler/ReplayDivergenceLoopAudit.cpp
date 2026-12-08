@@ -454,6 +454,29 @@ print(table.concat(log, ",")))LUA";
     CheckSemanticParity(source, 2, 1);
 }
 
+TEST_CASE("Compiler audit: a repeat-body capture the until test reads stays per-iteration", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local function retry(limit)
+    local attempts = 0
+    local hooks = {}
+    repeat
+        attempts = attempts + 1
+        local current = attempts * 3
+        hooks[#hooks + 1] = function()
+            current = current + 1
+            return current
+        end
+        if attempts == 2 then
+            continue
+        end
+    until current > limit or attempts >= 5
+    return attempts, hooks
+end
+local n, hooks = retry(10)
+print(n, hooks[1](), hooks[#hooks]()))LUA";
+    for (const int optimization : {0, 1, 2})
+        CheckSemanticParity(source, optimization, 1);
+}
+
 TEST_CASE("Compiler audit: a snapshot of a global keeps its value after the global is written", "[Decompiler][ReplayRegress][Semantics]") {
     const auto source = R"LUA(counter = 0
 local function bump()
