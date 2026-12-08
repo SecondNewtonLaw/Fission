@@ -15,7 +15,6 @@ class BinaryReader {
     bool m_bOutOfBounds = false; // sticky: set the moment any read would have crossed the end.
 
     /// Maximum continuation bytes for a valid varint: 9 for uint64, 4 for uint32.
-    static constexpr unsigned int kMaxVarintBytes64 = 10;
     static constexpr unsigned int kMaxVarintBytes32 = 5;
 
   public:
@@ -44,25 +43,6 @@ class BinaryReader {
 
     // Any failed read remains visible to the deserializer.
     [[nodiscard]] bool HasFailed() const { return this->m_bOutOfBounds; }
-
-    uint64_t ReadVariableInteger64() {
-        uint64_t result = 0;
-        unsigned int shift = 0;
-
-        for (unsigned int i = 0; i < kMaxVarintBytes64; ++i) {
-            uint8_t byte = this->Read<uint8_t>();
-            if (this->m_bOutOfBounds)
-                return result;
-            result |= ((uint64_t)(byte & 127)) << shift;
-            if (!(byte & 128))
-                return result;
-            shift += 7;
-        }
-
-        // Reject overlong varints.
-        this->m_bOutOfBounds = true;
-        return result;
-    }
 
     unsigned int ReadVariableInteger32() {
         unsigned int result = 0;
@@ -122,7 +102,6 @@ class BinaryReader {
     }
 
     const std::uint8_t *GetCurrentReaderPosition() const { return this->m_lpCurrentBufferPointer; }
-    std::uint8_t *GetCurrentReaderPositionMut() { return const_cast<uint8_t *>(this->m_lpCurrentBufferPointer); }
 
     // Byte offset of the cursor from the start of the buffer, for consumers that map the source bytes.
     [[nodiscard]] std::size_t GetPosition() const {

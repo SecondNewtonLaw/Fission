@@ -175,31 +175,6 @@ struct AnalyzedFunction {
         }
     }
 
-    [[nodiscard]] bool HasSideEffects(const LiftedOperand &op) const {
-        const auto *def = GetDefinition(op);
-        if (!def)
-            return false;
-
-        switch (def->operation) {
-        case LiftedOperation::CALL:
-        case LiftedOperation::CALLFB: // V11. Same call semantics, plus feedback collection.
-        case LiftedOperation::NAMECALL:
-        case LiftedOperation::NAMECALLUDATA: // userdata-accelerated namecall.
-        case LiftedOperation::SETTABLE:
-        case LiftedOperation::SETTABLEKS:
-        case LiftedOperation::SETTABLEN:
-        case LiftedOperation::SETUDATAKS: // userdata-accelerated field write.
-        case LiftedOperation::SETGLOBAL:
-        case LiftedOperation::SETUPVAL:
-        case LiftedOperation::NEWCLOSURE:     // captures upvalues (side effect-ish)
-        case LiftedOperation::DUPCLOSURE:     // may create and capture.
-        case LiftedOperation::NEWCLASS:       // WIP class reification writes the target register.
-        case LiftedOperation::NEWCLASSMEMBER: // V10. Mutates the class register.
-            return true;
-        default:
-            return false;
-        }
-    }
     [[nodiscard]] int32_t GetBlockId(const LiftedInstruction *inst) const {
         for (const auto &block : basicBlocks) {
             if (!block.lpHead)
@@ -284,7 +259,6 @@ struct AnalyzedFunction {
     void SetReceiverName(int32_t reg, const std::string &name) { receiverNameOverrides[static_cast<uint8_t>(reg)] = name; }
 
     void SetVariableName(int32_t reg, int32_t version, const std::string &name) { variableNames[{static_cast<uint8_t>(reg), version}] = name; }
-    void ClearVariableName(int32_t reg, int32_t version) { variableNames.erase({static_cast<uint8_t>(reg), version}); }
 
     // Explicit names bypass outer-scope collision suffixing.
     std::string DisambiguateOwnName(const std::string &name) {
@@ -343,7 +317,6 @@ struct AnalyzedFunction {
         return name;
     }
 
-    void SetUpvalueName(int32_t index, const std::string &name) { upvalueNames[index] = name; }
     // Parent-provided LCT_UPVAL names survive PopulateNames.
     void SetUpvalueNameOverride(int32_t index, const std::string &name) { upvalueNameOverrides[index] = name; }
     std::string GetUpvalueName(int32_t index) {
@@ -550,7 +523,6 @@ class ControlFlowAnalyzer {
 
     void OptimiseGraphInternal(std::vector<BasicBlock> &blocks);
 
-    bool IsConditional(LiftedOperation operation);
     void IdentifyStructuresInternal(AnalyzedFunction &func);
 
     void PruneUnreachableBlocks(std::vector<BasicBlock> &blocks);

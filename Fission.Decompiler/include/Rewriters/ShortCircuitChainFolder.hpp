@@ -169,7 +169,6 @@ class ShortCircuitChainFolder : public ASTRewriter {
         std::string op;      // "or" or "and"
         std::string lhsName; // target identifier name on the LHS
         std::shared_ptr<Expression> rhs;
-        std::shared_ptr<Expression> originalLeft; // preserve the original Expression node for the LHS
     };
 
     struct AssignmentForm {
@@ -226,7 +225,7 @@ class ShortCircuitChainFolder : public ASTRewriter {
         if (!binLhsName || *binLhsName != *leftName)
             return std::nullopt;
 
-        return ShortCircuitForm{binary->op, *leftName, binary->right, assign->left};
+        return ShortCircuitForm{binary->op, *leftName, binary->right};
     }
 
     // drop empty `if cond then end` whose cond is a side-effect-free read. short-circuit fold residue.

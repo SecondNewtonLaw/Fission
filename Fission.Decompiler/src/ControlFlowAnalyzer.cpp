@@ -461,14 +461,6 @@ std::vector<BasicBlock> ControlFlowAnalyzer::PartitionBlocks(LiftedFunction *lpL
             }
             break;
         }
-            if (GetJumpOffset(tailInst) < 0) {
-                block.bType = BlockType::LoopLatch;
-                ExplainDetail(block, "partition: backward JUMPXEQK offset {} creates loop-latch candidate", GetJumpOffset(tailInst));
-            } else {
-                block.bType = BlockType::IfHeader;
-                ExplainDetail(block, "partition: forward JUMPXEQK offset {} creates conditional header", GetJumpOffset(tailInst));
-            }
-            break;
 
         case LiftedOperation::FORGPREP:
         case LiftedOperation::FORGPREP_INEXT:
@@ -605,31 +597,6 @@ void ControlFlowAnalyzer::OptimiseGraphInternal(std::vector<BasicBlock> &blocks)
                 changed = true; // reanalyze graph.
             }
         }
-    }
-}
-bool ControlFlowAnalyzer::IsConditional(LiftedOperation operation) {
-    switch (operation) {
-    case LiftedOperation::JUMPIF:
-    case LiftedOperation::JUMPIFNOT:
-    case LiftedOperation::JUMPIFEQ:
-    case LiftedOperation::JUMPIFLE:
-    case LiftedOperation::JUMPIFLT:
-    case LiftedOperation::JUMPIFNOTEQ:
-    case LiftedOperation::JUMPIFNOTLE:
-    case LiftedOperation::JUMPIFNOTLT:
-    case LiftedOperation::JUMPXEQK:
-    case LiftedOperation::CMPPROTO:
-        return true;
-
-    case LiftedOperation::FORGPREP:
-    case LiftedOperation::FORGPREP_INEXT:
-    case LiftedOperation::FORGPREP_NEXT:
-    case LiftedOperation::FORNPREP:
-    case LiftedOperation::FORNLOOP:
-    case LiftedOperation::FORGLOOP:
-        return true;
-    default:
-        return false;
     }
 }
 
