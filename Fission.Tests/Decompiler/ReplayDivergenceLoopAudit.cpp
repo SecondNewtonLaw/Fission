@@ -651,3 +651,42 @@ print(#t, table.concat(t, ","))
     CheckSemanticParity(source, 1, 1);
     CheckSemanticParity(source, 2, 2);
 }
+
+TEST_CASE("Compiler audit: a call result stays put when a parallel assignment rewrites its argument", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local Big = {}
+function Big.divmod(a, b) return { rem = a % b } end
+local function gcd(a, b)
+    local x, y = a, b
+    while y ~= 0 do
+        local q = Big.divmod(x, y)
+        x, y = y, q.rem
+    end
+    return x
+end
+print(gcd(462000, 1155000), gcd(48, 18)))LUA";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1})
+            CheckSemanticParity(source, optimization, debug);
+}
+
+TEST_CASE("Compiler audit: a method receiver read as a for-in state keeps its name", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local Walk = {}
+function Walk.keys(t)
+    local keys = {}
+    for k in next, t do
+        keys[#keys + 1] = k
+    end
+    table.sort(keys)
+    local i = 0
+    return function()
+        i += 1
+        local k = keys[i]
+        if k ~= nil then
+            return k, t[k]
+        end
+    end
+end
+for k, v in Walk.keys({ b = 2, a = 1 }) do print(k, v) end)LUA";
+    for (const int optimization : {0, 1, 2})
+        CheckSemanticParity(source, optimization, 1);
+}

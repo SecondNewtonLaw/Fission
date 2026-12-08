@@ -358,7 +358,8 @@ class ClassMethodRewriter : public ASTRewriter {
         }
         case ASTNodeKind::ForGeneral: {
             const auto fgen = std::static_pointer_cast<ForGeneralNode>(stmt);
-            return ExpressionReadsIdentifier(fgen->generator, name) || BlockReadsIdentifier(fgen->body, name);
+            return ExpressionReadsIdentifier(fgen->generator, name) || ExpressionReadsIdentifier(fgen->state, name) ||
+                   ExpressionReadsIdentifier(fgen->index, name) || BlockReadsIdentifier(fgen->body, name);
         }
         case ASTNodeKind::AssignmentStatement: {
             const auto asn = std::static_pointer_cast<AssignmentStatementNode>(stmt);
@@ -523,6 +524,8 @@ class ClassMethodRewriter : public ASTRewriter {
         }
         if (auto fgen = NodeCast<ForGeneralNode>(stmt)) {
             RenameIdentifiersInExpression(fgen->generator, from, to);
+            RenameIdentifiersInExpression(fgen->state, from, to);
+            RenameIdentifiersInExpression(fgen->index, from, to);
             RenameIdentifiersInBlock(fgen->body, from, to);
             return;
         }
@@ -812,7 +815,8 @@ class ClassMethodRewriter : public ASTRewriter {
             return ExprUsesAsReceiver(fnum->startVariable, name) || ExprUsesAsReceiver(fnum->maxIncreased, name) ||
                    ExprUsesAsReceiver(fnum->increaseBy, name) || BlockUsesAsReceiver(fnum->lpLoopBody, name);
         if (auto fgen = NodeCast<ForGeneralNode>(stmt))
-            return ExprUsesAsReceiver(fgen->generator, name) || BlockUsesAsReceiver(fgen->body, name);
+            return ExprUsesAsReceiver(fgen->generator, name) || ExprUsesAsReceiver(fgen->state, name) || ExprUsesAsReceiver(fgen->index, name) ||
+                   BlockUsesAsReceiver(fgen->body, name);
         if (auto asn = NodeCast<AssignmentStatementNode>(stmt))
             return ExprUsesAsReceiver(asn->left, name) || ExprUsesAsReceiver(asn->right, name);
         // `self.field += n` is the commonest method body of all: the receiver lives in a compound

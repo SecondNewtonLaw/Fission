@@ -188,6 +188,8 @@ class LoopVariableRenamer {
                 }
             }
             WalkExpr(fg->generator, active);
+            WalkExpr(fg->state, active);
+            WalkExpr(fg->index, active);
             if (fg->body)
                 WalkBlock(fg->body->body, active2);
             return;
