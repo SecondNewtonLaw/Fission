@@ -2,8 +2,8 @@
 // Created by Dottik on 23/9/2026.
 //
 
-// Names `x:GetService("Name")`, `x:FindFirstChild("Name")`, `x:WaitForChild("Name")` and
-// `require(x:WaitForChild("Name"))` results after the child they look up.
+// Names `x:GetService("Name")` and `require(x:WaitForChild("Name"))` results after the child they look up,
+// and `x:FindFirstChild("Name")` / `x:WaitForChild("Name")` instances camelCase (`name`).
 
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
@@ -62,7 +62,9 @@ class ChildLookupRenamer {
     static std::string ChildName(const std::shared_ptr<Expression> &value, std::string_view requireAlias) {
         if (const auto call = NodeCast<NameCallExpressionNode>(value)) {
             const auto method = MethodName(call);
-            return method == "GetService" || method == "FindFirstChild" || method == "WaitForChild" ? LiteralArgument(call->arguments) : "";
+            if (method == "GetService")
+                return LiteralArgument(call->arguments);
+            return method == "FindFirstChild" || method == "WaitForChild" ? ScopeAwareRenamer::LowerFirst(LiteralArgument(call->arguments)) : "";
         }
         const auto call = NodeCast<CallExpressionNode>(value);
         const auto callee = call ? NodeCast<IdentifierExpressionNode>(call->callee) : nullptr;

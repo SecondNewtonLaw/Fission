@@ -203,11 +203,12 @@ std::optional<std::string> RobloxTypeInferer::LibraryFunctionType(const std::str
 
 std::optional<std::string>
 RobloxTypeInferer::CallAutoName(const std::string &methodName, const std::vector<std::shared_ptr<Expression>> &args, size_t classArgIndex) {
-    if (methodName == "FindFirstChild" || methodName == "WaitForChild" || methodName == "FindFirstAncestor")
+    if (methodName == "GetService")
         return ClassArgument(args, classArgIndex);
-    if (methodName == "FindFirstChildOfClass" || methodName == "FindFirstChildWhichIsA" || methodName == "GetService" ||
-        methodName == "FindFirstAncestorOfClass" || methodName == "FindFirstAncestorWhichIsA")
-        return ClassArgument(args, classArgIndex);
+    if (methodName == "FindFirstChild" || methodName == "WaitForChild" || methodName == "FindFirstAncestor" || methodName == "FindFirstChildOfClass" ||
+        methodName == "FindFirstChildWhichIsA" || methodName == "FindFirstAncestorOfClass" || methodName == "FindFirstAncestorWhichIsA")
+        if (auto name = ClassArgument(args, classArgIndex))
+            return ScopeAwareRenamer::LowerFirst(*name);
     return std::nullopt;
 }
 

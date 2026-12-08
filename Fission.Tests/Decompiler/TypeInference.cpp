@@ -125,7 +125,7 @@ TEST_CASE("Names: WaitForChild/GetService results are named after the child", "[
     )"
     );
     INFO("decompile:\n" << out);
-    CHECK(ContainsRegex(out, std::regex(R"(\bMyThing\b\s*[:=])")));
+    CHECK(ContainsRegex(out, std::regex(R"(\bmyThing\b\s*[:=])")));
     CHECK(ContainsRegex(out, std::regex(R"(\bRunService\b\s*[:=])")));
 }
 

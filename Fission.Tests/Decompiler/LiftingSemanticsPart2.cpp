@@ -76,10 +76,10 @@ TEST_CASE("Lift: AutoNameVariables derives names from Roblox lookup calls", "[De
     INFO("decompile:\n" << out);
     CHECK(Contains(out, "Decompile Options: AutoNameVariables"));
     CHECK(Contains(out, "const RunService = game:GetService(\"RunService\")"));
-    CHECK(Contains(out, "const Map = workspace:FindFirstChild(\"Map\")"));
-    CHECK(Contains(out, "const BasePart = workspace:FindFirstChildWhichIsA(\"BasePart\")"));
-    CHECK(Contains(out, "print(RunService, Map, BasePart)"));
-    CHECK(Contains(out, "return RunService, Map, BasePart"));
+    CHECK(Contains(out, "const map = workspace:FindFirstChild(\"Map\")"));
+    CHECK(Contains(out, "const basePart = workspace:FindFirstChildWhichIsA(\"BasePart\")"));
+    CHECK(Contains(out, "print(RunService, map, basePart)"));
+    CHECK(Contains(out, "return RunService, map, basePart"));
 }
 
 TEST_CASE("Lift: AutoNameVariables prefixes Roblox names on collision", "[Decompiler][AutoName][RobloxTypes]") {
@@ -94,8 +94,8 @@ TEST_CASE("Lift: AutoNameVariables prefixes Roblox names on collision", "[Decomp
     );
 
     INFO("decompile:\n" << out);
-    CHECK(Contains(out, "const Map = workspace:FindFirstChild(\"Map\")"));
-    CHECK(std::regex_search(out, std::regex(R"(const\s+v[0-9]+_Map\s*=\s*workspace:FindFirstChild\("Map"\))")));
+    CHECK(Contains(out, "const map = workspace:FindFirstChild(\"Map\")"));
+    CHECK(std::regex_search(out, std::regex(R"(const\s+v[0-9]+_map\s*=\s*workspace:FindFirstChild\("Map"\))")));
     CHECK(!Contains(out, "local Map = workspace:FindFirstChild(\"Map\")\nlocal Map = workspace:FindFirstChild(\"Map\")"));
 }
 
@@ -119,8 +119,8 @@ TEST_CASE("Lift: AutoNameVariables keeps references to prefixed scoped locals", 
     );
 
     INFO("decompile:\n" << out);
-    CHECK(Contains(out, "HumanoidRootPart.Transparency = 0"));
-    const std::regex prefixed(R"(const\s+(v[0-9]+_HumanoidRootPart)\s*=\s*workspace:WaitForChild\("HumanoidRootPart"\))");
+    CHECK(Contains(out, "humanoidRootPart.Transparency = 0"));
+    const std::regex prefixed(R"(const\s+(v[0-9]+_humanoidRootPart)\s*=\s*workspace:WaitForChild\("HumanoidRootPart"\))");
     auto match = std::sregex_iterator(out.begin(), out.end(), prefixed);
     REQUIRE(match != std::sregex_iterator{});
     const auto second = (*match++)[1].str();
@@ -144,9 +144,9 @@ TEST_CASE("Lift: AutoNameVariables handles dot-call Roblox lookups", "[Decompile
 
     INFO("decompile:\n" << out);
     CHECK(Contains(out, "const Players = game.GetService(game, \"Players\")"));
-    CHECK(Contains(out, "const Part = workspace.FindFirstChildOfClass(workspace, \"Part\")"));
-    CHECK(Contains(out, "print(Players, Part)"));
-    CHECK(Contains(out, "return Players, Part"));
+    CHECK(Contains(out, "const part = workspace.FindFirstChildOfClass(workspace, \"Part\")"));
+    CHECK(Contains(out, "print(Players, part)"));
+    CHECK(Contains(out, "return Players, part"));
 }
 
 TEST_CASE("Lift: AutoNameVariables sanitizes derived names", "[Decompiler][AutoName][RobloxTypes]") {
@@ -161,10 +161,10 @@ TEST_CASE("Lift: AutoNameVariables sanitizes derived names", "[Decompiler][AutoN
     );
 
     INFO("decompile:\n" << out);
-    CHECK(Contains(out, "const Bad_Name_1 = workspace:FindFirstChild(\"Bad Name-1\")"));
+    CHECK(Contains(out, "const bad_Name_1 = workspace:FindFirstChild(\"Bad Name-1\")"));
     CHECK(Contains(out, "const _123Folder = workspace:FindFirstChild(\"123Folder\")"));
-    CHECK(Contains(out, "print(Bad_Name_1, _123Folder)"));
-    CHECK(Contains(out, "return Bad_Name_1, _123Folder"));
+    CHECK(Contains(out, "print(bad_Name_1, _123Folder)"));
+    CHECK(Contains(out, "return bad_Name_1, _123Folder"));
 }
 
 TEST_CASE("Lift: AutoNameVariables ignores unsupported calls", "[Decompiler][AutoName][RobloxTypes]") {

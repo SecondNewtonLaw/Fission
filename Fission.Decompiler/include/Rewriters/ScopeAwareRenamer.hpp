@@ -5,6 +5,7 @@
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <functional>
 #include <memory>
@@ -54,7 +55,13 @@ class ScopeAwareRenamer {
         if (s.empty())
             return s;
         std::string out = s;
-        out[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(out[0])));
+        size_t upper = 0;
+        while (upper < out.size() && std::isupper(static_cast<unsigned char>(out[upper])))
+            ++upper;
+        // a leading acronym lowers whole (`UI`, `HRP2`), except the capital that heads the next word (`HUDFrame`)
+        const size_t lowered = upper > 1 && upper < out.size() && std::islower(static_cast<unsigned char>(out[upper])) ? upper - 1 : std::max<size_t>(upper, 1);
+        for (size_t i = 0; i < lowered; ++i)
+            out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(out[i])));
         return out;
     }
 

@@ -843,6 +843,18 @@ TEST_CASE("Automatic service names stop at a redeclaration of the same local", "
     CHECK(std::regex_search(output, std::regex("return " + module[1].str() + R"(\s*$)")));
     CHECK(lifting_semantics_test::Contains(output, "= game:GetService(\"ReplicatedFirst\")"));
 }
+TEST_CASE("Automatic names keep services PascalCase and camelCase looked-up instances", "[Decompiler][CheckPending][Naming]") {
+    const std::string source = "local a = game:GetService(\"SoundService\")\nlocal b = workspace:WaitForChild(\"Humanoid\")\n"
+                               "local c = workspace:FindFirstChild(\"UI\")\nlocal d = workspace:WaitForChild(\"HUDFrame\")\n"
+                               "print(a, b, c, d)\nreturn a, b, c, d";
+    const auto output =
+        DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(lifting_semantics_test::Contains(output, "local SoundService = game:GetService(\"SoundService\")"));
+    CHECK(lifting_semantics_test::Contains(output, "local humanoid = workspace:WaitForChild(\"Humanoid\")"));
+    CHECK(lifting_semantics_test::Contains(output, "local ui = workspace:FindFirstChild(\"UI\")"));
+    CHECK(lifting_semantics_test::Contains(output, "local hudFrame = workspace:WaitForChild(\"HUDFrame\")"));
+}
 TEST_CASE("A closure field of a table nested in a local constructor keeps its function", "[Decompiler][CheckPending][Semantics]") {
     const int debug = GENERATE(0, 1);
     const std::string source = "local TESTS = {\n    { name = \"a\", run = function() return \"abc\" end, expect = \"abc\" },\n"
