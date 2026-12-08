@@ -1845,6 +1845,8 @@ bool ControlFlowAnalyzer::NormalizeLayout(AnalyzedFunction &func) {
     for (auto &close : lifted->upvalueCloses)
         if (close.first >= 0 && close.first < size)
             close.first = moved[close.first];
+    // readers take the first close past a capture as the one ending its cell
+    std::ranges::sort(lifted->upvalueCloses);
 
     // line info is per pc: re-encode it with one absolute line per instruction; local ranges no longer mean anything
     auto *deserialized = lifted->lpDeserialized;

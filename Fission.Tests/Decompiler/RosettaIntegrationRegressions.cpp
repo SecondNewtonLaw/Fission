@@ -997,6 +997,10 @@ TEST_CASE("Integration: junk around loops and branches lifts like the plain prog
         {"loadb_skips_nop_while_true", Luau::CompileOptions{0, 0}},
         // closures at O2g1+x4: `fib = memoize(...)` writes a by-reference capture whose debug range the layout pass dropped
         {"cell_write_without_debug_range", Luau::CompileOptions{2, 1}},
+        // upvalue_identity at O0g0 and O1g0+x2: per-iteration locals captured inside while/repeat bodies and
+        // closed each iteration, whose header merges carry the register past the close
+        {"per_iteration_captures", Luau::CompileOptions{0, 0}},
+        {"per_iteration_captures_shuffled", Luau::CompileOptions{1, 0}},
     };
     for (const auto &[fixture, options] : fixtures) {
         INFO(fixture);

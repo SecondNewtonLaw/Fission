@@ -1491,10 +1491,21 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             for (const auto &[version, definition] : definitions)
                 if (definition->operation != LiftedOperation::PHI && definition->instructionIndex > captureIndex && definition->instructionIndex < closeIndex)
                     versions.insert(version);
+            // a loop header ahead of the capture whose back edge leaves after the close merges a later iteration's cell
+            const auto pastClose = [&](const LiftedInstruction *phi) {
+                const int32_t owner = DefinitionBlock(phi);
+                if (owner < 0)
+                    return false;
+                const auto &header = analyzedFunction.basicBlocks[owner];
+                if (!header.loopLatch || !header.lpHead || header.lpHead->instructionIndex > captureIndex)
+                    return false;
+                const auto *latch = analyzedFunction.basicBlocks[*header.loopLatch].lpTail;
+                return latch && latch->instructionIndex >= closeIndex;
+            };
             for (bool grew = true; grew;) {
                 grew = false;
                 for (const auto &[version, definition] : definitions)
-                    if (definition->operation == LiftedOperation::PHI && !versions.contains(version) &&
+                    if (definition->operation == LiftedOperation::PHI && !versions.contains(version) && !pastClose(definition) &&
                         std::any_of(definition->operands.begin() + 1, definition->operands.end(), [&](const LiftedOperand &input) {
                             return versions.contains(input.ssaVersion);
                         }))
@@ -1504,7 +1515,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             // merges the value written before the loop with the writes inside it, so the initial write
             // has to be recognized as part of the captured local too.
             for (const auto &[version, definition] : definitions)
-                if (definition->operation == LiftedOperation::PHI && versions.contains(version))
+                if (definition->operation == LiftedOperation::PHI && versions.contains(version) && !pastClose(definition))
                     for (size_t i = 1; i < definition->operands.size(); ++i)
                         if (definition->operands[i].type == LiftedOperandType::Register)
                             versions.insert(definition->operands[i].ssaVersion);
@@ -1564,6 +1575,19 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         if (currentCell == referenceCellClose.end() || currentCell->second != cellClose) {
                             referenceCellClose[reg] = cellClose;
                             boost::unordered_flat_set<int32_t> starts{cap.operands[1].ssaVersion};
+                            // `seen += 1` captured inside a loop updates the cell its header merges; that merge's
+                            // entry value opened it
+                            if (const auto *captured = analyzedFunction.GetDefinition(cap.operands[1]); captured && captured->operation != LiftedOperation::PHI)
+                                for (size_t operand = 1; operand < captured->operands.size(); ++operand) {
+                                    const auto &read = captured->operands[operand];
+                                    const auto *merge = read.type == LiftedOperandType::Register && read.value.reg == reg && capturedVersions.contains(read.ssaVersion)
+                                                            ? analyzedFunction.GetDefinition(read)
+                                                            : nullptr;
+                                    if (merge && merge->operation == LiftedOperation::PHI) {
+                                        starts = {read.ssaVersion};
+                                        break;
+                                    }
+                                }
                             for (bool grew = true; grew;) {
                                 grew = false;
                                 for (const auto &[startRef, startDef] : analyzedFunction.definitionMap) {

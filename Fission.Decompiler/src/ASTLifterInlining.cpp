@@ -333,37 +333,29 @@ bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOpe
     // The innermost loop holding the definition decides what "after the loop" means.
     const auto &blocks = m_currentFunction->basicBlocks;
     std::optional<std::pair<int32_t, int32_t>> loop;
-    for (const auto &header : blocks) {
-        if (header.bType != BlockType::LoopHeader || !header.loopLatch || *header.loopLatch >= blocks.size() || !header.lpHead)
+    size_t innermost = std::numeric_limits<size_t>::max();
+    for (const uint32_t loopIndex : m_loopsOfBlock[block]) {
+        if (loopIndex >= m_loops.size() || m_loops[loopIndex].members.size() >= innermost)
             continue;
-        const auto *latchTail = blocks[*header.loopLatch].lpTail;
-        if (!latchTail || header.lpHead->instructionIndex > inst.instructionIndex || inst.instructionIndex > latchTail->instructionIndex)
+        int32_t first = std::numeric_limits<int32_t>::max(), last = -1;
+        for (const uint32_t member : m_loops[loopIndex].members)
+            if (member < blocks.size() && blocks[member].lpHead && blocks[member].lpTail) {
+                first = std::min(first, blocks[member].lpHead->instructionIndex);
+                last = std::max(last, blocks[member].lpTail->instructionIndex);
+            }
+        if (last < 0)
             continue;
-        if (!loop || latchTail->instructionIndex - header.lpHead->instructionIndex < loop->second - loop->first)
-            loop.emplace(header.lpHead->instructionIndex, latchTail->instructionIndex);
+        innermost = m_loops[loopIndex].members.size();
+        loop.emplace(first, last);
     }
     if (!loop)
         return false;
 
-    // A merge at the header of a loop that encloses the definition carries the value across that
-    // loop's back edge, so the binding has to outlive one iteration. A merge from a loop nested
-    // inside the body is only that inner loop's own state and does not escape this iteration. Phis
-    // have no instruction index, so they are matched against the enclosing loops' header blocks.
-    const auto users = m_currentFunction->users.find(ref);
-    if (users != m_currentFunction->users.end())
-        for (const auto *user : users->second) {
-            if (user->operation != LiftedOperation::PHI)
-                continue;
-            for (const uint32_t loopIndex : m_loopsOfBlock[block])
-                if (loopIndex < m_loops.size() && blocks[m_loops[loopIndex].header].lpHead &&
-                    blocks[m_loops[loopIndex].header].lpHead->instructionIndex <= inst.instructionIndex &&
-                    std::ranges::any_of(blocks[m_loops[loopIndex].header].phiNodes, [&](const LiftedInstruction &phi) { return &phi == user; }))
-                    return false;
-        }
-
     // CLOSEUPVALS is the compiler saying the captured cell's lifetime ends here. Closing it at the
-    // end of an iteration means the local is created fresh each time round; a cell that survives the
-    // back edge is closed after the loop and needs an enclosing declaration instead.
+    // end of an iteration means the local is created fresh each time round, whatever register value a
+    // header merge carries past that close; a cell that survives the back edge is closed after the loop
+    // and needs an enclosing declaration instead.
+    const auto users = m_currentFunction->users.find(ref);
     int32_t closeIndex = std::numeric_limits<int32_t>::max();
     for (const auto &[index, lowest] : m_currentFunction->lpLiftedFunction->upvalueCloses)
         if (index > inst.instructionIndex && lowest <= target.value.reg) {
