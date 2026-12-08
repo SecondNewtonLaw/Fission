@@ -23,6 +23,13 @@ class DeclarationHoister {
         return set.everything || set.names.contains(name);
     }
 
+    // an expression walked as a statement yields only the names its statement kinds expose
+    static bool Mentions(const std::shared_ptr<Expression> &expression, const std::string &name) {
+        MentionSet set;
+        CollectExprMentions(expression, set);
+        return set.everything || set.names.contains(name);
+    }
+
     // every name the statement mentions; nullopt when it may mention any name
     static std::optional<std::unordered_set<std::string>> MentionedNames(const std::shared_ptr<Statement> &statement) {
         MentionSet set;

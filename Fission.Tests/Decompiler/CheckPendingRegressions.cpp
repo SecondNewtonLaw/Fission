@@ -1111,6 +1111,47 @@ print(f(1, 2), f(3, 4), f(200, 1)))LUA";
     CheckTraceWith(source, optimization, 1, flags);
 }
 
+TEST_CASE("A captured local stays one binding past a return in a branch the capture never enters", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b)
+    local t = 1 - b
+    local hooks = {}
+    if a > 10 then
+        hooks[1] = function() return t end
+    else
+        if t > a then
+            return 255, t
+        end
+        t = t * 31 + t
+    end
+    t += b
+    for i = 1, #hooks do
+        t = t * 3 + hooks[i]()
+    end
+    return t
+end
+print(f(3, 4), f(20, 4), f(3, -9)))LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    const int debug = GENERATE(0, 1);
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, optimization, debug, flags);
+}
+
+TEST_CASE("A split declaration stays whole when a later condition reads the merged value", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function pick(...) end
+local function triple(x) end
+local function f(a, b, ...)
+    local total = (if 0 <= -1 then math.max(a, b) else 2) - 64
+    local function merge(amount, ...) end
+    if (not (total % 2 == 0)) == ((b > 2 or total >= 1) and (a <= a or (total > a and a >= b))) then
+        return -1 - bit32.bor(-a % 256, 170), pick(triple(merge(a) or (total > a and b or b)))
+    end
+end
+print(pcall(f, -0.0, 0 / 0))
+print(pcall(f, 3, 1)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 0, 0, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
