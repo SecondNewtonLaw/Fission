@@ -1082,6 +1082,35 @@ print(contains(watch({ x = 5, y = 0, w = 1, h = 1 }), watch({ x = 0, y = 0, w = 
     CheckTraceWith(source, optimization, 1);
 }
 
+TEST_CASE("A captured local stays one binding past an early return its code still reaches", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b)
+    local d = a
+    local p = {}
+    while a > 100 do
+        local g = function() return d end
+        a -= 50
+    end
+    d = d * 31 + 10
+    if d > 1000 then
+        return d
+    end
+    d += 3
+    local c = 0
+    while c < 2 do
+        c += 1
+        p[#p + 1] = function(x) return x + c end
+    end
+    for i = 1, #p do
+        d = d * 31 + p[i](i)
+    end
+    return d
+end
+print(f(1, 2), f(3, 4), f(200, 1)))LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, optimization, 1, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

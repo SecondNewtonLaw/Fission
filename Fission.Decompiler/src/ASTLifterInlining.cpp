@@ -320,19 +320,43 @@ bool ASTLifter::DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand
                                                               BeginsDebugLocal(inst, target.value.reg) || DeclaresLoopLocal(inst, target));
 }
 
-bool ASTLifter::ClosesBeforeReturn(int32_t closeIndex) const {
+bool ASTLifter::ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) const {
     const auto &stream = m_currentFunction->lpLiftedFunction->instructions;
     if (closeIndex < 0 || static_cast<size_t>(closeIndex) >= stream.size())
         return false;
     const int32_t block = BlockOf(&stream[closeIndex]);
     if (block < 0 || m_currentFunction->basicBlocks[block].bTerminator != BlockTerminator::Return)
         return false;
-    // only a return out of a loop leaves the other iterations' paths running; the function's own exit ends the cell
+    // a return out of a loop leaves the other iterations' paths running
     const auto &blocks = m_currentFunction->basicBlocks;
-    return std::ranges::any_of(m_loops, [&](const LoopBody &loop) {
-        return loop.header < blocks.size() && loop.latch < blocks.size() && blocks[loop.header].lpHead && blocks[loop.latch].lpTail &&
-               blocks[loop.header].lpHead->instructionIndex <= closeIndex && closeIndex <= blocks[loop.latch].lpTail->instructionIndex;
-    });
+    if (std::ranges::any_of(m_loops, [&](const LoopBody &loop) {
+            return loop.header < blocks.size() && loop.latch < blocks.size() && blocks[loop.header].lpHead && blocks[loop.latch].lpTail &&
+                   blocks[loop.header].lpHead->instructionIndex <= closeIndex && closeIndex <= blocks[loop.latch].lpTail->instructionIndex;
+        }))
+        return true;
+    // so does an early return whose binding the code laid out after it still reaches; a branch ending its scope in a return does not
+    const auto *tail = blocks[block].lpTail;
+    if (captureIndex < 0 || !tail || static_cast<size_t>(tail->instructionIndex) + 1 >= stream.size())
+        return false;
+    const int32_t from = BlockOf(&stream[captureIndex]);
+    const int32_t after = BlockOf(&stream[tail->instructionIndex + 1]);
+    if (from < 0 || after < 0 || after == block)
+        return false;
+    std::vector<bool> seen(blocks.size(), false);
+    std::vector<uint32_t> pending{static_cast<uint32_t>(from)};
+    seen[from] = seen[block] = true;
+    while (!pending.empty()) {
+        const uint32_t current = pending.back();
+        pending.pop_back();
+        if (current == static_cast<uint32_t>(after))
+            return true;
+        for (const uint32_t next : blocks[current].successors)
+            if (next < blocks.size() && !seen[next]) {
+                seen[next] = true;
+                pending.push_back(next);
+            }
+    }
+    return false;
 }
 
 bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const {
@@ -380,7 +404,7 @@ bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOpe
     const auto users = m_currentFunction->users.find(ref);
     int32_t closeIndex = std::numeric_limits<int32_t>::max();
     for (const auto &[index, lowest] : m_currentFunction->lpLiftedFunction->upvalueCloses)
-        if (index > inst.instructionIndex && lowest <= target.value.reg && !ClosesBeforeReturn(index)) {
+        if (index > inst.instructionIndex && lowest <= target.value.reg && !ClosesBeforeReturn(index, inst.instructionIndex)) {
             closeIndex = index;
             break;
         }

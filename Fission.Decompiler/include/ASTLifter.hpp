@@ -483,7 +483,7 @@ class ASTLifter : private ASTLifterFunctionState {
     // instead of being hoisted above the loop (where every iteration would share one binding).
     bool DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const;
     // a CLOSEUPVALS that only precedes a return out of a loop ends no cell for the paths that continue
-    bool ClosesBeforeReturn(int32_t closeIndex) const;
+    bool ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) const;
     void CollectCompoundAssignments();
     // Drops compounds whose right-hand side does not fully inline: a part left as a statement would run before the load.
     void KeepOrderedCompoundAssignments();
