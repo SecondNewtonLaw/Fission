@@ -234,6 +234,8 @@ class IfStatementNode : public Statement {
     std::shared_ptr<BlockStatementNode> elseBranch;
     // the lifter placed the jump target first; the source's `then` is the else arm
     bool bFallthroughInElse = false;
+    // lowest register a temporary the test reads sits in; -1 when unknown
+    int32_t conditionTemp = -1;
     IfStatementNode() { this->nodeKind = ASTNodeKind::IfStatement; }
 
     void Accept(Visitor *visitor) override { visitor->Visit(this); }
@@ -633,6 +635,8 @@ class ExpressionStatementNode : public Statement {
 class ReturnStatementNode : public Statement {
   public:
     std::vector<std::shared_ptr<Expression>> returnValues;
+    // the register a single fixed return value leaves from; -1 otherwise
+    int32_t valueRegister = -1;
     ReturnStatementNode(std::vector<std::shared_ptr<Expression>> values) : returnValues(std::move(values)) { this->nodeKind = ASTNodeKind::ReturnExpression; }
 
     void Accept(Visitor *visitor) override { visitor->Visit(this); }

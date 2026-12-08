@@ -96,7 +96,8 @@ class IfExpressionToStatement : public ASTRewriter {
                     });
             } else if (
                 const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statement);
-                ret && ret->returnValues.size() == 1 && ret->returnValues.front() && ret->returnValues.front()->nodeKind == ASTNodeKind::IfExpression
+                ret && ret->valueRegister < 0 && ret->returnValues.size() == 1 && ret->returnValues.front() &&
+                ret->returnValues.front()->nodeKind == ASTNodeKind::IfExpression
             ) {
                 replacement = Build(ret->returnValues.front(), [](const std::shared_ptr<Expression> &arm) {
                     return Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{arm});

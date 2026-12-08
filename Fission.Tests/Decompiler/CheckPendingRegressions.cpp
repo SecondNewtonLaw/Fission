@@ -910,3 +910,21 @@ TEST_CASE("Bare locals filled later and locals copied into a call frame keep the
     CheckRecompilesIdentically(source, 1);
     CheckTraceWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
 }
+TEST_CASE("A returned if-expression tests above the returned register", "[Decompiler][CheckPending][Roundtrip]") {
+    const auto source = [](bool expression) {
+        const std::string body = expression ? "    return if s.Type == \"A\" then \"A\" elseif s.Type == \"B\" then s.Name else `x{s.Index}`\n"
+                                            : "    if s.Type == \"A\" then\n        return \"A\"\n    end\n    return `x{s.Index}`\n";
+        return "local function pick(s)\n" + body + "end\nprint(pick({ Type = \"A\" }), pick({ Type = \"B\", Name = \"n\" }), pick({ Index = 3 }))";
+    };
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto expressionOutput = DecompileWith(source(true), 1, 1, flags), statementOutput = DecompileWith(source(false), 1, 1, flags);
+    INFO(expressionOutput << "\n---\n" << statementOutput);
+    CHECK(lifting_semantics_test::Contains(expressionOutput, "return if "));
+    CHECK_FALSE(lifting_semantics_test::Contains(statementOutput, "return if "));
+    CheckRecompilesIdentically(source(true), 1);
+    CheckRecompilesIdentically(source(false), 1);
+    const std::string returnsLocal = "local function find(t, k)\n    local entry = t[k]\n    if entry.deleted then\n        return entry\n    end\n    return entry\nend\n"
+                                     "print(find({ { deleted = true } }, 1))";
+    CHECK_FALSE(lifting_semantics_test::Contains(DecompileWith(returnsLocal, 1, 1, flags), "return if "));
+    CheckRecompilesIdentically(returnsLocal, 1);
+}

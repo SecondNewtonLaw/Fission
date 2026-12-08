@@ -2936,6 +2936,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 uint32_t falseIdx = block.ifStatementFalse.value();
                 std::shared_ptr<Expression> trueCond;
                 bool compoundTest = false;
+                int32_t conditionTemp = -1;
 
                 // coalesce `if a or b or c then BODY else ELSE` before merge analysis: as nested ifs,
                 // FindMergeBlock mistakes the shared BODY for the merge and clobbers sibling branches.
@@ -2963,6 +2964,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         visited.insert(cb);
                 } else {
                     trueCond = LiftCondition(block.lpTail);
+                    for (const auto &operand : block.lpTail->operands)
+                        if (const auto *tested = operand.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(operand) : nullptr;
+                            tested && tested->instructionIndex < block.lpTail->instructionIndex && ShouldInline(tested) &&
+                            (conditionTemp < 0 || operand.value.reg < conditionTemp))
+                            conditionTemp = operand.value.reg;
                 }
 
                 uint32_t mergeIdx = FindMergeBlock(trueIdx, falseIdx);
@@ -3688,6 +3694,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 }
 
                 auto ifStmt = Fission::MakeShared<IfStatementNode>();
+                ifStmt->conditionTemp = conditionTemp;
                 // Arms lift against the main visited set instead of a full copy per `if`
                 // (quadratic on long if-chains): arm-added blocks stay afterwards, exactly like
                 // the old copy-then-merge-back, while mergeIdx is only masked in and out so the
@@ -6250,6 +6257,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             }
 
             statements.push_back(Fission::MakeShared<ReturnStatementNode>(rets));
+            if (rets.size() == 1 && inst.operands.size() > 1 && inst.operands[1].value.imm.n == 2)
+                std::static_pointer_cast<ReturnStatementNode>(statements.back())->valueRegister = inst.operands[0].value.reg;
             break;
         }
         case LiftedOperation::CALL:

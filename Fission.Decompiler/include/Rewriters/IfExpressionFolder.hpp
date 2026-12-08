@@ -271,6 +271,39 @@ class IfExpressionFolder {
         stmts.erase(stmts.end() - 2);
     }
 
+    static std::shared_ptr<ReturnStatementNode> SingleReturn(const std::shared_ptr<BlockStatementNode> &arm) {
+        return arm && arm->body.size() == 1 ? ValueReturn(arm->body.front()) : nullptr;
+    }
+
+    // a returned local leaves from its own register whichever form tested it
+    static std::shared_ptr<ReturnStatementNode> ValueReturn(const std::shared_ptr<Statement> &statement) {
+        const auto ret = std::dynamic_pointer_cast<ReturnStatementNode>(statement);
+        const auto local = ret && ret->returnValues.size() == 1 ? std::dynamic_pointer_cast<IdentifierExpressionNode>(ret->returnValues.front()) : nullptr;
+        if (!ret || ret->returnValues.size() != 1 || ret->valueRegister < 0 || (local && local->identifier && !local->identifier->bIsGlobal))
+            return nullptr;
+        return ret;
+    }
+
+    // `return if c then a else b` tests in a temporary above the returned register; the statement form tests in that register
+    static void FoldReturnChoice(std::vector<std::shared_ptr<Statement>> &stmts) {
+        for (size_t i = stmts.size(); i-- > 0;) {
+            const auto ifStmt = std::dynamic_pointer_cast<IfStatementNode>(stmts[i]);
+            const auto yes = ifStmt ? SingleReturn(ifStmt->thenBranch) : nullptr;
+            if (!yes || ifStmt->conditionTemp <= yes->valueRegister)
+                continue;
+            const bool trailing = !ifStmt->elseBranch && i + 2 == stmts.size();
+            const auto no = trailing ? ValueReturn(stmts.back()) : SingleReturn(ifStmt->elseBranch);
+            if (!no || no->valueRegister != yes->valueRegister)
+                continue;
+            auto folded = Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{
+                Fission::MakeShared<IfExpressionNode>(ifStmt->condition, yes->returnValues.front(), no->returnValues.front())});
+            folded->valueRegister = yes->valueRegister;
+            stmts[i] = folded;
+            if (trailing)
+                stmts.pop_back();
+        }
+    }
+
     static void FoldBooleanOrValue(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t i = 0; i + 2 < stmts.size(); ++i) {
             const auto decl = std::dynamic_pointer_cast<VariableDeclarationNode>(stmts[i]);
@@ -320,6 +353,7 @@ class IfExpressionFolder {
         FoldLevel(stmts);
         InlineReturnedValue(stmts);
         FoldBooleanOrValue(stmts);
+        FoldReturnChoice(stmts);
     }
 
     // a bare `local` the bytecode loads nil into keeps arms that store to it as statements; arms that declare were lifted apart from it
