@@ -538,6 +538,9 @@ class ControlFlowAnalyzer {
 
     // Rewrites a branch whose two arms only load opposite booleans into one CONDVALUE.
     bool FoldConditionValues(AnalyzedFunction &func);
+
+    // Resolves a branch whose operands are constants computed in its own block into a JUMP or nothing.
+    bool FoldConstantBranches(AnalyzedFunction &func);
     static bool ConstantSelect(
         AnalyzedFunction &func, const BasicBlock &header, LiftedInstruction *&fallLoad, LiftedInstruction *&fallJump, LiftedInstruction *&takenLoad
     );

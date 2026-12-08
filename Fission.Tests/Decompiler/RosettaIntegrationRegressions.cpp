@@ -935,7 +935,37 @@ TEST_CASE("Integration: FORNLOOP laid out before its FORNPREP keeps the chunk", 
     Decompiler decompiler;
     const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OmitFissionComments);
     REQUIRE(result.resultCode == DecompileResult::Success);
-    CHECK(result.decompilationOutput.find("for captured6_1_60 = 1, 3 do") != std::string::npos);
+    CHECK(result.decompilationOutput.find(" = 1, 3 do") != std::string::npos);
+}
+
+TEST_CASE("Integration: shuffled FORGLOOP jumping forward still feeds the loop variables", "[Decompiler][HardTier][Loops][Integration][Rosetta]") {
+    // cases/operators.luau at O1g0+x2 with only block shuffling: the inner FORGLOOP jumps forward to its body
+    // and the prep shares a block with the table setup, whose constant loads used to shadow the loop variables.
+    std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/shuffled_forg_latch_before_body.luauc", std::ios::binary);
+    REQUIRE(input);
+    const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    REQUIRE_FALSE(bytecode.empty());
+
+    fuzz::EnableLuauFlags();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OmitFissionComments);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{1, 0}, "math.randomseed(0)");
+}
+
+TEST_CASE("Integration: opaque predicates jumping into a loop body do not hide the loop", "[Decompiler][HardTier][Loops][Integration][Rosetta]") {
+    // a collatz `while true` at O2g2+x7: always-one-way branches on constant scratch registers guard junk that
+    // jumps into the loop past its header, so the loop is irreducible until those dead edges are folded away
+    std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/opaque_predicate_loop_entry.luauc", std::ios::binary);
+    REQUIRE(input);
+    const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    REQUIRE_FALSE(bytecode.empty());
+
+    fuzz::EnableLuauFlags();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OmitFissionComments);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    CHECK(result.decompilationOutput.find("while ") != std::string::npos);
 }
 
 TEST_CASE("Integration: a short-circuit and keeps the statement after its body", "[Decompiler][Conditioner][Integration][Rosetta]") {

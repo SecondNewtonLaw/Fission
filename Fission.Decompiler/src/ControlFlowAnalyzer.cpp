@@ -182,7 +182,7 @@ void ControlFlowAnalyzer::LinkBasicBlocks(std::vector<BasicBlock> &blocks) {
                             if (sameBody)
                                 continue;
                         }
-                        header = candidate.lpHead;
+                        header = candidate.lpTail;
                         ExplainDetail(
                             currentBlock, "link: {} back-edge lands on a shuffled body-start block; B{} prep jumps here",
                             OperationToString(currentBlock.lpTail->operation), candidate.dwBlockId
@@ -348,6 +348,8 @@ std::vector<BasicBlock> ControlFlowAnalyzer::PartitionBlocks(LiftedFunction *lpL
         auto instruction = &lpLiftedFunction->instructions.at(currentIndex);
         if (instruction->operation == LiftedOperation::FORNPREP || instruction->operation == LiftedOperation::FORGPREP ||
             instruction->operation == LiftedOperation::FORGPREP_INEXT || instruction->operation == LiftedOperation::FORGPREP_NEXT) {
+            // a shuffled latch is re-pointed at the prep itself, which must not share a block with the setup before it
+            leaderIndexes.insert(currentIndex);
             if (currentIndex + 1 < totalInstructions)
                 leaderIndexes.insert(currentIndex + 1);
             const int32_t offset = GetJumpOffset(instruction);
@@ -478,7 +480,8 @@ std::vector<BasicBlock> ControlFlowAnalyzer::PartitionBlocks(LiftedFunction *lpL
         case LiftedOperation::FORNLOOP:
         case LiftedOperation::FORGLOOP:
             block.bTerminator = BlockTerminator::Conditional;
-            if (GetJumpOffset(tailInst) < 0) {
+            // a shuffled layout can put the body after its latch, so the back-edge jumps forward
+            if (const int32_t offset = GetJumpOffset(tailInst); offset < 0 || offset > 1) {
                 block.bType = BlockType::LoopLatch;
                 ExplainDetail(block, "partition: {} offset {} creates loop latch", OperationToString(tailInst->operation), GetJumpOffset(tailInst));
             }
@@ -1853,6 +1856,271 @@ bool ControlFlowAnalyzer::FoldConditionValues(AnalyzedFunction &func) {
     return changed;
 }
 
+// The VM nils every frame slot above the parameters on entry, so a register can be known before any write.
+// Optimistic propagation over executable edges only: a branch decided by constants never feeds its dead arm.
+bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func) {
+    struct Value {
+        enum class Kind { Nil, Bool, Number } kind;
+        bool boolean = false;
+        double number = 0;
+        bool Truthy() const { return kind == Kind::Number || (kind == Kind::Bool && boolean); }
+        bool operator==(const Value &other) const {
+            return kind == other.kind && (kind == Kind::Nil || (kind == Kind::Bool ? boolean == other.boolean : number == other.number));
+        }
+    };
+    using State = boost::unordered_flat_map<uint8_t, Value>;
+    auto &blocks = func.basicBlocks;
+    if (blocks.empty())
+        return false;
+
+    // source-level constant tests (`if not true`, `until false`, `true and x`) stay as written; only a cycle
+    // entered past its header, which opaque predicates guarding junk create, needs the dead edges gone
+    {
+        const auto dominators = AnalyzeDenominators(func);
+        const auto dominates = [&](int32_t ancestor, int32_t block) {
+            for (int32_t cursor = block; cursor != -1;) {
+                if (cursor == ancestor)
+                    return true;
+                const auto it = dominators.find(cursor);
+                cursor = it == dominators.end() ? -1 : it->second.idom;
+            }
+            return false;
+        };
+        std::vector<uint8_t> state(blocks.size(), 0); // 0 unseen, 1 on the DFS stack, 2 done
+        std::vector<std::pair<uint32_t, size_t>> stack{{0, 0}};
+        state[0] = 1;
+        bool irreducible = false;
+        while (!stack.empty() && !irreducible) {
+            auto &[id, next] = stack.back();
+            if (next == blocks[id].successors.size()) {
+                state[id] = 2;
+                stack.pop_back();
+                continue;
+            }
+            const uint32_t succ = blocks[id].successors[next++];
+            if (succ >= blocks.size())
+                continue;
+            if (state[succ] == 1)
+                irreducible = !dominates(static_cast<int32_t>(succ), static_cast<int32_t>(id));
+            else if (state[succ] == 0) {
+                state[succ] = 1;
+                stack.emplace_back(succ, 0);
+            }
+        }
+        if (!irreducible)
+            return false;
+    }
+
+    const auto *deserialized = func.lpLiftedFunction->lpDeserialized;
+    const auto &constants = deserialized->constants;
+    const auto immediate = [&](const LiftedOperand &operand) -> std::optional<Value> {
+        switch (operand.type) {
+        case LiftedOperandType::ImmediateNil:
+            return Value{Value::Kind::Nil};
+        case LiftedOperandType::ImmediateBool:
+            return Value{Value::Kind::Bool, operand.value.imm.b};
+        case LiftedOperandType::ImmediateInteger:
+            return Value{Value::Kind::Number, false, static_cast<double>(operand.value.imm.n)};
+        case LiftedOperandType::ImmediateConstant:
+            if (operand.value.imm.k >= 0 && static_cast<size_t>(operand.value.imm.k) < constants.size())
+                if (const auto *number = std::get_if<LuauNumber>(&constants[operand.value.imm.k].constantData))
+                    return Value{Value::Kind::Number, false, *number};
+            return std::nullopt;
+        default:
+            return std::nullopt;
+        }
+    };
+    const auto read = [&](const State &state, const LiftedOperand &operand) -> std::optional<Value> {
+        if (operand.type != LiftedOperandType::Register)
+            return immediate(operand);
+        const auto it = state.find(operand.value.reg);
+        return it == state.end() ? std::nullopt : std::optional{it->second};
+    };
+    const auto isBranch = [](LiftedOperation operation) {
+        switch (operation) {
+        case LiftedOperation::JUMPIF:
+        case LiftedOperation::JUMPIFNOT:
+        case LiftedOperation::JUMPIFEQ:
+        case LiftedOperation::JUMPIFLE:
+        case LiftedOperation::JUMPIFLT:
+        case LiftedOperation::JUMPIFNOTEQ:
+        case LiftedOperation::JUMPIFNOTLE:
+        case LiftedOperation::JUMPIFNOTLT:
+            return true;
+        default:
+            return false;
+        }
+    };
+
+    const auto transfer = [&](const BasicBlock &block, State state) {
+        for (auto *inst = block.lpHead; inst && inst <= block.lpTail; ++inst) {
+            if (inst == block.lpTail && isBranch(inst->operation))
+                break;
+            const auto &ops = inst->operands;
+            std::optional<Value> result;
+            switch (inst->operation) {
+            case LiftedOperation::NOP:
+            case LiftedOperation::JUMP:
+            case LiftedOperation::RETURN:
+            case LiftedOperation::SETGLOBAL:
+            case LiftedOperation::SETTABLE:
+            case LiftedOperation::SETTABLEKS:
+            case LiftedOperation::SETTABLEN:
+            case LiftedOperation::SETUPVAL:
+            case LiftedOperation::SETLIST:
+            case LiftedOperation::CAPTURE:
+            case LiftedOperation::PREPVARARGS:
+                continue;
+            case LiftedOperation::LOAD:
+            case LiftedOperation::LOADNJUMP:
+            case LiftedOperation::MOVE:
+                if (ops.size() >= 2)
+                    result = read(state, ops[1]);
+                break;
+            case LiftedOperation::NOT:
+                if (ops.size() >= 2)
+                    if (const auto value = read(state, ops[1]))
+                        result = Value{Value::Kind::Bool, !value->Truthy()};
+                break;
+            case LiftedOperation::ADD:
+            case LiftedOperation::SUB:
+            case LiftedOperation::MUL:
+            case LiftedOperation::ADDK:
+            case LiftedOperation::SUBK:
+            case LiftedOperation::MULK:
+                if (ops.size() >= 3) {
+                    const auto lhs = read(state, ops[1]), rhs = read(state, ops[2]);
+                    if (lhs && rhs && lhs->kind == Value::Kind::Number && rhs->kind == Value::Kind::Number) {
+                        const bool add = inst->operation == LiftedOperation::ADD || inst->operation == LiftedOperation::ADDK;
+                        const bool sub = inst->operation == LiftedOperation::SUB || inst->operation == LiftedOperation::SUBK;
+                        result = Value{Value::Kind::Number, false, add ? lhs->number + rhs->number : sub ? lhs->number - rhs->number : lhs->number * rhs->number};
+                    }
+                }
+                break;
+            case LiftedOperation::GETGLOBAL:
+            case LiftedOperation::GETUPVAL:
+            case LiftedOperation::GETIMPORT:
+            case LiftedOperation::GETTABLE:
+            case LiftedOperation::GETTABLEKS:
+            case LiftedOperation::GETTABLEN:
+            case LiftedOperation::NEWTABLE:
+            case LiftedOperation::DUPTABLE:
+            case LiftedOperation::NEWCLOSURE:
+            case LiftedOperation::DUPCLOSURE:
+            case LiftedOperation::DIV:
+            case LiftedOperation::MOD:
+            case LiftedOperation::POW:
+            case LiftedOperation::DIVK:
+            case LiftedOperation::MODK:
+            case LiftedOperation::POWK:
+            case LiftedOperation::IDIV:
+            case LiftedOperation::IDIVK:
+            case LiftedOperation::SUBRK:
+            case LiftedOperation::DIVRK:
+            case LiftedOperation::AND:
+            case LiftedOperation::OR:
+            case LiftedOperation::ANDK:
+            case LiftedOperation::ORK:
+            case LiftedOperation::CONCAT:
+            case LiftedOperation::MINUS:
+            case LiftedOperation::LENGTH:
+                break;
+            default:
+                // calls can reach captured registers through upvalues, and multi-register writes are not tracked
+                state.clear();
+                continue;
+            }
+            if (ops.empty() || ops[0].type != LiftedOperandType::Register)
+                continue;
+            if (result)
+                state[ops[0].value.reg] = *result;
+            else
+                state.erase(ops[0].value.reg);
+        }
+        return state;
+    };
+    const auto decide = [&](const BasicBlock &block, const State &state) -> std::optional<bool> {
+        const auto *branch = block.lpTail;
+        if (!branch || !isBranch(branch->operation))
+            return std::nullopt;
+        const auto &ops = branch->operands;
+        if (branch->operation == LiftedOperation::JUMPIF || branch->operation == LiftedOperation::JUMPIFNOT) {
+            const auto value = ops.empty() ? std::nullopt : read(state, ops[0]);
+            return value ? std::optional{value->Truthy() == (branch->operation == LiftedOperation::JUMPIF)} : std::nullopt;
+        }
+        if (ops.size() < 3)
+            return std::nullopt;
+        const auto lhs = read(state, ops[0]), rhs = read(state, ops[2]);
+        if (!lhs || !rhs)
+            return std::nullopt;
+        if (branch->operation == LiftedOperation::JUMPIFEQ || branch->operation == LiftedOperation::JUMPIFNOTEQ)
+            return (*lhs == *rhs) == (branch->operation == LiftedOperation::JUMPIFEQ);
+        if (lhs->kind != Value::Kind::Number || rhs->kind != Value::Kind::Number)
+            return std::nullopt;
+        if (branch->operation == LiftedOperation::JUMPIFLT || branch->operation == LiftedOperation::JUMPIFNOTLT)
+            return (lhs->number < rhs->number) == (branch->operation == LiftedOperation::JUMPIFLT);
+        return (lhs->number <= rhs->number) == (branch->operation == LiftedOperation::JUMPIFLE);
+    };
+
+    std::vector<std::optional<State>> in(blocks.size());
+    State entry;
+    for (uint32_t reg = func.lpLiftedFunction->numparams; reg < deserialized->maxstacksize && reg <= 0xFF; ++reg)
+        entry[static_cast<uint8_t>(reg)] = Value{Value::Kind::Nil};
+    in[0] = std::move(entry);
+    std::vector<uint32_t> worklist{0};
+    while (!worklist.empty()) {
+        Fission::CheckDecompileDeadline();
+        const uint32_t id = worklist.back();
+        worklist.pop_back();
+        const auto &block = blocks[id];
+        const State out = transfer(block, *in[id]);
+        const auto decision = decide(block, out);
+        const LiftedInstruction *takenHead = decision ? block.lpTail + GetJumpOffset(block.lpTail) : nullptr;
+        for (const uint32_t succ : block.successors) {
+            if (succ >= blocks.size())
+                continue;
+            if (decision && (blocks[succ].lpHead == takenHead) != *decision)
+                continue;
+            auto &target = in[succ];
+            bool changed = false;
+            if (!target) {
+                target = out;
+                changed = true;
+            } else {
+                changed = boost::unordered::erase_if(*target, [&](const auto &entry) {
+                    const auto it = out.find(entry.first);
+                    return it == out.end() || !(it->second == entry.second);
+                }) != 0;
+            }
+            if (changed)
+                worklist.push_back(succ);
+        }
+    }
+
+    bool changed = false;
+    for (size_t id = 0; id < blocks.size(); ++id) {
+        auto &block = blocks[id];
+        if (!in[id])
+            continue;
+        const auto decision = decide(block, transfer(block, *in[id]));
+        if (!decision)
+            continue;
+        auto *branch = block.lpTail;
+        if (*decision) {
+            LiftedOperand offset = branch->operands[1];
+            offset.value.imm.n += 1;
+            branch->operation = LiftedOperation::JUMP;
+            branch->operands = {offset};
+        } else {
+            branch->operation = LiftedOperation::NOP;
+            branch->operands.clear();
+        }
+        Explain(block, "optimize: branch operands are known constants on every path here; always {}", *decision ? "taken" : "falls through");
+        changed = true;
+    }
+    return changed;
+}
+
 // `c and K1 or K2`: the fallthrough loads one constant and jumps over the taken arm, which loads another into
 // the same register; nothing else enters either arm, and both meet at the instruction after the taken load.
 bool ControlFlowAnalyzer::ConstantSelect(
@@ -1929,6 +2197,10 @@ bool ControlFlowAnalyzer::ConstantSelect(
 
 void ControlFlowAnalyzer::OptimizeGraph(AnalyzedFunction &func) {
     SetDebugFunction(func.lpLiftedFunction);
+    if (this->FoldConstantBranches(func)) {
+        func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
+        this->LinkBasicBlocks(func.basicBlocks);
+    }
     if (this->FoldConditionValues(func)) {
         func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
         this->LinkBasicBlocks(func.basicBlocks);
