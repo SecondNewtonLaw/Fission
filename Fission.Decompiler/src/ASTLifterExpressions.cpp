@@ -383,15 +383,9 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
 
         if (parts.empty())
             return Fission::MakeShared<NilLiteralNode>();
-        if (m_reassignedGlobals.contains(parts[0])) {
-            std::string path = parts[0], name = "import_" + parts[0];
-            for (size_t i = 1; i < parts.size(); ++i) {
-                path += "." + parts[i];
-                name += "_" + parts[i];
-            }
-            m_staleImports.emplace(path, name);
-            return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name));
-        }
+        // a safe environment resolves the import at load, an unsafe one sees the later SETGLOBAL; the compiler never imports a written global
+        if (m_reassignedGlobals.contains(parts[0]))
+            throw Fission::DecompilerError(std::format("malformed bytecode: GETIMPORT of '{}', a global this module assigns", parts[0]));
 
         std::shared_ptr<Expression> curr = Fission::MakeShared<IdentifierExpressionNode>(GlobalIdentifier(parts[0]));
         for (size_t i = 1; i < parts.size(); ++i)
@@ -446,11 +440,26 @@ static LiftedOperand ValueSource(const AnalyzedFunction *function, LiftedOperand
 
 static bool SameValue(const AnalyzedFunction *function, const LiftedOperand &a, const LiftedOperand &b) {
     const auto x = ValueSource(function, a), y = ValueSource(function, b);
-    if (x.type != y.type)
-        return false;
-    if (x.type == LiftedOperandType::Register)
-        return x.value.reg == y.value.reg && x.ssaVersion == y.ssaVersion;
-    return std::memcmp(&x.value, &y.value, sizeof(x.value)) == 0;
+    if (x.type == LiftedOperandType::Register || y.type == LiftedOperandType::Register)
+        return x.type == y.type && x.value.reg == y.value.reg && x.ssaVersion == y.ssaVersion;
+    if (x.type == y.type && std::memcmp(&x.value, &y.value, sizeof(x.value)) == 0)
+        return true;
+    // LOADN 5 and LOADK 5 load the same value a FASTCALL2K names by constant
+    const auto literal = [&](const LiftedOperand &o) -> std::optional<std::variant<double, std::string>> {
+        if (o.type == LiftedOperandType::ImmediateInteger)
+            return static_cast<double>(o.value.imm.n);
+        const auto &constants = function->lpLiftedFunction->lpDeserialized->constants;
+        if (o.type != LiftedOperandType::ImmediateConstant || o.value.imm.k < 0 || static_cast<size_t>(o.value.imm.k) >= constants.size())
+            return std::nullopt;
+        const auto &data = constants[o.value.imm.k].constantData;
+        if (const auto *number = std::get_if<LuauNumber>(&data))
+            return static_cast<double>(*number);
+        if (const auto *string = std::get_if<LuauString>(&data))
+            return std::string(*string);
+        return std::nullopt;
+    };
+    const auto lx = literal(x), ly = literal(y);
+    return lx && ly && *lx == *ly;
 }
 
 static bool IsBuiltinName(const std::string &name) {
@@ -598,15 +607,9 @@ ASTLifter::LiftCall(const LiftedInstruction &inst, int32_t instructionIndex, boo
         const auto *source = m_currentFunction->GetDefinition(resolvedInst.operands[0]);
         if (guard && source && (source->operation == LiftedOperation::GETIMPORT || source->operation == LiftedOperation::GETGLOBAL)) {
             const auto builtin = GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(guard->operands[0].value.imm.n));
-            if (const auto named = PathText(callee); named != builtin && IsBuiltinName(named) && IsBuiltinName(builtin)) {
-                std::shared_ptr<Expression> path;
-                for (const auto part : std::views::split(builtin, '.')) {
-                    const std::string name(part.begin(), part.end());
-                    path = path ? std::static_pointer_cast<Expression>(Fission::MakeShared<MemberExpressionNode>(path, name))
-                                : Fission::MakeShared<IdentifierExpressionNode>(GlobalIdentifier(name));
-                }
-                callee = path;
-            }
+            // only a safe environment runs the FASTCALL builtin; an unsafe one runs the fallback CALL
+            if (const auto named = PathText(callee); named != builtin && IsBuiltinName(named) && IsBuiltinName(builtin))
+                throw Fission::DecompilerError(std::format("malformed bytecode: FASTCALL runs {} but its fallback calls {}", builtin, named));
         }
     }
 
@@ -662,7 +665,7 @@ ASTLifter::LiftCall(const LiftedInstruction &inst, int32_t instructionIndex, boo
                     passed.value.reg = regFunc + 1 + k;
                     passed.ssaVersion = argVersions[k];
                     if (!SameValue(m_currentFunction, passed, guardArgs[k]))
-                        args[k] = LiftExpression(guardArgs[k], false);
+                        throw Fission::DecompilerError(std::format("malformed bytecode: FASTCALL argument {} differs from its fallback CALL's", k + 1));
                 }
         }
     }

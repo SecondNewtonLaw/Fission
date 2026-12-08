@@ -137,6 +137,38 @@ class ControlFlowTask {
 
 inline ControlFlowTask::FinalAwaiter ControlFlowTask::promise_type::final_suspend() const noexcept { return {}; }
 
+// A register above the parameters read with no reaching write holds whatever the stack held; the compiler never emits
+// one, so any instruction reading it, directly or through a merge with an unwritten arm, refuses the chunk.
+static void RefuseUndefinedReads(const AnalyzedFunction &function) {
+    const int32_t parameters = function.lpLiftedFunction->lpDeserialized->numparams;
+    // a multret producer writes a run-time count of registers from its base up
+    int32_t spreadBase = 256;
+    for (const auto &inst : function.lpLiftedFunction->instructions)
+        if (!inst.operands.empty() && inst.operands[0].type == LiftedOperandType::Register &&
+            (((inst.operation == LiftedOperation::CALL || inst.operation == LiftedOperation::CALLFB) && inst.operands.size() > 2 && inst.operands[2].value.imm.n == 0) ||
+             (inst.operation == LiftedOperation::GETVARARGS && inst.operands.size() > 1 && inst.operands[1].value.imm.n == 0)))
+            spreadBase = std::min<int32_t>(spreadBase, inst.operands[0].value.reg);
+    std::vector<SSARef> work;
+    for (const auto &[ref, _] : function.users)
+        if (ref.regIndex >= parameters && ref.regIndex < spreadBase && !function.definitionMap.contains(ref))
+            work.push_back(ref);
+    boost::unordered_flat_set<SSARef, std::hash<SSARef>> undefined;
+    while (!work.empty()) {
+        const SSARef ref = work.back();
+        work.pop_back();
+        if (!undefined.insert(ref).second)
+            continue;
+        const auto users = function.users.find(ref);
+        if (users == function.users.end())
+            continue;
+        for (const auto *user : users->second) {
+            if (user->operation != LiftedOperation::PHI)
+                throw Fission::DecompilerError(std::format("malformed bytecode: instruction {} reads R{} before any write", user->instructionIndex, ref.regIndex));
+            work.push_back({user->operands[0].value.reg, user->operands[0].ssaVersion});
+        }
+    }
+}
+
 // single-use value whose one user is a call-family op consuming it as a non-callee arg.
 // gates inlining a closure into the call site (`foo(function() ... end)`).
 // A value only a numeric for reads sits in that loop's hidden bound register; it is never a write to an older local.
@@ -875,7 +907,6 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
         ~ReleaseState() { lifter->ReleaseRetainedState(); }
     } releaseState{this};
     m_reassignedGlobals.clear();
-    m_staleImports.clear();
     for (const auto &[_, function] : liftedFunctions)
         for (const auto &inst : function->lpLiftedFunction->instructions)
             if (inst.operation == LiftedOperation::SETGLOBAL && inst.operands.size() > 1)
@@ -889,19 +920,6 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
     for (const auto &name : t_authoritativeBoxNames)
         if (!BoxCapturedLocalInBlock(result.statements, name))
             throw Fission::DecompilerError("malformed bytecode: captured local has no declaration");
-    std::vector<std::shared_ptr<Statement>> prologue;
-    for (const auto &[path, name] : m_staleImports) {
-        std::shared_ptr<Expression> value;
-        for (const auto part : std::views::split(path, '.')) {
-            const std::string key(part.begin(), part.end());
-            value = value ? std::static_pointer_cast<Expression>(Fission::MakeShared<MemberExpressionNode>(value, key))
-                          : Fission::MakeShared<IdentifierExpressionNode>(GlobalIdentifier(key));
-        }
-        prologue.push_back(Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name)), value));
-    }
-    const size_t at = !prologue.empty() && !result.statements.empty() && result.statements.front()->nodeKind == ASTNodeKind::Comment ? 1 : 0;
-    result.statements.insert(result.statements.begin() + static_cast<std::ptrdiff_t>(at), prologue.begin(), prologue.end());
-    m_prologueEnd = prologue.empty() ? 0 : at + prologue.size();
     return result;
 }
 
@@ -1379,6 +1397,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
     ASTFunction ast;
     ast.backingFunction = &analyzedFunction;
     analyzedFunction.PopulateNames();
+    RefuseUndefinedReads(analyzedFunction);
 
     for (int32_t arg = 0; arg < analyzedFunction.lpLiftedFunction->lpDeserialized->numparams; ++arg)
         m_definedRegisters.insert(arg);
@@ -5294,12 +5313,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         if (allFromSameCall) {
                             // e.g. for k,v in pairs(t) do; the call returns 3 values
                             forNode->generator = LiftCall(*genDef, genDef->instructionIndex, true);
-                            // FORGPREP_NEXT hands `next` to the VM's table walk, and the FORGLOOP ipairs bit stops that walk at the array part
+                            // the ipairs bit stops a safe environment's table walk at the array part; the compiler sets it only after FORGPREP_INEXT
                             if (block.lpTail->operation == LiftedOperation::FORGPREP_NEXT && (static_cast<uint32_t>(latchTail->operands[2].value.imm.n) & 0x80000000u))
-                                if (const auto call = NodeCast<CallExpressionNode>(forNode->generator))
-                                    if (const auto callee = NodeCast<IdentifierExpressionNode>(call->callee);
-                                        callee && callee->identifier && callee->identifier->name == "pairs")
-                                        call->callee = Fission::MakeShared<IdentifierExpressionNode>(GlobalIdentifier("ipairs"));
+                                throw Fission::DecompilerError("malformed bytecode: FORGLOOP ipairs bit on a FORGPREP_NEXT loop");
                             hoistGeneratorTable(forNode->generator);
                             forNode->state = nullptr;
                             forNode->index = nullptr;

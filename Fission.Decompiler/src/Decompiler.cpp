@@ -969,7 +969,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     astLifter.SetInlineSources(inlineSources);
     auto liftedAST = astLifter.Lift(controlFlowAnalyzedFunction);
     if (auto impls = TakeHoistedClosureImpls(); !impls.empty())
-        liftedAST.statements.insert(liftedAST.statements.begin() + static_cast<std::ptrdiff_t>(astLifter.PrologueEnd()), impls.begin(), impls.end());
+        liftedAST.statements.insert(liftedAST.statements.begin(), impls.begin(), impls.end());
     AddDecompilerOptionsToHeader(liftedAST, flags);
     const size_t statementsBeforeRewrite = liftedAST.statements.size();
 

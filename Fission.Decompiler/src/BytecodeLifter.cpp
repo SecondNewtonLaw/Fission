@@ -293,6 +293,23 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
         pc += size;
     }
 
+    // A multret consumer reads the stack top a producer set. Layout transforms can leave one unpaired on its path, but a
+    // function with no producer at all has nothing to read.
+    {
+        bool consumes = false, produces = false, guardsProtos = false;
+        for (size_t pc = 0; pc < function->instructions.size();) {
+            const LuauInstruction raw{lpDecoder->DecodeInstruction(function->instructions[pc].instruction)};
+            const auto op = static_cast<LuauOpcode>(raw.GetOpCode());
+            const auto b = raw.GetABCOperand(LuauInstruction::LuauOperand::B), c = raw.GetABCOperand(LuauInstruction::LuauOperand::C);
+            consumes |= ((op == LOP_CALL || op == LOP_CALLFB || op == LOP_RETURN) && b == 0) || (op == LOP_SETLIST && c == 0);
+            produces |= ((op == LOP_CALL || op == LOP_CALLFB) && c == 0) || (op == LOP_GETVARARGS && b == 0);
+            guardsProtos |= op == LOP_CMPPROTO;
+            pc += std::max<size_t>(raw.GetOpCodeSize(), 1);
+        }
+        if (consumes && !produces && !guardsProtos)
+            throw Fission::DecompilerError("malformed bytecode: multret operand in a function with no multret producer");
+    }
+
     for (size_t currentIndex = 0; currentIndex < function->instructions.size();) {
         Fission::CheckDecompileDeadline();
         const auto &instruction = LuauInstruction{lpDecoder->DecodeInstruction(function->instructions.at(currentIndex).instruction)};
@@ -1339,13 +1356,6 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
         }
         case LOP_JUMPXEQKNIL:
         case LOP_JUMPXEQKB: {
-            // if (instruction.GetD() == 1u) {
-            //     // instruction doesn't contribute to CFlow, eliminate straight up.
-            //     auto &ins = liftedFunction.instructions.emplace_back(LiftedOperation::NOP);
-            //     liftedFunction.instructions.emplace_back(LiftedOperation::NOP);
-            //     ins.instructionRemarks = "WARNING: Op Code simplified, the jump target pointed to pc++ (JUMPXEQXX)";
-            //     break;
-            // }
             auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::JUMPXEQK);
             instr.operands.resize(4);
             instr.operands[0].type = LiftedOperandType::Register;
@@ -1394,13 +1404,6 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 liftedFunction.instructions.emplace_back(LiftedOperation::NOP);
                 break;
             }
-            // if (instruction.GetD() == 1u) {
-            //     // instruction doesn't contribute to CFlow, eliminate straight up.
-            //     auto &ins = liftedFunction.instructions.emplace_back(LiftedOperation::NOP);
-            //     liftedFunction.instructions.emplace_back(LiftedOperation::NOP);
-            //     ins.instructionRemarks = "WARNING: Op Code simplified, the jump target pointed to pc++ (JUMPXEQXX)";
-            //     break;
-            // }
             auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::JUMPXEQK);
             instr.operands.resize(4);
             instr.operands[0].type = LiftedOperandType::Register; // src

@@ -33,9 +33,6 @@ struct ASTFunction {
 
 class ControlFlowTask;
 
-// Limit recovery failure to one function.
-struct ASTLiftBudgetExceeded {};
-
 // Everything ASTLifter knows about the function it is lifting; Lift starts each function from a fresh one.
 struct ASTLifterFunctionState {
     bool m_hasClasses = false;
@@ -168,8 +165,6 @@ struct ASTLifterFunctionState {
     std::unordered_map<const LiftedInstruction *, std::vector<SSARef>> m_defsByInstruction;
     std::vector<int32_t> m_nextDefinitionInstruction;
 
-    // Captured SSA references must remain real locals.
-    boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_capturedDefs;
 
     // Branches to the innermost loop exit become break statements.
     std::vector<uint32_t> m_loopExitStack;
@@ -300,7 +295,6 @@ class ASTLifter : private ASTLifterFunctionState {
     void SetDebugNotes(FissionDebugNotes *debugNotes) { m_debugNotes = debugNotes; }
     void SetInlineSources(std::shared_ptr<const InlineSourceMap> sources) { m_inlineSources = std::move(sources); }
     void ReleaseRetainedState();
-    size_t PrologueEnd() const { return m_prologueEnd; }
 
     struct PinnedRegisterScope {
         ASTLifter *m_lpLifter;
@@ -330,8 +324,6 @@ class ASTLifter : private ASTLifterFunctionState {
     std::shared_ptr<const InlineSourceMap> m_inlineSources;
     // GETIMPORT resolves at load time, so an import of a global the program reassigns reads a prologue local
     std::unordered_set<std::string> m_reassignedGlobals;
-    std::map<std::string, std::string> m_staleImports;
-    size_t m_prologueEnd = 0;
     // Records on each statement the inlined function its code came from, and notes each call rebuilt from an inlined body.
     void StampInlineSources(std::vector<std::shared_ptr<Statement>> &statements);
     std::string m_debugFunction;
@@ -512,9 +504,6 @@ class ASTLifter : private ASTLifterFunctionState {
         const std::vector<std::pair<std::string, int32_t>> &captures, bool capturesSelf, const std::string &funcName,
         std::vector<std::shared_ptr<Statement>> &statements
     );
-    std::unordered_map<uint32_t, std::string> m_lambdaImpl;
-    std::unordered_set<std::string> m_lambdaImplNames;
-    std::vector<std::shared_ptr<Statement>> m_lambdaImplDecls;
     int32_t FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJumpsExit = false);
     // Nearest common post-dominator of two arms: where both paths necessarily meet on the way to the
     // function exit. Computed over the reversed CFG with a virtual exit, so it does not depend on
