@@ -451,7 +451,8 @@ static std::optional<Recovery> RecoverRegion(
         std::string key;
         LiftedOperand operand;
     };
-    const auto argumentFrom = [&](this const auto &argumentFrom, const LiftedOperand &operand) -> std::optional<Argument> {
+    // std::function: Linux clang 18 crashes in codegen on a capturing deducing-this lambda here
+    std::function<std::optional<Argument>(const LiftedOperand &)> argumentFrom = [&](const LiftedOperand &operand) -> std::optional<Argument> {
         switch (operand.type) {
         case LiftedOperandType::Register:
             if (const auto *definition = analyzed.GetDefinition(operand); inBody.contains(definition)) {
