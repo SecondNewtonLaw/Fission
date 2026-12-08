@@ -247,15 +247,9 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
     // AUX words are part of the preceding instruction. A jump into one executes half an instruction on
     // the real VM, so it is malformed; record them before the decode loop.
     std::unordered_set<size_t> auxiliaryWords;
-    // A multret consumer reads the stack top its producer just set; the VM has no other source for it.
-    bool multretTopSet = false;
     bool preparedVarargs = false;
     const DeserializedFunction *capturingChild = nullptr;
     uint32_t captureIndex = 0;
-    // an inlined-call guard jumps straight to its fallback call, so the producer need not sit right above it
-    const bool guardsProtos = std::ranges::any_of(function->instructions, [&](const LuauInstruction &word) {
-        return LuauInstruction{lpDecoder->DecodeInstruction(word.instruction)}.GetOpCode() == LOP_CMPPROTO;
-    });
     for (size_t pc = 0; pc < function->instructions.size();) {
         const LuauInstruction raw{lpDecoder->DecodeInstruction(function->instructions[pc].instruction)};
         const size_t size = raw.GetOpCodeSize();
@@ -267,21 +261,12 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
 
         const auto op = static_cast<LuauOpcode>(raw.GetOpCode());
         const auto b = raw.GetABCOperand(LuauInstruction::LuauOperand::B), c = raw.GetABCOperand(LuauInstruction::LuauOperand::C);
-        const bool consumesTop = ((op == LOP_CALL || op == LOP_CALLFB || op == LOP_RETURN) && b == 0) || (op == LOP_SETLIST && c == 0);
-        if (consumesTop && !multretTopSet && !guardsProtos)
-            throw Fission::DecompilerError(std::format("malformed bytecode: multret operand at pc {} has no preceding multret producer", pc));
         if (op == LOP_PREPVARARGS && pc == 0)
             preparedVarargs = true;
         if (op == LOP_GETVARARGS && !preparedVarargs)
             throw Fission::DecompilerError(std::format("malformed bytecode: GETVARARGS at pc {} in a function without PREPVARARGS", pc));
         if (op == LOP_CONCAT && b > c)
             throw Fission::DecompilerError(std::format("malformed bytecode: CONCAT at pc {} has an inverted register range", pc));
-        if (op == LOP_CALL || op == LOP_CALLFB)
-            multretTopSet = c == 0;
-        else if (op == LOP_GETVARARGS)
-            multretTopSet = b == 0;
-        else if (consumesTop)
-            multretTopSet = false;
 
         // the VM keeps a by-value capture inline in the closure; a SETUPVAL on it writes through a non-pointer
         if (op == LOP_NEWCLOSURE || op == LOP_DUPCLOSURE) {

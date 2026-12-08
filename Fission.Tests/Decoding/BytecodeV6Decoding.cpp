@@ -193,10 +193,6 @@ TEST_CASE("Malformed operands the VM cannot execute are rejected", "[BytecodeDec
          std::string("\x0e\x03\x00\x00\x01\x2f\x04\x00\x00\x00\x00\x00\x06\x35\x00\x00\x00\x00\x00\x00\x00\x14\x01\x00\x00\x00\x00\x00\x00\x15\x01\x02\x01\x16\x00\x01"
                      "\x00\x01\x02\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x01\x00\x00\x00\x00\x00",
                      54)},
-        {"multret return after a fixed call",
-         std::string("\x0e\x03\x00\x00\x01\x22\x04\x00\x00\x00\x00\x00\x05\x35\x00\x00\x00\x00\x00\x00\x00\x06\x01\x00\x00\x15\x01\x01\x02\x16\x01\x00\x00\x00\x00\x01"
-                     "\x00\x00\x00\x00\x00",
-                     41)},
         {"GETVARARGS without PREPVARARGS",
          std::string("\x0e\x03\x00\x00\x01\x16\x04\x00\x00\x01\x00\x00\x02\x3f\x00\x03\x00\x16\x00\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00", 29)},
         {"inverted CONCAT range",
@@ -218,6 +214,18 @@ TEST_CASE("Malformed operands the VM cannot execute are rejected", "[BytecodeDec
         CHECK(result.resultCode != DecompileResult::Success);
         CHECK(result.decompilationOutput.find("malformed bytecode") != std::string::npos);
     }
+}
+
+TEST_CASE("A multret consumer without a producer in file order still decompiles", "[BytecodeDecoder][Hostile]") {
+    // the VM reads whatever stack top is current; shuffled layouts and dead copies put consumers before their producers
+    const std::string bytecode(
+        "\x0e\x03\x00\x00\x01\x22\x04\x00\x00\x00\x00\x00\x05\x35\x00\x00\x00\x00\x00\x00\x00\x06\x01\x00\x00\x15\x01\x01\x02\x16\x01\x00\x00\x00\x00\x01"
+        "\x00\x00\x00\x00\x00",
+        41
+    );
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode);
+    CHECK(result.resultCode == DecompileResult::Success);
 }
 
 TEST_CASE("A numeric for whose body writes its hidden registers lifts as a while loop", "[BytecodeDecoder][Hostile]") {
