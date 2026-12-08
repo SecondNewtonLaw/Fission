@@ -1592,6 +1592,7 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
     // an effect skipped because a later store carries it into the constructor: (its index, that store's index)
     std::vector<std::pair<size_t, int32_t>> carried;
     const auto scan = [&] {
+        int32_t plannedListIndex = 1;
         for (size_t i = inst.instructionIndex + 1; i < scanEnd; ++i) {
             const auto &candidate = m_currentFunction->lpLiftedFunction->instructions[i];
             const bool store = candidate.operation == LiftedOperation::SETLIST || candidate.operation == LiftedOperation::SETTABLE ||
@@ -1662,6 +1663,12 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
                 if (candidate.operands[0].value.reg == tableReg && candidate.operands[0].ssaVersion != tableVersion)
                     break;
                 if (candidate.operands[0].value.reg == tableReg) {
+                    // a shifted multi-value tail cannot keep its spread as a keyed constructor field
+                    const bool shifted = candidate.operands.size() > 3 && candidate.operands[3].value.imm.n != plannedListIndex;
+                    if (shifted && candidate.operands[2].value.imm.n == 0)
+                        break;
+                    if (!shifted)
+                        plannedListIndex += static_cast<int32_t>(SetListElements(candidate).size());
                     std::vector<bool> slots;
                     if (const auto setListElements = SetListElements(candidate); !setListElements.empty()) {
                         // a local table renders before later-declared values; elements naming them, or collapsed
@@ -1838,12 +1845,23 @@ std::shared_ptr<TableLiteralNode> ASTLifter::RenderTableLiteral(const LiftedInst
         m_closureSlots[SSARef{static_cast<uint8_t>(operand.value.reg), operand.ssaVersion}].push_back(slot);
         return slot;
     };
+    int32_t nextListIndex = 1;
     for (const auto &store : plan.stores) {
         const auto &candidate = instructions[store.index];
         if (candidate.operation == LiftedOperation::SETLIST) {
             const auto setListElements = SetListElements(candidate);
-            for (size_t k = 0; k < setListElements.size(); k++)
-                elements.push_back(store.closureSlots[k] ? value(setListElements[k], true) : LiftSetListElement(candidate, k, true));
+            const int32_t first = candidate.operands.size() > 3 ? candidate.operands[3].value.imm.n : nextListIndex;
+            for (size_t k = 0; k < setListElements.size(); k++) {
+                auto element = store.closureSlots[k] ? value(setListElements[k], true) : LiftSetListElement(candidate, k, true);
+                // a list written from another start index keeps its explicit positions
+                if (first != nextListIndex)
+                    element = Fission::MakeShared<BinaryExpressionNode>(
+                        "=", Fission::MakeShared<MemberExpressionNode>(Fission::MakeShared<NumberLiteralNode>(first + static_cast<int32_t>(k))), element
+                    );
+                elements.push_back(std::move(element));
+            }
+            if (first == nextListIndex)
+                nextListIndex += static_cast<int32_t>(setListElements.size());
             // a fixed-count SETLIST truncated its last element to one value: `{a, (g())}`. The call can be
             // reached through a move when the element slot was not the call's own base register.
             if (!setListElements.empty() && candidate.operands.size() > 2 && candidate.operands[2].value.imm.n != 0 && !elements.empty()) {
