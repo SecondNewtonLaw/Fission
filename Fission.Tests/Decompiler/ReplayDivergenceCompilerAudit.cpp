@@ -422,9 +422,9 @@ print(dispatch(0), dispatch(1), dispatch(2), dispatch(3)))LUA";
         const CompileLevels levels(1, 1);
         const auto output = fuzz::FullDecompile(source).output;
         INFO(output);
-        CHECK(output.find("local v1 = 16\n    if arg0 == 0 then\n        v1 = advance(v1, 0)\n    elseif arg0 == 1 then") != std::string::npos);
+        CHECK(output.find("local v1 = 16\n\n    if arg0 == 0 then\n        v1 = advance(v1, 0)\n    elseif arg0 == 1 then") != std::string::npos);
         CHECK(
-            output.find("    elseif arg0 == 2 then\n        v1 = advance(v1, 2)\n    else\n        v1 = advance(v1, 3)\n    end\n    return v1\n") !=
+            output.find("    elseif arg0 == 2 then\n        v1 = advance(v1, 2)\n    else\n        v1 = advance(v1, 3)\n    end\n\n    return v1\n") !=
             std::string::npos
         );
     }
@@ -434,10 +434,10 @@ print(dispatch(0), dispatch(1), dispatch(2), dispatch(3)))LUA";
         INFO(output);
         constexpr auto inlined = "            -- Fission: INFO: inlined call to 'advance' (defined at line 1, bytecode ID 0)\n";
         CHECK(
-            output.find(std::string("local v1 = 16\n    if arg0 == 0 then\n        do\n") + inlined + "            print(0)\n            v1 += 0\n        end\n    elseif arg0 == 1 then") !=
+            output.find(std::string("local v1 = 16\n\n    if arg0 == 0 then\n        do\n") + inlined + "            print(0)\n\n            v1 += 0\n        end\n    elseif arg0 == 1 then") !=
             std::string::npos
         );
-        CHECK(output.find(std::string("    else\n        do\n") + inlined + "            print(3)\n            v1 += 3\n        end\n    end\n    return v1\n") != std::string::npos);
+        CHECK(output.find(std::string("    else\n        do\n") + inlined + "            print(3)\n\n            v1 += 3\n        end\n    end\n\n    return v1\n") != std::string::npos);
     }
 }
 

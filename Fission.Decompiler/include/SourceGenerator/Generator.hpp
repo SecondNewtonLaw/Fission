@@ -306,17 +306,93 @@ class SourceGenerator : public Visitor {
 
     void Visit(NoExpressionNode *lpNode) override { (void)lpNode; }
 
+    enum class StatementGroup { Compound, Call, Plain, Exit };
+
+    static bool IsInlineFunction(const std::shared_ptr<Expression> &expression) {
+        const auto function = NodeCast<FunctionDeclarationNode>(expression);
+        return function && function->bAnonymousInline;
+    }
+
+    static StatementGroup GroupOf(const std::shared_ptr<ASTNode> &statement) {
+        if (NodeCast<ReturnStatementNode>(statement) || statement->nodeKind == ASTNodeKind::BreakStatement ||
+            statement->nodeKind == ASTNodeKind::ContinueStatement)
+            return StatementGroup::Exit;
+        if (const auto block = NodeCast<BlockStatementNode>(statement))
+            return block->bEmitAsDoBlock ? StatementGroup::Compound : StatementGroup::Plain;
+        if (NodeCast<IfStatementNode>(statement) || NodeCast<WhileStatementNode>(statement) || NodeCast<RepeatStatementNode>(statement) ||
+            NodeCast<ForNumericNode>(statement) || NodeCast<ForGeneralNode>(statement) || NodeCast<FunctionDeclarationNode>(statement) ||
+            NodeCast<ClassDeclarationNode>(statement))
+            return StatementGroup::Compound;
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
+            return IsInlineFunction(declaration->value) ? StatementGroup::Compound : StatementGroup::Plain;
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement))
+            return IsInlineFunction(assignment->right) ? StatementGroup::Compound : StatementGroup::Plain;
+        const auto expression = NodeCast<ExpressionStatementNode>(statement);
+        const auto call = expression ? NodeCast<CallExpressionNode>(expression->expression) : nullptr;
+        const auto nameCall = expression ? NodeCast<NameCallExpressionNode>(expression->expression) : nullptr;
+        if (!call && !nameCall)
+            return StatementGroup::Plain;
+        const auto &arguments = call ? call->arguments : nameCall->arguments;
+        if (std::ranges::any_of(arguments, IsInlineFunction))
+            return StatementGroup::Compound;
+        return (call ? call->rets : nameCall->rets).empty() ? StatementGroup::Call : StatementGroup::Plain;
+    }
+
+    // Blank lines set off compound and multi-line statements, and a run of calls from the statements around it.
+    struct StatementSpacing {
+        bool seen = false;
+        bool decided = false;
+        bool multiline = false;
+        StatementGroup group = StatementGroup::Plain;
+        std::streampos start{};
+
+        bool NeedsBlankBefore(StatementGroup next) const {
+            if (!seen)
+                return false;
+            if (multiline || next == StatementGroup::Compound)
+                return true;
+            return group != next && group != StatementGroup::Exit && next != StatementGroup::Exit;
+        }
+    };
+
+    template <typename Body> void BeginStatement(StatementSpacing &spacing, const Body &body, size_t index) {
+        if (!spacing.decided) {
+            size_t next = index;
+            while (next < body.size() && NodeCast<CommentNode>(body[next]))
+                ++next;
+            // a comment leads the statement it annotates
+            if (next < body.size() && spacing.NeedsBlankBefore(GroupOf(body[next])))
+                this->NextLine();
+            spacing.decided = true;
+        }
+        spacing.start = buffer.tellp();
+    }
+
+    void EndStatement(StatementSpacing &spacing, const std::shared_ptr<ASTNode> &statement) {
+        if (NodeCast<CommentNode>(statement))
+            return;
+        const auto emitted = buffer.view().substr(static_cast<size_t>(spacing.start));
+        spacing.seen = true;
+        spacing.decided = false;
+        spacing.group = GroupOf(statement);
+        spacing.multiline = std::ranges::count(emitted, '\n') > 1;
+    }
+
     void Visit(RootNode *lpNode) override {
         (void)lpNode;
         // Header comments do not end first-statement context.
         bool first = true;
-        for (const auto &body : lpNode->programBody) {
+        StatementSpacing spacing;
+        for (size_t i = 0; i < lpNode->programBody.size(); ++i) {
+            const auto &body = lpNode->programBody[i];
             if (first && !m_vectorConstructorAlias.empty() && !NodeCast<CommentNode>(body)) {
                 buffer << "local " << m_vectorConstructorAlias << " = " << vectorConstructor << "\n";
                 first = false;
             }
+            BeginStatement(spacing, lpNode->programBody, i);
             m_firstStmtInBlock = first;
             body->Accept(this);
+            EndStatement(spacing, body);
             if (!NodeCast<CommentNode>(body))
                 first = false;
         }
@@ -654,9 +730,13 @@ class SourceGenerator : public Visitor {
         }
         // Leading comments do not end first-statement context.
         bool first = true;
-        for (const auto &node : lpNode->body) {
+        StatementSpacing spacing;
+        for (size_t i = 0; i < lpNode->body.size(); ++i) {
+            const auto &node = lpNode->body[i];
+            BeginStatement(spacing, lpNode->body, i);
             m_firstStmtInBlock = first;
             node->Accept(this);
+            EndStatement(spacing, node);
             if (!NodeCast<CommentNode>(node))
                 first = false;
             // a block must end at break/continue/return; anything after is unreachable

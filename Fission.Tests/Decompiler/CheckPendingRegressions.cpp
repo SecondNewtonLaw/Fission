@@ -855,6 +855,15 @@ TEST_CASE("Automatic names keep services PascalCase and camelCase looked-up inst
     CHECK(lifting_semantics_test::Contains(output, "local ui = workspace:FindFirstChild(\"UI\")"));
     CHECK(lifting_semantics_test::Contains(output, "local hudFrame = workspace:WaitForChild(\"HUDFrame\")"));
 }
+TEST_CASE("Blank lines set off runs of calls and compound statements", "[Decompiler][CheckPending][SourceGen]") {
+    const std::string source = "local function f(a)\n    a.x = 1\n    a.y = 2\n    print(a.x)\n    print(a.y)\n    if a.x > 0 then\n        print(\"pos\")\n"
+                               "    end\n    a.z = 3\n    return a\nend\nreturn f";
+    const auto output = DecompileWith(source, 1, 2, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(lifting_semantics_test::Contains(
+        output, "    a.x = 1\n    a.y = 2\n\n    print(a.x)\n    print(a.y)\n\n    if a.x > 0 then\n        print(\"pos\")\n    end\n\n    a.z = 3\n    return a\nend\n\nreturn f"
+    ));
+}
 TEST_CASE("A closure field of a table nested in a local constructor keeps its function", "[Decompiler][CheckPending][Semantics]") {
     const int debug = GENERATE(0, 1);
     const std::string source = "local TESTS = {\n    { name = \"a\", run = function() return \"abc\" end, expect = \"abc\" },\n"
