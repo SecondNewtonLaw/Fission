@@ -994,3 +994,15 @@ for i, sq in squares(4) do
 end)";
     CheckRecompilesIdentically(source, 1);
 }
+TEST_CASE("A numeric loop that writes its own variable keeps the write on the loop variable", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = R"(local total = 0
+for index = 1, 4 do
+    index = index * 2
+    total = (total * 7 + index) % 100003
+end
+print(total))";
+    const auto output = DecompileWith(source, 2, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(Luau::compile(output, Luau::CompileOptions{2, 0}) == Luau::compile(source, Luau::CompileOptions{2, 0}));
+    CheckRecompilesIdentically(source, 1);
+}

@@ -30,6 +30,7 @@
 #include "Rewriters/LocalDeclarationSplitter.hpp"
 #include "Rewriters/LocalFusion.hpp"
 #include "Rewriters/LoopVariableRenamer.hpp"
+#include "Rewriters/LoopVariableWriteFolder.hpp"
 #include "Rewriters/NameFieldRenamer.hpp"
 #include "Rewriters/ParameterRenamer.hpp"
 #include "Rewriters/PcallResultRenamer.hpp"
@@ -1081,6 +1082,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Scoped mention resolution can leave a bare declaration above the write that initializes it;
     // sink those so the binding sits at its first use instead of shifting register first-use order.
     timeRewriter("Leading Declaration Sink (late)", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
+    timeRewriter("Loop Variable Write Folder", [&] { LoopVariableWriteFolder{}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "AST rewrites changed root statement count from {} to {}", statementsBeforeRewrite, liftedAST.statements.size()
