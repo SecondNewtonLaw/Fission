@@ -320,6 +320,14 @@ bool ASTLifter::DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand
                                                               BeginsDebugLocal(inst, target.value.reg) || DeclaresLoopLocal(inst, target));
 }
 
+bool ASTLifter::ClosesBeforeReturn(int32_t closeIndex) const {
+    const auto &stream = m_currentFunction->lpLiftedFunction->instructions;
+    if (closeIndex < 0 || static_cast<size_t>(closeIndex) >= stream.size())
+        return false;
+    const int32_t block = BlockOf(&stream[closeIndex]);
+    return block >= 0 && m_currentFunction->basicBlocks[block].bTerminator == BlockTerminator::Return;
+}
+
 bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const {
     if (target.type != LiftedOperandType::Register)
         return false;
@@ -365,7 +373,7 @@ bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOpe
     const auto users = m_currentFunction->users.find(ref);
     int32_t closeIndex = std::numeric_limits<int32_t>::max();
     for (const auto &[index, lowest] : m_currentFunction->lpLiftedFunction->upvalueCloses)
-        if (index > inst.instructionIndex && lowest <= target.value.reg) {
+        if (index > inst.instructionIndex && lowest <= target.value.reg && !ClosesBeforeReturn(index)) {
             closeIndex = index;
             break;
         }

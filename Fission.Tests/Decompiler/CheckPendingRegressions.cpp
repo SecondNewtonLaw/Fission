@@ -1060,3 +1060,29 @@ print(contains(watch({ x = 5, y = 0, w = 1, h = 1 }), watch({ x = 0, y = 0, w = 
     const int optimization = GENERATE(0, 1, 2);
     CheckTraceWith(source, optimization, 1);
 }
+
+TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b)
+    local sum = a + 0.5
+    for pass = 1, 3 do
+        local step = function(x)
+            sum = (sum * 3 + x) % 9973
+            return x
+        end
+        sum = (sum * 31 + step(pass - a) + step(a * 2)) % 9973
+        if pass + sum == 2 * a then
+            if a == sum then
+                return 3
+            end
+            sum = (sum * 3 + step(a)) % 9973
+        elseif sum <= b then
+            a = (a * 31 + b) % 9973
+            b += 100
+        end
+    end
+    return sum
+end
+print(f(1, 2), f(3, 5), f(8, 7), f(0, 0)))LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    CheckTraceWith(source, optimization, GENERATE(0, 2));
+}
