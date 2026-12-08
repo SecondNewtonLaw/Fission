@@ -792,6 +792,33 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             return true;
         }
 
+    // `p = p * 2 + 9`: the expression read the register's old value into a temporary above it, so the register held a
+    // local while the expression ran, and the write back into it assigns that local
+    if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && inst->operation != LiftedOperation::MOVE &&
+        ownDef.regIndex >= deserialized->numparams && SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write && !inlinedCode(inst)) {
+        std::vector<const LiftedInstruction *> chain{inst};
+        for (size_t at = 0; at < chain.size() && chain.size() < 64; ++at) {
+            const auto *reader = chain[at];
+            for (size_t i = 0; i < reader->operands.size(); ++i) {
+                const auto &input = reader->operands[i];
+                const auto access = SSABuilder::GetRegisterAccess(*reader, i);
+                if (input.type != LiftedOperandType::Register || (access != AccessType::Read && access != AccessType::ReadWrite))
+                    continue;
+                if (reader != inst && input.value.reg == ownDef.regIndex && input.ssaVersion != ownDef.version && reader->operation != LiftedOperation::MOVE &&
+                    !reader->operands.empty() && reader->operands[0].type == LiftedOperandType::Register &&
+                    SSABuilder::GetRegisterAccess(*reader, 0) == AccessType::Write && reader->operands[0].value.reg > ownDef.regIndex) {
+                    ExplainKeep(inst, "its expression read its register's old value below a temporary", reader);
+                    return true;
+                }
+                const auto *inputDef = m_currentFunction->GetDefinition(input);
+                if (inputDef && inputDef != reader && inputDef->operation != LiftedOperation::PHI && inputDef->instructionIndex < inst->instructionIndex &&
+                    inputDef->instructionIndex > reader->instructionIndex - 64 && m_currentFunction->IsSingleUse(input) && BlockOf(inputDef) == BlockOf(inst) &&
+                    std::ranges::find(chain, inputDef) == chain.end())
+                    chain.push_back(inputDef);
+            }
+        }
+    }
+
     // a freed temporary's register is the next one allocated: when registers above it are written after its use while it
     // never is, something still holds it, and only a local outlives its use
     const bool singleValue = !(inst->operation == LiftedOperation::GETVARARGS && (inst->operands.size() < 2 || inst->operands[1].value.imm.n != 2)) &&

@@ -1006,3 +1006,7 @@ print(total))";
     CHECK(Luau::compile(output, Luau::CompileOptions{2, 0}) == Luau::compile(source, Luau::CompileOptions{2, 0}));
     CheckRecompilesIdentically(source, 1);
 }
+TEST_CASE("A returned local that its own expression updates stays an assignment", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = GENERATE(std::string("local p = 1\np = p * 2 + 9\nreturn p"), std::string("local p = tonumber(\"1\")\np = p * 2 + 9\nreturn p"));
+    CheckRecompilesIdentically(source, 1);
+}
