@@ -4230,7 +4230,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         std::vector<std::pair<uint8_t, bool>> untilMergeRegisters;
                         for (const auto &phi : latch.phiNodes) {
                             if (phi.operands.size() < 3 || phi.operands[0].type != LiftedOperandType::Register || !m_livePhis.contains(&phi) ||
-                                m_capturedRegisters.contains(phi.operands[0].value.reg))
+                                std::ranges::any_of(phi.operands, [&](const LiftedOperand &version) {
+                                    const SSARef ref{static_cast<uint8_t>(version.value.reg), version.ssaVersion};
+                                    return version.type == LiftedOperandType::Register &&
+                                           (m_valueCapturedValues.contains(ref) || m_referenceCapturedValues.contains(ref));
+                                }))
                                 continue;
                             const uint8_t reg = static_cast<uint8_t>(phi.operands[0].value.reg);
                             const auto users = m_currentFunction->users.find(SSARef{reg, phi.operands[0].ssaVersion});

@@ -1141,3 +1141,32 @@ print(f(1, 2, q), f(3, 5, q), f(8, 7, q)))LUA";
     const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
     CheckTraceWith(source, optimization, 1, flags);
 }
+
+TEST_CASE("An until test merge stays declared when its register held a captured loop index", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b, ...)
+    local digest = a - b
+    local hooks = {}
+    local d = 0
+    repeat
+        d += 1
+        local p = 7
+        for k = 1, 3 do
+            hooks[#hooks + 1] = function() return k end
+            b -= digest
+        end
+        local function route(x)
+            return digest * (x - a) + p
+        end
+        local bump = function(x)
+            p += x
+            return x
+        end
+        p = (p * 3 + bump(a)) % 97
+    until d >= 4 or ((digest > p and d >= d) and route(p) or select("#", ...)) > #{ ... }
+    return d, #hooks
+end
+print(f(1, 2, 3), f(9, 2), f(-20, 4)))LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, optimization, 1, flags);
+}
