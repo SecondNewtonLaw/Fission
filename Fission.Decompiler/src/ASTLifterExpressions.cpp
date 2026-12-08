@@ -236,7 +236,12 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
                 value = Fission::MakeShared<IndexExpressionNode>(frame.left, value);
             else if (current->operation == LiftedOperation::GETTABLEKS) {
                 const auto &key = ConstantAt(current->operands[2].value.imm.k);
-                value = Fission::MakeShared<MemberExpressionNode>(value, std::get<std::string>(key.constantData));
+                // `t.k` into a temporary evaluates `t` in that same register; `t["k"]` takes a fresh one for it
+                const auto *object = current->operands[1].type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(current->operands[1]) : nullptr;
+                if (object && object != current && current->operands[1].value.reg != current->operands[0].value.reg && ShouldInline(object) && ShouldInline(current))
+                    value = Fission::MakeShared<IndexExpressionNode>(value, ConstantLiteral(current->operands[2].value.imm.k));
+                else
+                    value = Fission::MakeShared<MemberExpressionNode>(value, std::get<std::string>(key.constantData));
             } else if (current->operation == LiftedOperation::GETTABLEN)
                 value = Fission::MakeShared<IndexExpressionNode>(
                     value, Fission::MakeShared<NumberLiteralNode>(static_cast<double>(current->operands[2].value.imm.n) + 1.0)

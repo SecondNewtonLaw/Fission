@@ -873,3 +873,16 @@ TEST_CASE("A merged value copied into a call frame stays a local", "[Decompiler]
     CHECK(std::regex_search(output, std::regex(R"(return \w+\(\w+, \w+, \w+, \w+\))")));
     CheckTraceWith(source, 1, 1, flags);
 }
+TEST_CASE("A bracketed string index keeps its own object register", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string bracketed = "local state, api = { on = true }, { fill = function(a, b, c) print(a, b, c) end }\n"
+                                  "local function step()\n    if state[\"on\"] then\n        api[\"fill\"](state[\"on\"], 0, 0)\n    end\nend\nlocal function reset() state = { on = false } end\nstep()\nreset()\nstep()";
+    const std::string dotted = "local state, api = { on = true }, { fill = function(a, b, c) print(a, b, c) end }\n"
+                               "local function step()\n    if state.on then\n        api.fill(state.on, 0, 0)\n    end\nend\nlocal function reset() state = { on = false } end\nstep()\nreset()\nstep()";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto bracketOutput = DecompileWith(bracketed, 1, 1, flags), dotOutput = DecompileWith(dotted, 1, 1, flags);
+    INFO(bracketOutput << "\n---\n" << dotOutput);
+    CHECK(lifting_semantics_test::Contains(bracketOutput, "[\"fill\"]("));
+    CHECK_FALSE(lifting_semantics_test::Contains(dotOutput, "[\""));
+    CheckRecompilesIdentically(bracketed, 1);
+    CheckRecompilesIdentically(dotted, 1);
+}
