@@ -1021,3 +1021,27 @@ TEST_CASE("A returned local that its own expression updates stays an assignment"
     const int optimization = GENERATE(1, 2);
     CheckTraceWith(source, optimization, 1);
 }
+TEST_CASE("A body ending in two nested inlined calls is recovered whole or not at all", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function vec(x, y, z)
+    return { x = x, y = y, z = z }
+end
+local function sub(a, b)
+    return vec(a.x - b.x, a.y - b.y, a.z - b.z)
+end
+local function scale(a, s)
+    return vec(a.x * s, a.y * s, a.z * s)
+end
+local function dot(a, b)
+    return a.x * b.x + a.y * b.y + a.z * b.z
+end
+local function reflect(d, n)
+    return sub(d, scale(n, 2 * dot(d, n)))
+end
+local function bounce(d, hit, view)
+    local spec = reflect(scale(d, -1), hit.n)
+    return dot(spec, scale(view, -1))
+end
+print(bounce(vec(1, 2, 3), { n = vec(0, 1, 0) }, vec(0.5, 0.5, 1))))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 2, 1, flags);
+}

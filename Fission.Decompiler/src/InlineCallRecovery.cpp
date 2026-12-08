@@ -445,6 +445,11 @@ static std::optional<Recovery> RecoverRegion(
                 return RecoverRegion(analyzed, chain, map, state, source, lo, body[b]->instructionIndex - 1, frame);
             return std::nullopt;
         }
+    // a callee without branches runs every call it makes: one the body lacks means the body is only part of it
+    if (std::ranges::none_of(calleeBody, [](const LiftedInstruction *instruction) { return JumpTarget(*instruction).has_value(); }))
+        for (size_t a = 0; a < m; ++a)
+            if (matchOf[a] < 0 && calleeBody[a]->operation == LiftedOperation::CALL)
+                return std::nullopt;
 
     const auto &callerConstants = function.lpDeserialized->constants;
     struct Argument {
@@ -831,15 +836,22 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
             pc = hi + 1;
             continue;
         }
-        if (rest)
+        if (rest) {
             recovery->enclosing = restEnclosing;
-        else
+        } else {
             // a FASTCALL carries its argument's line, so the enclosing body's work can trail the recovered range
             for (const int32_t neighbour : neighbours)
                 if (neighbour >= 0 && neighbour != origin[pc] && encloses(neighbour, origin[pc])) {
                     recovery->enclosing = neighbour;
                     break;
                 }
+            // a body ending in two nested calls leaves the last one between other bodies: it follows its sibling's
+            if (recovery->enclosing < 0 && !recoveries.empty() && recoveries.back().enclosing >= 0 && encloses(recoveries.back().enclosing, origin[pc]) &&
+                std::ranges::all_of(function.instructions.begin() + recoveries.back().hi + 1, function.instructions.begin() + pc, [](const auto &between) {
+                    return between.operation == LiftedOperation::NOP;
+                }))
+                recovery->enclosing = recoveries.back().enclosing;
+        }
         rest = recovery->hi < hi;
         restEnclosing = recovery->enclosing;
         pc = recovery->hi + 1;
