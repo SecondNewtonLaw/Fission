@@ -1629,11 +1629,23 @@ const ASTLifter::ValueReads &ASTLifter::CollectReads(const LiftedInstruction *de
             reads.globals.insert(reader->operands[1].value.imm.n);
         else if (reader->operation == LiftedOperation::GETUPVAL && reader->operands.size() > 1)
             reads.upvalues.insert(reader->operands[1].value.imm.n);
+        // a call reads its arguments R(A+1).. as implicit uses, not operands
+        std::vector<LiftedOperand> inputs;
         for (size_t i = 0; i < reader->operands.size(); ++i) {
-            const auto &input = reader->operands[i];
             const auto access = SSABuilder::GetRegisterAccess(*reader, i);
-            if (input.type != LiftedOperandType::Register || (access != AccessType::Read && access != AccessType::ReadWrite))
-                continue;
+            if (reader->operands[i].type == LiftedOperandType::Register && (access == AccessType::Read || access == AccessType::ReadWrite))
+                inputs.push_back(reader->operands[i]);
+        }
+        if ((reader->operation == LiftedOperation::CALL || reader->operation == LiftedOperation::CALLFB) && !reader->operands.empty())
+            if (const auto implicit = m_currentFunction->implicitUses.find(reader); implicit != m_currentFunction->implicitUses.end())
+                for (size_t k = 0; k < implicit->second.size(); ++k) {
+                    LiftedOperand argument{};
+                    argument.type = LiftedOperandType::Register;
+                    argument.value.reg = static_cast<uint8_t>(reader->operands[0].value.reg + 1 + k);
+                    argument.ssaVersion = implicit->second[k];
+                    inputs.push_back(argument);
+                }
+        for (const auto &input : inputs) {
             reads.registers.push_back(input);
             if (reader == def)
                 reads.directRegisters = reads.registers.size();
