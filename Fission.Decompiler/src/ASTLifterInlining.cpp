@@ -648,6 +648,21 @@ bool ASTLifter::SingleUse(const LiftedInstruction *inst) const {
     return prep && latch && prep->operands[0].value.reg == latch->operands[0].value.reg;
 }
 
+bool ASTLifter::UnreadNilDeclaration(const LiftedInstruction *def) const {
+    if (!def || def->operation != LiftedOperation::LOAD || def->operands.size() < 2 || def->operands[0].type != LiftedOperandType::Register ||
+        def->operands[1].type != LiftedOperandType::ImmediateNil)
+        return false;
+    // a bare `local x` loads nil nothing reads; merges carrying it that nothing reads either do not count
+    const auto users = m_currentFunction->users.find({static_cast<uint8_t>(def->operands[0].value.reg), def->operands[0].ssaVersion});
+    return users == m_currentFunction->users.end() || std::ranges::all_of(users->second, [&](const LiftedInstruction *user) {
+               if (user->operation != LiftedOperation::PHI)
+                   return false;
+               const auto merged = m_currentFunction->users.find({static_cast<uint8_t>(user->operands[0].value.reg), user->operands[0].ssaVersion});
+               return merged == m_currentFunction->users.end() ||
+                      std::ranges::all_of(merged->second, [](const LiftedInstruction *reader) { return reader->operation == LiftedOperation::PHI; });
+           });
+}
+
 bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     for (size_t i = 1; i < inst->operands.size(); ++i)
         if (IsDiamondBoolLoad(inst->operands[i]))
@@ -661,6 +676,11 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         const auto users = m_currentFunction->users.find({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
         if (users == m_currentFunction->users.end() || users->second.empty())
             return true;
+    }
+
+    if (UnreadNilDeclaration(inst)) {
+        m_heldRegisterDefs.insert(inst);
+        return true;
     }
 
     // every temporary is read: a value nobody reads is a local's initializer, and dropping it would drop its evaluation
@@ -709,6 +729,21 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         return true;
     }
 
+    // a write over an unread nil load fills the bare `local` that load declared
+    if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && ownDef.version > 1 && !inlinedCode(inst) &&
+        SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
+        if (const auto *previous = m_currentFunction->GetDefinition({LiftedOperandType::Register, {ownDef.regIndex}, ownDef.version - 1})) {
+            bool fills = UnreadNilDeclaration(previous);
+            if (!fills && previous->operation == LiftedOperation::PHI && !m_currentFunction->users.contains({ownDef.regIndex, ownDef.version - 1}))
+                for (size_t i = 1; i < previous->operands.size() && !fills; ++i)
+                    if (previous->operands[i].type == LiftedOperandType::Register)
+                        fills = UnreadNilDeclaration(m_currentFunction->GetDefinition(previous->operands[i]));
+            if (fills) {
+                ExplainKeep(inst, "it fills a declaration's nil", previous);
+                return true;
+            }
+        }
+
     // an operand's temporary sits at or above the register its consumer writes; a value kept below it was a local
     if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && inst->operation != LiftedOperation::MOVE &&
         inst->operands[0].value.reg >= deserialized->numparams && !inlinedCode(inst))
@@ -718,6 +753,7 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             user->operands[0].type == LiftedOperandType::Register &&
             SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg) {
             ExplainKeep(inst, "its consumer writes above its register", user);
+            m_heldRegisterDefs.insert(inst);
             return true;
         }
 

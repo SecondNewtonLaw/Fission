@@ -743,6 +743,9 @@ class LocalFusion : public ASTRewriter {
             // later statement (`local x = ...` removed, then `x = ...`). Treat that first write as a
             // definition, but never move a source binding.
             name = IdentifierName(assignment->left);
+            // a store filling a bare `local` the bytecode declared is that local's value, not a temporary
+            if (const auto target = std::dynamic_pointer_cast<IdentifierExpressionNode>(assignment->left); target && target->identifier && target->identifier->bHeldRegister)
+                return false;
             sourceValue = assignment->right;
             fromAssignment = true;
             if (!sourceValue)

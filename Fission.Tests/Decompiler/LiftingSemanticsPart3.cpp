@@ -348,7 +348,7 @@ TEST_CASE("Lift: generated-name shadowing preserves global bindings", "[Decompil
                            const std::string &expected) {
         const auto output = DecompileOrFail(source, opts.optimizationLevel, static_cast<DecompilerFlags>(0), 1);
         INFO("decompiled output:\n" << output);
-        CHECK(std::regex_search(output, std::regex("const\\s+" + localName + R"(\b)")));
+        CHECK(std::regex_search(output, std::regex("(const|local)\\s+" + localName + R"(\b)")));
         CHECK_FALSE(std::regex_search(output, std::regex("local\\s+" + globalName + R"(\b)")));
 
         const auto prelude = Luau::compile(preludeSource, opts);

@@ -7003,7 +7003,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 // and attaching the following method stores to the stale value. Any value is a new binding when
                 // the old one lived in a loop (or drove a `for`) that has ended: its scope freed the register.
                 const bool constructor = inst.operation == LiftedOperation::NEWTABLE || inst.operation == LiftedOperation::DUPTABLE;
-                bool freshLocal = false;
+                bool freshLocal = false, fillsDeclaration = false;
                 if (isDefined) {
                     const auto current = SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
                     const int32_t here = BlockOf(&inst);
@@ -7126,6 +7126,12 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         isDefined = false;
                         freshLocal = true;
                     }
+                    // the bare `local` an unread nil load declared is the variable this write fills
+                    if (UnreadNilDeclaration(m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, current.version - 1}))) {
+                        isDefined = true;
+                        freshLocal = false;
+                        fillsDeclaration = true;
+                    }
                 }
                 // `x = x op y` over one register whose old value stands as its own statement updates that local
                 if (const char *symbol = BinaryOperatorSymbol(inst.operation);
@@ -7135,6 +7141,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         m_currentFunction->ssaOverrides[SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion}] =
                             ResolveVariableName(inst.operands[1], false);
                 auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(inst.operands[0])));
+                target->identifier->bHeldRegister = fillsDeclaration;
                 if (inst.operation == LiftedOperation::NEWTABLE)
                     if (const auto *setList = delayedVariadicSetList(inst); setList)
                         for (const auto *user : m_currentFunction->users.at(SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion}))

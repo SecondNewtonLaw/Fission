@@ -160,7 +160,9 @@ class LocalDeclarationSplitter : public ASTRewriter {
             if (!declaration || declaration->value || declaration->bExported)
                 continue;
             const std::string name = IdentifierName(declaration->identifier);
-            if (name.empty())
+            // the bytecode loads nil into a held declaration: folding it into its first write drops that load
+            if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
+                name.empty() || (identifier->identifier && identifier->identifier->bHeldRegister))
                 continue;
 
             Plan plan;

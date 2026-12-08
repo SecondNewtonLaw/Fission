@@ -898,3 +898,15 @@ TEST_CASE("A builtin read through a bracketed library alias does not become a fa
     CHECK_FALSE(lifting_semantics_test::Contains(dotOutput, "[\"bxor\"]"));
     CheckRecompilesIdentically(source("[\"bxor\"]"), 1);
 }
+TEST_CASE("Bare locals filled later and locals copied into a call frame keep their registers", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = GENERATE(
+        std::string("local function run(code, input)\n    local pc = 1\n    local inst, op\n    while true do\n        inst = code[pc]\n        op = inst[1]\n"
+                    "        if op == 0 then\n            return input\n        end\n        input += op\n        pc += 1\n    end\nend\n"
+                    "print(run({ { 2 }, { 3 }, { 0 } }, 1))"),
+        std::string("local function step(t, g, k)\n    local a = t[1]\n    local b = a + 1\n    while true do\n        local op = t[b]\n"
+                    "        if op == 1 then\n            local c = t[b + 1]\n            return g(t, c, b)\n        end\n        b += k\n    end\nend\n"
+                    "print(step({ 1, 1, 7 }, function(_, c, b) return c, b end, 1))")
+    );
+    CheckRecompilesIdentically(source, 1);
+    CheckTraceWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+}

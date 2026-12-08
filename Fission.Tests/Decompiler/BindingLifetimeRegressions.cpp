@@ -111,7 +111,7 @@ return migrate)LUA");
     CHECK(sameLine);
 }
 
-TEST_CASE("Effectful assert condition fuses into the call", "[Decompiler][LocalFusion]") {
+TEST_CASE("An assert condition copied into the call frame stays its local", "[Decompiler][LocalFusion]") {
     const int previousDebugLevel = fuzz::debugLevel;
     fuzz::debugLevel = 1;
     const auto result = fuzz::FullDecompile(R"LUA(local function check(buf)
@@ -123,7 +123,7 @@ return check)LUA");
     fuzz::debugLevel = previousDebugLevel;
     REQUIRE(result.code == DecompileResult::Success);
     INFO(result.output);
-    CHECK(result.output.find("assert(buffer.readi32") != std::string::npos);
+    CHECK(std::regex_search(result.output, std::regex(R"((local|const) (\w+) = buffer\.readi32\(\w+, 0\) == 1\s+assert\(\2, "bad header"\))")));
 }
 
 TEST_CASE("A held call result stays a local in the if and fuses into the return", "[Decompiler][LocalFusion]") {
