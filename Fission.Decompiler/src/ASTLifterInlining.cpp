@@ -325,7 +325,14 @@ bool ASTLifter::ClosesBeforeReturn(int32_t closeIndex) const {
     if (closeIndex < 0 || static_cast<size_t>(closeIndex) >= stream.size())
         return false;
     const int32_t block = BlockOf(&stream[closeIndex]);
-    return block >= 0 && m_currentFunction->basicBlocks[block].bTerminator == BlockTerminator::Return;
+    if (block < 0 || m_currentFunction->basicBlocks[block].bTerminator != BlockTerminator::Return)
+        return false;
+    // only a return out of a loop leaves the other iterations' paths running; the function's own exit ends the cell
+    const auto &blocks = m_currentFunction->basicBlocks;
+    return std::ranges::any_of(m_loops, [&](const LoopBody &loop) {
+        return loop.header < blocks.size() && loop.latch < blocks.size() && blocks[loop.header].lpHead && blocks[loop.latch].lpTail &&
+               blocks[loop.header].lpHead->instructionIndex <= closeIndex && closeIndex <= blocks[loop.latch].lpTail->instructionIndex;
+    });
 }
 
 bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const {

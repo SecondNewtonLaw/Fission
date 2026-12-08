@@ -1502,7 +1502,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             const auto &definitions = (*definitionsByRegisterCache)[reg];
             auto closeIndex = static_cast<int32_t>(instrs.size());
             for (const auto &[index, lowest] : analyzedFunction.lpLiftedFunction->upvalueCloses)
-                if (index >= static_cast<int32_t>(capturesEnd) && lowest <= reg) {
+                if (index >= static_cast<int32_t>(capturesEnd) && lowest <= reg && !ClosesBeforeReturn(index)) {
                     closeIndex = index;
                     break;
                 }
@@ -1586,7 +1586,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         // and later captures in the same cell only alias the binding the first one opened.
                         int32_t cellClose = static_cast<int32_t>(instrs.size());
                         for (const auto &[closeAt, lowest] : analyzedFunction.lpLiftedFunction->upvalueCloses)
-                            if (closeAt >= static_cast<int32_t>(capturesEnd) && lowest <= reg) {
+                            if (closeAt >= static_cast<int32_t>(capturesEnd) && lowest <= reg && !ClosesBeforeReturn(closeAt)) {
                                 cellClose = closeAt;
                                 break;
                             }

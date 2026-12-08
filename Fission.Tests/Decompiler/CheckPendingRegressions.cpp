@@ -1086,3 +1086,40 @@ print(f(1, 2), f(3, 5), f(8, 7), f(0, 0)))LUA";
     const int optimization = GENERATE(0, 1, 2);
     CheckTraceWith(source, optimization, GENERATE(0, 2));
 }
+
+TEST_CASE("A captured local keeps its cell when a nested loop's closure also captures it", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b)
+    local t = a
+    t = (t * 3 + t) % 9973
+    local p = #tostring(b)
+    local seq = 0
+    repeat
+        seq += 1
+        local frame = t + a
+        local function r(x)
+            p = (p * 7 + x) % 9973
+            return p
+        end
+        p = (p * 3 + r(seq)) % 9973
+        if t == a and seq ~= b then
+            return frame
+        end
+        p = (p * 7 + t) % 9973
+        local s = 0
+        repeat
+            s += 1
+            t = (t * 3 + r(10)) % 9973
+            frame = bit32.band(b % 256, 170)
+            local function g(z)
+                p = (p * 7 + z) % 9973
+                t = (t * 7 + math.ceil(frame)) % 9973
+                return z
+            end
+        until s >= 5 or t > frame
+    until seq >= 2 or frame % 3 == 0
+    return t + p
+end
+print(f(1, 2), f(3, 5), f(8, 7), f(0, 0)))LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    CheckTraceWith(source, optimization, 1);
+}
