@@ -756,6 +756,9 @@ class LocalFusion : public ASTRewriter {
             const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression);
             if (!call || !call->bIsLocalDeclaration || call->rets.size() != 1)
                 return false;
+            if (const auto result = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->rets.front());
+                result && result->identifier && result->identifier->bHeldRegister)
+                return false;
             name = IdentifierName(call->rets.front());
             auto value = Fission::MakeShared<CallExpressionNode>(*call);
             value->rets.clear();
@@ -772,9 +775,9 @@ class LocalFusion : public ASTRewriter {
             return false;
         if (declaredIdentifier && declaredIdentifier->identifier && (declaredIdentifier->identifier->bHeldRegister || declaredIdentifier->identifier->bCopiedMerge))
             return false;
-        // a for header takes a call bound; other computed bounds read better as their own local
+        // a for header takes a call bound, or the copy of a local it stages anyway; other computed bounds read better as their own local
         if (stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric && sourceValue->nodeKind != ASTNodeKind::CallExpression &&
-            sourceValue->nodeKind != ASTNodeKind::MethodCallExpression)
+            sourceValue->nodeKind != ASTNodeKind::MethodCallExpression && sourceValue->nodeKind != ASTNodeKind::IdentifierExpression)
             return false;
         // `local x = ...` truncates the varargs; inlining it into an expression changes the bytecode
         // shape of the spread even where the value is the same.

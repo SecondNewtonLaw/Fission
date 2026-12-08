@@ -2149,6 +2149,11 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             identifier && identifier->identifier && held.contains(declaration->originPc) &&
                             held.at(declaration->originPc) == identifier->identifier->name)
                             identifier->identifier->bHeldRegister = true;
+                    if (const auto expression = std::dynamic_pointer_cast<ExpressionStatementNode>(statement); expression && held.contains(expression->originPc))
+                        if (const auto call = std::dynamic_pointer_cast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1)
+                            if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->rets.front());
+                                identifier && identifier->identifier && held.at(expression->originPc) == identifier->identifier->name)
+                                identifier->identifier->bHeldRegister = true;
                     ForEachChildBlock(statement, self);
                 }
             };

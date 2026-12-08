@@ -54,6 +54,20 @@ class ScopeBlockFlattener {
         return function && function->bIsLocalDeclaration;
     }
 
+    static bool OpensNoLocal(const std::shared_ptr<Statement> &statement) {
+        if (!statement || OpensSingleLocal(statement) || std::dynamic_pointer_cast<BlockStatementNode>(statement) ||
+            std::dynamic_pointer_cast<ForNumericNode>(statement) || std::dynamic_pointer_cast<ForGeneralNode>(statement) ||
+            std::dynamic_pointer_cast<WhileStatementNode>(statement) || std::dynamic_pointer_cast<RepeatStatementNode>(statement))
+            return false;
+        std::vector<std::string> calls;
+        CollectCallDeclarations(statement, calls);
+        bool none = calls.empty();
+        ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) {
+            none = none && std::ranges::all_of(body, [](const std::shared_ptr<Statement> &inner) { return OpensNoLocal(inner) || std::dynamic_pointer_cast<ReturnStatementNode>(inner); });
+        });
+        return none;
+    }
+
     // `local name = value` whose value does not read the old binding
     static bool Redeclares(const std::shared_ptr<Statement> &statement, const std::string &name) {
         if (const auto function = std::dynamic_pointer_cast<FunctionDeclarationNode>(statement))
@@ -91,7 +105,11 @@ class ScopeBlockFlattener {
         // O1+ hands a dead local's register to the next single `local`, which the block would push a register up; flattened,
         // the block's names only need to stay unread until a redeclaration rebinds them. Several dead locals hand theirs out
         // highest first, so only a lone one keeps its order.
-        const bool reusedNext = declared.size() == 1 && index + 1 < parent.size() && OpensSingleLocal(parent[index + 1]);
+        // statements that open no local of their own leave the freed register for the next one
+        size_t next = index + 1;
+        while (next < parent.size() && OpensNoLocal(parent[next]))
+            ++next;
+        const bool reusedNext = declared.size() == 1 && next < parent.size() && OpensSingleLocal(parent[next]);
         std::vector<size_t> rebound(declared.size(), parent.size());
         if (reusedNext)
             for (size_t k = 0; k < declared.size(); ++k)

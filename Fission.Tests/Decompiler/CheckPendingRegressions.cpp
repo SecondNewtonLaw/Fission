@@ -953,3 +953,17 @@ TEST_CASE("Both arms of a test fill the same bare local before its copied return
     CHECK_FALSE(lifting_semantics_test::Contains(output, "return \"y\""));
     CheckRecompilesIdentically(source, 1);
 }
+TEST_CASE("A dead local keeps its register until the next local reuses it", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = GENERATE(
+        std::string("local function sum(t, depth)\n    local kind = type(t)\n    if kind == \"number\" then\n        return t\n    elseif kind ~= \"table\" then\n        return 0\n    end\n"
+                    "    if depth > 3 then\n        return 1\n    end\n    local keys = {}\n    for k in pairs(t) do\n        keys[#keys + 1] = k\n    end\n    return #keys\nend\n"
+                    "print(sum(5, 0), sum({ 1, 2 }, 0), sum({}, 9))"),
+        std::string("local function walk(t)\n    local limit = #t\n    for index = 1, limit do\n        print(t[index])\n    end\nend\n"
+                    "local function frames(t, size)\n    local out = {}\n    local count = math.floor(#t / size)\n    for i = 1, count do\n        out[i] = t[i]\n    end\n    return out\nend\n"
+                    "walk({ 1, 2 })\nprint(#frames({ 1, 2, 3, 4 }, 2))")
+    );
+    const auto output = DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "do\n        local"));
+    CheckRecompilesIdentically(source, 1);
+}
