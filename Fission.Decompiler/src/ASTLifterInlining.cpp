@@ -1595,9 +1595,11 @@ const ASTLifter::ValueReads &ASTLifter::CollectReads(const LiftedInstruction *de
                 reads.directRegisters = reads.registers.size();
             reads.capturedLocal |= m_referenceCapturedValues.contains({input.value.reg, input.ssaVersion});
             // single-use stands in for "inlined here"; asking ShouldInline would recurse back into this check
+            // an input already decided as materialized renders as its local's name, so its own reads stay put
             const auto *inputDef = m_currentFunction->GetDefinition(input);
+            const auto decided = inputDef ? m_shouldInlineMemo.find(inputDef) : m_shouldInlineMemo.end();
             if (inputDef && inputDef->operation != LiftedOperation::PHI && inputDef->instructionIndex < def->instructionIndex &&
-                m_currentFunction->IsSingleUse(input) && seen.insert(inputDef).second)
+                m_currentFunction->IsSingleUse(input) && (decided == m_shouldInlineMemo.end() || decided->second) && seen.insert(inputDef).second)
                 pending.push_back(inputDef);
         }
     }

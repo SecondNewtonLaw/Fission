@@ -14,6 +14,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <string>
 #include <sstream>
@@ -965,5 +966,16 @@ TEST_CASE("A dead local keeps its register until the next local reuses it", "[De
     const auto output = DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
     INFO(output);
     CHECK_FALSE(lifting_semantics_test::Contains(output, "do\n        local"));
+    CheckRecompilesIdentically(source, 1);
+}
+TEST_CASE("A long chain of updates to one local keeps every update one expression", "[Decompiler][CheckPending][Roundtrip]") {
+    std::string source = "local function damp(seed, enable)\n    local value = seed % 10007\n    local steps = 0\n    if enable then\n";
+    for (int i = 0; i < 200; ++i)
+        source += i % 3 == 2 ? std::format("        value = (value + {} * 3) % 1000003\n", i * 37)
+                             : std::format("        value = (value * {} + {}) % 1000003\n", i % 3 ? 17 : 31, i * 37);
+    source += "        steps += 1\n    end\n    return value, steps\nend\nprint(damp(12, true))";
+    const auto output = DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK_FALSE(lifting_semantics_test::Contains(output, " * 31\n"));
     CheckRecompilesIdentically(source, 1);
 }
