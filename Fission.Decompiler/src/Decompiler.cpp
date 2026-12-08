@@ -16,6 +16,7 @@
 #include "Rewriters/ConstructorResultRenamer.hpp"
 #include "Rewriters/DeadLocalEliminator.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
+#include "Rewriters/DeepChainSplitter.hpp"
 #include "Rewriters/ExportDeclarationRewriter.hpp"
 #include "Rewriters/GetterRenamer.hpp"
 #include "Rewriters/GlobalAssignmentRenamer.hpp"
@@ -1083,6 +1084,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // sink those so the binding sits at its first use instead of shifting register first-use order.
     timeRewriter("Leading Declaration Sink (late)", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
     timeRewriter("Loop Variable Write Folder", [&] { LoopVariableWriteFolder{}.Run(liftedAST.statements); });
+    timeRewriter("Deep Chain Splitter", [&] { DeepChainSplitter{}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "AST rewrites changed root statement count from {} to {}", statementsBeforeRewrite, liftedAST.statements.size()

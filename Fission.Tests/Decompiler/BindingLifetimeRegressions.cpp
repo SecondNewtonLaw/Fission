@@ -7,6 +7,7 @@
 #include "AbstractSyntaxTree/Nodes/RootNode.hpp"
 #include "IntegrationTestSupport.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
+#include "Rewriters/DeepChainSplitter.hpp"
 #include "SourceGenerator/Generator.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <regex>
@@ -438,4 +439,19 @@ TEST_CASE("Hoisting: a register assigned before every read in sibling arms is de
     INFO(carried);
     CHECK(declarations(carried) == 1);
     CHECK(carried.find("local v6") < carried.find("while true"));
+}
+TEST_CASE("An expression deeper than the compiler recursion limit is split into chunks", "[Decompiler][DeepChainSplitter]") {
+    auto identifier = Fission::MakeShared<Identifier>("x");
+    identifier->bIsGlobal = true;
+    std::shared_ptr<Expression> chain = Fission::MakeShared<IdentifierExpressionNode>(identifier);
+    for (int i = 0; i < 3000; ++i)
+        chain = Fission::MakeShared<BinaryExpressionNode>(i % 2 ? "-" : "and", chain, Fission::MakeShared<NumberLiteralNode>(1));
+    std::vector<std::shared_ptr<Statement>> statements{Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{chain})};
+    DeepChainSplitter{}.Run(statements);
+    RootNode root{statements};
+    const auto output = SourceGenerator{}.GenerateSource(&root);
+    CHECK(output.starts_with("local chain = "));
+    const auto bytecode = Luau::compile(output);
+    REQUIRE(!bytecode.empty());
+    CHECK(bytecode[0] != 0);
 }
