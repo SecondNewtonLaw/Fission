@@ -485,15 +485,6 @@ class IfChainSimplifier : public ASTRewriter {
         }
     }
 
-    static std::string RenderBody(const std::shared_ptr<BlockStatementNode> &body) {
-        SourceGenerator generator;
-        if (body)
-            for (const auto &stmt : body->body)
-                if (stmt)
-                    stmt->Accept(&generator);
-        return generator.buffer.str();
-    }
-
     static bool MayHaveEffects(const std::shared_ptr<Expression> &expression) {
         if (!expression)
             return false;
@@ -518,7 +509,43 @@ class IfChainSimplifier : public ASTRewriter {
     }
 
     static bool SameBody(const std::shared_ptr<BlockStatementNode> &lhs, const std::shared_ptr<BlockStatementNode> &rhs) {
-        return lhs && rhs && !lhs->body.empty() && RenderBody(lhs) == RenderBody(rhs);
+        if (!lhs || !rhs || lhs->body.empty() || lhs->body.size() != rhs->body.size())
+            return false;
+        // rendering a chain arm renders everything nested in it; differing statement kinds settle most pairs first
+        for (size_t i = 0; i < lhs->body.size(); ++i)
+            if (!lhs->body[i] || !rhs->body[i] || lhs->body[i]->nodeKind != rhs->body[i]->nodeKind)
+                return false;
+        for (size_t i = 0; i < lhs->body.size(); ++i)
+            if (!SameStatement(lhs->body[i], rhs->body[i]))
+                return false;
+        return true;
+    }
+
+    // an if renders from its condition and arms alone, so a differing condition settles it before either nested arm renders
+    static bool SameStatement(const std::shared_ptr<Statement> &lhs, const std::shared_ptr<Statement> &rhs) {
+        if (lhs == rhs)
+            return true;
+        const auto left = NodeCast<IfStatementNode>(lhs), right = NodeCast<IfStatementNode>(rhs);
+        if (!left || !right || !left->thenBranch || !right->thenBranch)
+            return Render(lhs) == Render(rhs);
+        // an absent and an empty arm both render as nothing
+        const auto sameArm = [](const std::shared_ptr<BlockStatementNode> &a, const std::shared_ptr<BlockStatementNode> &b) {
+            const bool emptyA = !a || a->body.empty(), emptyB = !b || b->body.empty();
+            if (emptyA || emptyB)
+                return emptyA == emptyB;
+            return SameBody(a, b);
+        };
+        if (!left->condition || !right->condition) {
+            if (left->condition != right->condition)
+                return false;
+        } else {
+            SourceGenerator a, b;
+            left->condition->Accept(&a);
+            right->condition->Accept(&b);
+            if (a.buffer.str() != b.buffer.str())
+                return false;
+        }
+        return sameArm(left->thenBranch, right->thenBranch) && sameArm(left->elseBranch, right->elseBranch);
     }
 
     // `not X` -> X; comparisons flip; anything else is wrapped in `not (...)`.

@@ -59,6 +59,9 @@ struct ASTLifterFunctionState {
     // Preorder entry/exit of each block in the dominator tree (-1 when unreached), and the block owning each phi.
     std::vector<std::pair<int32_t, int32_t>> m_dominatorIntervals;
     boost::unordered_flat_map<const LiftedInstruction *, int32_t> m_phiBlocks;
+    // Ascending SSA versions of each register defined per block, keyed (reg << 32 | block), and each block's idom.
+    boost::unordered_flat_map<uint64_t, std::vector<int32_t>> m_versionsByRegBlock;
+    std::vector<int32_t> m_idoms;
     // Blocks reachable forward from a merge candidate, per candidate.
     std::unordered_map<uint32_t, boost::unordered_flat_set<uint32_t>> m_forwardReach;
     // Registers declared ahead of a loop whose break arms first write them; their first version assigns.
@@ -466,6 +469,7 @@ class ASTLifter : private ASTLifterFunctionState {
     bool BlockDominates(int32_t dominator, int32_t block);
     int32_t DefinitionBlock(const LiftedInstruction *definition);
     const LiftedInstruction *ReachingDefinition(const SSARef &current, int32_t here);
+    bool OnlyBoundsNumericFor(const LiftedOperand &target);
     // whether `def` is the nil a bare `local x` loads, read by nothing but merges nothing reads
     bool UnreadNilDeclaration(const LiftedInstruction *def) const;
     // whether `object.key` names a builtin of a library alias that no FASTCALL in scope invokes, so the source indexed it with brackets

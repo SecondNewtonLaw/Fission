@@ -140,7 +140,8 @@ inline ControlFlowTask::FinalAwaiter ControlFlowTask::promise_type::final_suspen
 // single-use value whose one user is a call-family op consuming it as a non-callee arg.
 // gates inlining a closure into the call site (`foo(function() ... end)`).
 // A value only a numeric for reads sits in that loop's hidden bound register; it is never a write to an older local.
-static bool OnlyBoundsNumericFor(const AnalyzedFunction &func, const LiftedOperand &target) {
+bool ASTLifter::OnlyBoundsNumericFor(const LiftedOperand &target) {
+    const auto &func = *m_currentFunction;
     if (target.type != LiftedOperandType::Register || target.value.reg < func.lpLiftedFunction->lpDeserialized->numparams)
         return false;
     const auto users = func.users.find({target.value.reg, target.ssaVersion});
@@ -149,14 +150,17 @@ static bool OnlyBoundsNumericFor(const AnalyzedFunction &func, const LiftedOpera
     return std::ranges::all_of(users->second, [&](const LiftedInstruction *user) {
         if (user->operation == LiftedOperation::FORNPREP || user->operation == LiftedOperation::FORNLOOP)
             return true;
+        if (user->operation != LiftedOperation::PHI)
+            return false;
         // the prep block also merges loop-carried locals; only its own limit/step/index registers are bounds
-        return user->operation == LiftedOperation::PHI && std::ranges::any_of(func.basicBlocks, [&](const BasicBlock &block) {
-                   if (!block.lpTail || block.lpTail->operation != LiftedOperation::FORNPREP || block.lpTail->operands.empty())
-                       return false;
-                   const int32_t base = block.lpTail->operands[0].value.reg;
-                   return user->operands[0].value.reg >= base && user->operands[0].value.reg <= base + 2 &&
-                          std::ranges::any_of(block.phiNodes, [&](const LiftedInstruction &phi) { return &phi == user; });
-               });
+        const int32_t owner = DefinitionBlock(user);
+        if (owner < 0 || static_cast<size_t>(owner) >= func.basicBlocks.size())
+            return false;
+        const auto *prep = func.basicBlocks[owner].lpTail;
+        if (!prep || prep->operation != LiftedOperation::FORNPREP || prep->operands.empty())
+            return false;
+        const int32_t base = prep->operands[0].value.reg;
+        return user->operands[0].value.reg >= base && user->operands[0].value.reg <= base + 2;
     });
 }
 
@@ -6949,7 +6953,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
         case LiftedOperation::MOVE: {
             const bool isNewDef = (!m_definedRegisters.contains(inst.operands[0].value.reg) && !AssignsCapturedOrphan(inst)) ||
                                   DeclaresLocal(inst, inst.operands[0]) ||
-                                  (OnlyBoundsNumericFor(*m_currentFunction, inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg));
+                                  (OnlyBoundsNumericFor(inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg));
             m_definedRegisters.insert(inst.operands[0].value.reg);
 
             auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(inst.operands[0])));
@@ -7133,7 +7137,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                                        });
                             });
                     if ((startsNewBinding && scopeEnded) ||
-                        (OnlyBoundsNumericFor(*m_currentFunction, inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg)))
+                        (OnlyBoundsNumericFor(inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg)))
                         isDefined = false;
                     freshLocal = startsNewBinding && reusedDeadLocal;
                     // a write assigns an enclosing local only when one of the register's older named values is defined

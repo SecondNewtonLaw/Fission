@@ -158,7 +158,8 @@ class LocalFusion : public ASTRewriter {
         if (!expression)
             return;
         if (expression->nodeKind == ASTNodeKind::IdentifierExpression) {
-            if (IdentifierName(expression) == name) {
+            const auto &identifier = std::static_pointer_cast<IdentifierExpressionNode>(expression)->identifier;
+            if (identifier && identifier->name == name) {
                 if (read)
                     ++usage.reads;
                 else

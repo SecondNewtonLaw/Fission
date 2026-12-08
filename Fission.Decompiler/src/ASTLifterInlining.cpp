@@ -270,12 +270,30 @@ int32_t ASTLifter::DefinitionBlock(const LiftedInstruction *definition) {
     const auto found = m_phiBlocks.find(definition);
     return found == m_phiBlocks.end() ? -1 : found->second;
 }
-// versions are numbered in dominator-tree order, so the newest older version whose block dominates `here` reaches it
+// versions are numbered in dominator-tree order, so the newest older version whose block dominates `here` reaches it:
+// a deeper dominator's versions all follow its ancestors', so the first block up the idom chain holding one wins
 const LiftedInstruction *ASTLifter::ReachingDefinition(const SSARef &current, int32_t here) {
-    for (int32_t version = current.version - 1; version >= 1; --version) {
-        const auto *older = m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, version});
-        if (const int32_t there = older ? DefinitionBlock(older) : -1; there >= 0 && BlockDominates(there, here))
-            return older;
+    if (here < 0 || !BlockDominates(here, here))
+        return nullptr;
+    if (m_idoms.size() != m_currentFunction->basicBlocks.size()) {
+        m_idoms.assign(m_currentFunction->basicBlocks.size(), -1);
+        for (const auto &[id, info] : *m_dominators)
+            if (id >= 0 && static_cast<size_t>(id) < m_idoms.size() && info.idom != id)
+                m_idoms[id] = info.idom;
+        m_versionsByRegBlock.clear();
+        for (const auto &[ref, definition] : m_currentFunction->definitionMap)
+            if (const int32_t block = definition && ref.version >= 1 ? DefinitionBlock(definition) : -1; block >= 0)
+                m_versionsByRegBlock[(static_cast<uint64_t>(ref.regIndex) << 32) | static_cast<uint32_t>(block)].push_back(ref.version);
+        for (auto &[key, versions] : m_versionsByRegBlock)
+            std::ranges::sort(versions);
+    }
+    for (int32_t block = here; block >= 0 && static_cast<size_t>(block) < m_idoms.size(); block = m_idoms[block]) {
+        const auto found = m_versionsByRegBlock.find((static_cast<uint64_t>(current.regIndex) << 32) | static_cast<uint32_t>(block));
+        if (found == m_versionsByRegBlock.end())
+            continue;
+        const auto older = std::ranges::lower_bound(found->second, current.version);
+        if (older != found->second.begin())
+            return m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, *std::prev(older)});
     }
     return nullptr;
 }

@@ -1338,22 +1338,35 @@ class DeclarationHoister {
     // Scoped name resolution for closure mentions: a read resolves to a binding declared in the
     // function (parameter, local, call result, loop variable, local function) when it is in scope at
     // the read. Only reads that stay unresolved reach an enclosing function or global.
-    using ScopeChain = std::vector<std::unordered_set<std::string>>;
+    // per-frame declarations plus how many open frames declare each name, so a lookup is one probe at any depth
+    struct ScopeChain {
+        std::vector<std::unordered_set<std::string>> frames;
+        std::unordered_map<std::string, uint32_t> active;
+        explicit ScopeChain(size_t depth) : frames(depth) {}
+        void Declare(const std::string &name) {
+            if (frames.back().insert(name).second)
+                ++active[name];
+        }
+        void Pop() {
+            for (const auto &name : frames.back())
+                if (const auto it = active.find(name); it != active.end() && --it->second == 0)
+                    active.erase(it);
+            frames.pop_back();
+        }
+    };
 
     // an inner scope lives exactly as long as its walk; outer scopes are never written while it is open
     struct ScopePush {
         ScopeChain &scopes;
-        explicit ScopePush(ScopeChain &chain) : scopes(chain) { scopes.emplace_back(); }
-        ~ScopePush() { scopes.pop_back(); }
+        explicit ScopePush(ScopeChain &chain) : scopes(chain) { scopes.frames.emplace_back(); }
+        ~ScopePush() { scopes.Pop(); }
     };
 
-    static bool IsActive(const ScopeChain &scopes, const std::string &name) {
-        return std::ranges::any_of(scopes, [&](const auto &scope) { return scope.contains(name); });
-    }
+    static bool IsActive(const ScopeChain &scopes, const std::string &name) { return scopes.active.contains(name); }
 
     static void DeclareName(ScopeChain &scopes, const std::shared_ptr<Expression> &identifier) {
         if (const auto id = NodeCast<IdentifierExpressionNode>(identifier); id && id->identifier)
-            scopes.back().insert(id->identifier->name);
+            scopes.Declare(id->identifier->name);
     }
 
     static void DeclareFunctionArguments(const FunctionDeclarationNode &fn, ScopeChain &scopes) {
@@ -1545,7 +1558,7 @@ class DeclarationHoister {
             const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(statement);
             if (fn->bIsLocalDeclaration) {
                 if (!fn->functionName.empty())
-                    scopes.back().insert(fn->functionName);
+                    scopes.Declare(fn->functionName);
             }
             if (fn->lpFunctionBody) {
                 const ScopePush push{scopes};
