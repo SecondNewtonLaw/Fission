@@ -986,6 +986,30 @@ TEST_CASE("Integration: block-shuffled chunks lift like the compiler's layout", 
     }
 }
 
+TEST_CASE("Integration: junk around loops and branches lifts like the plain program", "[Decompiler][HardTier][Loops][Integration][Rosetta]") {
+    // control_flow at O2g1+x4 (opaque predicates, glue jumps shared across chains, latches into shuffled bodies),
+    // control_flow at O1g0+x2 (a NOP between FORNPREP and the body the latch resumes past) and iterators at
+    // O0g0+x1 (a `while true` load that skips a NOP)
+    fuzz::EnableLuauFlags();
+    const std::pair<const char *, Luau::CompileOptions> fixtures[] = {
+        {"opaque_shared_glue_elseif", Luau::CompileOptions{2, 1}},
+        {"nop_between_prep_and_body", Luau::CompileOptions{1, 0}},
+        {"loadb_skips_nop_while_true", Luau::CompileOptions{0, 0}},
+    };
+    for (const auto &[fixture, options] : fixtures) {
+        INFO(fixture);
+        std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/" + fixture + ".luauc", std::ios::binary);
+        REQUIRE(input);
+        const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        REQUIRE_FALSE(bytecode.empty());
+
+        Decompiler decompiler;
+        const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OmitFissionComments);
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        integration_test::CheckOutput(bytecode, result.decompilationOutput, options, "math.randomseed(0)");
+    }
+}
+
 TEST_CASE("Integration: a short-circuit and keeps the statement after its body", "[Decompiler][Conditioner][Integration][Rosetta]") {
     // O1g1+x2 bytecode for a loop whose body is `if A and B then X end; REST`. With the merge block
     // lost to the shuffle, REST used to be duplicated into both arms of `if A then ... else REST end`

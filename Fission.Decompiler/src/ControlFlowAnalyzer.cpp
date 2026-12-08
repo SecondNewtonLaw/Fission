@@ -9,6 +9,7 @@
 #include "SSABuilder.hpp"
 #include "SafetyGuard.hpp"
 
+#include <bitset>
 #include <libassert/assert.hpp>
 
 bool ControlFlowAnalyzer::IsTerminator(LiftedOperation operation) {
@@ -122,6 +123,18 @@ void ControlFlowAnalyzer::LinkBasicBlocks(std::vector<BasicBlock> &blocks) {
                 currentBlock.bType == BlockType::LoopLatch) {
                 int32_t offset = GetJumpOffset(currentBlock.lpTail);
                 LiftedInstruction *target = (currentBlock.lpTail) + offset;
+                // the back-edge resumes one word past its operand, so NOPs between the prep and there run only on entry
+                for (auto *cursor = target; cursor > blocks.front().lpHead && cursor->operation == LiftedOperation::NOP;) {
+                    --cursor;
+                    const auto operation = cursor->operation;
+                    if ((operation == LiftedOperation::FORNPREP || operation == LiftedOperation::FORGPREP || operation == LiftedOperation::FORGPREP_INEXT ||
+                         operation == LiftedOperation::FORGPREP_NEXT) &&
+                        !cursor->operands.empty() && !currentBlock.lpTail->operands.empty() &&
+                        cursor->operands[0].value.reg == currentBlock.lpTail->operands[0].value.reg && leaderToBlockId.contains(cursor)) {
+                        target = cursor;
+                        break;
+                    }
+                }
                 LiftedInstruction *header = target;
 
                 // In the canonical layout the back-edge lands on the FORxPREP word. A shuffled layout
@@ -1695,31 +1708,72 @@ bool ControlFlowAnalyzer::NormalizeLayout(AnalyzedFunction &func) {
     }
 
     const auto size = static_cast<int32_t>(instructions.size());
+    // a latch operand names the word before the body, which is the prep only in compiler layout
+    const auto latchBias = [&](LiftedOperation operation) {
+        return operation == LiftedOperation::FORNLOOP || operation == LiftedOperation::FORGLOOP ? 1 : 0;
+    };
     const auto targetOf = [&](int32_t at) -> std::optional<int32_t> {
         const auto &instruction = instructions[at];
         const auto jump = JumpOperand(instruction.operation);
         if (!jump || instruction.operands.size() <= jump->first)
             return std::nullopt;
-        const int32_t target = at + instruction.operands[jump->first].value.imm.n + jump->second;
+        const int32_t target = at + instruction.operands[jump->first].value.imm.n + jump->second + latchBias(instruction.operation);
         return target >= 0 && target < size ? std::optional{target} : std::nullopt;
     };
+    // a glue jump several chains share says nothing about where any one of them goes
+    const auto resolve = [&](int32_t at) {
+        auto target = targetOf(at);
+        for (int hops = 0; target && hops < 8 && instructions[*target].operation == LiftedOperation::JUMP && *target != at; ++hops)
+            if (const auto next = targetOf(*target))
+                target = next;
+            else
+                break;
+        return target;
+    };
 
+    const auto ends = [&](int32_t at) {
+        const auto operation = instructions[at].operation;
+        return operation == LiftedOperation::JUMP || operation == LiftedOperation::LOADNJUMP || operation == LiftedOperation::RETURN;
+    };
     std::vector<int32_t> chainOf(size);
     std::vector<std::pair<int32_t, int32_t>> chains; // [begin, end)
-    for (int32_t at = 0, begin = 0; at < size; ++at) {
-        chainOf[at] = static_cast<int32_t>(chains.size());
-        const auto operation = instructions[at].operation;
-        if (operation == LiftedOperation::JUMP || operation == LiftedOperation::LOADNJUMP || operation == LiftedOperation::RETURN || at + 1 == size) {
-            chains.emplace_back(begin, at + 1);
-            begin = at + 1;
+    const auto partition = [&](const std::vector<uint8_t> &split) {
+        chains.clear();
+        for (int32_t at = 0, begin = 0; at < size; ++at) {
+            chainOf[at] = static_cast<int32_t>(chains.size());
+            if (ends(at) || at + 1 == size || split[at + 1]) {
+                chains.emplace_back(begin, at + 1);
+                begin = at + 1;
+            }
         }
+    };
+    {
+        // a join that other chains jump into must be free to move away from the code falling into it
+        std::vector<uint8_t> split(size, 0);
+        partition(split);
+        for (int32_t at = 0; at < size; ++at)
+            if (const auto target = resolve(at); target && chainOf[*target] != chainOf[at] && chains[chainOf[*target]].first != *target)
+                split[*target] = 1;
+        partition(split);
     }
+    const auto fallsInto = [&](size_t chain) {
+        return chain + 1 < chains.size() && !ends(chains[chain].second - 1) ? static_cast<int32_t>(chain + 1) : -1;
+    };
 
     std::vector<std::vector<int32_t>> successors(chains.size());
-    for (size_t chain = 0; chain < chains.size(); ++chain)
+    for (size_t chain = 0; chain < chains.size(); ++chain) {
+        // the latch a generic-for prep enters must be reached through the body, or the body lands after the loop
+        std::vector<int32_t> latches;
         for (int32_t at = chains[chain].first; at < chains[chain].second; ++at)
-            if (const auto target = targetOf(at))
-                successors[chain].push_back(chainOf[*target]);
+            if (const auto target = resolve(at)) {
+                const auto operation = instructions[at].operation;
+                const bool prep = operation == LiftedOperation::FORGPREP || operation == LiftedOperation::FORGPREP_INEXT || operation == LiftedOperation::FORGPREP_NEXT;
+                (prep ? latches : successors[chain]).push_back(chainOf[*target]);
+            }
+        if (const auto next = fallsInto(chain); next != -1)
+            successors[chain].push_back(next);
+        successors[chain].insert(successors[chain].end(), latches.begin(), latches.end());
+    }
 
     std::vector<int32_t> postorder;
     std::vector<uint8_t> seen(chains.size(), 0);
@@ -1744,26 +1798,36 @@ bool ControlFlowAnalyzer::NormalizeLayout(AnalyzedFunction &func) {
             order.push_back(chain);
 
     // the glue jump ending a chain disappears when the chain it joins now follows; a jump to the glue lands there too
-    std::vector<int32_t> moved(size), origin;
+    std::vector<int32_t> moved(size), origin, forced;
     std::vector<LiftedInstruction> rebuilt;
     rebuilt.reserve(size);
     origin.reserve(size);
+    forced.reserve(size);
     for (size_t index = 0; index < order.size(); ++index) {
         const auto [begin, end] = chains[order[index]];
+        const bool hasNext = index + 1 < order.size();
         for (int32_t at = begin; at < end; ++at) {
             moved[at] = static_cast<int32_t>(rebuilt.size());
-            if (at + 1 == end && index + 1 < order.size() && instructions[at].operation == LiftedOperation::JUMP && targetOf(at) == chains[order[index + 1]].first)
+            if (at + 1 == end && hasNext && instructions[at].operation == LiftedOperation::JUMP && resolve(at) == chains[order[index + 1]].first)
                 continue;
             origin.push_back(at);
+            forced.push_back(-1);
             rebuilt.push_back(instructions[at]);
+        }
+        if (const auto next = fallsInto(order[index]); next != -1 && (!hasNext || order[index + 1] != next)) {
+            LiftedOperand offset{};
+            offset.type = LiftedOperandType::ImmediateInteger;
+            rebuilt.push_back(LiftedInstruction{LiftedOperation::JUMP, 0, {offset}});
+            origin.push_back(end - 1);
+            forced.push_back(chains[next].first);
         }
     }
     const auto newSize = static_cast<int32_t>(rebuilt.size());
     for (int32_t at = 0; at < newSize; ++at) {
         auto &instruction = rebuilt[at];
-        if (const auto target = targetOf(origin[at])) {
+        if (const auto target = forced[at] != -1 ? std::optional{forced[at]} : resolve(origin[at])) {
             const auto jump = *JumpOperand(instruction.operation);
-            instruction.operands[jump.first].value.imm.n = moved[*target] - at - jump.second;
+            instruction.operands[jump.first].value.imm.n = moved[*target] - at - jump.second - latchBias(instruction.operation);
         }
         instruction.instructionIndex = at;
     }
@@ -1810,9 +1874,37 @@ bool ControlFlowAnalyzer::NormalizeLayout(AnalyzedFunction &func) {
     return true;
 }
 
+// A LOADB that skips only NOPs is a plain load, and splitting its block there hides `while true` and friends.
+static bool DropNopSkips(LiftedFunction &lifted) {
+    auto &instructions = lifted.instructions;
+    bool changed = false;
+    for (size_t at = 0; at < instructions.size(); ++at) {
+        auto &instruction = instructions[at];
+        if (instruction.operation != LiftedOperation::LOADNJUMP || instruction.operands.size() < 3)
+            continue;
+        const int64_t target = static_cast<int64_t>(at) + instruction.operands[2].value.imm.n;
+        if (target <= static_cast<int64_t>(at) || target > static_cast<int64_t>(instructions.size()) ||
+            !std::all_of(instructions.begin() + static_cast<ptrdiff_t>(at) + 1, instructions.begin() + target, [](const LiftedInstruction &skipped) {
+                return skipped.operation == LiftedOperation::NOP;
+            }))
+            continue;
+        instruction.operation = LiftedOperation::LOAD;
+        instruction.operands.resize(2);
+        changed = true;
+    }
+    return changed;
+}
+
 void ControlFlowAnalyzer::DetermineBasicBlocksInternalAdvanced(AnalyzedFunction &func) {
     SetDebugFunction(func.lpLiftedFunction);
+    if (DropNopSkips(*func.lpLiftedFunction))
+        func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
     this->LinkBasicBlocks(func.basicBlocks);
+    // layout follows edges, so the ones opaque predicates fake go first
+    if (this->FoldConstantBranches(func)) {
+        func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
+        this->LinkBasicBlocks(func.basicBlocks);
+    }
     if (this->NormalizeLayout(func)) {
         func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
         this->LinkBasicBlocks(func.basicBlocks);
@@ -2037,8 +2129,204 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func) {
     if (blocks.empty())
         return false;
 
-    // source-level constant tests (`if not true`, `until false`, `true and x`) stay as written; only a cycle
-    // entered past its header, which opaque predicates guarding junk create, needs the dead edges gone
+    // source-level constant tests (`if not true`, `until false`, `true and x`) stay as written. Opaque predicates
+    // guarding junk are folded: they enter cycles past their header, or test scratch registers nothing but constant
+    // loads, arithmetic among themselves and branches ever touch
+    bool irreducible = false;
+    std::bitset<256> scratch;
+    std::vector<uint8_t> reachable(blocks.size(), 0);
+    {
+        const auto isBranch = [](LiftedOperation operation) {
+            switch (operation) {
+            case LiftedOperation::JUMPIF:
+            case LiftedOperation::JUMPIFNOT:
+            case LiftedOperation::JUMPIFEQ:
+            case LiftedOperation::JUMPIFLE:
+            case LiftedOperation::JUMPIFLT:
+            case LiftedOperation::JUMPIFNOTEQ:
+            case LiftedOperation::JUMPIFNOTLE:
+            case LiftedOperation::JUMPIFNOTLT:
+                return true;
+            default:
+                return false;
+            }
+        };
+        const auto predicateOp = [&](const LiftedInstruction &instruction) {
+            switch (instruction.operation) {
+            case LiftedOperation::LOAD:
+                return instruction.operands.size() >= 2 && instruction.operands[1].type != LiftedOperandType::Register;
+            case LiftedOperation::MOVE:
+            case LiftedOperation::NOT:
+            case LiftedOperation::ADD:
+            case LiftedOperation::SUB:
+            case LiftedOperation::MUL:
+            case LiftedOperation::ADDK:
+            case LiftedOperation::SUBK:
+            case LiftedOperation::MULK:
+                return true;
+            default:
+                return isBranch(instruction.operation);
+            }
+        };
+        // the highest register code other than a would-be predicate names; an open range (a multret list) runs to it
+        int32_t highestNamed = -1;
+        for (const auto &instruction : func.lpLiftedFunction->instructions)
+            if (!predicateOp(instruction))
+                for (const auto &operand : instruction.operands)
+                    if (operand.type == LiftedOperandType::Register)
+                        highestNamed = (std::max)(highestNamed, static_cast<int32_t>(operand.value.reg));
+        // every register an instruction may read or write
+        const auto touch = [&](const LiftedInstruction &instruction, std::bitset<256> &out) {
+            int32_t lowest = 256;
+            for (const auto &operand : instruction.operands)
+                if (operand.type == LiftedOperandType::Register) {
+                    out.set(operand.value.reg);
+                    lowest = (std::min)(lowest, static_cast<int32_t>(operand.value.reg));
+                }
+            const auto span = [&](int32_t from, int32_t count) {
+                for (int32_t reg = (std::max)(from, 0); reg < from + count && reg < 256; ++reg)
+                    out.set(reg);
+            };
+            const auto immediate = [&](size_t index) { return index < instruction.operands.size() ? instruction.operands[index].value.imm.n : -1; };
+            const int32_t base = lowest;
+            switch (instruction.operation) {
+            case LiftedOperation::CALL:
+                if (immediate(1) > 0 && immediate(2) > 0) {
+                    span(base, (std::max)(immediate(1), immediate(2) - 1));
+                    return;
+                }
+                break;
+            case LiftedOperation::RETURN:
+                if (immediate(1) > 0) {
+                    span(base, immediate(1) - 1);
+                    return;
+                }
+                break;
+            case LiftedOperation::NAMECALL:
+                span(base, 2);
+                return;
+            case LiftedOperation::FORNPREP:
+            case LiftedOperation::FORNLOOP:
+            case LiftedOperation::FORGPREP:
+            case LiftedOperation::FORGPREP_INEXT:
+            case LiftedOperation::FORGPREP_NEXT:
+                span(base, 3);
+                return;
+            case LiftedOperation::FORGLOOP:
+                span(base, 3 + static_cast<int32_t>(static_cast<uint32_t>(immediate(2)) & 0xFF));
+                return;
+            default:
+                break;
+            }
+            switch (instruction.operation) {
+            case LiftedOperation::NOP:
+            case LiftedOperation::LOAD:
+            case LiftedOperation::LOADNJUMP:
+            case LiftedOperation::MOVE:
+            case LiftedOperation::GETGLOBAL:
+            case LiftedOperation::SETGLOBAL:
+            case LiftedOperation::GETUPVAL:
+            case LiftedOperation::SETUPVAL:
+            case LiftedOperation::GETIMPORT:
+            case LiftedOperation::GETTABLE:
+            case LiftedOperation::SETTABLE:
+            case LiftedOperation::GETTABLEKS:
+            case LiftedOperation::SETTABLEKS:
+            case LiftedOperation::GETTABLEN:
+            case LiftedOperation::SETTABLEN:
+            case LiftedOperation::NEWCLOSURE:
+            case LiftedOperation::DUPCLOSURE:
+            case LiftedOperation::NEWTABLE:
+            case LiftedOperation::DUPTABLE:
+            case LiftedOperation::CAPTURE:
+            case LiftedOperation::JUMP:
+            case LiftedOperation::JUMPIF:
+            case LiftedOperation::JUMPIFNOT:
+            case LiftedOperation::JUMPIFEQ:
+            case LiftedOperation::JUMPIFLE:
+            case LiftedOperation::JUMPIFLT:
+            case LiftedOperation::JUMPIFNOTEQ:
+            case LiftedOperation::JUMPIFNOTLE:
+            case LiftedOperation::JUMPIFNOTLT:
+            case LiftedOperation::JUMPXEQK:
+            case LiftedOperation::ADD:
+            case LiftedOperation::SUB:
+            case LiftedOperation::MUL:
+            case LiftedOperation::DIV:
+            case LiftedOperation::MOD:
+            case LiftedOperation::POW:
+            case LiftedOperation::IDIV:
+            case LiftedOperation::ADDK:
+            case LiftedOperation::SUBK:
+            case LiftedOperation::MULK:
+            case LiftedOperation::DIVK:
+            case LiftedOperation::MODK:
+            case LiftedOperation::POWK:
+            case LiftedOperation::IDIVK:
+            case LiftedOperation::SUBRK:
+            case LiftedOperation::DIVRK:
+            case LiftedOperation::AND:
+            case LiftedOperation::OR:
+            case LiftedOperation::ANDK:
+            case LiftedOperation::ORK:
+            case LiftedOperation::NOT:
+            case LiftedOperation::MINUS:
+            case LiftedOperation::LENGTH:
+            case LiftedOperation::PREPVARARGS:
+                return;
+            default:
+                break;
+            }
+            for (int32_t reg = lowest; reg <= highestNamed && reg < 256; ++reg)
+                out.set(reg);
+        };
+        std::vector<uint32_t> pending{0};
+        reachable[0] = 1;
+        while (!pending.empty()) {
+            const uint32_t id = pending.back();
+            pending.pop_back();
+            for (const uint32_t succ : blocks[id].successors)
+                if (succ < blocks.size() && !reachable[succ]) {
+                    reachable[succ] = 1;
+                    pending.push_back(succ);
+                }
+        }
+        scratch.set();
+        for (uint32_t reg = 0; reg < func.lpLiftedFunction->numparams && reg < 256; ++reg)
+            scratch.reset(reg);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t id = 0; id < blocks.size(); ++id) {
+                if (!reachable[id] || !blocks[id].lpHead)
+                    continue;
+                for (const auto *instruction = blocks[id].lpHead; instruction <= blocks[id].lpTail; ++instruction) {
+                    std::bitset<256> used;
+                    touch(*instruction, used);
+                    if ((used & ~scratch).none() && predicateOp(*instruction))
+                        continue;
+                    if ((used & scratch).any()) {
+                        scratch &= ~used;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    const auto testsScratch = [&](const BasicBlock &block) {
+        if (block.dwBlockId >= reachable.size() || !reachable[block.dwBlockId])
+            return false;
+        const auto *branch = block.lpTail;
+        if (!branch || branch->operands.empty())
+            return false;
+        bool any = false;
+        for (const auto &operand : branch->operands)
+            if (operand.type == LiftedOperandType::Register) {
+                if (!scratch.test(operand.value.reg))
+                    return false;
+                any = true;
+            }
+        return any;
+    };
     {
         const auto dominators = AnalyzeDenominators(func);
         const auto dominates = [&](int32_t ancestor, int32_t block) {
@@ -2053,7 +2341,6 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func) {
         std::vector<uint8_t> state(blocks.size(), 0); // 0 unseen, 1 on the DFS stack, 2 done
         std::vector<std::pair<uint32_t, size_t>> stack{{0, 0}};
         state[0] = 1;
-        bool irreducible = false;
         while (!stack.empty() && !irreducible) {
             auto &[id, next] = stack.back();
             if (next == blocks[id].successors.size()) {
@@ -2071,7 +2358,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func) {
                 stack.emplace_back(succ, 0);
             }
         }
-        if (!irreducible)
+        if (!irreducible && std::ranges::none_of(blocks, testsScratch))
             return false;
     }
 
@@ -2264,7 +2551,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func) {
     bool changed = false;
     for (size_t id = 0; id < blocks.size(); ++id) {
         auto &block = blocks[id];
-        if (!in[id])
+        if (!in[id] || (!irreducible && !testsScratch(block)))
             continue;
         const auto decision = decide(block, transfer(block, *in[id]));
         if (!decision)
@@ -2281,6 +2568,34 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func) {
         }
         Explain(block, "optimize: branch operands are known constants on every path here; always {}", *decision ? "taken" : "falls through");
         changed = true;
+    }
+
+    // with every test of the scratch registers gone, what computed them is dead
+    if (changed && scratch.any() &&
+        std::ranges::none_of(blocks, [&](const BasicBlock &block) { return in[block.dwBlockId] && testsScratch(block); })) {
+        for (auto &instruction : func.lpLiftedFunction->instructions) {
+            switch (instruction.operation) {
+            case LiftedOperation::LOAD:
+            case LiftedOperation::MOVE:
+            case LiftedOperation::NOT:
+            case LiftedOperation::ADD:
+            case LiftedOperation::SUB:
+            case LiftedOperation::MUL:
+            case LiftedOperation::ADDK:
+            case LiftedOperation::SUBK:
+            case LiftedOperation::MULK:
+                break;
+            default:
+                continue;
+            }
+            if (!instruction.operands.empty() && instruction.operands[0].type == LiftedOperandType::Register && scratch.test(instruction.operands[0].value.reg) &&
+                std::ranges::all_of(instruction.operands, [&](const LiftedOperand &operand) {
+                    return operand.type != LiftedOperandType::Register || scratch.test(operand.value.reg);
+                })) {
+                instruction.operation = LiftedOperation::NOP;
+                instruction.operands.clear();
+            }
+        }
     }
     return changed;
 }
