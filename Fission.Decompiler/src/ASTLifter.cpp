@@ -6155,7 +6155,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // to a fixed count by the bytecode, so it needs `(f())` parens to not tail-spread on recompile.
             bool lastIsMultretSpread = false;
             const LiftedInstruction *lastRetDef = nullptr; // def of the last return value, for the IsMultretCall gate
-            bool earlierReadsUpvalueOrGlobal = false;
+            // latest instruction an earlier return value read an upvalue or global at; -1 when none did
+            int32_t earlierObservableRead = -1;
             const auto metamethodCapable = [](LiftedOperation op) {
                 switch (op) {
                 case LiftedOperation::ADD:
@@ -6208,11 +6209,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                             break;
                         }
                     }
-                    // An earlier return value that reads an upvalue/global can be observed by a
-                    // metamethod the later value invokes (`return calls, result.value`). Inlining the
-                    // later chain into this list would read `calls` before `__add` ran, so keep it as a
-                    // statement-local in front of the return instead.
-                    if (!rets.empty() && earlierReadsUpvalueOrGlobal && def && metamethodCapable(def->operation) &&
+                    // An earlier return value read after this one ran can observe its metamethod
+                    // (`return calls, result.value`), so the later chain stays a statement-local.
+                    if (!rets.empty() && def && def->instructionIndex < earlierObservableRead && metamethodCapable(def->operation) &&
                         !m_emission.Emitted(def->instructionIndex)) {
                         const bool isNew = !m_definedRegisters.contains(op.value.reg);
                         auto value = LiftExpression(op);
@@ -6231,7 +6230,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         lastRetDef = def;
                     }
                     if (def && (def->operation == LiftedOperation::GETUPVAL || def->operation == LiftedOperation::GETGLOBAL))
-                        earlierReadsUpvalueOrGlobal = true;
+                        earlierObservableRead = (std::max)(earlierObservableRead, def->instructionIndex);
                 }
             }
 

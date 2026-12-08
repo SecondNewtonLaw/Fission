@@ -979,3 +979,18 @@ TEST_CASE("A long chain of updates to one local keeps every update one expressio
     CHECK_FALSE(lifting_semantics_test::Contains(output, " * 31\n"));
     CheckRecompilesIdentically(source, 1);
 }
+TEST_CASE("A return list whose earlier value reads only before the later one runs stays one return", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = R"(local function squares(limit)
+    local index = 0
+    return function()
+        index += 1
+        if index <= limit then
+            return index, index * index
+        end
+    end
+end
+for i, sq in squares(4) do
+    print(i, sq)
+end)";
+    CheckRecompilesIdentically(source, 1);
+}
