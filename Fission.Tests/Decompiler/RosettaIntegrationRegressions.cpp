@@ -995,6 +995,8 @@ TEST_CASE("Integration: junk around loops and branches lifts like the plain prog
         {"opaque_shared_glue_elseif", Luau::CompileOptions{2, 1}},
         {"nop_between_prep_and_body", Luau::CompileOptions{1, 0}},
         {"loadb_skips_nop_while_true", Luau::CompileOptions{0, 0}},
+        // closures at O2g1+x4: `fib = memoize(...)` writes a by-reference capture whose debug range the layout pass dropped
+        {"cell_write_without_debug_range", Luau::CompileOptions{2, 1}},
     };
     for (const auto &[fixture, options] : fixtures) {
         INFO(fixture);

@@ -1643,6 +1643,15 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                         if (ref.regIndex == local.reg && definition && local.startpc <= definition->instructionIndex &&
                                             definition->instructionIndex < local.endpc)
                                             analyzedFunction.ssaOverrides[ref] = name;
+                        // with no debug range covering it, a later write to the cell would otherwise open a new local
+                        if (mode == 1)
+                            for (const int32_t version : capturedVersions)
+                                if (const auto definition = analyzedFunction.definitionMap.find(SSARef{reg, version});
+                                    definition != analyzedFunction.definitionMap.end() && definition->second &&
+                                    definition->second->operation != LiftedOperation::PHI && definition->second->instructionIndex > cap.instructionIndex) {
+                                    m_capturedVariableWrites.insert(SSARef{reg, version});
+                                    analyzedFunction.ssaOverrides.try_emplace(SSARef{reg, version}, name);
+                                }
                     } else if (mode == 1 && proto->upvalueNames.size() <= capIdx && reg >= analyzedFunction.lpLiftedFunction->numparams) {
                         // no debug locals: every value of the captured variable is one local
                         const auto className = m_hasClasses ? HoistedClassName(analyzedFunction, SSARef{reg, cap.operands[1].ssaVersion}) : std::nullopt;
@@ -6600,9 +6609,10 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
             // Preserve phi targets and assignments to active debug locals.
             const auto localName = activeLocalName(inst, saveWhere);
-            if (m_currentFunction->IsConsumedByPhi(saveWhere) || outlivesLoop ||
-                (m_definedRegisters.contains(saveWhere.value.reg) &&
-                 (localName || m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion}) || IsParameterRegister(saveWhere.value.reg)))) {
+            // a later write into a by-reference capture assigns the captured local whether or not a debug range opened it
+            const bool cellWrite = m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion});
+            if (m_currentFunction->IsConsumedByPhi(saveWhere) || outlivesLoop || cellWrite ||
+                (m_definedRegisters.contains(saveWhere.value.reg) && (localName || IsParameterRegister(saveWhere.value.reg)))) {
                 if (localName) {
                     m_currentFunction->SetVariableName(saveWhere.value.reg, saveWhere.ssaVersion, *localName);
                     if (const auto users = m_currentFunction->users.find({saveWhere.value.reg, saveWhere.ssaVersion}); users != m_currentFunction->users.end())
@@ -6614,7 +6624,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 fnDecl->bIsLocalDeclaration = false;
                 // a merged value defined ahead of its merges opens the variable nothing declared yet; inside an arm, the
                 // merge's hoist declares it. `local f = function` would hide a self-reference.
-                if ((!m_definedRegisters.contains(saveWhere.value.reg) || RegisterHeldOtherVariable(inst, saveWhere)) &&
+                if (!cellWrite && (!m_definedRegisters.contains(saveWhere.value.reg) || RegisterHeldOtherVariable(inst, saveWhere)) &&
                     !m_hoistedRegisters.contains(saveWhere.value.reg) && DominatesMerges(inst, saveWhere)) {
                     statements.push_back(Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(ResolveVariableName(saveWhere))));
                     m_definedRegisters.insert(saveWhere.value.reg);
@@ -6878,8 +6888,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // ...also a class method's closure (single use is a NEWCLASSMEMBER value): park it so the
             // class reconstruction can pull the literal into the class body as `function m(self) ... end`.
             const bool outlivesLoop = ReadAfterEnclosingLoop(*m_currentFunction, inst, saveWhere);
-            if (IsSingleUseCallArgument(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion) ||
-                IsSingleUseClassMemberValue(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion)) {
+            if (!m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion}) &&
+                (IsSingleUseCallArgument(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion) ||
+                 IsSingleUseClassMemberValue(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion))) {
                 fnDecl->bAnonymousInline = true;
                 fnDecl->bIsLocalDeclaration = false;
                 m_inlineableClosures[SSARef{static_cast<uint8_t>(saveWhere.value.reg), saveWhere.ssaVersion}] = fnDecl;
@@ -6888,9 +6899,10 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
             // Preserve phi targets and assignments to active debug locals.
             const auto localName = activeLocalName(inst, saveWhere);
-            if (m_currentFunction->IsConsumedByPhi(saveWhere) || outlivesLoop ||
-                (m_definedRegisters.contains(saveWhere.value.reg) &&
-                 (localName || m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion}) || IsParameterRegister(saveWhere.value.reg)))) {
+            // a later write into a by-reference capture assigns the captured local whether or not a debug range opened it
+            const bool cellWrite = m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion});
+            if (m_currentFunction->IsConsumedByPhi(saveWhere) || outlivesLoop || cellWrite ||
+                (m_definedRegisters.contains(saveWhere.value.reg) && (localName || IsParameterRegister(saveWhere.value.reg)))) {
                 if (localName) {
                     m_currentFunction->SetVariableName(saveWhere.value.reg, saveWhere.ssaVersion, *localName);
                     if (const auto users = m_currentFunction->users.find({saveWhere.value.reg, saveWhere.ssaVersion}); users != m_currentFunction->users.end())
@@ -6902,7 +6914,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 fnDecl->bIsLocalDeclaration = false;
                 // a merged value defined ahead of its merges opens the variable nothing declared yet; inside an arm, the
                 // merge's hoist declares it. `local f = function` would hide a self-reference.
-                if ((!m_definedRegisters.contains(saveWhere.value.reg) || RegisterHeldOtherVariable(inst, saveWhere)) &&
+                if (!cellWrite && (!m_definedRegisters.contains(saveWhere.value.reg) || RegisterHeldOtherVariable(inst, saveWhere)) &&
                     !m_hoistedRegisters.contains(saveWhere.value.reg) && DominatesMerges(inst, saveWhere)) {
                     statements.push_back(Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(ResolveVariableName(saveWhere))));
                     m_definedRegisters.insert(saveWhere.value.reg);

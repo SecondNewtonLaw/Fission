@@ -774,6 +774,9 @@ bool ASTLifter::RenderClosureInPlace(
     const LiftedInstruction &closure, const std::shared_ptr<FunctionDeclarationNode> &function, bool anonymous, bool capturesSelf
 ) {
     const SSARef ref{static_cast<uint8_t>(closure.operands[0].value.reg), closure.operands[0].ssaVersion};
+    // storing into a captured cell is a write other closures observe
+    if (m_capturedVariableWrites.contains(ref))
+        return false;
     if (const auto slots = m_closureSlots.find(ref); slots != m_closureSlots.end()) {
         function->bAnonymousInline = true;
         function->bIsLocalDeclaration = false;
