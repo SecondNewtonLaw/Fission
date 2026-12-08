@@ -13,27 +13,27 @@
 
 class PropertyRenamer {
   public:
-    void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        ScopeAwareRenamer::Run(statements, [](const std::vector<std::shared_ptr<Statement>> &scope) {
-            // Count every value source per name within this scope (descending
-            // blocks/loops/ifs but not nested functions), remembering the leaf
-            // when the source is a property read.
-            std::unordered_map<std::string, int> srcCount;
-            std::unordered_map<std::string, std::pair<bool, std::string>> srcInfo; // name -> (isPropertyRead, leaf)
-            for (const auto &s : scope)
-                ScanSources(s, srcCount, srcInfo);
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) { ScopeAwareRenamer::Run(statements, Detect); }
 
-            std::vector<std::pair<std::string, std::string>> candidates;
-            for (const auto &[name, count] : srcCount) {
-                if (count != 1)
-                    continue; // reassigned / re-bound -> name would mislead
-                auto it = srcInfo.find(name);
-                if (it == srcInfo.end() || !it->second.first || it->second.second.empty())
-                    continue;
-                candidates.emplace_back(name, it->second.second);
-            }
-            return candidates;
-        });
+    static std::vector<std::pair<std::string, std::string>> Detect(const std::vector<std::shared_ptr<Statement>> &scope) {
+        // Count every value source per name within this scope (descending
+        // blocks/loops/ifs but not nested functions), remembering the leaf
+        // when the source is a property read.
+        std::unordered_map<std::string, int> srcCount;
+        std::unordered_map<std::string, std::pair<bool, std::string>> srcInfo; // name -> (isPropertyRead, leaf)
+        for (const auto &s : scope)
+            ScanSources(s, srcCount, srcInfo);
+
+        std::vector<std::pair<std::string, std::string>> candidates;
+        for (const auto &[name, count] : srcCount) {
+            if (count != 1)
+                continue; // reassigned / re-bound -> name would mislead
+            auto it = srcInfo.find(name);
+            if (it == srcInfo.end() || !it->second.first || it->second.second.empty())
+                continue;
+            candidates.emplace_back(name, it->second.second);
+        }
+        return candidates;
     }
 
   private:

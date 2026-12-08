@@ -18,22 +18,22 @@
 
 class ChildLookupRenamer {
   public:
-    void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        ScopeAwareRenamer::Run(statements, [](const std::vector<std::shared_ptr<Statement>> &scope) {
-            std::vector<std::pair<std::string, std::string>> candidates;
-            for (size_t i = 0; i < scope.size(); ++i) {
-                std::string alias;
-                if (i > 0)
-                    if (const auto previous = NodeCast<VariableDeclarationNode>(scope[i - 1])) {
-                        const auto name = NodeCast<IdentifierExpressionNode>(previous->identifier);
-                        const auto value = NodeCast<IdentifierExpressionNode>(previous->value);
-                        if (name && name->identifier && value && value->identifier && value->identifier->name == "require")
-                            alias = name->identifier->name;
-                    }
-                CollectCandidate(scope[i], candidates, alias);
-            }
-            return candidates;
-        });
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) { ScopeAwareRenamer::Run(statements, Detect); }
+
+    static std::vector<std::pair<std::string, std::string>> Detect(const std::vector<std::shared_ptr<Statement>> &scope) {
+        std::vector<std::pair<std::string, std::string>> candidates;
+        for (size_t i = 0; i < scope.size(); ++i) {
+            std::string alias;
+            if (i > 0)
+                if (const auto previous = NodeCast<VariableDeclarationNode>(scope[i - 1])) {
+                    const auto name = NodeCast<IdentifierExpressionNode>(previous->identifier);
+                    const auto value = NodeCast<IdentifierExpressionNode>(previous->value);
+                    if (name && name->identifier && value && value->identifier && value->identifier->name == "require")
+                        alias = name->identifier->name;
+                }
+            CollectCandidate(scope[i], candidates, alias);
+        }
+        return candidates;
     }
 
   private:

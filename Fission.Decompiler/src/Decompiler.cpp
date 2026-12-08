@@ -975,12 +975,22 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const size_t statementsBeforeRewrite = liftedAST.statements.size();
 
     const auto astRewriteStart = std::chrono::steady_clock::now();
-    std::string rewriterTimings;
+    struct RewriteStage {
+        std::string_view name;
+        std::chrono::duration<float> time{};
+        int passes = 0;
+    };
+    std::vector<RewriteStage> rewriteStages;
+    std::string_view rewriteStage = "Structure";
+    // passes are reported per stage; `name` labels the pass at its call site
     const auto timeRewriter = [&](const char *name, auto &&run) {
+        (void)name;
         const auto start = std::chrono::steady_clock::now();
         run();
-        if ((flags & DecompilerFlags::PrintTimingBreakdown) == DecompilerFlags::PrintTimingBreakdown)
-            rewriterTimings += std::format("\t\t{}: {}\n", name, std::chrono::duration<float>(std::chrono::steady_clock::now() - start));
+        if (rewriteStages.empty() || rewriteStages.back().name != rewriteStage)
+            rewriteStages.push_back({rewriteStage});
+        rewriteStages.back().time += std::chrono::steady_clock::now() - start;
+        ++rewriteStages.back().passes;
     };
     timeRewriter("Inline Region Marker", [&] { InlineRegionMarker{inlineSources}.Run(liftedAST.statements); });
     timeRewriter("Short-Circuit Chain Folder", [&] { ShortCircuitChainFolder{}.Run(liftedAST.statements); });
@@ -1013,31 +1023,37 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // in plain bytecode still has Roblox globals, so it keeps the source-derived names.
     const bool vanillaEnvironment = (flags & DecompilerFlags::VanillaEnvironment) == DecompilerFlags::VanillaEnvironment;
     const bool robloxProgram = !vanillaEnvironment || ProgramUsesRobloxGlobals(liftedBytecode);
-    if (robloxProgram) {
-        timeRewriter("Child Lookup Renamer", [&] { ChildLookupRenamer{}.Run(liftedAST.statements); });
-        timeRewriter("Require Renamer", [&] { RequireRenamer{}.Run(liftedAST.statements); });
-        timeRewriter("Getter Renamer", [&] { GetterRenamer{}.Run(liftedAST.statements); });
-        timeRewriter("Attribute Renamer", [&] { AttributeRenamer{}.Run(liftedAST.statements); });
-        timeRewriter("Property Renamer", [&] { PropertyRenamer{}.Run(liftedAST.statements); });
-        timeRewriter("Name Field Renamer", [&] { NameFieldRenamer{}.Run(liftedAST.statements); });
-    } else if (!ProgramUsesEnvironmentSensitiveCalls(*deserializedBytecode)) {
-        // Plain-Luau module imports (`import("modules/Foo")`) and field reads are ordinary table
-        // access, not the Roblox require/child-lookup contract.
-        timeRewriter("Require Renamer", [&] { RequireRenamer{}.Run(liftedAST.statements); });
-        timeRewriter("Getter Renamer", [&] { GetterRenamer{}.Run(liftedAST.statements); });
-        timeRewriter("Property Renamer", [&] { PropertyRenamer{}.Run(liftedAST.statements); });
-        timeRewriter("Name Field Renamer", [&] { NameFieldRenamer{}.Run(liftedAST.statements); });
-    }
-    timeRewriter("Constructor Result Renamer", [&] { ConstructorResultRenamer{}.Run(liftedAST.statements); });
-    timeRewriter("Length Count Renamer", [&] { LengthCountRenamer{}.Run(liftedAST.statements); });
+    rewriteStage = "Naming";
     timeRewriter("Loop Variable Renamer", [&] { LoopVariableRenamer{}.Run(liftedAST.statements); });
-    // Assignment-based naming is weakest and runs after source-based naming; a field or global still names a
-    // local better than its value's kind.
-    timeRewriter("Reverse Field Renamer", [&] { ReverseFieldRenamer{}.Run(liftedAST.statements); });
-    timeRewriter("Global Assignment Renamer", [&] { GlobalAssignmentRenamer{}.Run(liftedAST.statements); });
+    timeRewriter("Name Inference", [&] {
+        std::vector<ScopeAwareRenamer::Pass> passes;
+        if (robloxProgram) {
+            passes.push_back({ChildLookupRenamer::Detect});
+            passes.push_back({RequireRenamer::Detect});
+            passes.push_back({GetterRenamer::Detect});
+            passes.push_back({AttributeRenamer::Detect, true});
+            passes.push_back({PropertyRenamer::Detect});
+            passes.push_back({NameFieldRenamer::Detect});
+        } else if (!ProgramUsesEnvironmentSensitiveCalls(*deserializedBytecode)) {
+            // Plain-Luau module imports (`import("modules/Foo")`) and field reads are ordinary table
+            // access, not the Roblox require/child-lookup contract.
+            passes.push_back({RequireRenamer::Detect});
+            passes.push_back({GetterRenamer::Detect});
+            passes.push_back({PropertyRenamer::Detect});
+            passes.push_back({NameFieldRenamer::Detect});
+        }
+        passes.push_back({ConstructorResultRenamer::Detect});
+        passes.push_back({LengthCountRenamer::Detect});
+        // Assignment-based naming is weakest and runs after source-based naming; a field or global still names a
+        // local better than its value's kind.
+        passes.push_back({ReverseFieldRenamer::Detect});
+        passes.push_back({GlobalAssignmentRenamer::Detect});
+        ScopeAwareRenamer::Run(liftedAST.statements, passes);
+    });
     if (vanillaEnvironment && (flags & DecompilerFlags::AutoNameVariables) == DecompilerFlags::AutoNameVariables)
         timeRewriter("Kind Renamer", [&] { KindRenamer{}.Run(liftedAST.statements); });
     // Fold branch assignments before scope blocks separate declarations from their diamonds.
+    rewriteStage = "Value Folding";
     timeRewriter("If-Expression Folder", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
     // Value diamonds only become plain assignments after the if-expression fold, so the and-chain
     // terminal shape is complete here; dead-local elimination below then drops the emptied bindings.
@@ -1050,6 +1066,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     if (deserializedBytecode->lpMainFunction->flags & LPF_USES_EXPORT)
         ExportDeclarationRewriter::Run(liftedAST.statements);
     // Scope blocks run last against final statement lifetimes.
+    rewriteStage = "Scoping";
     timeRewriter("Scope Block Introducer", [&] { ScopeBlockIntroducer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 3", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
     // Hoister 3 promotes loop/branch writes into declarations; fuse those bindings into the
@@ -1107,6 +1124,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     if (robloxProgram && (inferRobloxTypes || autoNameVariables))
         RobloxTypeInferer{}.Infer(liftedAST, inferRobloxTypes, autoNameVariables);
     // Type annotations are attached above, so parameter types are readable here.
+    rewriteStage = "Final Naming";
     timeRewriter("Parameter Renamer", [&] { ParameterRenamer{}.Run(liftedAST.statements, vanillaEnvironment); });
     // Parameter/local renames above can introduce a shadow of an enclosing binding; fix those last so
     // the emitted names are safe against hostile or heuristic collisions.
@@ -1182,6 +1200,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     }
 
     if ((flags & DecompilerFlags::PrintTimingBreakdown) == DecompilerFlags::PrintTimingBreakdown) {
+        std::string rewriterTimings;
+        for (const auto &stage : rewriteStages)
+            rewriterTimings += std::format("\t\t{}: {} ({} passes)\n", stage.name, stage.time, stage.passes);
         res.timingStatistics = std::format(
             "Decompilation Breakdown:\n\t"
             "Deserializing Bytecode: {}\n\t"

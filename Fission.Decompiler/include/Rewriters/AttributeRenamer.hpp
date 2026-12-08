@@ -13,30 +13,27 @@
 
 class AttributeRenamer {
   public:
-    void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        ScopeAwareRenamer::Run(
-            statements,
-            [](const std::vector<std::shared_ptr<Statement>> &scope) {
-                // Reading an attribute is the authoritative use of its name, so `:GetAttribute("Damage")`
-                // claims `damage` ahead of `:SetAttribute("Damage", v)` (which writes a computed value into
-                // it). Collect the two kinds apart, then drop any set-value claim whose leaf a get already
-                // owns; otherwise the two would collide on the same name and the engine would refuse both.
-                std::vector<std::pair<std::string, std::string>> getCandidates, setCandidates;
-                for (const auto &s : scope)
-                    CollectCandidate(s, getCandidates, setCandidates);
+    // the value written by `:SetAttribute("X", arg)` may be a parameter
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) { ScopeAwareRenamer::Run(statements, Detect, /*includeParams=*/true); }
 
-                std::unordered_set<std::string> getLeaves;
-                for (const auto &[var, leaf] : getCandidates)
-                    getLeaves.insert(leaf);
+    static std::vector<std::pair<std::string, std::string>> Detect(const std::vector<std::shared_ptr<Statement>> &scope) {
+        // Reading an attribute is the authoritative use of its name, so `:GetAttribute("Damage")`
+        // claims `damage` ahead of `:SetAttribute("Damage", v)` (which writes a computed value into
+        // it). Collect the two kinds apart, then drop any set-value claim whose leaf a get already
+        // owns; otherwise the two would collide on the same name and the engine would refuse both.
+        std::vector<std::pair<std::string, std::string>> getCandidates, setCandidates;
+        for (const auto &s : scope)
+            CollectCandidate(s, getCandidates, setCandidates);
 
-                std::vector<std::pair<std::string, std::string>> candidates = std::move(getCandidates);
-                for (auto &c : setCandidates)
-                    if (!getLeaves.contains(c.second))
-                        candidates.push_back(std::move(c));
-                return candidates;
-            },
-            /*includeParams=*/true
-        ); // the value written by `:SetAttribute("X", arg)` may be a parameter
+        std::unordered_set<std::string> getLeaves;
+        for (const auto &[var, leaf] : getCandidates)
+            getLeaves.insert(leaf);
+
+        std::vector<std::pair<std::string, std::string>> candidates = std::move(getCandidates);
+        for (auto &c : setCandidates)
+            if (!getLeaves.contains(c.second))
+                candidates.push_back(std::move(c));
+        return candidates;
     }
 
   private:

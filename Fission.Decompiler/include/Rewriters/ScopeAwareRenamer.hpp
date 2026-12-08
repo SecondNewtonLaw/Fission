@@ -9,6 +9,7 @@
 #include <cctype>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -29,9 +30,20 @@ class ScopeAwareRenamer {
     static void
     Run(std::vector<std::shared_ptr<Statement>> &root, const Detector &detect, bool includeParams = false,
         const std::shared_ptr<FunctionDeclarationNode> &enclosingFn = nullptr) {
+        const Pass pass{detect, includeParams};
+        Run(root, std::span{&pass, 1}, enclosingFn);
+    }
+
+    struct Pass {
+        Detector detect;
+        bool includeParams = false;
+    };
+
+    // Applies each pass in order to a scope before descending into its nested functions, so one walk serves them all.
+    static void Run(std::vector<std::shared_ptr<Statement>> &root, std::span<const Pass> passes, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn = nullptr) {
         bool usedReady = false;
         std::unordered_set<std::string> usedNames; // computed lazily: only if some scope has candidates
-        ProcessScope(root, root, detect, usedNames, usedReady, includeParams, enclosingFn);
+        ProcessScope(root, root, passes, usedNames, usedReady, enclosingFn);
     }
 
     static void PruneStaleRenameComments(std::vector<std::shared_ptr<Statement>> &root) { PruneStaleRenameCommentsInScope(root, nullptr); }
@@ -123,6 +135,22 @@ class ScopeAwareRenamer {
     }
 
     static void ProcessScope(
+        std::vector<std::shared_ptr<Statement>> &scope, std::vector<std::shared_ptr<Statement>> &root, std::span<const Pass> passes,
+        std::unordered_set<std::string> &usedNames, bool &usedReady, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn
+    ) {
+        for (const auto &pass : passes)
+            ApplyPass(scope, root, pass.detect, usedNames, usedReady, pass.includeParams, enclosingFn);
+
+        // Recurse into each nested function as its own scope.
+        std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
+        for (const auto &s : scope)
+            CollectNestedFunctions(s, fns);
+        for (const auto &fn : fns)
+            if (fn->lpFunctionBody)
+                ProcessScope(fn->lpFunctionBody->body, root, passes, usedNames, usedReady, fn);
+    }
+
+    static void ApplyPass(
         std::vector<std::shared_ptr<Statement>> &scope, std::vector<std::shared_ptr<Statement>> &root, const Detector &detect,
         std::unordered_set<std::string> &usedNames, bool &usedReady, bool includeParams, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn
     ) {
@@ -235,14 +263,6 @@ class ScopeAwareRenamer {
                             RenameExpr(arg->argumentName, rename, shadowed);
             }
         }
-
-        // Recurse into each nested function as its own scope.
-        std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
-        for (const auto &s : scope)
-            CollectNestedFunctions(s, fns);
-        for (const auto &fn : fns)
-            if (fn->lpFunctionBody)
-                ProcessScope(fn->lpFunctionBody->body, root, detect, usedNames, usedReady, includeParams, fn);
     }
 
     // Adds to `out` each of `names` that a statement of `block` mentions where no declaration before it, in this block or an

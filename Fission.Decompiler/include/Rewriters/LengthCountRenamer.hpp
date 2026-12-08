@@ -12,13 +12,13 @@
 
 class LengthCountRenamer {
   public:
-    void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        ScopeAwareRenamer::Run(statements, [](const std::vector<std::shared_ptr<Statement>> &scope) {
-            std::vector<std::pair<std::string, std::string>> candidates;
-            for (const auto &s : scope)
-                CollectCandidate(s, candidates);
-            return candidates;
-        });
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) { ScopeAwareRenamer::Run(statements, Detect); }
+
+    static std::vector<std::pair<std::string, std::string>> Detect(const std::vector<std::shared_ptr<Statement>> &scope) {
+        std::vector<std::pair<std::string, std::string>> candidates;
+        for (const auto &s : scope)
+            CollectCandidate(s, candidates);
+        return candidates;
     }
 
   private:
