@@ -909,7 +909,7 @@ print(values[1][1], values[1][2], values[2][1], values[2][2], values[2][3], n)
 TEST_CASE("Integration: shuffled forward jump before FORNLOOP lifts the loop body", "[Decompiler][HardTier][Loops][Integration][Rosetta]") {
     // Hard-tier O1g1+x2 bytecode for cases/contextual_keywords.luau: blocks are laid out so the
     // numeric-for body jump sits immediately before FORNLOOP. It must lift as body control flow,
-    // not as a bare `break`.
+    // and every shuffled latch must still pair with its FORNPREP as a numeric for.
     std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/shuffled_for_loop.luauc", std::ios::binary);
     REQUIRE(input);
     const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
@@ -919,8 +919,23 @@ TEST_CASE("Integration: shuffled forward jump before FORNLOOP lifts the loop bod
     Decompiler decompiler;
     const auto result = decompiler.DecompileVanillaBytecode(bytecode, static_cast<DecompilerFlags>(0));
     REQUIRE(result.resultCode == DecompileResult::Success);
-    CHECK(result.decompilationOutput.find("break") == std::string::npos);
+    CHECK(result.decompilationOutput.find("limit") == std::string::npos);
     integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{1, 1}, "math.randomseed(0)");
+}
+
+TEST_CASE("Integration: FORNLOOP laid out before its FORNPREP keeps the chunk", "[Decompiler][HardTier][Loops][Integration][Rosetta]") {
+    // Hard-tier shuffled bytecode: the latch precedes its prep, the back-edge lands on JUMP glue, and the
+    // prep's exit reaches the latch's fall-through only through more glue. Mispairing emptied the chunk.
+    std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/shuffled_for_latch_before_prep.luauc", std::ios::binary);
+    REQUIRE(input);
+    const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    REQUIRE_FALSE(bytecode.empty());
+
+    fuzz::EnableLuauFlags();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OmitFissionComments);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    CHECK(result.decompilationOutput.find("for captured6_1_60 = 1, 3 do") != std::string::npos);
 }
 
 TEST_CASE("Integration: a short-circuit and keeps the statement after its body", "[Decompiler][Conditioner][Integration][Rosetta]") {

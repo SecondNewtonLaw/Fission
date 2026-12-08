@@ -151,7 +151,14 @@ void ControlFlowAnalyzer::LinkBasicBlocks(std::vector<BasicBlock> &blocks) {
                             continue;
                         if (tail->operands.empty() || tail->operands[0].value.reg != baseRegister)
                             continue;
-                        if (tail + GetJumpOffset(tail) != currentBlock.lpHead)
+                        const auto throughGlue = [&](const LiftedInstruction *at) {
+                            for (int hop = 0; hop < 8 && at && at->operation == LiftedOperation::JUMP; ++hop)
+                                at += GetJumpOffset(at);
+                            return at;
+                        };
+                        if (tail + GetJumpOffset(tail) != currentBlock.lpHead &&
+                            (currentBlock.dwBlockId + 1 >= blocks.size() ||
+                             throughGlue(tail + GetJumpOffset(tail)) != throughGlue(currentBlock.lpTail + 1)))
                             continue;
                         // The naive target is already the prep's fallthrough body start when the layout is
                         // canonical (level-1 inserts move the body but keep it on that chain). Re-pointing
@@ -918,6 +925,8 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         // latch; anything else is a layout edge that must lift as ordinary control flow.
         if (!dominates(headerId, blk.dwBlockId)) {
             Explain(blk, "structure: backward jump to B{} is a layout edge, not a loop (header does not dominate latch)", headerId);
+            // the partition marked every backward jump a continue; the break/continue pass decides this one against real loops
+            blk.bType = BlockType::Standard;
             continue;
         }
 
@@ -1086,7 +1095,14 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
             for (BasicBlock &cand : blocks) {
                 if (!cand.lpTail || cand.lpTail->operation != wantLoop || cand.lpTail->operands.empty())
                     continue;
-                if (cand.lpTail->operands[0].value.reg != baseReg || cand.lpTail->instructionIndex <= headerIdx)
+                if (cand.lpTail->operands[0].value.reg != baseReg)
+                    continue;
+                // the link pass already paired a shuffled latch that sits before its prep
+                if (cand.loopHeader == block.dwBlockId) {
+                    latch = &cand;
+                    break;
+                }
+                if (cand.lpTail->instructionIndex <= headerIdx)
                     continue;
                 if (!latch || cand.lpTail->instructionIndex < latch->lpTail->instructionIndex)
                     latch = &cand; // nearest FOR*LOOP after this prep with matching base register
@@ -1499,8 +1515,8 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
             continue;
 
         int32_t jmpOffset = GetJumpOffset(blk.lpTail);
-        if (jmpOffset <= 0)
-            continue; // backward jump, handled elsewhere
+        if (jmpOffset == 0)
+            continue; // a backward jump left Standard is a layout edge, classified like a forward one
 
         LiftedInstruction *targetInst = blk.lpTail + jmpOffset;
         int32_t targetId = -1;
