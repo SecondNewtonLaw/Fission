@@ -541,6 +541,9 @@ class ControlFlowAnalyzer {
 
     // Resolves a branch whose operands are constants computed in its own block into a JUMP or nothing.
     bool FoldConstantBranches(AnalyzedFunction &func);
+
+    // Lays shuffled code back out in compiler order; true when the instruction stream was rewritten.
+    bool NormalizeLayout(AnalyzedFunction &func);
     static bool ConstantSelect(
         AnalyzedFunction &func, const BasicBlock &header, LiftedInstruction *&fallLoad, LiftedInstruction *&fallJump, LiftedInstruction *&takenLoad
     );

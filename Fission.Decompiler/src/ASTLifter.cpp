@@ -2974,7 +2974,6 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 }
 
                 uint32_t mergeIdx = FindMergeBlock(trueIdx, falseIdx);
-
                 // Dead junk from the transform tier is guarded by a compile-time test whose dead
                 // arm never converges: `LOADB true; JUMPIF` or `b <= a * a`. Lifting the dead arm
                 // pulls the real program inside a branch that never runs, so follow the taken edge
@@ -4244,11 +4243,16 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             auto latchStmts = LiftBlockInstructions(latch);
                             bodyStmts.insert(bodyStmts.end(), latchStmts.begin(), latchStmts.end());
                         }
-                        auto condition = LiftCondition(latch.lpTail);
-                        m_deferToConditionInline.clear();
-                        if (!latch.ifStatementTrue.has_value() || latch.ifStatementTrue.value() != exitIdx)
-                            condition = InvertCondition(condition);
-                        repeatNode->condition = condition;
+                        // a latch laid out to fall into its header (shuffled code) always loops back
+                        if (latch.bTerminator != BlockTerminator::Conditional) {
+                            repeatNode->condition = Fission::MakeShared<BooleanLiteralNode>(false);
+                        } else {
+                            auto condition = LiftCondition(latch.lpTail);
+                            m_deferToConditionInline.clear();
+                            if (!latch.ifStatementTrue.has_value() || latch.ifStatementTrue.value() != exitIdx)
+                                condition = InvertCondition(condition);
+                            repeatNode->condition = condition;
+                        }
                         repeatNode->body = CreateBlock(bodyStmts);
                     } else {
                         // Pattern 2: latch is plain JUMP back to header. exit cond is in the header

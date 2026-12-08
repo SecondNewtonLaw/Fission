@@ -968,6 +968,24 @@ TEST_CASE("Integration: opaque predicates jumping into a loop body do not hide t
     CHECK(result.decompilationOutput.find("while ") != std::string::npos);
 }
 
+TEST_CASE("Integration: block-shuffled chunks lift like the compiler's layout", "[Decompiler][HardTier][Loops][Integration][Rosetta]") {
+    // cases/scopes.luau, control_flow.luau and strings.luau at O1g0+x2 with only block shuffling: an elseif chain
+    // inside a loop, a while whose body falls into its header, and a constant select glued across chains
+    fuzz::EnableLuauFlags();
+    for (const char *fixture : {"shuffled_elseif_chain_in_loop", "shuffled_latch_falls_into_header", "shuffled_value_select"}) {
+        INFO(fixture);
+        std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/" + fixture + ".luauc", std::ios::binary);
+        REQUIRE(input);
+        const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        REQUIRE_FALSE(bytecode.empty());
+
+        Decompiler decompiler;
+        const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OmitFissionComments);
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{1, 0}, "math.randomseed(0)");
+    }
+}
+
 TEST_CASE("Integration: a short-circuit and keeps the statement after its body", "[Decompiler][Conditioner][Integration][Rosetta]") {
     // O1g1+x2 bytecode for a loop whose body is `if A and B then X end; REST`. With the merge block
     // lost to the shuffle, REST used to be duplicated into both arms of `if A then ... else REST end`

@@ -1650,9 +1650,173 @@ void ControlFlowAnalyzer::PruneUnreachableBlocks(std::vector<BasicBlock> &blocks
         }
 }
 
+// Compiler output only jumps backward to a loop header, which dominates the jump. Code whose blocks were moved
+// and glued back together with jumps breaks that, and with it every layout assumption downstream. Such code is
+// laid out again in reverse postorder of its fallthrough chains, visiting jump targets before the glue jump that
+// ends a chain: the order the compiler emits structured code in. Chains end in an unconditional transfer, so any
+// order of them runs the same.
+bool ControlFlowAnalyzer::NormalizeLayout(AnalyzedFunction &func) {
+    auto *lifted = func.lpLiftedFunction;
+    auto &instructions = lifted->instructions;
+    const auto &blocks = func.basicBlocks;
+    if (instructions.empty() || blocks.empty())
+        return false;
+    {
+        const auto dominators = AnalyzeDenominators(func);
+        const auto dominates = [&](int32_t ancestor, int32_t block) {
+            for (int32_t cursor = block; cursor != -1;) {
+                if (cursor == ancestor)
+                    return true;
+                const auto it = dominators.find(cursor);
+                cursor = it == dominators.end() ? -1 : it->second.idom;
+            }
+            return false;
+        };
+        bool shuffled = false;
+        for (const auto &block : blocks) {
+            if (shuffled)
+                break;
+            if (!block.lpTail || !dominators.contains(static_cast<int32_t>(block.dwBlockId)))
+                continue;
+            const auto operation = block.lpTail->operation;
+            if ((operation == LiftedOperation::FORNLOOP || operation == LiftedOperation::FORGLOOP) && GetJumpOffset(block.lpTail) > 1) {
+                shuffled = true;
+                break;
+            }
+            for (const uint32_t succ : block.successors)
+                if (succ < blocks.size() && blocks[succ].lpHead && blocks[succ].lpHead <= block.lpTail &&
+                    !dominates(static_cast<int32_t>(succ), static_cast<int32_t>(block.dwBlockId))) {
+                    shuffled = true;
+                    break;
+                }
+        }
+        if (!shuffled)
+            return false;
+    }
+
+    const auto size = static_cast<int32_t>(instructions.size());
+    const auto targetOf = [&](int32_t at) -> std::optional<int32_t> {
+        const auto &instruction = instructions[at];
+        const auto jump = JumpOperand(instruction.operation);
+        if (!jump || instruction.operands.size() <= jump->first)
+            return std::nullopt;
+        const int32_t target = at + instruction.operands[jump->first].value.imm.n + jump->second;
+        return target >= 0 && target < size ? std::optional{target} : std::nullopt;
+    };
+
+    std::vector<int32_t> chainOf(size);
+    std::vector<std::pair<int32_t, int32_t>> chains; // [begin, end)
+    for (int32_t at = 0, begin = 0; at < size; ++at) {
+        chainOf[at] = static_cast<int32_t>(chains.size());
+        const auto operation = instructions[at].operation;
+        if (operation == LiftedOperation::JUMP || operation == LiftedOperation::LOADNJUMP || operation == LiftedOperation::RETURN || at + 1 == size) {
+            chains.emplace_back(begin, at + 1);
+            begin = at + 1;
+        }
+    }
+
+    std::vector<std::vector<int32_t>> successors(chains.size());
+    for (size_t chain = 0; chain < chains.size(); ++chain)
+        for (int32_t at = chains[chain].first; at < chains[chain].second; ++at)
+            if (const auto target = targetOf(at))
+                successors[chain].push_back(chainOf[*target]);
+
+    std::vector<int32_t> postorder;
+    std::vector<uint8_t> seen(chains.size(), 0);
+    std::vector<std::pair<int32_t, size_t>> stack{{0, 0}};
+    seen[0] = 1;
+    while (!stack.empty()) {
+        auto &[chain, next] = stack.back();
+        if (next == successors[chain].size()) {
+            postorder.push_back(chain);
+            stack.pop_back();
+            continue;
+        }
+        const int32_t succ = successors[chain][next++];
+        if (!seen[succ]) {
+            seen[succ] = 1;
+            stack.emplace_back(succ, 0);
+        }
+    }
+    std::vector<int32_t> order(postorder.rbegin(), postorder.rend());
+    for (int32_t chain = 0; chain < static_cast<int32_t>(chains.size()); ++chain)
+        if (!seen[chain])
+            order.push_back(chain);
+
+    // the glue jump ending a chain disappears when the chain it joins now follows; a jump to the glue lands there too
+    std::vector<int32_t> moved(size), origin;
+    std::vector<LiftedInstruction> rebuilt;
+    rebuilt.reserve(size);
+    origin.reserve(size);
+    for (size_t index = 0; index < order.size(); ++index) {
+        const auto [begin, end] = chains[order[index]];
+        for (int32_t at = begin; at < end; ++at) {
+            moved[at] = static_cast<int32_t>(rebuilt.size());
+            if (at + 1 == end && index + 1 < order.size() && instructions[at].operation == LiftedOperation::JUMP && targetOf(at) == chains[order[index + 1]].first)
+                continue;
+            origin.push_back(at);
+            rebuilt.push_back(instructions[at]);
+        }
+    }
+    const auto newSize = static_cast<int32_t>(rebuilt.size());
+    for (int32_t at = 0; at < newSize; ++at) {
+        auto &instruction = rebuilt[at];
+        if (const auto target = targetOf(origin[at])) {
+            const auto jump = *JumpOperand(instruction.operation);
+            instruction.operands[jump.first].value.imm.n = moved[*target] - at - jump.second;
+        }
+        instruction.instructionIndex = at;
+    }
+
+    const auto permute = [&](std::vector<int32_t> &table) {
+        if (table.size() != static_cast<size_t>(size))
+            return;
+        std::vector<int32_t> permuted(newSize);
+        for (int32_t at = 0; at < newSize; ++at)
+            permuted[at] = table[origin[at]];
+        table = std::move(permuted);
+    };
+    permute(lifted->inlineOrigin);
+    permute(lifted->recoveredCallAt);
+    for (auto &close : lifted->upvalueCloses)
+        if (close.first >= 0 && close.first < size)
+            close.first = moved[close.first];
+
+    // line info is per pc: re-encode it with one absolute line per instruction; local ranges no longer mean anything
+    auto *deserialized = lifted->lpDeserialized;
+    if (!deserialized->lineinfo.empty() && deserialized->instructions.size() == static_cast<size_t>(size)) {
+        const auto lineAt = [&](int32_t pc) {
+            const size_t offset = deserialized->abslineinfoOffset + (static_cast<size_t>(pc) >> deserialized->linegaplog2) * sizeof(int);
+            if (offset + sizeof(int) > deserialized->lineinfo.size())
+                return 0;
+            int base = 0;
+            std::memcpy(&base, deserialized->lineinfo.data() + offset, sizeof(int));
+            return base + deserialized->lineinfo[pc];
+        };
+        std::vector<int> lines(newSize);
+        for (int32_t at = 0; at < newSize; ++at)
+            lines[at] = lineAt(origin[at]);
+        const size_t absOffset = (static_cast<size_t>(newSize) + 3) & ~static_cast<size_t>(3);
+        std::vector<uint8_t> encoded(absOffset + lines.size() * sizeof(int), 0);
+        std::memcpy(encoded.data() + absOffset, lines.data(), lines.size() * sizeof(int));
+        deserialized->lineinfo = std::move(encoded);
+        deserialized->abslineinfoOffset = absOffset;
+        deserialized->linegaplog2 = 0;
+    }
+    deserialized->locvars.clear();
+
+    Explain(func.basicBlocks.front(), "layout: shuffled blocks laid out again in compiler order");
+    instructions = std::move(rebuilt);
+    return true;
+}
+
 void ControlFlowAnalyzer::DetermineBasicBlocksInternalAdvanced(AnalyzedFunction &func) {
     SetDebugFunction(func.lpLiftedFunction);
     this->LinkBasicBlocks(func.basicBlocks);
+    if (this->NormalizeLayout(func)) {
+        func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
+        this->LinkBasicBlocks(func.basicBlocks);
+    }
     for (auto &sub : func.innerFunctions) {
         this->DetermineBasicBlocksInternalAdvanced(sub);
     }
