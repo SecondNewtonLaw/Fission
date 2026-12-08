@@ -1009,7 +1009,8 @@ print(total))";
 TEST_CASE("A returned local that its own expression updates stays an assignment", "[Decompiler][CheckPending][Roundtrip]") {
     const std::string source = GENERATE(std::string("local p = 1\np = p * 2 + 9\nreturn p"), std::string("local p = tonumber(\"1\")\np = p * 2 + 9\nreturn p"));
     CheckRecompilesIdentically(source, 1);
-}TEST_CASE("A table accumulator rebuilt twice in a loop body stays one variable", "[Decompiler][CheckPending][Semantics]") {
+}
+TEST_CASE("A table accumulator rebuilt twice in a loop body stays one variable", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = "local function vec(x, y, z) return { x = x, y = y, z = z } end\n"
                                "local function add(a, b) return vec(a.x + b.x, a.y + b.y, a.z + b.z) end\n"
                                "local function scale(a, s) return vec(a.x * s, a.y * s, a.z * s) end\n"
@@ -1044,4 +1045,18 @@ end
 print(bounce(vec(1, 2, 3), { n = vec(0, 1, 0) }, vec(0.5, 0.5, 1))))LUA";
     const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
     CheckTraceWith(source, 2, 1, flags);
+}
+
+TEST_CASE("A local read in a short-circuit right operand keeps its unconditional evaluation", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function watch(t)
+    return setmetatable({}, { __index = function(_, k) print("get", k) return t[k] end })
+end
+local function contains(outer, inner)
+    local inside = inner.x >= outer.x and inner.y >= outer.y
+    local fits = not (inner.x + inner.w > outer.x + outer.w) and not (inner.y + inner.h > outer.y + outer.h)
+    return inside and fits or false
+end
+print(contains(watch({ x = 5, y = 0, w = 1, h = 1 }), watch({ x = 0, y = 0, w = 1, h = 1 }))))LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    CheckTraceWith(source, optimization, 1);
 }

@@ -528,6 +528,9 @@ class LocalFusion : public ASTRewriter {
         if (const auto binary = NodeCast<BinaryExpressionNode>(expression)) {
             if (ContainsName(binary->left, name))
                 return PrecededInExpression(binary->left, name);
+            // a short-circuit right operand may never run: the value would lose its unconditional evaluation
+            if (binary->op == "and" || binary->op == "or")
+                return true;
             return !IsPureForOrdering(binary->left) || PrecededInExpression(binary->right, name);
         }
         if (const auto unary = NodeCast<UnaryExpressionNode>(expression))
@@ -572,10 +575,7 @@ class LocalFusion : public ASTRewriter {
         if (const auto conditional = NodeCast<IfExpressionNode>(expression)) {
             if (ContainsName(conditional->condition, name))
                 return PrecededInExpression(conditional->condition, name);
-            bool prior = !IsPureForOrdering(conditional->condition);
-            if (ContainsName(conditional->thenExpr, name))
-                return prior || PrecededInExpression(conditional->thenExpr, name);
-            return prior || !IsPureForOrdering(conditional->thenExpr) || PrecededInExpression(conditional->elseExpr, name);
+            return true;
         }
         if (const auto table = AsLiteral<TableLiteralNode>(expression)) {
             bool prior = false;
