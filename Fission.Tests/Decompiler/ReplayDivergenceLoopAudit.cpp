@@ -713,3 +713,20 @@ print(#r, #r[1], #r[#r]))LUA";
         for (const int debug : {0, 1})
             CheckSemanticParity(source, optimization, debug);
 }
+
+TEST_CASE("Compiler audit: a loop-carried update read by a constructor stays its own statement", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local function dataSet()
+    local items = {}
+    local state = 424242
+    for index = 1, 40 do
+        state = (state * 1103515245 + 12345) % 2147483648
+        items[index] = { id = index, score = state % 1000, time = index % 13 }
+    end
+    return items
+end
+local items = dataSet()
+print(items[1].score, items[2].score, items[40].score))LUA";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1})
+            CheckSemanticParity(source, optimization, debug);
+}

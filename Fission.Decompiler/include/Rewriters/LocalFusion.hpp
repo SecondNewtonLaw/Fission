@@ -796,6 +796,13 @@ class LocalFusion : public ASTRewriter {
                 if (const auto declaration = NodeCast<VariableDeclarationNode>(statement);
                     declaration && IdentifierName(declaration->identifier) == name)
                     return false;
+            // a value read before this write in the block (or by the write itself) is carried, e.g. across loop iterations
+            Usage before;
+            CountExpression(sourceValue, name, before, true);
+            for (size_t other = 0; other < index; ++other)
+                CountStatement(stmts[other], name, before);
+            if (before.reads != 0)
+                return false;
         }
         // An exported chunk is `local T = {...}; return table.freeze(T)`; inlining the table erases
         // the shape the export rewriter reconstructs `export` declarations from.
