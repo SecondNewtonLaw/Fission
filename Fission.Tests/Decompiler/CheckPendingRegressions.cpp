@@ -862,3 +862,14 @@ TEST_CASE("An if-expression with a call arm reads back as one declaration", "[De
     CheckRecompilesIdentically(source, 1);
     CheckTraceWith(source, 1, 1, flags);
 }
+TEST_CASE("A merged value copied into a call frame stays a local", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local function verts(o, t) t[1] = o.shape return t end\nlocal function pp(a, b, x, y) return x, y end\n"
+                               "local function solve(a, b)\n    local va = a.shape == \"poly\" and a.verts or verts(a, {})\n"
+                               "    local vb = b.shape == \"poly\" and b.verts or verts(b, {})\n    return pp(a, b, va, vb)\nend\n"
+                               "print(solve({ shape = \"poly\", verts = 1 }, { shape = \"c\" }))\nprint(solve({ shape = \"poly\" }, { shape = \"poly\", verts = 2 }))";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 1, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(return \w+\(\w+, \w+, \w+, \w+\))")));
+    CheckTraceWith(source, 1, 1, flags);
+}

@@ -293,7 +293,11 @@ void ASTLifter::HoistPhiLocals(
             }
         }
         if (hoist) {
-            nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(name)));
+            auto identifier = Fission::MakeShared<Identifier>(name);
+            if (const auto users = m_currentFunction->users.find({static_cast<uint8_t>(reg), phi.operands[0].ssaVersion});
+                users != m_currentFunction->users.end())
+                identifier->bCopiedMerge = std::ranges::any_of(users->second, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::MOVE; });
+            nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(identifier));
             declaredInBlock.insert(name);
             m_definedRegisters.insert(reg);
         }
