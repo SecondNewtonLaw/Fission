@@ -1123,3 +1123,21 @@ print(f(1, 2), f(3, 5), f(8, 7), f(0, 0)))LUA";
     const int optimization = GENERATE(0, 1, 2);
     CheckTraceWith(source, optimization, 1);
 }
+
+TEST_CASE("An and-or value an until test merges stays declared ahead of a continue", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b, q)
+    local v = 0
+    repeat
+        v += 1
+        b = (b * 7 + a) % 97
+    until v >= 5 or (b <= v and q(1) or bit32.bor(b % 256, 170)) <= -(bit32.bxor(a % 256, 15))
+    return v, b
+end
+local function q(x)
+    return x % 3 == 0 and x or -500
+end
+print(f(1, 2, q), f(3, 5, q), f(8, 7, q)))LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, optimization, 1, flags);
+}

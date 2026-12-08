@@ -4224,6 +4224,36 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             );
                         }
 
+                        // a value the `until` test merges from several body arms is one local every arm assigns; a
+                        // `continue` reaching the test must not jump over its declaration
+                        std::vector<std::string> untilMerges;
+                        std::vector<std::pair<uint8_t, bool>> untilMergeRegisters;
+                        for (const auto &phi : latch.phiNodes) {
+                            if (phi.operands.size() < 3 || phi.operands[0].type != LiftedOperandType::Register || !m_livePhis.contains(&phi) ||
+                                m_capturedRegisters.contains(phi.operands[0].value.reg))
+                                continue;
+                            const uint8_t reg = static_cast<uint8_t>(phi.operands[0].value.reg);
+                            const auto users = m_currentFunction->users.find(SSARef{reg, phi.operands[0].ssaVersion});
+                            if (users == m_currentFunction->users.end() || users->second.empty() || m_currentFunction->IsConsumedByPhi(phi.operands[0]) ||
+                                !std::ranges::all_of(users->second, [&](const LiftedInstruction *user) {
+                                    return user == latch.lpTail || m_deferToConditionInline.contains(user);
+                                }))
+                                continue;
+                            const bool armsInBody = std::all_of(phi.operands.begin() + 1, phi.operands.end(), [&](const LiftedOperand &input) {
+                                const auto *definition = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr;
+                                const int32_t at = definition ? DefinitionBlock(definition) : -1;
+                                return at >= 0 && at != static_cast<int32_t>(latchIdx) && BlockDominates(static_cast<int32_t>(currentBlockId), at);
+                            });
+                            if (!armsInBody)
+                                continue;
+                            const std::string name = m_currentFunction->GetVarName(reg, phi.operands[0].ssaVersion);
+                            for (size_t k = 1; k < phi.operands.size(); ++k)
+                                m_currentFunction->SetVariableName(reg, phi.operands[k].ssaVersion, name);
+                            untilMerges.push_back(name);
+                            // only the test reads the merge, so an older local in the register is dead here
+                            untilMergeRegisters.emplace_back(reg, m_definedRegisters.erase(reg) != 0);
+                        }
+
                         std::vector<std::shared_ptr<Statement>> bodyStmts;
                         if (sharedWhileLatch && sharedWhileExit) {
                             const bool hasRepeatExit = exitIdx != InvalidBlockId && exitIdx != latchIdx;
@@ -4314,6 +4344,51 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             repeatNode->condition = condition;
                         }
                         repeatNode->body = CreateBlock(bodyStmts);
+                        for (const auto &[reg, wasDefined] : untilMergeRegisters)
+                            if (wasDefined)
+                                m_definedRegisters.insert(reg);
+                            else
+                                m_definedRegisters.erase(reg);
+                        for (const auto &name : untilMerges) {
+                            const auto assigns = [&](this const auto &self, std::vector<std::shared_ptr<Statement>> &statements) -> bool {
+                                bool found = false;
+                                for (auto it = statements.begin(); it != statements.end();) {
+                                    const auto declaration = NodeCast<VariableDeclarationNode>(*it);
+                                    const auto target = declaration ? NodeCast<IdentifierExpressionNode>(declaration->identifier) : nullptr;
+                                    if (target && target->identifier && target->identifier->name == name) {
+                                        found = true;
+                                        if (!declaration->value) {
+                                            it = statements.erase(it);
+                                            continue;
+                                        }
+                                        *it = Fission::MakeShared<AssignmentStatementNode>(declaration->identifier, declaration->value);
+                                    } else if (const auto expression = NodeCast<ExpressionStatementNode>(*it)) {
+                                        const auto single = [&](const std::vector<std::shared_ptr<Expression>> &rets) {
+                                            const auto ret = rets.size() == 1 ? NodeCast<IdentifierExpressionNode>(rets[0]) : nullptr;
+                                            return ret && ret->identifier && ret->identifier->name == name;
+                                        };
+                                        if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration && single(call->rets))
+                                            call->bIsLocalDeclaration = false, found = true;
+                                        else if (const auto method = NodeCast<NameCallExpressionNode>(expression->expression);
+                                                 method && method->bIsLocalDeclaration && single(method->rets))
+                                            method->bIsLocalDeclaration = false, found = true;
+                                    } else if (const auto branch = NodeCast<IfStatementNode>(*it)) {
+                                        if (branch->thenBranch)
+                                            found |= self(branch->thenBranch->body);
+                                        if (branch->elseBranch)
+                                            found |= self(branch->elseBranch->body);
+                                    } else if (const auto nested = NodeCast<BlockStatementNode>(*it)) {
+                                        found |= self(nested->body);
+                                    }
+                                    ++it;
+                                }
+                                return found;
+                            };
+                            if (assigns(repeatNode->body->body))
+                                repeatNode->body->body.insert(
+                                    repeatNode->body->body.begin(), Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(name))
+                                );
+                        }
                     } else {
                         // Pattern 2: latch is plain JUMP back to header. exit cond is in the header
                         // or decomposed into trailing if-return blocks (`until a or b`); lift body then scan.
