@@ -937,3 +937,11 @@ TEST_CASE("A compound test whose body falls into the returned local stays one if
     CHECK_FALSE(lifting_semantics_test::Contains(output, "if not ("));
     CheckRecompilesIdentically(source, 1);
 }
+TEST_CASE("A closing if whose body returns keeps its arm ahead of the fallback return", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local ids = { a = 1 }\nlocal function resolve(name, fallback)\n    if ids then\n        local id = ids[name]\n        return id or fallback\n    end\n"
+                               "    return fallback\nend\nlocal function reset() ids = nil end\nprint(resolve(\"a\", 0))\nreset()\nprint(resolve(\"a\", 0))";
+    const auto output = DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "if not "));
+    CheckRecompilesIdentically(source, 1);
+}

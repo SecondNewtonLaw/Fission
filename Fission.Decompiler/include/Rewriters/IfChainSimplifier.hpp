@@ -193,7 +193,7 @@ class IfChainSimplifier : public ASTRewriter {
             tail && returnsValue(tail->thenBranch) && returnsValue(tail->elseBranch)) {
             const auto u = std::dynamic_pointer_cast<UnaryExpressionNode>(tail->condition);
             const size_t thenSize = tail->thenBranch->body.size(), elseSize = tail->elseBranch->body.size();
-            if ((elseSize == 1 && thenSize > 1) || (thenSize == 1 && elseSize == 1 && u && u->op == "not ")) {
+            if (thenSize == 1 && elseSize == 1 && u && u->op == "not ") {
                 tail->condition = InvertCondition(tail->condition);
                 std::swap(tail->thenBranch, tail->elseBranch);
             }
