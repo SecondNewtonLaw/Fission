@@ -334,29 +334,26 @@ bool ASTLifter::ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) con
                    blocks[loop.header].lpHead->instructionIndex <= closeIndex && closeIndex <= blocks[loop.latch].lpTail->instructionIndex;
         }))
         return true;
-    // so does an early return whose binding the code laid out after it still reaches; a branch ending its scope in a return does not
+    // only a return the capture reaches, ending the scope the code laid out after it no longer belongs to, ends the cell
+    const int32_t from = captureIndex >= 0 ? BlockOf(&stream[captureIndex]) : -1;
+    if (from < 0)
+        return false;
     const auto *tail = blocks[block].lpTail;
-    if (captureIndex < 0 || !tail || static_cast<size_t>(tail->instructionIndex) + 1 >= stream.size())
-        return false;
-    const int32_t from = BlockOf(&stream[captureIndex]);
-    const int32_t after = BlockOf(&stream[tail->instructionIndex + 1]);
-    if (from < 0 || after < 0 || after == block)
-        return false;
+    const int32_t after =
+        tail && static_cast<size_t>(tail->instructionIndex) + 1 < stream.size() ? BlockOf(&stream[tail->instructionIndex + 1]) : -1;
     std::vector<bool> seen(blocks.size(), false);
     std::vector<uint32_t> pending{static_cast<uint32_t>(from)};
-    seen[from] = seen[block] = true;
+    seen[from] = true;
     while (!pending.empty()) {
         const uint32_t current = pending.back();
         pending.pop_back();
-        if (current == static_cast<uint32_t>(after))
-            return true;
         for (const uint32_t next : blocks[current].successors)
             if (next < blocks.size() && !seen[next]) {
                 seen[next] = true;
                 pending.push_back(next);
             }
     }
-    return false;
+    return !seen[block] || (after >= 0 && after != block && seen[after]);
 }
 
 bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const {
