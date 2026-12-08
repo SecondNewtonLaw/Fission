@@ -1186,6 +1186,27 @@ print(pcall(f, 3, 4)))LUA";
     CheckTraceWith(source, 2, 0, flags);
 }
 
+TEST_CASE("A captured local keeps one name across writes that reach its cell through temporaries", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function scan(a, b)
+    local t = a - a
+    t += #tostring(b)
+    if math.abs(b) <= 200 then
+        if a < t and t == a and b <= 255 then
+            t -= b
+            t = (t * 7 + b) % 9973
+        end
+    end
+    local g = function() return -(b + t) end
+    return t, g()
+end
+print(scan(3, 4))
+print(scan(1, 4)))LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    const int debug = GENERATE(0, 1);
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, optimization, debug, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

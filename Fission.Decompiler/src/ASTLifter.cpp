@@ -1533,11 +1533,44 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             // The values a merged version was built from are the same cell: a repeat's header phi
             // merges the value written before the loop with the writes inside it, so the initial write
             // has to be recognized as part of the captured local too.
-            for (const auto &[version, definition] : definitions)
-                if (definition->operation == LiftedOperation::PHI && versions.contains(version) && !pastClose(definition))
-                    for (size_t i = 1; i < definition->operands.size(); ++i)
-                        if (definition->operands[i].type == LiftedOperandType::Register)
-                            versions.insert(definition->operands[i].ssaVersion);
+            // `t -= b; t = (t * 7) % m` ahead of the capture reaches the cell's write only through temporaries
+            const auto feedsCell = [&](int32_t version) {
+                std::vector<SSARef> pending{SSARef{reg, version}};
+                for (int steps = 0; !pending.empty() && steps < 32; ++steps) {
+                    const SSARef current = pending.back();
+                    pending.pop_back();
+                    const auto users = analyzedFunction.users.find(current);
+                    if (users == analyzedFunction.users.end())
+                        continue;
+                    for (const auto *user : users->second) {
+                        if (user->operation == LiftedOperation::PHI)
+                            continue;
+                        const auto outputs = m_defsByInstruction.find(user);
+                        if (outputs == m_defsByInstruction.end())
+                            continue;
+                        for (const SSARef &output : outputs->second) {
+                            if (output.regIndex == reg && versions.contains(output.version))
+                                return true;
+                            if (output.regIndex != reg)
+                                pending.push_back(output);
+                        }
+                    }
+                }
+                return false;
+            };
+            // nested merges (an `if` inside an `if`) chain phis, so their inputs expand to a fixpoint
+            for (bool grew = true; grew;) {
+                grew = false;
+                for (const auto &[version, definition] : definitions) {
+                    if (definition->operation == LiftedOperation::PHI && versions.contains(version) && !pastClose(definition))
+                        for (size_t i = 1; i < definition->operands.size(); ++i)
+                            if (definition->operands[i].type == LiftedOperandType::Register)
+                                grew |= versions.insert(definition->operands[i].ssaVersion).second;
+                    if (definition->operation != LiftedOperation::PHI && !versions.contains(version) && definition->instructionIndex < captureIndex &&
+                        feedsCell(version))
+                        grew |= versions.insert(version).second;
+                }
+            }
             return versions;
         };
         // The CLOSEUPVALS that ends each register's current captured cell. Captures that share it
