@@ -383,3 +383,18 @@ TEST_CASE("Opcode flags that change what the VM does survive lifting", "[Bytecod
         CHECK(result.decompilationOutput.find(forbidden) == std::string::npos);
     }
 }
+
+TEST_CASE("A numeric for whose back edge misses the body start runs its body once", "[BytecodeDecoder][Hostile]") {
+    // `p = 1; for i = 9, 3, -2 do p = p * 2 + i end; return p`, with FORNLOOP's jump offset zeroed
+    const std::string bytecode(
+        "\x0e\x03\x00\x00\x01\x4f\x05\x00\x00\x01\x08\x00\x0a\x41\x00\x00\x00\x04\x00\x01\x00\x04\x03\x09\x00\x04\x01\x03\x00\x04\x02\xfe\xff\x38\x01\x03\x00"
+        "\x29\x04\x00\x00\x21\x00\x04\x03\x39\x01\x00\x00\x16\x00\x02\x00\x01\x02\x00\x00\x00\x00\x00\x00\x00\x40\x00\x01\x00\x01\x18\x00\x00\x01\x00\x00\x00"
+        "\x01\x00\xff\x03\x01\x00\x00\x00\x00\x00\x0c\x00",
+        86
+    );
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    CHECK(result.decompilationOutput.find("break") != std::string::npos);
+    integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{}, "", "print(__integration_subject())");
+}

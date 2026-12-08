@@ -4726,8 +4726,17 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             m_definedRegisters.erase(controlBase);
                         if (!stepWasDefined)
                             m_definedRegisters.erase(controlBase + 1);
-                    } else
+                    } else {
+                        // a FORNLOOP jumping to its own successor never repeats the body: it runs once past the prep check
+                        const auto *latchTail = latchIdx < m_currentFunction->basicBlocks.size() ? m_currentFunction->basicBlocks[latchIdx].lpTail : nullptr;
+                        if (latchTail && latchTail->operation == LiftedOperation::FORNLOOP && latchTail->operands.size() > 1 && bodyIdx != latchIdx &&
+                            latchTail->operands[1].value.imm.n == 0) {
+                            if (!forNode->lpLoopBody)
+                                forNode->lpLoopBody = Fission::MakeShared<BlockStatementNode>();
+                            forNode->lpLoopBody->body.push_back(Fission::MakeShared<BreakStatementNode>());
+                        }
                         nodes.push_back(forNode);
+                    }
                     if (!loopVariableWasDefined)
                         m_definedRegisters.erase(loopVariableReg);
                 } else if ((block.dwBlockFlags & LoopBlockFlags::WhileLoop) == LoopBlockFlags::WhileLoop) {
