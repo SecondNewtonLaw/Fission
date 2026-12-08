@@ -1307,3 +1307,17 @@ print(build()))LUA";
 
     integration_test::CheckWithFlags(source, kProductionFlags, {0, 1, 2}, {1, 2});
 }
+
+TEST_CASE("Integration: vector constants with empty statement slots decompile without crashing", "[Decompiler][Integration][Rosetta]") {
+    // a vector constant makes the generator look for a `vector` binding across every statement, including a bare
+    // `local`, a step-less numeric for and a generic for without state, whose expression slots are empty
+    std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/vector_constant_bare_slots.luauc", std::ios::binary);
+    REQUIRE(input);
+    const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    REQUIRE_FALSE(bytecode.empty());
+
+    fuzz::EnableLuauFlags();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, static_cast<DecompilerFlags>(0));
+    CHECK(result.resultCode == DecompileResult::Success);
+}

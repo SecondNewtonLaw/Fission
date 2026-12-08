@@ -81,10 +81,14 @@ template <typename Visit> void ForEachChildBlock(const std::shared_ptr<Statement
     }
 }
 
-// Calls `visit(expression)` for each expression slot `statement` owns, nested blocks excluded; a repeat's condition comes last.
-template <typename Visit> void ForEachStatementExpression(const std::shared_ptr<Statement> &statement, Visit &&visit) {
+// Calls `visit(expression)` for each non-empty expression slot `statement` owns, nested blocks excluded; a repeat's condition comes last.
+template <typename Visit> void ForEachStatementExpression(const std::shared_ptr<Statement> &statement, Visit &&visitSlot) {
     if (!statement)
         return;
+    const auto visit = [&](auto &expression) {
+        if (expression)
+            visitSlot(expression);
+    };
     switch (statement->nodeKind) {
     case ASTNodeKind::VariableDeclaration: {
         const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(statement);

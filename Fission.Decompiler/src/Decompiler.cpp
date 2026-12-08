@@ -233,7 +233,7 @@ static bool StatementsAssignName(const std::vector<std::shared_ptr<Statement>> &
         if (found)
             return true;
         ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) {
-            if (found || expression->nodeKind != ASTNodeKind::FunctionDeclarationNode)
+            if (found || !expression || expression->nodeKind != ASTNodeKind::FunctionDeclarationNode)
                 return;
             const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
             if (function->lpFunctionBody)
