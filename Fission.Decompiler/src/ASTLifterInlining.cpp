@@ -1056,6 +1056,15 @@ std::optional<bool> ASTLifter::InlinesConstructor(const LiftedInstruction *inst)
                 ExplainKeep(inst, "constructor has no single reader in its block");
                 return false;
             }
+            // a temporary sits at or above the register its consumer writes; a constructor kept below it was a local
+            if (const auto *reader = *readers.begin(); reader->operation != LiftedOperation::PHI && reader->operation != LiftedOperation::MOVE &&
+                                                       !reader->operands.empty() && reader->operands[0].type == LiftedOperandType::Register &&
+                                                       SSABuilder::GetRegisterAccess(*reader, 0) == AccessType::Write &&
+                                                       reader->operands[0].value.reg > defRef.regIndex) {
+                ExplainKeep(inst, "its reader writes above its register", reader);
+                m_heldRegisterDefs.insert(inst);
+                return false;
+            }
             // a phi-defined list item needs the materialized local
             for (const auto *user : users->second)
                 if (user->operation == LiftedOperation::SETLIST && ownStore(user) &&
@@ -1221,12 +1230,8 @@ bool ASTLifter::InlinesCopy(const LiftedInstruction *inst) {
 
     const SSARef defRef{static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion};
     const auto usersIt = m_currentFunction->users.find(defRef);
-    // SETLIST lists its first element twice (the operand and the implicit use). That is one semantic
-    // consumer, not two, so the source write scan below still applies.
-    const bool doubleSetListUse = usersIt != m_currentFunction->users.end() && usersIt->second.size() == 2 && usersIt->second[0] == usersIt->second[1] &&
-                                  usersIt->second[0]->operation == LiftedOperation::SETLIST;
     if (inst->operands.size() < 2 || inst->operands[1].type != LiftedOperandType::Register || usersIt == m_currentFunction->users.end() ||
-        (usersIt->second.size() != 1 && !doubleSetListUse))
+        usersIt->second.size() != 1)
         return true;
 
     const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;

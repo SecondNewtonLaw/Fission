@@ -747,12 +747,10 @@ std::shared_ptr<Expression> ASTLifter::LiftSetListElement(const LiftedInstructio
             expr = LiftExpression(lpDef->operands[1], false);
             m_emission.MarkInlineConsumed(lpDef->instructionIndex);
         } else {
-            // SETLIST counts its first element twice (operand + implicit use); an otherwise unused computed element
-            // is force-inlined so it cannot leak as a local declared after the constructor
+            // an otherwise unused computed element is force-inlined so it cannot leak as a local declared after the constructor
             const SSARef itemRef{static_cast<uint8_t>(itemOp.value.reg), itemOp.ssaVersion};
-            const int selfUses = (itemOp.value.reg == startReg) ? 2 : 1;
             auto ucIt = m_currentFunction->useCounts.find(itemRef);
-            const bool singleUse = ucIt == m_currentFunction->useCounts.end() || ucIt->second <= selfUses;
+            const bool singleUse = ucIt == m_currentFunction->useCounts.end() || ucIt->second <= 1;
             // a nested constructor's use count is inflated by its own population; ShouldInline dedups it
             const bool inlineTable = (lpDef->operation == LiftedOperation::NEWTABLE || lpDef->operation == LiftedOperation::DUPTABLE) && ShouldInline(lpDef);
             const bool canForce = forceComputed && (lpDef->operation != LiftedOperation::PHI || !m_definedRegisters.contains(itemOp.value.reg));
@@ -1490,7 +1488,7 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
     };
 
     // mirrors LiftSetListElement's force-inline choice for one element
-    auto elementForwardRefs = [&](int startReg, const LiftedOperand &element) -> bool {
+    auto elementForwardRefs = [&](const LiftedOperand &element) -> bool {
         const int reg = element.value.reg;
         const auto *def = m_currentFunction->GetDefinition(element);
         if (!def)
@@ -1501,9 +1499,8 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
             return false;
         if (def->operation == LiftedOperation::MOVE)
             return readsLaterName(def->operands[1]);
-        const int selfUses = (reg == startReg) ? 2 : 1;
         auto ucIt = m_currentFunction->useCounts.find({static_cast<uint8_t>(reg), element.ssaVersion});
-        const bool singleUse = ucIt == m_currentFunction->useCounts.end() || ucIt->second <= selfUses;
+        const bool singleUse = ucIt == m_currentFunction->useCounts.end() || ucIt->second <= 1;
         const bool inlineTable = (def->operation == LiftedOperation::NEWTABLE || def->operation == LiftedOperation::DUPTABLE) && ShouldInline(def);
         const bool canForce = def->operation != LiftedOperation::PHI || !m_definedRegisters.contains(reg);
         if (inlineTable || (singleUse && (canForce || ShouldInline(def)))) {
@@ -1661,12 +1658,11 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
                 if (candidate.operands[0].value.reg == tableReg) {
                     std::vector<bool> slots;
                     if (const auto setListElements = SetListElements(candidate); !setListElements.empty()) {
-                        const int startReg = candidate.operands[1].value.reg;
                         // a local table renders before later-declared values; elements naming them, or collapsed
                         // comparisons, stay `t[i] = elem` statements after the constructor
                         if (tableIsLocal && std::ranges::any_of(setListElements, [&](const LiftedOperand &element) {
                                 diamondVisited.clear();
-                                return elementForwardRefs(startReg, element) || dependsOnMaterializedDiamond(element);
+                                return elementForwardRefs(element) || dependsOnMaterializedDiamond(element);
                             }))
                             break;
                         for (const auto &element : setListElements)

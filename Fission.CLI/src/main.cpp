@@ -170,23 +170,126 @@ int main(int argc, char **argv) {
                     const char *acc = a == AccessType::Write ? "w" : a == AccessType::ReadWrite ? "rw" : a == AccessType::Read ? "r" : "-";
                     return std::format("R{}:v{}{}", o.value.reg, o.ssaVersion, acc);
                 };
+                std::map<const LiftedInstruction *, std::vector<SSARef>> defsOf;
+                for (const auto &[ref, def] : f.definitionMap)
+                    defsOf[def].push_back(ref);
+                const auto uses = [&](const SSARef &ref) {
+                    const auto count = f.useCounts.find(ref);
+                    return count == f.useCounts.end() ? 0 : count->second;
+                };
+                const auto joinIds = [](const auto &ids) {
+                    std::string out;
+                    for (const auto id : ids)
+                        out += std::format("{}{}", out.empty() ? "" : ",", id);
+                    return out;
+                };
+                const auto defsText = [&](const LiftedInstruction *def) {
+                    std::string out;
+                    if (const auto found = defsOf.find(def); found != defsOf.end())
+                        for (const auto &ref : found->second)
+                            out += std::format(" R{}#{}(uses={})", ref.regIndex, ref.version, uses(ref));
+                    return out;
+                };
                 for (const auto &b : f.basicBlocks) {
                     std::printf(
-                        "%sBB%u [%s] preds=%zu succs=%zu\n", pad.c_str(), b.dwBlockId, BlockTypeToString(b.bType).c_str(), b.predecessors.size(),
-                        b.successors.size()
+                        "%sBB%u [%s] preds=[%s] succs=[%s]\n", pad.c_str(), b.dwBlockId, BlockTypeToString(b.bType).c_str(), joinIds(b.predecessors).c_str(),
+                        joinIds(b.successors).c_str()
                     );
-                    for (const auto &phi : b.phiNodes)
-                        if (!phi.operands.empty())
-                            std::printf("%s    PHI R%d:v%d\n", pad.c_str(), phi.operands[0].value.reg, phi.operands[0].ssaVersion);
+                    for (const auto &phi : b.phiNodes) {
+                        if (phi.operands.empty())
+                            continue;
+                        std::string inputs;
+                        for (size_t k = 1; k < phi.operands.size(); ++k)
+                            inputs += std::format("{}v{}", k > 1 ? ", " : "", phi.operands[k].ssaVersion);
+                        std::printf("%s    PHI R%d:v%d <- [%s] uses=%d\n", pad.c_str(), phi.operands[0].value.reg, phi.operands[0].ssaVersion, inputs.c_str(),
+                                    uses({static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion}));
+                    }
                     if (!b.lpHead)
                         continue;
                     for (const LiftedInstruction *p = b.lpHead; p && p <= b.lpTail; ++p) {
                         std::string ops;
                         for (size_t k = 0; k < p->operands.size(); ++k)
                             ops += (k ? ", " : "") + opnd(*p, k);
-                        std::printf("%s    _%d %s %s\n", pad.c_str(), p->instructionIndex, std::string(OperationToString(p->operation)).c_str(), ops.c_str());
+                        std::string implicit;
+                        if (const auto found = f.implicitUses.find(p); found != f.implicitUses.end())
+                            implicit = " implicit=[" + joinIds(found->second) + "]";
+                        std::printf("%s    _%d %s %s%s  defs:%s\n", pad.c_str(), p->instructionIndex, std::string(OperationToString(p->operation)).c_str(), ops.c_str(),
+                                    implicit.c_str(), defsText(p).c_str());
                     }
                 }
+                // verifier: users/useCounts agree, every used version is defined, phi arity matches predecessors
+                for (const auto &[ref, list] : f.users) {
+                    if (static_cast<int32_t>(list.size()) != uses(ref))
+                        std::printf("%s  !! R%d#%d users=%zu useCount=%d\n", pad.c_str(), ref.regIndex, ref.version, list.size(), uses(ref));
+                    for (size_t a = 0; a < list.size(); ++a)
+                        for (size_t c = a + 1; c < list.size(); ++c)
+                            if (list[a] == list[c] && list[a]->operation != LiftedOperation::PHI && std::ranges::count_if(list[a]->operands, [&](const LiftedOperand &o) { return o.type == LiftedOperandType::Register && o.value.reg == ref.regIndex; }) < 2)
+                                std::printf("%s  !! R%d#%d listed twice by _%d %s\n", pad.c_str(), ref.regIndex, ref.version, list[a]->instructionIndex,
+                                            std::string(OperationToString(list[a]->operation)).c_str());
+                    if (ref.version > 0 && !f.definitionMap.contains(ref))
+                        std::printf("%s  !! R%d#%d used but never defined\n", pad.c_str(), ref.regIndex, ref.version);
+                }
+                const auto dominators = AnalyzeDenominators(f);
+                const auto dominates = [&](int32_t outer, int32_t inner) {
+                    for (int32_t cursor = inner; cursor >= 0;) {
+                        if (cursor == outer)
+                            return true;
+                        const auto it = dominators.find(cursor);
+                        if (it == dominators.end() || it->second.idom == cursor)
+                            return false;
+                        cursor = it->second.idom;
+                    }
+                    return false;
+                };
+                std::map<const LiftedInstruction *, int32_t> blockOf;
+                for (const auto &b : f.basicBlocks) {
+                    for (const auto &phi : b.phiNodes)
+                        blockOf[&phi] = static_cast<int32_t>(b.dwBlockId);
+                    if (b.lpHead)
+                        for (const LiftedInstruction *p = b.lpHead; p <= b.lpTail; ++p)
+                            blockOf[p] = static_cast<int32_t>(b.dwBlockId);
+                }
+                for (const auto &[ref, list] : f.users) {
+                    const auto def = f.definitionMap.find(ref);
+                    if (def == f.definitionMap.end() || !blockOf.contains(def->second))
+                        continue;
+                    const int32_t defBlock = blockOf.at(def->second);
+                    for (const auto *user : list) {
+                        if (!blockOf.contains(user))
+                            continue;
+                        const int32_t useBlock = blockOf.at(user);
+                        bool ok = false;
+                        if (user->operation == LiftedOperation::PHI) {
+                            const auto &b = f.basicBlocks[useBlock];
+                            for (size_t k = 1; k < user->operands.size() && !ok; ++k)
+                                if (user->operands[k].ssaVersion == ref.version)
+                                    ok = k > b.predecessors.size() ? defBlock == 0 : dominates(defBlock, static_cast<int32_t>(b.predecessors[k - 1]));
+                        } else
+                            ok = defBlock == useBlock ? def->second->operation == LiftedOperation::PHI || def->second <= user : dominates(defBlock, useBlock);
+                        if (!ok)
+                            std::printf("%s  !! R%d#%d defined in BB%d by _%d %s does not dominate its use in BB%d by _%d %s\n", pad.c_str(), ref.regIndex,
+                                        ref.version, defBlock, def->second->instructionIndex, std::string(OperationToString(def->second->operation)).c_str(),
+                                        useBlock, user->instructionIndex, std::string(OperationToString(user->operation)).c_str());
+                    }
+                }
+                for (const auto &b : f.basicBlocks)
+                    for (const auto &phi : b.phiNodes) {
+                        const size_t expected = b.predecessors.size() + (b.dwBlockId == 0 ? 1 : 0);
+                        if (phi.operands.size() != expected + 1)
+                            std::printf("%s  !! BB%u phi R%d arity %zu for %zu predecessors\n", pad.c_str(), b.dwBlockId, phi.operands[0].value.reg,
+                                        phi.operands.size() - 1, b.predecessors.size());
+                        for (size_t k = 1; k < phi.operands.size(); ++k) {
+                            if (phi.operands[k].ssaVersion >= 0 || k > b.predecessors.size())
+                                continue;
+                            const uint32_t pred = b.predecessors[k - 1];
+                            const auto *latchTail = b.loopLatch && *b.loopLatch < f.basicBlocks.size() ? f.basicBlocks[*b.loopLatch].lpTail : nullptr;
+                            const bool genericEntry = latchTail && latchTail->operation == LiftedOperation::FORGLOOP && pred != *b.loopLatch;
+                            const char *kind = b.loopLatch == pred ? "latch" : genericEntry ? "generic-entry" : "other";
+                            const bool duplicate = std::count(b.predecessors.begin(), b.predecessors.end(), pred) > 1;
+                            std::printf("%s  !! BB%u phi R%d:v%d input %zu from BB%u undefined (%s%s)\n", pad.c_str(), b.dwBlockId, phi.operands[0].value.reg,
+                                        phi.operands[0].ssaVersion, k, pred, kind, duplicate ? ", duplicate edge" : "");
+                        }
+                    }
                 for (const auto &inner : f.innerFunctions)
                     dump(inner, depth + 1);
             };

@@ -596,6 +596,11 @@ std::vector<int> SSABuilder::RenameBlock(int blockId, AnalyzedFunction &func) {
                         inst->operation == LiftedOperation::FASTCALL2 || inst->operation == LiftedOperation::FASTCALL2K ||
                         inst->operation == LiftedOperation::FASTCALL3)
                         continue;
+                    // the loop-control and SETLIST paths below count these reads themselves
+                    if ((inst->operation == LiftedOperation::SETLIST && i == 1) || inst->operation == LiftedOperation::FORNPREP ||
+                        inst->operation == LiftedOperation::FORNLOOP || inst->operation == LiftedOperation::FORGPREP ||
+                        inst->operation == LiftedOperation::FORGPREP_INEXT || inst->operation == LiftedOperation::FORGPREP_NEXT)
+                        continue;
                     auto ref = SSARef{reg, CurrentVersion(reg)};
                     func.useCounts[ref]++;
                     func.users[ref].push_back(inst);

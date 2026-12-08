@@ -70,6 +70,17 @@ namespace {
             CHECK(uc != fn.useCounts.end());
             if (uc != fn.useCounts.end())
                 CHECK(static_cast<size_t>(uc->second) == insts.size());
+            // an instruction reads a version once per operand naming it, or once implicitly
+            for (const LiftedInstruction *user : insts) {
+                if (!user || user->operation == LiftedOperation::PHI)
+                    continue;
+                const auto listed = std::ranges::count(insts, user);
+                const auto named = std::ranges::count_if(user->operands, [&](const LiftedOperand &operand) {
+                    return operand.type == LiftedOperandType::Register && operand.value.reg == ref.regIndex;
+                });
+                INFO("reg=" << static_cast<int>(ref.regIndex) << " ver=" << ref.version << " listed " << listed << " times by idx=" << user->instructionIndex);
+                CHECK(listed <= std::max<std::ptrdiff_t>(1, named));
+            }
         }
 
         // I2: every definition maps to a real instruction.
