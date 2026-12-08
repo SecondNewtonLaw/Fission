@@ -10,6 +10,7 @@
 #include "SafetyGuard.hpp"
 
 #include <bitset>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <libassert/assert.hpp>
 
 bool ControlFlowAnalyzer::IsTerminator(LiftedOperation operation) {
@@ -1897,19 +1898,172 @@ static bool DropNopSkips(LiftedFunction &lifted) {
     return changed;
 }
 
+// A test that cannot run a metamethod, choosing between two copies of the same straight-line code that
+// meet again, decides nothing: run the fallthrough copy.
+static bool FoldTwinArms(LiftedFunction &lifted) {
+    auto &instructions = lifted.instructions;
+    const auto size = static_cast<int32_t>(instructions.size());
+    const auto same = [](const LiftedInstruction &a, const LiftedInstruction &b) {
+        if (a.operation != b.operation || a.operands.size() != b.operands.size())
+            return false;
+        for (size_t i = 0; i < a.operands.size(); ++i)
+            if (a.operands[i].type != b.operands[i].type ||
+                (a.operands[i].type == LiftedOperandType::Register ? a.operands[i].value.reg != b.operands[i].value.reg
+                                                                   : a.operands[i].value.imm.u != b.operands[i].value.imm.u))
+                return false;
+        return true;
+    };
+    const auto offsetOf = [](const LiftedInstruction &instruction) {
+        const auto jump = ControlFlowAnalyzer::JumpOperand(instruction.operation);
+        return jump && instruction.operands.size() > jump->first ? instruction.operands[jump->first].value.imm.n + jump->second : 0;
+    };
+    // past NOPs and jumps, glue included
+    const auto settle = [&](int32_t at) -> std::optional<int32_t> {
+        for (int32_t hops = 0; at >= 0 && at < size && hops < 64; ++hops) {
+            if (instructions[at].operation == LiftedOperation::NOP)
+                ++at;
+            else if (instructions[at].operation == LiftedOperation::JUMP)
+                at += offsetOf(instructions[at]);
+            else
+                return at;
+        }
+        return std::nullopt;
+    };
+    // a latch operand names the word before where it resumes
+    const auto biasOf = [](const LiftedInstruction &instruction) {
+        return instruction.operation == LiftedOperation::FORNLOOP || instruction.operation == LiftedOperation::FORGLOOP ? 1 : 0;
+    };
+    const auto targetOf = [&](int32_t from) -> std::optional<int32_t> {
+        const auto &instruction = instructions[from];
+        const auto operand = ControlFlowAnalyzer::JumpOperand(instruction.operation);
+        if (!operand || instruction.operands.size() <= operand->first)
+            return std::nullopt;
+        const int32_t target = from + offsetOf(instruction) + biasOf(instruction);
+        return target >= 0 && target < size ? std::optional{target} : std::nullopt;
+    };
+    // every jump entering the copy at `head` enters `to` instead
+    const auto retarget = [&](int32_t head, int32_t to, std::optional<int32_t> keep) {
+        for (int32_t from = 0; from < size; ++from) {
+            const auto target = targetOf(from);
+            if (!target || target == keep || settle(*target) != head)
+                continue;
+            auto &other = instructions[from];
+            const auto operand = *ControlFlowAnalyzer::JumpOperand(other.operation);
+            other.operands[operand.first].value.imm.n = to - from - operand.second - biasOf(other);
+        }
+    };
+    bool changed = false;
+    for (int32_t at = 0; at < size; ++at) {
+        auto &branch = instructions[at];
+        if (branch.operation != LiftedOperation::JUMPIF && branch.operation != LiftedOperation::JUMPIFNOT && branch.operation != LiftedOperation::JUMPXEQK)
+            continue;
+        auto fall = settle(at + 1), jump = settle(at + offsetOf(branch));
+        int32_t matched = 0;
+        while (fall && jump && *fall != *jump && matched < 64) {
+            const auto &a = instructions[*fall], &b = instructions[*jump];
+            if (!same(a, b) || ControlFlowAnalyzer::JumpOperand(a.operation) || a.operation == LiftedOperation::RETURN)
+                break;
+            ++matched;
+            fall = settle(*fall + 1);
+            jump = settle(*jump + 1);
+        }
+        if (!matched || !fall || fall != jump)
+            continue;
+        const auto twin = settle(at + offsetOf(branch));
+        branch.operation = LiftedOperation::NOP;
+        branch.operands.clear();
+        changed = true;
+        retarget(*twin, at + 1, at + 1);
+    }
+
+    // a copy of straight-line code entered only by jumps, which meets the original again, is the original:
+    // a loop's break and its normal exit each running their own copy of the code after the loop
+    const auto signature = [&](int32_t at) {
+        const auto &instruction = instructions[at];
+        const auto operand = ControlFlowAnalyzer::JumpOperand(instruction.operation);
+        size_t hash = std::hash<uint32_t>{}(static_cast<uint32_t>(instruction.operation));
+        for (size_t i = 0; i < instruction.operands.size(); ++i)
+            if (!operand || i != operand->first)
+                hash = hash * 31 + (instruction.operands[i].type == LiftedOperandType::Register ? instruction.operands[i].value.reg : instruction.operands[i].value.imm.u);
+        return hash;
+    };
+    boost::unordered_flat_map<size_t, std::vector<int32_t>> bySignature;
+    for (int32_t at = 0; at < size; ++at)
+        if (instructions[at].operation != LiftedOperation::NOP && instructions[at].operation != LiftedOperation::JUMP)
+            bySignature[signature(at)].push_back(at);
+    boost::unordered_flat_set<int32_t> heads;
+    for (int32_t from = 0; from < size; ++from)
+        if (const auto target = targetOf(from))
+            if (const auto head = settle(*target))
+                heads.insert(*head);
+    std::vector<int32_t> ordered(heads.begin(), heads.end());
+    std::ranges::sort(ordered);
+    boost::unordered_flat_set<int32_t> gone;
+    for (const int32_t dropped : ordered) {
+        // the instruction before the head, NOPs aside, keeps running into it
+        int32_t before = dropped - 1;
+        while (before >= 0 && instructions[before].operation == LiftedOperation::NOP)
+            --before;
+        if (before >= 0 && instructions[before].operation != LiftedOperation::JUMP && instructions[before].operation != LiftedOperation::LOADNJUMP &&
+            instructions[before].operation != LiftedOperation::RETURN)
+            continue;
+        for (const int32_t kept : bySignature[signature(dropped)]) {
+            if (kept >= dropped || gone.contains(kept))
+                continue;
+            auto keep = std::optional{kept}, drop = std::optional{dropped};
+            int32_t matched = 0;
+            while (keep && drop && *keep != *drop && matched < 64) {
+                const auto &a = instructions[*keep], &b = instructions[*drop];
+                if (a.operation == LiftedOperation::RETURN || a.operation == LiftedOperation::JUMP || a.operation == LiftedOperation::LOADNJUMP ||
+                    a.operation == LiftedOperation::FORNPREP || a.operation == LiftedOperation::FORNLOOP || a.operation == LiftedOperation::FORGLOOP ||
+                    a.operation == LiftedOperation::FORGPREP || a.operation == LiftedOperation::FORGPREP_INEXT || a.operation == LiftedOperation::FORGPREP_NEXT)
+                    break;
+                // a test in both copies matches when everything but its offset does and both sides then meet too
+                if (const auto operand = ControlFlowAnalyzer::JumpOperand(a.operation)) {
+                    auto bare = b;
+                    if (bare.operands.size() <= operand->first || a.operands.size() <= operand->first)
+                        break;
+                    bare.operands[operand->first] = a.operands[operand->first];
+                    const auto takenA = targetOf(*keep), takenB = targetOf(*drop);
+                    if (!same(a, bare) || !takenA || !takenB || settle(*takenA) != settle(*takenB))
+                        break;
+                } else if (!same(a, b))
+                    break;
+                ++matched;
+                keep = settle(*keep + 1);
+                drop = settle(*drop + 1);
+            }
+            if (!matched || !keep || keep != drop)
+                continue;
+            retarget(dropped, kept, std::nullopt);
+            gone.insert(dropped);
+            changed = true;
+            break;
+        }
+    }
+    return changed;
+}
+
 void ControlFlowAnalyzer::DetermineBasicBlocksInternalAdvanced(AnalyzedFunction &func) {
     SetDebugFunction(func.lpLiftedFunction);
     if (DropNopSkips(*func.lpLiftedFunction))
         func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
     this->LinkBasicBlocks(func.basicBlocks);
-    // layout follows edges, so the ones opaque predicates fake go first
-    if (this->FoldConstantBranches(func)) {
+    // layout follows edges, so the ones opaque predicates fake go first; dead scratch math gone, twin arms match.
+    // Compiler output repeats tails (every `break` arm) on purpose, so copies merge only in code shown to carry junk.
+    const bool folded = this->FoldConstantBranches(func);
+    if ((folded && FoldTwinArms(*func.lpLiftedFunction)) || folded) {
         func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
         this->LinkBasicBlocks(func.basicBlocks);
     }
     if (this->NormalizeLayout(func)) {
         func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
         this->LinkBasicBlocks(func.basicBlocks);
+        // copies the shuffled layout fell into are entered by jumps now
+        if (FoldTwinArms(*func.lpLiftedFunction)) {
+            func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
+            this->LinkBasicBlocks(func.basicBlocks);
+        }
     }
     for (auto &sub : func.innerFunctions) {
         this->DetermineBasicBlocksInternalAdvanced(sub);

@@ -965,7 +965,8 @@ TEST_CASE("Integration: opaque predicates jumping into a loop body do not hide t
     Decompiler decompiler;
     const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OmitFissionComments);
     REQUIRE(result.resultCode == DecompileResult::Success);
-    CHECK(result.decompilationOutput.find("while ") != std::string::npos);
+    CHECK((result.decompilationOutput.find("while ") != std::string::npos || result.decompilationOutput.find("repeat") != std::string::npos));
+    integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{2, 2}, "math.randomseed(0)");
 }
 
 TEST_CASE("Integration: block-shuffled chunks lift like the compiler's layout", "[Decompiler][HardTier][Loops][Integration][Rosetta]") {
@@ -1001,6 +1002,10 @@ TEST_CASE("Integration: junk around loops and branches lifts like the plain prog
         // closed each iteration, whose header merges carry the register past the close
         {"per_iteration_captures", Luau::CompileOptions{0, 0}},
         {"per_iteration_captures_shuffled", Luau::CompileOptions{1, 0}},
+        // control_flow and scopes at O1g2+x6: tests choosing between two copies of the same code, and exits that each
+        // run their own copy of what follows
+        {"duplicated_arms_and_exits", Luau::CompileOptions{1, 2}},
+        {"duplicated_arms_scopes", Luau::CompileOptions{1, 2}},
     };
     for (const auto &[fixture, options] : fixtures) {
         INFO(fixture);
