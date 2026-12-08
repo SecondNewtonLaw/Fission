@@ -730,3 +730,34 @@ print(items[1].score, items[2].score, items[40].score))LUA";
         for (const int debug : {0, 1})
             CheckSemanticParity(source, optimization, debug);
 }
+
+TEST_CASE("Compiler audit: a shadow rename in one tail-duplicated arm leaves the other arm's local intact", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local function vec(x, y, z) return { x = x, y = y, z = z } end
+local function add(a, b) return vec(a.x + b.x, a.y + b.y, a.z + b.z) end
+local function sub(a, b) return vec(a.x - b.x, a.y - b.y, a.z - b.z) end
+local function scale(a, s) return vec(a.x * s, a.y * s, a.z * s) end
+local function dot(a, b) return a.x * b.x + a.y * b.y + a.z * b.z end
+local function normalize(v)
+    local len = math.sqrt(dot(v, v))
+    if len == 0 then return vec(0, 0, 0) end
+    return scale(v, 1 / len)
+end
+local center = vec(0, 0, -3)
+local function hit(origin, dir, tMin, tMax)
+    local b = dot(origin, dir)
+    local t = -b
+    if t < tMin or t > tMax then
+        t = b
+        if t < tMin or t > tMax then
+            return nil
+        end
+    end
+    local p = add(origin, scale(dir, t))
+    return { t = t, p = p, n = normalize(sub(p, center)) }
+end
+local h1 = hit(vec(1, 2, 3), vec(0.5, 0.25, 1), -100, 100)
+local h2 = hit(vec(1, 2, 3), vec(-0.5, 0.25, 1), -100, 0)
+print(h1 and h1.n.x, h2 and h2.n.y))LUA";
+    for (const int optimization : {1, 2})
+        CheckSemanticParity(source, optimization, 1);
+}

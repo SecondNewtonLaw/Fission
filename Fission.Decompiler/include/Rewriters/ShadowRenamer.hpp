@@ -72,7 +72,10 @@ class ShadowRenamer {
         const auto identifier = NodeCast<IdentifierExpressionNode>(binding);
         if (!identifier || !identifier->identifier || identifier->identifier->name != from)
             return false;
-        identifier->identifier->name = to;
+        // a tail-duplicated arm shares this Identifier; renaming it in place would rename the other arm's binding too
+        auto renamed = Fission::MakeShared<Identifier>(*identifier->identifier);
+        renamed->name = to;
+        identifier->identifier = std::move(renamed);
         return true;
     }
 
