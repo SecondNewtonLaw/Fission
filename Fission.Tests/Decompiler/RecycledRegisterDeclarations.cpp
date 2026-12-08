@@ -23,11 +23,12 @@ namespace RecycledRegisterDeclarations {
     }
 
     static bool DeclaresLocal(const std::string &output, const std::string &name) {
-        for (size_t at = output.find("local "); at != std::string::npos; at = output.find("local ", at + 1)) {
-            const size_t end = output.find('\n', at);
-            if (output.substr(at, end == std::string::npos ? std::string::npos : end - at).find(name) != std::string::npos)
-                return true;
-        }
+        for (const char *keyword : {"local ", "const "})
+            for (size_t at = output.find(keyword); at != std::string::npos; at = output.find(keyword, at + 1)) {
+                const size_t end = output.find('\n', at);
+                if (output.substr(at, end == std::string::npos ? std::string::npos : end - at).find(name) != std::string::npos)
+                    return true;
+            }
         return false;
     }
 

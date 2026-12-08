@@ -851,3 +851,14 @@ TEST_CASE("A closure field of a table nested in a local constructor keeps its fu
     CHECK_FALSE(lifting_semantics_test::Contains(DecompileWith(source, 1, debug, flags), "= nil"));
     CheckTraceWith(source, 1, debug, flags);
 }
+TEST_CASE("An if-expression with a call arm reads back as one declaration", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local function name(buf, cursor)\n    local n = buffer.readu8(buf, cursor)\n    cursor += 1\n"
+                               "    local text = if n > 0 then buffer.readstring(buf, cursor, n) else \"\"\n    cursor += n\n    return text, cursor\nend\n"
+                               "local b = buffer.create(4)\nbuffer.writeu8(b, 0, 2)\nbuffer.writestring(b, 1, \"hi\")\nprint(name(b, 0))\nprint(name(buffer.create(1), 0))";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 1, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(= if \w+ > 0 then buffer\.readstring\()")));
+    CheckRecompilesIdentically(source, 1);
+    CheckTraceWith(source, 1, 1, flags);
+}

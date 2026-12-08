@@ -103,6 +103,34 @@ class IfExpressionFolder {
     static bool
     AsSimpleAssign(const std::shared_ptr<Statement> &s, std::string &name, std::shared_ptr<Expression> &value, std::shared_ptr<Expression> *target = nullptr) {
         auto asn = std::dynamic_pointer_cast<AssignmentStatementNode>(s);
+        // `name = f()` lifts as a call statement whose single return is the target
+        if (const auto statement = std::dynamic_pointer_cast<ExpressionStatementNode>(s); statement && !asn) {
+            std::shared_ptr<Expression> call;
+            std::vector<std::shared_ptr<Expression>> *rets = nullptr;
+            if (const auto plain = std::dynamic_pointer_cast<CallExpressionNode>(statement->expression); plain && !plain->bIsLocalDeclaration) {
+                auto copy = Fission::MakeShared<CallExpressionNode>(*plain);
+                copy->inlineCall = true;
+                rets = &copy->rets;
+                call = copy;
+            } else if (const auto method = std::dynamic_pointer_cast<NameCallExpressionNode>(statement->expression); method && !method->bIsLocalDeclaration) {
+                auto copy = Fission::MakeShared<NameCallExpressionNode>(*method);
+                copy->inlineCall = true;
+                rets = &copy->rets;
+                call = copy;
+            }
+            if (!rets || rets->size() != 1)
+                return false;
+            const auto ret = rets->front();
+            const auto retId = std::dynamic_pointer_cast<IdentifierExpressionNode>(ret);
+            if (!retId || !retId->identifier)
+                return false;
+            rets->clear();
+            name = retId->identifier->name;
+            value = call;
+            if (target)
+                *target = ret;
+            return true;
+        }
         if (!asn)
             return false;
         auto id = std::dynamic_pointer_cast<IdentifierExpressionNode>(asn->left);
