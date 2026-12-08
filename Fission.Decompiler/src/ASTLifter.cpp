@@ -1379,10 +1379,33 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
     for (int32_t arg = 0; arg < analyzedFunction.lpLiftedFunction->lpDeserialized->numparams; ++arg)
         m_definedRegisters.insert(arg);
 
+    // a merge only joins its inputs into one variable when something reads it; unread merges leave sibling arms independent
+    m_livePhis.clear();
+    {
+        std::vector<const LiftedInstruction *> pending;
+        for (const auto &block : analyzedFunction.basicBlocks)
+            for (const auto &phi : block.phiNodes) {
+                const auto read = analyzedFunction.users.find({static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion});
+                if (read != analyzedFunction.users.end() &&
+                    std::ranges::any_of(read->second, [](const LiftedInstruction *user) { return user->operation != LiftedOperation::PHI; }) &&
+                    m_livePhis.insert(&phi).second)
+                    pending.push_back(&phi);
+            }
+        while (!pending.empty()) {
+            const auto *phi = pending.back();
+            pending.pop_back();
+            for (size_t i = 1; i < phi->operands.size(); ++i)
+                if (phi->operands[i].type == LiftedOperandType::Register && phi->operands[i].ssaVersion >= 0)
+                    if (const auto *input = analyzedFunction.GetDefinition(phi->operands[i]);
+                        input && input->operation == LiftedOperation::PHI && m_livePhis.insert(input).second)
+                        pending.push_back(input);
+        }
+    }
+
     // one variable is every version its merges join (a value diamond's arms, a loop's carried value)
     for (const auto &block : analyzedFunction.basicBlocks)
         for (const auto &phi : block.phiNodes)
-            for (size_t i = 1; i < phi.operands.size(); ++i)
+            for (size_t i = 1; m_livePhis.contains(&phi) && i < phi.operands.size(); ++i)
                 if (phi.operands[i].type == LiftedOperandType::Register && phi.operands[i].value.reg == phi.operands[0].value.reg &&
                     phi.operands[i].ssaVersion >= 0)
                     m_variableParent[VariableOf({static_cast<uint8_t>(phi.operands[i].value.reg), phi.operands[i].ssaVersion})] =
@@ -6259,15 +6282,20 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         ))
                     );
 
+            // a result landing in a register whose older named values all sit in closed sibling scopes is a new local
+            const auto *deserializedProto = m_currentFunction->lpLiftedFunction->lpDeserialized;
+            const bool freshResult = !folded && !keptUnread && defs.size() == 1 && deserializedProto->locvars.empty() &&
+                                     defs.front().regIndex >= deserializedProto->numparams && m_definedRegisters.contains(defs.front().regIndex) &&
+                                     BlockOf(&inst) >= 0 && !OlderLocalEncloses(defs.front(), BlockOf(&inst));
             if (!lhs.empty()) {
                 if (auto callNode = std::dynamic_pointer_cast<CallExpressionNode>(callExpr)) {
                     callNode->rets = lhs;
-                    if (folded || keptUnread)
-                        callNode->bIsLocalDeclaration = declares || keptUnread;
+                    if (folded || keptUnread || freshResult)
+                        callNode->bIsLocalDeclaration = declares || keptUnread || freshResult;
                 } else if (auto nameCallNode = std::dynamic_pointer_cast<NameCallExpressionNode>(callExpr)) {
                     nameCallNode->rets = lhs;
-                    if (folded || keptUnread)
-                        nameCallNode->bIsLocalDeclaration = declares || keptUnread;
+                    if (folded || keptUnread || freshResult)
+                        nameCallNode->bIsLocalDeclaration = declares || keptUnread || freshResult;
                 }
             }
 
@@ -7086,6 +7114,13 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         (OnlyBoundsNumericFor(*m_currentFunction, inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg)))
                         isDefined = false;
                     freshLocal = startsNewBinding && reusedDeadLocal;
+                    // a write assigns an enclosing local only when one of the register's older named values is defined
+                    // where control always passes first; older values in sibling arms belonged to locals whose scopes closed
+                    if (here >= 0 && !readsOld && current.regIndex >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams &&
+                        m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() && !OlderLocalEncloses(current, here)) {
+                        isDefined = false;
+                        freshLocal = true;
+                    }
                 }
                 // `x = x op y` over one register whose old value stands as its own statement updates that local
                 if (const char *symbol = BinaryOperatorSymbol(inst.operation);

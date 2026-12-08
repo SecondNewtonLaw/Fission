@@ -205,6 +205,46 @@ bool ASTLifter::RegisterHeldAfterUse(int32_t reg, const LiftedInstruction *user,
     return above;
 }
 
+bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
+    if (m_hoistedRegisters.contains(current.regIndex))
+        return true;
+    // a value a read merge joins with others is one arm of a variable declared above the merge
+    if (const auto read = m_currentFunction->users.find(current);
+        read != m_currentFunction->users.end() && std::ranges::any_of(read->second, [&](const LiftedInstruction *user) { return m_livePhis.contains(user); }))
+        return true;
+    if (!m_dominators)
+        m_dominators = AnalyzeDenominators(*m_currentFunction);
+    const auto dominates = [&](int32_t block) {
+        for (int32_t cursor = here; cursor >= 0;) {
+            if (cursor == block)
+                return true;
+            const auto it = m_dominators->find(cursor);
+            if (it == m_dominators->end() || it->second.idom == cursor)
+                return false;
+            cursor = it->second.idom;
+        }
+        return false;
+    };
+    for (int32_t version = 1; version < current.version; ++version) {
+        const auto *older = m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, version});
+        if (!older || (older->operation != LiftedOperation::PHI && ShouldInline(older)))
+            continue;
+        int32_t there = BlockOf(older);
+        if (older->operation == LiftedOperation::PHI) {
+            // a merge nothing reads carries no local
+            if (!m_livePhis.contains(older))
+                continue;
+            const auto &blocks = m_currentFunction->basicBlocks;
+            const auto merge = std::ranges::find_if(blocks, [&](const BasicBlock &candidate) {
+                return !candidate.phiNodes.empty() && older >= candidate.phiNodes.data() && older < candidate.phiNodes.data() + candidate.phiNodes.size();
+            });
+            there = merge == blocks.end() ? -1 : static_cast<int32_t>(merge->dwBlockId);
+        }
+        if (there < 0 || dominates(there))
+            return true;
+    }
+    return false;
+}
 bool ASTLifter::BeginsDebugLocal(const LiftedInstruction &inst, int32_t reg) const {
     if (m_currentFunction->debugLocalInitializers.contains({inst.instructionIndex, reg}))
         return true;

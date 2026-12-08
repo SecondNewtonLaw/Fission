@@ -384,3 +384,58 @@ return values[1], values[2], values[3]
         );
     }
 }
+
+TEST_CASE("Hoisting: a register assigned before every read in sibling arms is declared in each arm", "[Decompiler][BindingLifetime][DeclarationHoister]") {
+    using Statements = std::vector<std::shared_ptr<Statement>>;
+    const auto id = [](const char *name, bool global = false) {
+        auto identifier = Fission::MakeShared<Identifier>(name);
+        identifier->bIsGlobal = global;
+        return Fission::MakeShared<IdentifierExpressionNode>(identifier);
+    };
+    const auto block = [](Statements body) {
+        auto node = Fission::MakeShared<BlockStatementNode>();
+        node->body = std::move(body);
+        return node;
+    };
+    const auto branch = [&](const char *condition, Statements then, Statements otherwise) -> std::shared_ptr<Statement> {
+        auto node = Fission::MakeShared<IfStatementNode>();
+        node->condition = id(condition);
+        node->thenBranch = block(std::move(then));
+        node->elseBranch = block(std::move(otherwise));
+        return node;
+    };
+    const auto assign = [&](double value) -> std::shared_ptr<Statement> {
+        return Fission::MakeShared<AssignmentStatementNode>(id("v6"), Fission::MakeShared<NumberLiteralNode>(value));
+    };
+    const auto use = [&]() -> std::shared_ptr<Statement> {
+        return Fission::MakeShared<ExpressionStatementNode>(
+            Fission::MakeShared<CallExpressionNode>(id("print", true), std::vector<std::shared_ptr<Expression>>{id("v6")}, std::vector<std::shared_ptr<Expression>>{}, false, false)
+        );
+    };
+    // `if v1 then v6 = a else v6 = b end; print(v6)`
+    const auto arm = [&](double a, double b) { return Statements{branch("v1", {assign(a)}, {assign(b)}), use()}; };
+    const auto hoist = [&](Statements otherArm) {
+        auto loop = Fission::MakeShared<WhileStatementNode>();
+        loop->condition = Fission::MakeShared<BooleanLiteralNode>(true);
+        loop->body = block({branch("v0", arm(1, 2), std::move(otherArm))});
+        Statements statements{loop};
+        DeclarationHoister{}.Run(statements);
+        RootNode root{statements};
+        return SourceGenerator{}.GenerateSource(&root);
+    };
+    const auto declarations = [](const std::string &output) {
+        static const std::regex declaration(R"(local v6\b)");
+        return std::distance(std::sregex_iterator(output.begin(), output.end(), declaration), std::sregex_iterator());
+    };
+
+    const auto split = hoist(arm(3, 4));
+    INFO(split);
+    CHECK(declarations(split) == 2);
+    CHECK(split.find("local v6") > split.find("while true"));
+
+    // an arm reading before it writes sees the previous iteration's value: one local above the loop
+    const auto carried = hoist({use(), assign(5)});
+    INFO(carried);
+    CHECK(declarations(carried) == 1);
+    CHECK(carried.find("local v6") < carried.find("while true"));
+}

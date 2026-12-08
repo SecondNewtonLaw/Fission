@@ -152,6 +152,7 @@ class DeclarationHoister {
                 m_readSites.clear();
                 m_writeSites.clear();
                 m_declSites.clear();
+                m_splitNames.clear();
                 m_nestedFunctions.clear();
                 m_capturedNames.clear();
                 m_walkOrder = 0;
@@ -228,6 +229,8 @@ class DeclarationHoister {
     bool m_recordingWrite{};
     std::vector<FunctionWork> m_nestedFunctions;
     std::unordered_set<std::string> m_excludedNames;
+    // names InsertMissingDeclarations declared per independent arm; the walk's binding data predates those declarations
+    std::unordered_set<std::string> m_splitNames;
     std::unordered_set<std::string> m_locallyCapturedNames;
     std::unordered_set<std::string> m_capturedNames;
     bool m_namedCaptureDiscovered{};
@@ -788,6 +791,179 @@ class DeclarationHoister {
             }
     }
 
+    // Walks `body` in order; false when `name` may be read before this walk assigned it. `assigned` is the state after the body;
+    // a declaration of `name` shadows the rest of its block, and loops leave the state as they found it.
+    static bool AssignedBeforeRead(const std::vector<std::shared_ptr<Statement>> &body, const std::string &name, bool &assigned) {
+        const auto reads = [&](const std::shared_ptr<Expression> &expression) { return !assigned && expression && ExpressionMentions(expression, name); };
+        const auto loop = [&](const std::vector<std::shared_ptr<Statement>> &inner) {
+            bool state = assigned;
+            return AssignedBeforeRead(inner, name, state);
+        };
+        for (const auto &statement : body) {
+            if (!statement)
+                continue;
+            switch (statement->nodeKind) {
+            case ASTNodeKind::Comment:
+                break;
+            case ASTNodeKind::VariableDeclaration: {
+                const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(statement);
+                if (reads(declaration->value))
+                    return false;
+                if (DeclName(declaration) == name)
+                    return true;
+                break;
+            }
+            case ASTNodeKind::AssignmentStatement: {
+                const auto assignment = std::static_pointer_cast<AssignmentStatementNode>(statement);
+                if (reads(assignment->right))
+                    return false;
+                if (IsBareIdentifier(assignment->left, name))
+                    assigned = true;
+                else if (reads(assignment->left))
+                    return false;
+                break;
+            }
+            case ASTNodeKind::ExpressionStatement: {
+                const auto expression = std::static_pointer_cast<ExpressionStatementNode>(statement)->expression;
+                const auto call = [&](const auto &node, const std::shared_ptr<Expression> &receiver) {
+                    if (reads(receiver) || std::ranges::any_of(node->arguments, reads))
+                        return false;
+                    for (const auto &ret : node->rets)
+                        if (IsBareIdentifier(ret, name))
+                            assigned = true;
+                        else if (reads(ret))
+                            return false;
+                    return true;
+                };
+                if (auto plain = std::dynamic_pointer_cast<CallExpressionNode>(expression)) {
+                    if (plain->bIsLocalDeclaration && std::ranges::any_of(plain->rets, [&](const auto &ret) { return IsBareIdentifier(ret, name); }))
+                        return !reads(plain->callee) && std::ranges::none_of(plain->arguments, reads);
+                    if (!call(plain, plain->callee))
+                        return false;
+                } else if (auto method = std::dynamic_pointer_cast<NameCallExpressionNode>(expression)) {
+                    if (method->bIsLocalDeclaration && std::ranges::any_of(method->rets, [&](const auto &ret) { return IsBareIdentifier(ret, name); }))
+                        return !reads(method->calledOn) && std::ranges::none_of(method->arguments, reads);
+                    if (!call(method, method->calledOn))
+                        return false;
+                } else if (reads(expression)) {
+                    return false;
+                }
+                break;
+            }
+            case ASTNodeKind::ReturnExpression:
+                if (std::ranges::any_of(std::static_pointer_cast<ReturnStatementNode>(statement)->returnValues, reads))
+                    return false;
+                assigned = true;
+                break;
+            case ASTNodeKind::BreakStatement:
+            case ASTNodeKind::ContinueStatement:
+                assigned = true;
+                break;
+            case ASTNodeKind::IfStatement: {
+                const auto branch = std::static_pointer_cast<IfStatementNode>(statement);
+                if (reads(branch->condition))
+                    return false;
+                bool thenAssigned = assigned, elseAssigned = assigned;
+                if (branch->thenBranch && !AssignedBeforeRead(branch->thenBranch->body, name, thenAssigned))
+                    return false;
+                if (branch->elseBranch && !AssignedBeforeRead(branch->elseBranch->body, name, elseAssigned))
+                    return false;
+                assigned = thenAssigned && elseAssigned;
+                break;
+            }
+            case ASTNodeKind::WhileStatement: {
+                const auto whileLoop = std::static_pointer_cast<WhileStatementNode>(statement);
+                if (reads(whileLoop->condition) || (whileLoop->body && !loop(whileLoop->body->body)))
+                    return false;
+                break;
+            }
+            case ASTNodeKind::RepeatStatement: {
+                const auto repeatLoop = std::static_pointer_cast<RepeatStatementNode>(statement);
+                bool state = assigned;
+                if (repeatLoop->body && !AssignedBeforeRead(repeatLoop->body->body, name, state))
+                    return false;
+                if (!state && repeatLoop->condition && ExpressionMentions(repeatLoop->condition, name))
+                    return false;
+                break;
+            }
+            case ASTNodeKind::ForNumeric: {
+                const auto numeric = std::static_pointer_cast<ForNumericNode>(statement);
+                if (reads(numeric->startVariable) || reads(numeric->maxIncreased) || reads(numeric->increaseBy))
+                    return false;
+                if (numeric->lpLoopBody && !IsBareIdentifier(numeric->loopVariable, name) && !loop(numeric->lpLoopBody->body))
+                    return false;
+                break;
+            }
+            case ASTNodeKind::ForGeneral: {
+                const auto general = std::static_pointer_cast<ForGeneralNode>(statement);
+                if (reads(general->generator) || reads(general->state) || reads(general->index))
+                    return false;
+                if (general->body && std::ranges::none_of(general->loopVariables, [&](const auto &variable) { return IsBareIdentifier(variable, name); }) &&
+                    !loop(general->body->body))
+                    return false;
+                break;
+            }
+            case ASTNodeKind::BlockStatement: {
+                bool state = assigned;
+                if (!AssignedBeforeRead(std::static_pointer_cast<BlockStatementNode>(statement)->body, name, state))
+                    return false;
+                assigned = state;
+                break;
+            }
+            default:
+                if (!assigned && Mentions(statement, name))
+                    return false;
+                break;
+            }
+        }
+        return true;
+    }
+
+    // Accesses of a register name split across sibling scopes, each assigning before it reads, are separate locals that
+    // happened to share a register: declare each group in its own scope instead of one local above all of them.
+    bool DeclareIndependentArms(const std::string &name, const std::unordered_set<int> &unboundScopes, int target) {
+        if (!IsOwnedRegisterName(name) || m_capturedNames.contains(name) || !SplitArms(name, {unboundScopes.begin(), unboundScopes.end()}, target))
+            return false;
+        m_splitNames.insert(name);
+        return true;
+    }
+
+    // declares `name` once per independent child scope of `target`, recursing into each; false (nothing changed) when the accesses do not split
+    bool SplitArms(const std::string &name, const std::vector<int> &scopes, int target) {
+        std::unordered_map<int, std::vector<int>> groups;
+        for (const int scopeId : scopes) {
+            int child = scopeId;
+            while (child >= 0 && m_scopes[child].parent != target)
+                child = m_scopes[child].parent;
+            if (child < 0)
+                return false;
+            groups[child].push_back(scopeId);
+        }
+        if (groups.size() < 2)
+            return false;
+        for (const auto &[child, members] : groups) {
+            bool assigned = false;
+            if (!AssignedBeforeRead(*m_scopes[child].body, name, assigned))
+                return false;
+        }
+        for (const auto &[child, members] : groups) {
+            int scope = members.front();
+            for (const int member : members)
+                scope = LCA(scope, member);
+            if (SplitArms(name, members, scope))
+                continue;
+            auto &body = *m_scopes[scope].body;
+            const auto first = std::ranges::find_if(body, [&](const auto &statement) { return statement && Mentions(statement, name); });
+            if (first != body.end())
+                if (auto assignment = std::dynamic_pointer_cast<AssignmentStatementNode>(*first);
+                    assignment && IsBareIdentifier(assignment->left, name) && !ExpressionMentions(assignment->right, name)) {
+                    *first = Fission::MakeShared<VariableDeclarationNode>(assignment->left, assignment->right);
+                    continue;
+                }
+            InsertLeadingDeclaration(body, name);
+        }
+        return true;
+    }
     // for a name with no declaration anywhere, insert `local vN` at the lowest scope dominating all
     // its accesses, hoisted out of any loop body (a loop-carried value must be declared outside the
     // loop or it re-initialises each iteration).
@@ -813,6 +989,9 @@ class DeclarationHoister {
                 continue;
 
             if (!HasUnboundBareAssignment(name) && !m_declSites.contains(name))
+                continue;
+
+            if (DeclareIndependentArms(name, unboundScopes, target))
                 continue;
 
             // Prefer PROMOTION: when the target block itself holds the first bare `name = expr` (and no
@@ -1050,7 +1229,7 @@ class DeclarationHoister {
                     rootDeclarations.insert(name);
 
         for (const auto &name : m_bareAssigned) {
-            if (!HasUnboundBareAssignment(name) || m_declCount[name] <= 1 || rootDeclarations.contains(name) || AllAccessesCovered(name))
+            if (m_splitNames.contains(name) || !HasUnboundBareAssignment(name) || m_declCount[name] <= 1 || rootDeclarations.contains(name) || AllAccessesCovered(name))
                 continue;
             InsertLeadingDeclaration(*root, name);
             DemoteNestedLocalFunctions(*root, name);

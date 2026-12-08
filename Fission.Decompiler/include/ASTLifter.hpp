@@ -241,6 +241,8 @@ struct ASTLifterFunctionState {
 
     // union-find over the SSA versions phis join; a root identifies one variable
     std::unordered_map<SSARef, SSARef> m_variableParent;
+    // merges whose value something other than another dead merge reads
+    std::unordered_set<const LiftedInstruction *> m_livePhis;
 
     SSARef VariableOf(const SSARef &ref) {
         auto it = m_variableParent.find(ref);
@@ -453,6 +455,9 @@ class ASTLifter : private ASTLifterFunctionState {
     std::vector<LiftedOperand> CallArguments(const LiftedInstruction &call) const;
     // The user of `ref` when every recorded use is the same instruction.
     const LiftedInstruction *SoleUser(const SSARef &ref) const;
+    // whether a write of `current` at `here` assigns an existing variable: a predeclared register, a value a read merge joins,
+    // or an older named value of the register defined in a block dominating `here`
+    bool OlderLocalEncloses(const SSARef &current, int32_t here);
     bool RegisterHeldAfterUse(int32_t reg, const LiftedInstruction *user, const std::function<bool(const LiftedInstruction *)> &inlined) const;
     // The one instruction reading `ref`, not counting a table's own population stores or a fastcall peeking at its arguments.
     const LiftedInstruction *ValueReader(const SSARef &ref) const;
