@@ -2142,7 +2142,8 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             std::unordered_map<int32_t, std::string> held;
             for (const auto *def : m_heldRegisterDefs)
                 held.emplace(def->instructionIndex, ResolveVariableName(def->operands[0]));
-            const auto mark = [&](this const auto &self, std::vector<std::shared_ptr<Statement>> &body) -> void {
+            // std::function: Linux clang crashes in codegen on a deducing-this lambda here
+            std::function<void(std::vector<std::shared_ptr<Statement>> &)> mark = [&](std::vector<std::shared_ptr<Statement>> &body) -> void {
                 for (const auto &statement : body) {
                     if (const auto declaration = std::dynamic_pointer_cast<VariableDeclarationNode>(statement))
                         if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(declaration->identifier);
@@ -2154,7 +2155,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             if (const auto identifier = std::dynamic_pointer_cast<IdentifierExpressionNode>(call->rets.front());
                                 identifier && identifier->identifier && held.at(expression->originPc) == identifier->identifier->name)
                                 identifier->identifier->bHeldRegister = true;
-                    ForEachChildBlock(statement, self);
+                    ForEachChildBlock(statement, mark);
                 }
             };
             mark(ast.statements);
