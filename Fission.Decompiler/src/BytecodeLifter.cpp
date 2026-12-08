@@ -216,6 +216,11 @@ std::string GetLuauBuiltinName(LuauBuiltinFunction id) {
     }
 }
 
+static bool IsGlobalNameConstant(const LuauConstant &constant) {
+    return constant.kType == LUA_TSTRING && std::holds_alternative<std::string>(constant.constantData) &&
+           Fission::IsValidLuauIdentifier(std::get<std::string>(constant.constantData));
+}
+
 uint32_t BytecodeLifter::ReadAuxWord(const DeserializedFunction *function, size_t instructionIndex) {
     if (instructionIndex + 1 >= function->instructions.size()) {
         const auto opCode = LUAU_INSN_OP(function->instructions[instructionIndex].instruction);
@@ -267,6 +272,19 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             throw Fission::DecompilerError(std::format("malformed bytecode: GETVARARGS at pc {} in a function without PREPVARARGS", pc));
         if (op == LOP_CONCAT && b > c)
             throw Fission::DecompilerError(std::format("malformed bytecode: CONCAT at pc {} has an inverted register range", pc));
+
+        // FORxLOOP jumps back to the body. A target on the preparation instruction re-runs the
+        // iterator/range setup instead, which the compiler never emits and the VM only defines
+        // through whatever the previous iteration left in the control registers.
+        if (op == LOP_FORGLOOP || op == LOP_FORNLOOP) {
+            const int target = Luau::getJumpTarget(raw.instruction, static_cast<uint32_t>(pc));
+            if (target >= 0 && static_cast<size_t>(target) < function->instructions.size()) {
+                const auto targetOp =
+                    static_cast<LuauOpcode>(LuauInstruction{lpDecoder->DecodeInstruction(function->instructions[target].instruction)}.GetOpCode());
+                if (targetOp == LOP_FORGPREP || targetOp == LOP_FORGPREP_NEXT || targetOp == LOP_FORGPREP_INEXT || targetOp == LOP_FORNPREP)
+                    throw Fission::DecompilerError(std::format("malformed bytecode: loop back edge at pc {} targets loop preparation", pc));
+            }
+        }
 
         // the VM keeps a by-value capture inline in the closure; a SETUPVAL on it writes through a non-pointer
         if (op == LOP_NEWCLOSURE || op == LOP_DUPCLOSURE) {
@@ -446,14 +464,8 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].type = LiftedOperandType::ImmediateConstant;
             instr.operands[1].value.imm.k = ReadAuxWord(function, currentIndex);
             if (instr.operands[1].value.imm.k < 0 || static_cast<size_t>(instr.operands[1].value.imm.k) >= function->constants.size() ||
-                function->constants[instr.operands[1].value.imm.k].kType != LUA_TSTRING ||
-                !Fission::IsValidLuauIdentifier(std::get<std::string>(function->constants[instr.operands[1].value.imm.k].constantData)))
-                throw Fission::DecompilerError(
-                    std::format(
-                        "malformed bytecode: global name '{}' is not a valid identifier",
-                        std::get<std::string>(function->constants[instr.operands[1].value.imm.k].constantData)
-                    )
-                );
+                !IsGlobalNameConstant(function->constants[instr.operands[1].value.imm.k]))
+                throw Fission::DecompilerError(std::format("malformed bytecode: global name K{} is not a valid identifier", instr.operands[1].value.imm.k));
 
             std::stringstream finalComment;
             auto &k0 = function->constants.at(instr.operands[1].value.imm.k);
@@ -477,14 +489,8 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].type = LiftedOperandType::ImmediateConstant;
             instr.operands[1].value.imm.k = ReadAuxWord(function, currentIndex);
             if (instr.operands[1].value.imm.k < 0 || static_cast<size_t>(instr.operands[1].value.imm.k) >= function->constants.size() ||
-                function->constants[instr.operands[1].value.imm.k].kType != LUA_TSTRING ||
-                !Fission::IsValidLuauIdentifier(std::get<std::string>(function->constants[instr.operands[1].value.imm.k].constantData)))
-                throw Fission::DecompilerError(
-                    std::format(
-                        "malformed bytecode: global name '{}' is not a valid identifier",
-                        std::get<std::string>(function->constants[instr.operands[1].value.imm.k].constantData)
-                    )
-                );
+                !IsGlobalNameConstant(function->constants[instr.operands[1].value.imm.k]))
+                throw Fission::DecompilerError(std::format("malformed bytecode: global name K{} is not a valid identifier", instr.operands[1].value.imm.k));
 
             std::stringstream finalComment;
             auto &k0 = function->constants.at(instr.operands[1].value.imm.k);

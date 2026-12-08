@@ -537,6 +537,9 @@ std::vector<int> SSABuilder::RenameBlock(int blockId, AnalyzedFunction &func) {
     std::vector<int> varsDefinedHere;
     varsDefinedHere.reserve(16);
 
+    const int numParameters =
+        func.lpLiftedFunction && func.lpLiftedFunction->lpDeserialized ? static_cast<int>(func.lpLiftedFunction->lpDeserialized->numparams) : 0;
+
     for (auto &phi : block.phiNodes) {
         int reg = phi.operands[0].value.reg;
         if (blockId == 0 && phi.operands.size() > block.predecessors.size() + 1) {
@@ -590,6 +593,17 @@ std::vector<int> SSABuilder::RenameBlock(int blockId, AnalyzedFunction &func) {
                     } else {
                         op.ssaVersion = CurrentVersion(reg);
                     }
+
+                    // Version 0 is the function entry value. A non-parameter register still on it was
+                    // never written on any path reaching this read, so the VM would read a stack
+                    // leftover. That read has no defined meaning; refuse the chunk instead of
+                    // inventing a value for it. Fastcall hints duplicate their CALL's reads and the
+                    // SETLIST item range is counted below from its multret producer.
+                    const bool duplicatedRangeRead = inst->operation == LiftedOperation::FASTCALL || inst->operation == LiftedOperation::FASTCALL1 ||
+                                                     inst->operation == LiftedOperation::FASTCALL2 || inst->operation == LiftedOperation::FASTCALL2K ||
+                                                     inst->operation == LiftedOperation::FASTCALL3 || (inst->operation == LiftedOperation::SETLIST && i == 1);
+                    if (op.ssaVersion == 0 && reg >= numParameters && !duplicatedRangeRead)
+                        throw Fission::DecompilerError(std::format("malformed bytecode: register R{} is read before any write", reg));
 
                     // a fastcall only hints its CALL, which reads the same registers again
                     if (inst->operation == LiftedOperation::FASTCALL || inst->operation == LiftedOperation::FASTCALL1 ||
@@ -686,6 +700,10 @@ std::vector<int> SSABuilder::RenameBlock(int blockId, AnalyzedFunction &func) {
                     int32_t v = CurrentVersion(reg);
                     if (v == -1)
                         v = NewVersion(reg);
+                    // A fixed-count return of an entry-version non-parameter is a stack leftover. The
+                    // multret form is exempt: its registers come from the producer's run-time count.
+                    if (v == 0 && count != -1 && reg >= numParameters)
+                        throw Fission::DecompilerError(std::format("malformed bytecode: register R{} is read before any write", reg));
                     retVersions.push_back(v);
                     func.useCounts[{reg, v}]++;
                     func.users[{reg, v}].push_back(inst);
@@ -841,6 +859,10 @@ std::vector<int> SSABuilder::RenameBlock(int blockId, AnalyzedFunction &func) {
                         continue;
                     }
                     phi.operands[predIndex + 1].ssaVersion = CurrentVersion(reg);
+                    // An entry value flowing into a join is only defined for parameters. Otherwise the
+                    // predecessor path never wrote the register, so the phi would merge a stack leftover.
+                    if (phi.operands[predIndex + 1].ssaVersion == 0 && reg >= numParameters)
+                        throw Fission::DecompilerError(std::format("malformed bytecode: register R{} is read before any write", reg));
                     func.useCounts[SSARef{reg, CurrentVersion(reg)}]++;
                     func.users[SSARef{static_cast<uint8_t>(reg), CurrentVersion(reg)}].push_back(&phi);
                     Explain(
