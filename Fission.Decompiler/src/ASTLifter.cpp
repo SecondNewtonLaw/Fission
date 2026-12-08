@@ -2776,7 +2776,12 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
         if (!foreignBodyLatch && currentBlockId != stopBlockId && stopBlockId != InvalidBlockId && isInnermostLatch(currentBlockId)) {
             // `continue` skips what the source places before the loop test, so the latch's own statements run here too
             nodes.push_back(LatchCopy(currentBlockId));
-            nodes.push_back(Fission::MakeShared<ContinueStatementNode>());
+            // a FORNLOOP whose back edge falls through ends the loop, so reaching it leaves
+            const auto *latchTail = m_currentFunction->basicBlocks[currentBlockId].lpTail;
+            if (latchTail && latchTail->operation == LiftedOperation::FORNLOOP && latchTail->operands.size() > 1 && latchTail->operands[1].value.imm.n == 0)
+                nodes.push_back(Fission::MakeShared<BreakStatementNode>());
+            else
+                nodes.push_back(Fission::MakeShared<ContinueStatementNode>());
             recordTrailer();
             break;
         }
@@ -4735,6 +4740,25 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         forNode->startVariable = liftLoopValue(baseReg + 2, startVer);
                         forNode->maxIncreased = liftLoopValue(baseReg, limitVer);
                         forNode->increaseBy = liftLoopValue(baseReg + 1, stepVer);
+                    }
+                    // a FORNPREP whose skip lands on its own fall-through enters the body once whatever the range
+                    const auto &liftedStream = m_currentFunction->lpLiftedFunction->instructions;
+                    const size_t prepIndex = forPrepInst->instructionIndex;
+                    if (forPrepInst->operands.size() > 1 && forPrepInst->operands[1].value.imm.n == 1 && prepIndex + 1 < liftedStream.size() &&
+                        !(liftedStream[prepIndex + 1].operation == LiftedOperation::FORNLOOP && !liftedStream[prepIndex + 1].operands.empty() &&
+                          liftedStream[prepIndex + 1].operands[0].value.reg == baseReg)) {
+                        auto number = [](const std::shared_ptr<Expression> &value) -> std::optional<double> {
+                            if (const auto literal = NodeCast<NumberLiteralNode>(value))
+                                return literal->value;
+                            return std::nullopt;
+                        };
+                        const auto start = number(forNode->startVariable), limit = number(forNode->maxIncreased), step = number(forNode->increaseBy);
+                        if (lowerToWhile || !start || !limit || !step || *step == 0)
+                            throw Fission::DecompilerError("numeric loop forced past its range check has no for spelling");
+                        // a one-pass widening: later passes still stop at the original limit
+                        const bool reaches = *step > 0 ? *start <= *limit : *limit <= *start;
+                        if (!reaches)
+                            forNode->maxIncreased = Fission::MakeShared<NumberLiteralNode>(*start);
                     }
                     nodes.insert(nodes.end(), stmts.begin(), stmts.end());
                     if (lowerToWhile) {

@@ -828,6 +828,51 @@ TEST_CASE("CFG: SETLIST with a shifted AUX start keeps its positions", "[CFG][Re
     integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2});
 }
 
+TEST_CASE("CFG: FORNPREP whose skip falls through enters an empty range once", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_LOADN, 0, 0);
+    builder.emitAD(LOP_LOADN, 1, 1);
+    builder.emitAD(LOP_LOADN, 2, 1);
+    builder.emitAD(LOP_LOADN, 3, 10);
+    builder.emitAD(LOP_FORNPREP, 1, 0);
+    builder.emitABC(LOP_ADD, 0, 0, 3);
+    builder.emitAD(LOP_FORNLOOP, 1, -2);
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(4, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode());
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2});
+}
+
+TEST_CASE("CFG: a jump to a FORNLOOP without back edge leaves the loop", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_LOADN, 0, 0);
+    builder.emitAD(LOP_LOADN, 1, 12);
+    builder.emitAD(LOP_LOADN, 2, 1);
+    builder.emitAD(LOP_LOADN, 3, 1);
+    builder.emitAD(LOP_FORNPREP, 1, 5);
+    builder.emitAD(LOP_LOADN, 4, 5);
+    builder.emitAD(LOP_JUMPIFLT, 3, 2);
+    builder.emitAux(4);
+    builder.emitABC(LOP_ADD, 0, 0, 3);
+    builder.emitAD(LOP_FORNLOOP, 1, 0);
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(5, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode());
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2});
+}
+
 TEST_CASE("CFG: reachable fallthrough is rejected through decompiler API", "[CFG][Safety][Integration]") {
     EnableLuauFFlagsOnce();
     Luau::BytecodeBuilder builder;
