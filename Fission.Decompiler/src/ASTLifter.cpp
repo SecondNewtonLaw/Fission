@@ -7195,10 +7195,31 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                                            return input.type == LiftedOperandType::Register && input.ssaVersion < current.version;
                                        });
                             });
-                    // a constructor merged with other values flows past its block: it assigns the variable those values share
-                    if (startsNewBinding && constructor)
-                        if (const auto users = m_currentFunction->users.find(current); users != m_currentFunction->users.end())
-                            startsNewBinding = std::ranges::none_of(users->second, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::PHI; });
+                    // a merge joining an older value with one written here or below spans this write: the constructor
+                    // assigns that variable (e.g. a loop accumulator) rather than declaring a new one
+                    if (startsNewBinding && constructor && here >= 0)
+                        for (const auto &candidate : m_currentFunction->basicBlocks) {
+                            for (const auto &phi : candidate.phiNodes) {
+                                if (phi.operands.empty() || phi.operands[0].value.reg != current.regIndex || !m_livePhis.contains(&phi))
+                                    continue;
+                                bool older = false, below = false;
+                                for (size_t k = 1; k < phi.operands.size(); ++k) {
+                                    const auto &input = phi.operands[k];
+                                    if (input.type != LiftedOperandType::Register || input.ssaVersion == 0)
+                                        continue;
+                                    if (input.ssaVersion < current.version)
+                                        older = true;
+                                    else if (const auto *definition = m_currentFunction->GetDefinition(input))
+                                        below = below || BlockDominates(here, DefinitionBlock(definition));
+                                }
+                                if (older && below) {
+                                    startsNewBinding = false;
+                                    break;
+                                }
+                            }
+                            if (!startsNewBinding)
+                                break;
+                        }
                     if ((startsNewBinding && scopeEnded) ||
                         (OnlyBoundsNumericFor(inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg)))
                         isDefined = false;

@@ -1009,4 +1009,15 @@ print(total))";
 TEST_CASE("A returned local that its own expression updates stays an assignment", "[Decompiler][CheckPending][Roundtrip]") {
     const std::string source = GENERATE(std::string("local p = 1\np = p * 2 + 9\nreturn p"), std::string("local p = tonumber(\"1\")\np = p * 2 + 9\nreturn p"));
     CheckRecompilesIdentically(source, 1);
+}TEST_CASE("A table accumulator rebuilt twice in a loop body stays one variable", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = "local function vec(x, y, z) return { x = x, y = y, z = z } end\n"
+                               "local function add(a, b) return vec(a.x + b.x, a.y + b.y, a.z + b.z) end\n"
+                               "local function scale(a, s) return vec(a.x * s, a.y * s, a.z * s) end\n"
+                               "local function shade(lights, hit)\n    local result = scale(hit.color, 0.1)\n    for _, light in ipairs(lights) do\n"
+                               "        local blocker = light.block\n        if blocker == nil then\n            local diffuse = math.max(0, light.power)\n"
+                               "            result = add(result, scale(hit.color, diffuse * light.power))\n"
+                               "            result = add(result, scale(vec(1, 1, 1), light.power * 0.5))\n        end\n    end\n    return result\nend\n"
+                               "local r = shade({ { power = 2 }, { block = true }, { power = 3 } }, { color = vec(1, 2, 3) })\nprint(r.x, r.y, r.z)";
+    const int optimization = GENERATE(1, 2);
+    CheckTraceWith(source, optimization, 1);
 }
