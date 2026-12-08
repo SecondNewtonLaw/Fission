@@ -690,3 +690,26 @@ for k, v in Walk.keys({ b = 2, a = 1 }) do print(k, v) end)LUA";
     for (const int optimization : {0, 1, 2})
         CheckSemanticParity(source, optimization, 1);
 }
+
+TEST_CASE("Compiler audit: a fresh table assigned to a loop-carried local stays an assignment", "[Decompiler][ReplayRegress][Semantics]") {
+    const auto source = R"LUA(local function chunk(list, size)
+    local out = {}
+    local batch = {}
+    for _, value in ipairs(list) do
+        batch[#batch + 1] = value
+        if #batch == size then
+            out[#out + 1] = batch
+            batch = {}
+        end
+    end
+    if #batch > 0 then
+        out[#out + 1] = batch
+    end
+    return out
+end
+local r = chunk({ 1, 2, 3, 4, 5, 6, 7 }, 3)
+print(#r, #r[1], #r[#r]))LUA";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1})
+            CheckSemanticParity(source, optimization, debug);
+}

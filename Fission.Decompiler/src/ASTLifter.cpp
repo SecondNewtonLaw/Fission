@@ -7195,6 +7195,10 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                                            return input.type == LiftedOperandType::Register && input.ssaVersion < current.version;
                                        });
                             });
+                    // a constructor merged with other values flows past its block: it assigns the variable those values share
+                    if (startsNewBinding && constructor)
+                        if (const auto users = m_currentFunction->users.find(current); users != m_currentFunction->users.end())
+                            startsNewBinding = std::ranges::none_of(users->second, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::PHI; });
                     if ((startsNewBinding && scopeEnded) ||
                         (OnlyBoundsNumericFor(inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg)))
                         isDefined = false;
