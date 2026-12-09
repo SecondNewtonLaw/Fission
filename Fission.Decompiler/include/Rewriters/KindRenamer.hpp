@@ -19,12 +19,15 @@ class KindRenamer {
         std::vector<std::vector<std::shared_ptr<Statement>> *> roots;
         std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> seen;
         CollectScopes(statements, roots, seen);
+        // a scope without an auto-named declaration never gains one: renames only replace auto names
+        std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> withoutKinds;
+        ScopeAwareRenamer::ScopeMemo memo{[&](const std::vector<std::shared_ptr<Statement>> &scope) { return withoutKinds.contains(&scope); }, {}};
         for (auto *body : roots) {
             // an `until` condition sees the repeat body's locals, so it renames with them
             const auto condition = m_repeatConditions.find(body);
             if (condition != m_repeatConditions.end())
                 body->push_back(Fission::MakeShared<ExpressionStatementNode>(condition->second));
-            RunRoot(*body);
+            RunRoot(*body, memo, withoutKinds);
             if (condition != m_repeatConditions.end())
                 body->pop_back();
         }
@@ -71,7 +74,10 @@ class KindRenamer {
         }
     }
 
-    static void RunRoot(std::vector<std::shared_ptr<Statement>> &body) {
+    static void RunRoot(
+        std::vector<std::shared_ptr<Statement>> &body, ScopeAwareRenamer::ScopeMemo &memo,
+        std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> &withoutKinds
+    ) {
         // Names already present in this function body; sibling functions may reuse them. Collected on first need.
         std::unordered_set<std::string> occupied;
         bool occupiedReady = false;
@@ -83,6 +89,8 @@ class KindRenamer {
             std::unordered_map<std::string, int> sources;
             for (const auto &statement : scope)
                 Collect(statement, kinds, sources);
+            if (kinds.empty())
+                withoutKinds.insert(&scope);
             std::vector<std::pair<std::string, std::string>> candidates;
             if (!kinds.empty() && !occupiedReady) {
                 for (const auto &statement : body)
@@ -114,7 +122,7 @@ class KindRenamer {
                 }
             }
             return candidates;
-        });
+        }, false, nullptr, &memo);
     }
 
   private:

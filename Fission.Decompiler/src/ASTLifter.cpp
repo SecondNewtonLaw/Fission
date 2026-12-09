@@ -420,6 +420,8 @@ struct PendingChildLift {
     bool done = false;
 };
 static thread_local std::vector<PendingChildLift> *t_pendingChildLifts = nullptr;
+// indices into t_pendingChildLifts per target function, in push order
+static thread_local std::unordered_map<const AnalyzedFunction *, std::vector<size_t>> *t_pendingChildLiftsByFunction = nullptr;
 static thread_local int t_flushDepth = 0;
 // Set only for the retry after a closure-nesting refusal: sharing closure bodies rewrites every
 // emission, so ordinary programs keep the normal path.
@@ -820,8 +822,13 @@ static void RunPendingChildLift(size_t index) {
 // state the in-order algorithm gave it. Only functions shared by several closure sites reach the recursion.
 void ASTLifter::FlushChildLifts(AnalyzedFunction &target) {
     constexpr int kMaxFlushDepth = 32;
-    for (size_t i = 0; i < t_pendingChildLifts->size(); ++i) {
-        if ((*t_pendingChildLifts)[i].done || (*t_pendingChildLifts)[i].function != &target)
+    const auto found = t_pendingChildLiftsByFunction->find(&target);
+    if (found == t_pendingChildLiftsByFunction->end())
+        return;
+    const auto &indices = found->second; // node-based map: stays valid while lifts below add entries
+    for (size_t k = 0; k < indices.size(); ++k) {
+        const size_t i = indices[k];
+        if ((*t_pendingChildLifts)[i].done)
             continue;
         if (t_flushDepth >= (t_forcedLambdaLift ? 192 : kMaxFlushDepth))
             throw Fission::DecompilerError("malformed bytecode: shared closure nesting too deep");
@@ -835,6 +842,7 @@ void ASTLifter::FlushChildLifts(AnalyzedFunction &target) {
 
 void ASTLifter::DeferChildLift(AnalyzedFunction &function, const std::shared_ptr<BlockStatementNode> &body) {
     t_pendingChildLifts->push_back({&function, body, m_debugNotes, m_inlineSources, {}});
+    (*t_pendingChildLiftsByFunction)[&function].push_back(t_pendingChildLifts->size() - 1);
     g_pendingClones->unfilled.insert(body.get());
 }
 
@@ -873,6 +881,7 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
     if (t_pendingChildLifts)
         return LiftBody(analyzedFunction);
     std::vector<PendingChildLift> pending;
+    std::unordered_map<const AnalyzedFunction *, std::vector<size_t>> pendingByFunction;
     PendingCloneRegistry clones;
     std::unordered_map<uint32_t, AnalyzedFunction *> liftedFunctions;
     std::vector<AnalyzedFunction *> pendingFunctions{&analyzedFunction};
@@ -893,11 +902,13 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
     t_authoritativeBoxNames.clear();
     t_forcedBodyCount = 0;
     t_pendingChildLifts = &pending;
+    t_pendingChildLiftsByFunction = &pendingByFunction;
     g_pendingClones = &clones;
     t_liftedFunctionsByBytecodeId = &liftedFunctions;
     struct Reset {
         ~Reset() {
             t_pendingChildLifts = nullptr;
+            t_pendingChildLiftsByFunction = nullptr;
             g_pendingClones = nullptr;
             t_liftedFunctionsByBytecodeId = nullptr;
         }
