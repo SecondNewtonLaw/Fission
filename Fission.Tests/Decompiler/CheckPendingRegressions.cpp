@@ -1331,6 +1331,38 @@ print(pcall(scan, 3, 4)))LUA";
     CheckTraceWith(source, 1, 1, flags);
 }
 
+TEST_CASE("A compound update of a captured local renames every write of its cell", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local M = (function()
+local function resolveBanner1(a, b)
+    local tally1 = (-((b - b)) + ((a - 10) - a))
+    return tally1, ((#tostring(31) + tally1) + b), ((a - (b - -3)) + b)
+end
+local function auditBanner6(a, b)
+    local total81 = (a * 7 - b)
+    local handlers82 = {}
+    total81 = (total81 * 3 + 255) % 9973
+    local banner83 = (b + ((b - a) - (total81 or b)))
+    local volleyBuf86 = { ((-1 * 0.5) + a), (resolveBanner1((7 // 16), total81) + ((-1 - total81) - (b + 0))), (if (banner83 + banner83) > math.abs(a) then (math.min(64, total81) or banner83) else 1), total81, (((a - banner83) - (a + a)) + total81) }
+    if ((total81 + 0) % 97) >= (if (a ~= total81) == (total81 < total81) then (total81 + b) else (total81 + 1.5)) then
+        total81 = (total81 * 31 + (1 + a)) % 9973
+    end
+    banner83, b = ((math.max(banner83, a) + (banner83 - banner83)) // 2), (((13 + b) - (total81 + a)) or (#volleyBuf86 - scanGuard2(-3, banner83)))
+    total81 += (math.max(7, (volleyBuf86[31] or 5)) + banner83)
+    trackSquad92 = function(amount93)
+        total81 = (total81 * 31 + math.abs(#volleyBuf86)) % 9973
+    end
+    for i97 = 1, #handlers82 do
+        total81 = (total81 * 7 + handlers82[i97](i97)) % 9973
+    end
+    return total81
+end
+return { selftest = selftest, resolveBanner1 = resolveBanner1, scanGuard2 = scanGuard2, settleSquad3 = settleSquad3, commitSquad4 = commitSquad4, commitRecoil5 = commitRecoil5, auditBanner6 = auditBanner6, tallySquad7 = tallySquad7, mergeRecoil8 = mergeRecoil8, expandMorale9 = expandMorale9, scoreRecoil10 = scoreRecoil10, trackRecoil11 = trackRecoil11, routeBanner12 = routeBanner12 }
+end)()
+print(pcall(M.auditBanner6, 3, 4)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 2, 1, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

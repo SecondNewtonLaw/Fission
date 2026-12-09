@@ -7510,9 +7510,19 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 if (const char *symbol = BinaryOperatorSymbol(inst.operation);
                     symbol && std::string_view(symbol) != "and" && std::string_view(symbol) != "or" && isDefined && inst.operands.size() > 2 &&
                     inst.operands[1].type == LiftedOperandType::Register && inst.operands[1].value.reg == inst.operands[0].value.reg)
-                    if (const auto *previous = m_currentFunction->GetDefinition(inst.operands[1]); previous && !ShouldInline(previous))
-                        m_currentFunction->ssaOverrides[SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion}] =
-                            ResolveVariableName(inst.operands[1], false);
+                    if (const auto *previous = m_currentFunction->GetDefinition(inst.operands[1]); previous && !ShouldInline(previous)) {
+                        const SSARef updated{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
+                        auto name = ResolveVariableName(inst.operands[1], false);
+                        auto &overrides = m_currentFunction->ssaOverrides;
+                        // the captured cell's other writes carry the name this update gives up
+                        if (const auto cell = overrides.find(updated); cell != overrides.end() && m_referenceCapturedValues.contains(updated) && cell->second != name) {
+                            const std::string replaced = cell->second;
+                            for (auto &[ref, other] : overrides)
+                                if (ref.regIndex == updated.regIndex && other == replaced)
+                                    other = name;
+                        }
+                        overrides[updated] = std::move(name);
+                    }
                 auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(inst.operands[0])));
                 target->identifier->bHeldRegister = fillsDeclaration;
                 if (inst.operation == LiftedOperation::NEWTABLE)
