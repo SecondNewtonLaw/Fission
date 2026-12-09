@@ -234,6 +234,12 @@ void ControlFlowAnalyzer::LinkBasicBlocks(std::vector<BasicBlock> &blocks) {
                 nextInstructions.push_back((currentBlock.lpTail) + offset);
             } else {
                 int32_t offset = GetJumpOffset(currentBlock.lpTail);
+                // a skip threaded past the loop lands one word short, on a sibling loop's FORNLOOP that reuses these registers
+                if (const auto *landing = currentBlock.lpTail + offset; currentBlock.lpTail->operation == LiftedOperation::FORNPREP &&
+                                                                        landing->operation == LiftedOperation::FORNLOOP &&
+                                                                        landing + GetJumpOffset(landing) != currentBlock.lpTail &&
+                                                                        (landing + GetJumpOffset(landing))->operation == LiftedOperation::FORNPREP)
+                    ++offset;
 
                 switch (currentBlock.lpTail->operation) {
                 case LiftedOperation::JUMPIFNOT:

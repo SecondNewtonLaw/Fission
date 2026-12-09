@@ -1560,6 +1560,32 @@ print(pcall(f, 3, 4)))LUA";
     CheckTraceWith(source, 0, 0, flags);
 }
 
+TEST_CASE("An empty for loop whose skip is threaded past a sibling loop keeps its own exit", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b)
+    local t = (2 % 11)
+    if (3 ~= b and (t + a) or (a + t)) ~= 0 then
+        if (0 - a) < t then
+            return t
+        end
+    elseif a > t then
+        for i = 1, b % 5 + 2 do
+        end
+    else
+        for j = 0, 4, 2 do
+            b = (b * 7 + 4) % 9973
+            t = (t * 7 + (a or b)) % 9973
+        end
+    end
+    return t, a, b
+end
+print(pcall(f, 3, 4))
+print(pcall(f, -5, 4))
+print(pcall(f, -2, 3))
+print(pcall(f, -2, 4)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 1, 1, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
