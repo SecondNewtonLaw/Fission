@@ -111,12 +111,7 @@ class IfExpressionToStatement : public ASTRewriter {
                 if (replacement->elseBranch)
                     ConvertBlock(replacement->elseBranch->body);
             }
-            if (const auto branch = NodeCast<IfStatementNode>(stmts[index])) {
-                if (branch->thenBranch)
-                    ConvertBlock(branch->thenBranch->body);
-                if (branch->elseBranch)
-                    ConvertBlock(branch->elseBranch->body);
-            }
+            // an existing branch's blocks were already converted: the rewriter visits child blocks first
         }
     }
 };

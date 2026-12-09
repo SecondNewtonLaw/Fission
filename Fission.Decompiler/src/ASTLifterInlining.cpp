@@ -1925,15 +1925,22 @@ void ASTLifter::ComputeLoopBodies() {
                 pending.push_back(previous);
         }
     }
+    // nested loops share members, so each block's writes are gathered once
+    std::vector<std::bitset<256>> blockWrites;
+    if (!m_loops.empty()) {
+        blockWrites.resize(blocks.size());
+        for (size_t id = 0; id < blocks.size(); ++id)
+            for (const auto *instruction = blocks[id].lpHead; instruction && instruction <= blocks[id].lpTail; ++instruction)
+                if (const auto defs = m_defsByInstruction.find(instruction); defs != m_defsByInstruction.end())
+                    for (const auto &ref : defs->second)
+                        blockWrites[id].set(ref.regIndex);
+    }
     for (size_t index = 0; index < m_loops.size(); ++index) {
         Fission::CheckDecompileDeadline();
         auto &loop = m_loops[index];
         for (const uint32_t id : loop.members) {
             m_loopsOfBlock[id].push_back(static_cast<uint32_t>(index));
-            for (const auto *instruction = blocks[id].lpHead; instruction && instruction <= blocks[id].lpTail; ++instruction)
-                if (const auto defs = m_defsByInstruction.find(instruction); defs != m_defsByInstruction.end())
-                    for (const auto &ref : defs->second)
-                        loop.writes.set(ref.regIndex);
+            loop.writes |= blockWrites[id];
         }
     }
 }

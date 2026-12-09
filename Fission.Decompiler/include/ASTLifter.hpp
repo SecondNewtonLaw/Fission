@@ -555,6 +555,10 @@ class ASTLifter : private ASTLifterFunctionState {
         std::shared_ptr<const boost::unordered_flat_set<std::string>> names;
     } m_enclosingSeed;
     std::vector<std::string> m_enclosingScratch;
+    // DetectOrChain's visited links: a block is visited in the current walk when its stamp is the walk's epoch
+    std::vector<uint32_t> m_chainStamp;
+    uint32_t m_chainEpoch = 0;
+    bool m_chainWalkActive = false;
     // Lambda-lift a shared closure prototype: its body is emitted once as a local function whose
     // leading parameters are the captured variables, and each site forwards its own captures.
     bool TryLambdaLiftClosure(

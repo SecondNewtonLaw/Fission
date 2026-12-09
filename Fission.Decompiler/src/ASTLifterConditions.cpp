@@ -1159,7 +1159,38 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
         bool invert;
     };
     std::vector<Link> links;
-    boost::unordered_flat_set<uint32_t> guard;
+    // visited links, stamped per walk; a nested walk falls back to its own set
+    const bool stamped = !m_chainWalkActive;
+    struct WalkScope {
+        bool &active;
+        bool owner;
+        ~WalkScope() {
+            if (owner)
+                active = false;
+        }
+    } walkScope{m_chainWalkActive, stamped};
+    m_chainWalkActive = true;
+    if (stamped) {
+        if (m_chainStamp.size() < blocks.size())
+            m_chainStamp.resize(blocks.size(), 0);
+        if (++m_chainEpoch == 0) {
+            std::ranges::fill(m_chainStamp, 0);
+            m_chainEpoch = 1;
+        }
+    }
+    boost::unordered_flat_set<uint32_t> nestedGuard;
+    struct Guard {
+        ASTLifter &self;
+        bool stamped;
+        boost::unordered_flat_set<uint32_t> &nested;
+        bool contains(uint32_t id) const { return stamped ? id < self.m_chainStamp.size() && self.m_chainStamp[id] == self.m_chainEpoch : nested.contains(id); }
+        void insert(uint32_t id) {
+            if (stamped)
+                self.m_chainStamp[id] = self.m_chainEpoch;
+            else
+                nested.insert(id);
+        }
+    } guard{*this, stamped, nestedGuard};
     uint32_t cur = headerId;
     uint32_t elseIdx = InvalidBlockId;
     bool complete = false;
