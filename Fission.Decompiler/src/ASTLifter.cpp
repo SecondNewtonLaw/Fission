@@ -7473,6 +7473,31 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         isDefined = false;
                         freshLocal = true;
                     }
+                    // a CLOSEUPVALS just ahead in this block ended the captured local's scope; the register holds a new local
+                    if (here >= 0 && !readsOld && m_capturedRegisters.contains(current.regIndex)) {
+                        const int32_t head = m_currentFunction->basicBlocks[here].lpHead->instructionIndex;
+                        for (const auto &[closeAt, lowest] : m_currentFunction->lpLiftedFunction->upvalueCloses) {
+                            if (closeAt >= inst.instructionIndex)
+                                break;
+                            if (closeAt < head || lowest > current.regIndex)
+                                continue;
+                            const bool liveAfter = std::ranges::any_of(m_currentFunction->users, [&](const auto &entry) {
+                                return entry.first.regIndex == current.regIndex && entry.first.version < current.version &&
+                                       std::ranges::any_of(entry.second, [&](const LiftedInstruction *user) {
+                                           if (user->operation != LiftedOperation::PHI)
+                                               return user->instructionIndex > closeAt;
+                                           const int32_t merge = DefinitionBlock(user);
+                                           return merge < 0 || !m_currentFunction->basicBlocks[merge].lpHead ||
+                                                  m_currentFunction->basicBlocks[merge].lpHead->instructionIndex > closeAt;
+                                       });
+                            });
+                            if (!liveAfter) {
+                                isDefined = false;
+                                freshLocal = true;
+                            }
+                            break;
+                        }
+                    }
                     // the bare `local` an unread nil load declared is the variable this write fills
                     if (UnreadNilDeclaration(here >= 0 ? ReachingDefinition(current, here)
                                                        : m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, current.version - 1}))) {

@@ -1304,6 +1304,33 @@ print(f(3, 4), calls))LUA";
     CheckTraceWith(source, 1, 0, flags);
 }
 
+TEST_CASE("A local reusing a closed captured local's register is a new binding, not a write to the cell", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function scan(a, b)
+    local digest = a + b
+    local tasks = {}
+    do
+        local b = b + 13
+        for step = 0, 2, 2 do
+            if step >= 0 then
+                b -= digest
+            end
+            tasks[#tasks + 1] = function()
+                return 0.5 * (a + b)
+            end
+        end
+    end
+    local later
+    later = function() end
+    for pass = 1, #tasks do
+        digest = (digest * 3 + tasks[pass](pass)) % 9973
+    end
+    return digest
+end
+print(pcall(scan, 3, 4)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 1, 1, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
