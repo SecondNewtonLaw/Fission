@@ -2169,7 +2169,12 @@ void ControlFlowAnalyzer::DetermineBasicBlocksInternalAdvanced(AnalyzedFunction 
         passes();
         // a loop latch the states share merges what each one stored; laid out again, every store has a jump of its own
         bool relaid = false;
-        if (!m_dispatchStates.contains(lifted) && (relaid = this->NormalizeLayout(func, true))) {
+        const auto pending = [&] {
+            const auto states = m_dispatchStates.find(lifted);
+            return states == m_dispatchStates.end() || DispatchRemains(func, states->second);
+        };
+        for (int retry = 0; retry < 4 && pending() && this->NormalizeLayout(func, true); ++retry) {
+            relaid = true;
             func.basicBlocks = this->PartitionBlocks(lifted);
             this->LinkBasicBlocks(func.basicBlocks);
             passes();
@@ -2978,6 +2983,11 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             std::bitset<256> written;
             uint32_t at = entry;
             size_t decided = 0, steps = 0;
+            struct Stop {
+                uint32_t block;
+                std::bitset<256> written;
+            };
+            std::vector<Stop> path;
             for (; steps < blocks.size(); ++steps) {
                 const auto &block = blocks[at];
                 if (!block.lpHead || !std::all_of(block.lpHead, block.lpTail, pure))
@@ -3009,17 +3019,24 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
                     if (inst->operation == LiftedOperation::LOAD)
                         written.set(inst->operands[0].value.reg);
                 at = next;
+                if (decided)
+                    path.push_back({at, written});
                 if (at == entry)
                     break;
             }
-            if (!decided || at == entry || steps == blocks.size())
+            if (steps == blocks.size())
                 continue;
-            if (written.any()) {
+            // the walk can run on through a state body made of constant stores; stop where everything skipped is dead
+            while (!path.empty() && path.back().written.any()) {
                 if (liveIn.empty())
                     computeLiveness(nullptr);
-                if ((written & liveIn[at]).any())
-                    continue;
+                if ((path.back().written & liveIn[path.back().block]).none())
+                    break;
+                path.pop_back();
             }
+            if (path.empty() || path.back().block == entry)
+                continue;
+            at = path.back().block;
             jump->operands[0].value.imm.n = static_cast<int32_t>(blocks[at].lpHead - jump);
             Explain(from, "optimize: the state this JUMP carries decides the dispatch ahead; threaded to B{}", at);
             changed = true;
