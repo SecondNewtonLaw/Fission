@@ -548,9 +548,13 @@ class ASTLifter : private ASTLifterFunctionState {
     // The register's previous write in this block belongs to a differently named variable.
     bool RegisterHeldOtherVariable(const LiftedInstruction &inst, const LiftedOperand &target);
     void SeedEnclosingNames(AnalyzedFunction &target);
-    // the last seed: the parent set it copied, the names it added in order, and the set built from them
+    // the last seed: the current function's enclosing names flattened into one set, the names it added in order, and the set built from them
     struct EnclosingSeed {
-        std::shared_ptr<const boost::unordered_flat_set<std::string>> parentNames;
+        std::shared_ptr<const boost::unordered_flat_set<std::string>> flattenedFrom;
+        std::shared_ptr<const AnalyzedFunction::VariableNameIndex> flattenedVersions;
+        uint64_t flattenedLimit = 0;
+        std::bitset<256> flattenedDefined;
+        std::shared_ptr<const boost::unordered_flat_set<std::string>> flattened;
         std::vector<std::string> added;
         std::shared_ptr<const boost::unordered_flat_set<std::string>> names;
     } m_enclosingSeed;

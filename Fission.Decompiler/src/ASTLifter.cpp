@@ -4168,7 +4168,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 uint32_t latchIdx = block.loopLatch.value();
                 uint32_t exitIdx = block.loopLatch.value();
                 // a by-reference captured cell no CLOSEUPVALS ends inside the loop is shared by every iteration
-                if (latchIdx < m_currentFunction->basicBlocks.size() && m_currentFunction->basicBlocks[latchIdx].lpTail) {
+                if (!m_referenceCaptureStarts.empty() && latchIdx < m_currentFunction->basicBlocks.size() &&
+                    m_currentFunction->basicBlocks[latchIdx].lpTail) {
                     int32_t loopEnd = m_currentFunction->basicBlocks[latchIdx].lpTail->instructionIndex;
                     // a repeat's back edge follows its `until` test; the close before that jump sits in a block of NOPs
                     if (block.loopExit && *block.loopExit < m_currentFunction->basicBlocks.size() && m_currentFunction->basicBlocks[*block.loopExit].lpHead)
@@ -7768,20 +7769,39 @@ void ASTLifter::SeedEnclosingNames(AnalyzedFunction &target) {
     for (const auto &[ref, name] : m_currentFunction->ssaOverrides)
         if (m_definedRegisters.contains(ref.regIndex))
             add(name);
-    for (const auto &[ref, name] : m_currentFunction->variableNames)
-        if (m_definedRegisters.contains(ref.regIndex))
-            add(name);
     added.resize(count);
 
-    const auto &parentNames = m_currentFunction->enclosingNames.names;
     auto &seed = m_enclosingSeed;
-    if (!seed.names || seed.parentNames != parentNames || seed.added != added) {
-        auto names = parentNames ? std::make_shared<boost::unordered_flat_set<std::string>>(*parentNames)
-                                 : std::make_shared<boost::unordered_flat_set<std::string>>();
+    const auto &enclosing = m_currentFunction->enclosingNames;
+    if (seed.flattenedFrom != enclosing.names || seed.flattenedVersions != enclosing.versions || seed.flattenedLimit != enclosing.limit ||
+        seed.flattenedDefined != enclosing.defined) {
+        seed.flattenedFrom = enclosing.names;
+        seed.flattenedVersions = enclosing.versions;
+        seed.flattenedLimit = enclosing.limit;
+        seed.flattenedDefined = enclosing.defined;
+        if (enclosing.versions) {
+            auto flattened = enclosing.names ? std::make_shared<boost::unordered_flat_set<std::string>>(*enclosing.names)
+                                             : std::make_shared<boost::unordered_flat_set<std::string>>();
+            for (const auto &[name, _] : enclosing.versions->holders)
+                if (enclosing.versions->Visible(name, enclosing.defined, enclosing.limit))
+                    flattened->insert(name);
+            seed.flattened = std::move(flattened);
+        } else
+            seed.flattened = enclosing.names;
+        seed.names.reset();
+    }
+    if (!seed.names || seed.added != added) {
+        auto names = seed.flattened ? std::make_shared<boost::unordered_flat_set<std::string>>(*seed.flattened)
+                                    : std::make_shared<boost::unordered_flat_set<std::string>>();
         names->insert(added.begin(), added.end());
-        seed.parentNames = parentNames;
         seed.added = added;
         seed.names = std::move(names);
     }
     target.enclosingNames.names = seed.names;
+    target.enclosingNames.versions = m_currentFunction->variableNameIndex;
+    target.enclosingNames.defined.reset();
+    for (const int32_t reg : m_definedRegisters)
+        if (reg >= 0 && reg < 256)
+            target.enclosingNames.defined.set(reg);
+    target.enclosingNames.limit = m_currentFunction->variableNameIndex ? m_currentFunction->variableNameIndex->stamp : 0;
 }

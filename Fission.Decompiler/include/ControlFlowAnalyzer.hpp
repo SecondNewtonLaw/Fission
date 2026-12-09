@@ -188,7 +188,30 @@ struct AnalyzedFunction {
         return -1;
     }
 
+    // written only through SetVariableName, which keeps variableNameIndex in step
     std::unordered_map<SSARef, std::string> variableNames;
+    // the registers each variableNames name is held by; a holder's stamp orders it against snapshots taken earlier
+    struct VariableNameIndex {
+        struct Holder {
+            uint8_t reg;
+            uint32_t refs;
+            uint64_t stamp;
+        };
+        boost::unordered_flat_map<std::string, std::vector<Holder>> holders;
+        uint64_t stamp = 0;
+        const void *owner = nullptr;
+
+        bool Visible(const std::string &name, const std::bitset<256> &defined, uint64_t limit) const {
+            const auto it = holders.find(name);
+            if (it == holders.end())
+                return false;
+            for (const auto &holder : it->second)
+                if (holder.stamp <= limit && defined.test(holder.reg))
+                    return true;
+            return false;
+        }
+    };
+    std::shared_ptr<VariableNameIndex> variableNameIndex;
     std::unordered_map<int32_t, std::string> upvalueNames;
     // Parent-provided capture names survive PopulateNames.
     std::unordered_map<int32_t, std::string> upvalueNameOverrides;
@@ -201,7 +224,13 @@ struct AnalyzedFunction {
     // read-only once seeded; siblings seeded from the same parent state share one set
     struct SharedNames {
         std::shared_ptr<const boost::unordered_flat_set<std::string>> names;
-        bool contains(const std::string &name) const { return names && names->contains(name); }
+        // the parent's variableNames as of the seed: holders stamped by then on registers defined then
+        std::shared_ptr<const VariableNameIndex> versions;
+        std::bitset<256> defined;
+        uint64_t limit = 0;
+        bool contains(const std::string &name) const {
+            return (names && names->contains(name)) || (versions && versions->Visible(name, defined, limit));
+        }
     } enclosingNames;
     // Maps suffixed names to their original spelling for diagnostics.
     std::unordered_map<std::string, std::string> disambiguatedNames;
@@ -264,7 +293,38 @@ struct AnalyzedFunction {
     // Explicit names outrank automatic and parameter names for every register version.
     void SetReceiverName(int32_t reg, const std::string &name) { receiverNameOverrides[static_cast<uint8_t>(reg)] = name; }
 
-    void SetVariableName(int32_t reg, int32_t version, const std::string &name) { variableNames[{static_cast<uint8_t>(reg), version}] = name; }
+    void SetVariableName(int32_t reg, int32_t version, const std::string &name) {
+        const auto key = static_cast<uint8_t>(reg);
+        const auto [it, inserted] = variableNames.try_emplace({key, version}, name);
+        if (!inserted && it->second == name)
+            return;
+        if (!variableNameIndex || variableNameIndex->owner != this) {
+            variableNameIndex = variableNameIndex ? std::make_shared<VariableNameIndex>(*variableNameIndex) : std::make_shared<VariableNameIndex>();
+            variableNameIndex->owner = this;
+        }
+        if (!inserted) {
+            auto holders = variableNameIndex->holders.find(it->second);
+            const auto holder = std::ranges::find(holders->second, key, &VariableNameIndex::Holder::reg);
+            if (holder->refs > 1)
+                --holder->refs;
+            else {
+                // snapshots taken earlier still see this holder
+                if (variableNameIndex.use_count() > 1) {
+                    variableNameIndex = std::make_shared<VariableNameIndex>(*variableNameIndex);
+                    holders = variableNameIndex->holders.find(it->second);
+                }
+                std::erase_if(holders->second, [&](const VariableNameIndex::Holder &h) { return h.reg == key; });
+                if (holders->second.empty())
+                    variableNameIndex->holders.erase(holders);
+            }
+            it->second = name;
+        }
+        auto &holders = variableNameIndex->holders[name];
+        if (const auto holder = std::ranges::find(holders, key, &VariableNameIndex::Holder::reg); holder != holders.end())
+            ++holder->refs;
+        else
+            holders.push_back({key, 1, ++variableNameIndex->stamp});
+    }
 
     // Explicit names bypass outer-scope collision suffixing.
     std::string DisambiguateOwnName(const std::string &name) {
@@ -340,6 +400,7 @@ struct AnalyzedFunction {
         this->upvalueNames.clear();
         this->ssaOverrides.clear();
         this->variableNames.clear();
+        this->variableNameIndex.reset();
         this->globalRegNames.clear();
         this->disambiguatedNames.clear();
         this->disambiguatedByOriginal.clear();

@@ -525,7 +525,7 @@ AnalyzedFunction ControlFlowAnalyzer::DetermineBasicBlocksInternal(LiftedFunctio
     for (auto &func : lpLiftedFunction->subfunctions)
         subfuncs.push_back(DetermineBasicBlocksInternal(&func));
 
-    return AnalyzedFunction{lpLiftedFunction, std::move(basicBlocks), {}, {}, std::move(subfuncs), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+    return AnalyzedFunction{lpLiftedFunction, std::move(basicBlocks), {}, {}, std::move(subfuncs), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
 }
 
 void ControlFlowAnalyzer::OptimiseGraphInternal(std::vector<BasicBlock> &blocks) {
@@ -657,6 +657,23 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         return false;
     };
 
+    // visited marks for the per-loop searches below: a new epoch clears them without touching every block
+    struct VisitMarks {
+        std::vector<uint32_t> stamp;
+        uint32_t epoch = 0;
+        void Begin(size_t size) {
+            if (stamp.size() < size)
+                stamp.resize(size, 0);
+            if (++epoch == 0) {
+                std::ranges::fill(stamp, 0);
+                epoch = 1;
+            }
+        }
+        bool Seen(uint32_t id) const { return stamp[id] == epoch; }
+        void Mark(uint32_t id) { stamp[id] = epoch; }
+    };
+    VisitMarks reachMarks, regionMarks, chainMarks;
+
     auto reachesBefore = [&](uint32_t start, uint32_t target, uint32_t stop) {
         if (start == target)
             return true;
@@ -670,8 +687,8 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         // from the target: the barrier cuts the region small (the loop body), while forward
         // search from the start would scan everything downstream. Reversal preserves the answer
         // (a stop-avoiding path exists one way iff it exists the other).
+        reachMarks.Begin(blocks.size());
         if (stop < blocks.size() && dominates(stop, target)) {
-            std::vector<bool> seen(blocks.size());
             std::vector<uint32_t> pending{target};
             while (!pending.empty()) {
                 Fission::CheckDecompileDeadline();
@@ -679,19 +696,18 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                 pending.pop_back();
                 if (current == start)
                     return true;
-                if (current >= blocks.size() || seen[current] || current == stop)
+                if (current >= blocks.size() || reachMarks.Seen(current) || current == stop)
                     continue;
-                seen[current] = true;
+                reachMarks.Mark(current);
                 for (const uint32_t prev : blocks[current].predecessors)
-                    if (prev < blocks.size() && !seen[prev])
+                    if (prev < blocks.size() && !reachMarks.Seen(prev))
                         pending.push_back(prev);
             }
             return false;
         }
-        std::vector<bool> seen(blocks.size());
         std::queue<uint32_t> pending;
         pending.push(start);
-        seen[start] = true;
+        reachMarks.Mark(start);
         while (!pending.empty()) {
             Fission::CheckDecompileDeadline();
             const uint32_t current = pending.front();
@@ -701,8 +717,8 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
             if (current == stop)
                 continue;
             for (const uint32_t next : blocks[current].successors)
-                if (next < blocks.size() && !seen[next]) {
-                    seen[next] = true;
+                if (next < blocks.size() && !reachMarks.Seen(next)) {
+                    reachMarks.Mark(next);
                     pending.push(next);
                 }
         }
@@ -761,28 +777,30 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         const auto natural = exitAfterLatchImpl(latch, header);
         if (!natural)
             return exit;
-        std::vector<bool> region(blocks.size());
+        regionMarks.Begin(blocks.size());
         std::vector<uint32_t> pending{latch.dwBlockId};
-        region[header.dwBlockId] = region[latch.dwBlockId] = true;
+        regionMarks.Mark(header.dwBlockId);
+        regionMarks.Mark(latch.dwBlockId);
         while (!pending.empty()) {
             const uint32_t current = pending.back();
             pending.pop_back();
             for (const uint32_t pred : blocks[current].predecessors)
-                if (pred < blocks.size() && !region[pred] && pred > header.dwBlockId && pred < latch.dwBlockId) {
-                    region[pred] = true;
+                if (pred < blocks.size() && !regionMarks.Seen(pred) && pred > header.dwBlockId && pred < latch.dwBlockId) {
+                    regionMarks.Mark(pred);
                     pending.push_back(pred);
                 }
         }
+        const auto region = [&](uint32_t id) { return regionMarks.Seen(id); };
         const auto chain = [&](uint32_t start) {
             std::vector<uint32_t> path;
             std::vector<uint32_t> pending{start};
-            std::vector<bool> seen(blocks.size());
+            chainMarks.Begin(blocks.size());
             while (!pending.empty()) {
                 const uint32_t id = pending.back();
                 pending.pop_back();
-                if (id >= blocks.size() || seen[id])
+                if (id >= blocks.size() || chainMarks.Seen(id))
                     continue;
-                seen[id] = true;
+                chainMarks.Mark(id);
                 path.push_back(id);
                 for (const uint32_t successor : blocks[id].successors)
                     if (successor > id)
@@ -795,10 +813,10 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         // without computing any chain.
         std::vector<uint32_t> exitSuccs;
         for (uint32_t id = header.dwBlockId; id <= latch.dwBlockId; ++id) {
-            if (!region[id])
+            if (!region(id))
                 continue;
             for (const uint32_t succ : blocks[id].successors) {
-                if (succ >= blocks.size() || region[succ] || std::ranges::find(exitSuccs, succ) != exitSuccs.end())
+                if (succ >= blocks.size() || region(succ) || std::ranges::find(exitSuccs, succ) != exitSuccs.end())
                     continue;
                 if (!blocks[succ].successors.empty())
                     exitSuccs.push_back(succ);
