@@ -201,6 +201,20 @@ struct ASTLifterFunctionState {
     // FindMergeBlock is pure over a fixed CFG.
     // (branchA, branchB, innermost loop exit, loop jumps exit) -> merge
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, bool>, int32_t> m_mergeCache;
+    // FindMergeBlock: whether a return block is entered by a JUMP, with the predecessor count it was read at
+    boost::unordered_flat_map<uint32_t, std::pair<size_t, bool>> m_returnEnteredByJump;
+    // MustMaterialize: whether a value has a by-value or by-reference capture among its users, with the user count it was read at
+    boost::unordered_flat_map<SSARef, std::pair<size_t, bool>, std::hash<SSARef>> m_capturedByUser;
+    // DetectOrChain's last rejected run, so a walk starting at a later link of it is answered without re-walking
+    struct RejectedChainWalk {
+        size_t blockCount = 0;
+        uint32_t body = 0;
+        uint32_t elseIdx = 0;
+        bool complete = false, invertedFinal = false, truthyFinal = false;
+        boost::unordered_flat_map<uint32_t, uint32_t> position;
+        // lowest link position among the predecessors of every later link, from each position on
+        std::vector<uint32_t> lowestPredecessorAfter;
+    } m_rejectedChainWalk;
     struct EffectPath {
         bool complete = false;
         bool loopsAroundUse = false;

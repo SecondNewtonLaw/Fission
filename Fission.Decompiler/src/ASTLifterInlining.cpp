@@ -1020,10 +1020,15 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         const SSARef defRef{static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion};
         if (m_referenceCapturedValues.contains(defRef))
             return true;
-        if (auto it = m_currentFunction->users.find(defRef); it != m_currentFunction->users.end())
-            for (const auto *user : it->second)
-                if (user && user->operation == LiftedOperation::CAPTURE && user->operands.size() >= 1 && user->operands[0].value.imm.n <= 1)
-                    return true;
+        if (auto it = m_currentFunction->users.find(defRef); it != m_currentFunction->users.end()) {
+            auto &captured = m_capturedByUser[defRef];
+            if (captured.first != it->second.size() + 1)
+                captured = {it->second.size() + 1, std::ranges::any_of(it->second, [](const auto *user) {
+                                return user && user->operation == LiftedOperation::CAPTURE && user->operands.size() >= 1 && user->operands[0].value.imm.n <= 1;
+                            })};
+            if (captured.second)
+                return true;
+        }
     }
 
     switch (inst->operation) {
@@ -1893,10 +1898,9 @@ bool ASTLifter::ReachAvoiding(std::vector<uint32_t> pending, bool forward, int32
 void ASTLifter::ComputeLoopBodies() {
     const auto &blocks = m_currentFunction->basicBlocks;
     m_loopsOfBlock.assign(blocks.size(), {});
+    // latches grouped by header in first-seen order, so one header's floods run back to back and share visited marks
     boost::unordered_flat_map<uint32_t, size_t> byHeader;
-    // Per-loop visited sets: floods of different loops overlap (nesting) and must not share
-    // marks, while merged latches of one header share theirs to avoid duplicate members.
-    std::vector<boost::unordered_flat_set<uint32_t>> seenByLoop;
+    std::vector<std::vector<uint32_t>> latchesByLoop;
     for (const auto &latch : blocks) {
         Fission::CheckDecompileDeadline();
         if (latch.bType == BlockType::LoopLatch)
@@ -1907,22 +1911,31 @@ void ASTLifter::ComputeLoopBodies() {
         const auto [it, fresh] = byHeader.try_emplace(header, m_loops.size());
         if (fresh) {
             m_loops.push_back({{}, {}, header, latch.dwBlockId});
-            seenByLoop.emplace_back();
-            seenByLoop.back().insert(header);
-            m_loops.back().members.push_back(header);
+            latchesByLoop.emplace_back();
         }
-        const size_t loopIndex = it->second;
+        latchesByLoop[it->second].push_back(latch.dwBlockId);
+    }
+    // seenBy[id] == loop index + 1 once that loop's flood reached the block
+    std::vector<uint32_t> seenBy(m_loops.empty() ? 0 : blocks.size(), 0);
+    for (size_t loopIndex = 0; loopIndex < m_loops.size(); ++loopIndex) {
+        Fission::CheckDecompileDeadline();
         auto &loop = m_loops[loopIndex];
-        auto &seen = seenByLoop[loopIndex];
-        std::vector<uint32_t> pending{latch.dwBlockId};
-        while (!pending.empty()) {
-            const uint32_t id = pending.back();
-            pending.pop_back();
-            if (id >= blocks.size() || !seen.insert(id).second)
-                continue;
-            loop.members.push_back(id);
-            for (const uint32_t previous : blocks[id].predecessors)
-                pending.push_back(previous);
+        const auto mark = static_cast<uint32_t>(loopIndex + 1);
+        seenBy[loop.header] = mark;
+        loop.members.push_back(loop.header);
+        std::vector<uint32_t> pending;
+        for (const uint32_t latch : latchesByLoop[loopIndex]) {
+            pending.push_back(latch);
+            while (!pending.empty()) {
+                const uint32_t id = pending.back();
+                pending.pop_back();
+                if (id >= blocks.size() || seenBy[id] == mark)
+                    continue;
+                seenBy[id] = mark;
+                loop.members.push_back(id);
+                for (const uint32_t previous : blocks[id].predecessors)
+                    pending.push_back(previous);
+            }
         }
     }
     // nested loops share members, so each block's writes are gathered once

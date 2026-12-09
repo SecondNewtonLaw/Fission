@@ -713,9 +713,12 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
         if (block.bType != BlockType::Return)
             return false;
         // statement arms jump to a shared exit; value arms fall into their return
-        if (std::ranges::any_of(block.predecessors, [&](uint32_t pred) {
-                return blocks[pred].lpTail && blocks[pred].lpTail->operation == LiftedOperation::JUMP;
-            }))
+        auto &enteredByJump = m_returnEnteredByJump[id];
+        if (enteredByJump.first != block.predecessors.size() + 1)
+            enteredByJump = {block.predecessors.size() + 1, std::ranges::any_of(block.predecessors, [&](uint32_t pred) {
+                                 return blocks[pred].lpTail && blocks[pred].lpTail->operation == LiftedOperation::JUMP;
+                             })};
+        if (enteredByJump.second)
             return false;
         // only a short-circuit value, whose merged register is tested on the way here, is consumed before the bare `return`
         const auto testsMergedValue = [&](const LiftedInstruction &phi) {
@@ -1196,6 +1199,56 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
     bool complete = false;
     bool invertedFinal = false;
     bool truthyFinal = false;
+    // a link whose fall-through is an earlier link of the run: a walk starting past that link would not stop there
+    bool loopsBack = false;
+
+    const auto rejects = [&](size_t linkCount) {
+        if (!complete || linkCount < 2 || elseIdx == InvalidBlockId)
+            return true;
+        // The then-arm must be a statement arm, not a short-circuit link of a materialised value. `x and y`
+        // stores the value in a register and tests it, and the join of that test (an immediate successor)
+        // merges the tested value on the edge that keeps it. Such a block computes the value the enclosing
+        // expression produces; lifting it as a guard would drop that value and hand the rest of the body to
+        // the wrong edge. A real arm's test is a plain condition, never merged at its own join.
+        if (blocks[body].lpTail && (blocks[body].lpTail->operation == LiftedOperation::JUMPIF || blocks[body].lpTail->operation == LiftedOperation::JUMPIFNOT) &&
+            !blocks[body].lpTail->operands.empty() && blocks[body].lpTail->operands[0].type == LiftedOperandType::Register) {
+            const auto &tested = blocks[body].lpTail->operands[0];
+            for (const uint32_t successor : blocks[body].successors) {
+                if (successor >= blocks.size() || successor == elseIdx)
+                    continue;
+                for (const auto &phi : blocks[successor].phiNodes) {
+                    for (size_t i = 1; i < phi.operands.size(); ++i)
+                        if (phi.operands[i].type == LiftedOperandType::Register && phi.operands[i].value.reg == tested.value.reg &&
+                            phi.operands[i].ssaVersion == tested.ssaVersion)
+                            return true;
+                }
+            }
+        }
+        if (!invertedFinal && !truthyFinal) {
+            // Every link jumps to `body`: an `and` guard, read as `not a or not b`. Only when `body` is a real
+            // arm that joins `elseIdx` later; if `body` is itself the join, this is a folded `x = a and b` value.
+            const int32_t join = FindMergeBlock(body, elseIdx);
+            if (join < 0 || static_cast<uint32_t>(join) == body || static_cast<uint32_t>(join) == elseIdx ||
+                CanReach(elseIdx, body, static_cast<uint32_t>(join), {headerId}))
+                return true;
+        }
+        return false;
+    };
+
+    // A walk from a later link of a rejected run follows the same links to the same end, unless a link's
+    // fall-through is also entered from before this start; it then ends there instead.
+    if (auto &last = m_rejectedChainWalk; last.blockCount == blocks.size() && last.body == body) {
+        if (const auto at = last.position.find(headerId); at != last.position.end() && last.lowestPredecessorAfter[at->second] >= at->second) {
+            complete = last.complete;
+            elseIdx = last.elseIdx;
+            invertedFinal = last.invertedFinal;
+            truthyFinal = last.truthyFinal;
+            if (rejects(last.lowestPredecessorAfter.size() - at->second))
+                return std::nullopt;
+            complete = invertedFinal = truthyFinal = false;
+            elseIdx = InvalidBlockId;
+        }
+    }
 
     while (cur < blocks.size() && !guard.contains(cur)) {
         const auto &b = blocks[cur];
@@ -1212,9 +1265,12 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
             guard.insert(cur);
             // a test also reached from outside the chain is a join of the enclosing code, not the next term
             const bool enteredFromChain = bf < blocks.size() && std::ranges::all_of(blocks[bf].predecessors, [&](uint32_t p) { return guard.contains(p); });
-            if (isLink(bf) && !guard.contains(bf) && enteredFromChain) {
-                cur = bf; // fall-through is the next link
-                continue;
+            if (isLink(bf) && enteredFromChain) {
+                if (!guard.contains(bf)) {
+                    cur = bf; // fall-through is the next link
+                    continue;
+                }
+                loopsBack = true;
             }
             elseIdx = bf;
             complete = true;
@@ -1232,34 +1288,31 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
         break; // does not share the body -> end of (non-)chain
     }
 
-    if (!complete || links.size() < 2 || elseIdx == InvalidBlockId)
-        return std::nullopt;
-    // The then-arm must be a statement arm, not a short-circuit link of a materialised value. `x and y`
-    // stores the value in a register and tests it, and the join of that test (an immediate successor)
-    // merges the tested value on the edge that keeps it. Such a block computes the value the enclosing
-    // expression produces; lifting it as a guard would drop that value and hand the rest of the body to
-    // the wrong edge. A real arm's test is a plain condition, never merged at its own join.
-    if (blocks[body].lpTail && (blocks[body].lpTail->operation == LiftedOperation::JUMPIF || blocks[body].lpTail->operation == LiftedOperation::JUMPIFNOT) &&
-        !blocks[body].lpTail->operands.empty() && blocks[body].lpTail->operands[0].type == LiftedOperandType::Register) {
-        const auto &tested = blocks[body].lpTail->operands[0];
-        for (const uint32_t successor : blocks[body].successors) {
-            if (successor >= blocks.size() || successor == elseIdx)
-                continue;
-            for (const auto &phi : blocks[successor].phiNodes) {
-                for (size_t i = 1; i < phi.operands.size(); ++i)
-                    if (phi.operands[i].type == LiftedOperandType::Register && phi.operands[i].value.reg == tested.value.reg &&
-                        phi.operands[i].ssaVersion == tested.ssaVersion)
-                        return std::nullopt;
+    if (rejects(links.size())) {
+        if (!loopsBack && links.size() > 2 && std::ranges::none_of(links, [&](const Link &link) { return link.invert && link.blockId != links.back().blockId; })) {
+            auto &last = m_rejectedChainWalk;
+            last.blockCount = blocks.size();
+            last.body = body;
+            last.elseIdx = elseIdx;
+            last.complete = complete;
+            last.invertedFinal = invertedFinal;
+            last.truthyFinal = truthyFinal;
+            last.position.clear();
+            for (uint32_t i = 0; i < links.size(); ++i)
+                last.position.emplace(links[i].blockId, i);
+            last.lowestPredecessorAfter.assign(links.size(), static_cast<uint32_t>(links.size()));
+            for (size_t i = links.size() - 1; i-- > 0;) {
+                uint32_t lowest = last.lowestPredecessorAfter[i + 1];
+                for (const uint32_t pred : blocks[links[i + 1].blockId].predecessors)
+                    if (const auto at = last.position.find(pred); at != last.position.end())
+                        lowest = std::min(lowest, at->second);
+                last.lowestPredecessorAfter[i] = lowest;
             }
+            // an inverted final link tests another body; a walk cannot start there
+            if (invertedFinal)
+                last.position.erase(links.back().blockId);
         }
-    }
-    if (!invertedFinal && !truthyFinal) {
-        // Every link jumps to `body`: an `and` guard, read as `not a or not b`. Only when `body` is a real
-        // arm that joins `elseIdx` later; if `body` is itself the join, this is a folded `x = a and b` value.
-        const int32_t join = FindMergeBlock(body, elseIdx);
-        if (join < 0 || static_cast<uint32_t>(join) == body || static_cast<uint32_t>(join) == elseIdx ||
-            CanReach(elseIdx, body, static_cast<uint32_t>(join), {headerId}))
-            return std::nullopt;
+        return std::nullopt;
     }
 
     OrChainInfo info;
