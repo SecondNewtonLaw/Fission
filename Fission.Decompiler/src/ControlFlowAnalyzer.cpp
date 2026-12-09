@@ -2428,29 +2428,42 @@ bool ControlFlowAnalyzer::FoldConditionValues(AnalyzedFunction &func) {
 
 // The VM nils every frame slot above the parameters on entry, so a register can be known before any write.
 // Optimistic propagation over executable edges only: a branch decided by constants never feeds its dead arm.
+struct FoldTableShape;
+// a register's value as constant folding knows it; a table is one no other register or call can reach
+struct FoldValue {
+    enum class Kind { Nil, Bool, Number, String, Table } kind;
+    bool boolean = false;
+    double number = 0;
+    const std::string *text = nullptr;
+    std::shared_ptr<const FoldTableShape> table{};
+    bool Truthy() const { return kind != Kind::Nil && (kind != Kind::Bool || boolean); }
+    bool operator==(const FoldValue &other) const;
+};
+// a fresh table's whole contents: its array part with no holes, and its string-keyed fields
+struct FoldTableShape {
+    std::vector<FoldValue> array;
+    std::vector<std::pair<std::string, FoldValue>> fields;
+};
+bool FoldValue::operator==(const FoldValue &other) const {
+    if (kind != other.kind)
+        return false;
+    switch (kind) {
+    case Kind::Nil:
+        return true;
+    case Kind::Bool:
+        return boolean == other.boolean;
+    case Kind::Number:
+        return number == other.number;
+    case Kind::String:
+        return *text == *other.text;
+    case Kind::Table:
+        return table == other.table || (table && other.table && table->array == other.table->array && table->fields == other.table->fields);
+    }
+    return false;
+}
+
 bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &threaded) {
-    struct Value {
-        enum class Kind { Nil, Bool, Number, String } kind;
-        bool boolean = false;
-        double number = 0;
-        const std::string *text = nullptr;
-        bool Truthy() const { return kind != Kind::Nil && (kind != Kind::Bool || boolean); }
-        bool operator==(const Value &other) const {
-            if (kind != other.kind)
-                return false;
-            switch (kind) {
-            case Kind::Nil:
-                return true;
-            case Kind::Bool:
-                return boolean == other.boolean;
-            case Kind::Number:
-                return number == other.number;
-            case Kind::String:
-                return *text == *other.text;
-            }
-            return false;
-        }
-    };
+    using Value = FoldValue;
     using State = boost::unordered_flat_map<uint8_t, Value>;
     auto &blocks = func.basicBlocks;
     if (blocks.empty())
@@ -2758,14 +2771,49 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         note(block, ops[2], other(ops[0]));
     }
 
-    // a test of constants its own block loads, inside a dispatcher: opaque predicates over junk locals (`local t = 1 t = t if t > 0`)
+    // a test of values its own block loads or computes, inside a dispatcher: opaque predicates over junk locals
+    // (`local t = 1 t = t if t > 0`) and fresh tables (`if #{35, 37, 43} ~= 3`)
     const auto testsConstants = [&](const BasicBlock &block) {
         if (stateRegisters.none() || block.dwBlockId >= reachable.size() || !reachable[block.dwBlockId] || !block.lpTail || !isBranch(block.lpTail->operation))
             return false;
+        // the block derives the value from a table it reads (`#t`, `t.k`, `t[1]`), possibly through arithmetic on constants
+        const auto tableDerived = [&](this const auto &self, const LiftedInstruction *before, uint8_t reg, int depth) -> bool {
+            for (const auto *inst = before; depth < 8 && inst != block.lpHead;) {
+                --inst;
+                if (inst->operands.empty() || inst->operands[0].type != LiftedOperandType::Register || inst->operands[0].value.reg != reg)
+                    continue;
+                switch (inst->operation) {
+                case LiftedOperation::LENGTH:
+                case LiftedOperation::GETTABLEN:
+                case LiftedOperation::GETTABLEKS:
+                    return true;
+                case LiftedOperation::LOAD:
+                    return inst->operands.size() >= 2 && inst->operands[1].type != LiftedOperandType::Register;
+                case LiftedOperation::ADD:
+                case LiftedOperation::SUB:
+                case LiftedOperation::MUL:
+                case LiftedOperation::ADDK:
+                case LiftedOperation::SUBK:
+                case LiftedOperation::MULK: {
+                    bool derived = false;
+                    for (size_t index = 1; index < inst->operands.size(); ++index)
+                        if (inst->operands[index].type == LiftedOperandType::Register) {
+                            if (!self(inst, inst->operands[index].value.reg, depth + 1))
+                                return false;
+                            derived = true;
+                        }
+                    return derived;
+                }
+                default:
+                    return false;
+                }
+            }
+            return false;
+        };
         bool any = false;
         for (const auto &operand : block.lpTail->operands)
             if (operand.type == LiftedOperandType::Register) {
-                if (!blockConstant(block, operand.value.reg))
+                if (!blockConstant(block, operand.value.reg) && !tableDerived(block.lpTail, operand.value.reg, 0))
                     return false;
                 any = true;
             }
@@ -2813,90 +2861,203 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         return it == state.end() ? std::nullopt : std::optional{it->second};
     };
 
+    const auto tableOf = [](const State &state, const LiftedOperand &operand) -> const Value * {
+        if (operand.type != LiftedOperandType::Register)
+            return nullptr;
+        const auto it = state.find(operand.value.reg);
+        return it != state.end() && it->second.kind == Value::Kind::Table ? &it->second : nullptr;
+    };
+    // a value a fresh table can hold while staying fully known: no nil hole, no table that would share it
+    const auto storable = [](const std::optional<Value> &value) { return value && value->kind != Value::Kind::Nil && value->kind != Value::Kind::Table; };
+    const auto step = [&](const LiftedInstruction &instruction, State &state) {
+        const auto *inst = &instruction;
+        const auto &ops = inst->operands;
+        const auto operation = inst->operation;
+        // a fresh table read anywhere but as the subject of its own length, index or store can be reached from elsewhere
+        for (size_t index = 0; index < ops.size(); ++index) {
+            if (!tableOf(state, ops[index]))
+                continue;
+            const bool subject = (index == 1 && (operation == LiftedOperation::LENGTH || operation == LiftedOperation::GETTABLEN ||
+                                                 operation == LiftedOperation::GETTABLEKS || operation == LiftedOperation::SETTABLEN ||
+                                                 operation == LiftedOperation::SETTABLEKS)) ||
+                                 (index == 0 && operation == LiftedOperation::SETLIST) ||
+                                 (operation == LiftedOperation::MOVE && ops.size() >= 2 && ops[0].value.reg == ops[1].value.reg);
+            if (!subject)
+                state.erase(ops[index].value.reg);
+        }
+        const auto reshape = [&](uint8_t reg, auto &&edit) {
+            auto shape = std::make_shared<FoldTableShape>(*state[reg].table);
+            if (edit(*shape))
+                state[reg].table = std::move(shape);
+            else
+                state.erase(reg);
+        };
+        switch (operation) {
+        case LiftedOperation::SETLIST:
+            if (ops.size() >= 4) {
+                const auto count = ops[2].value.imm.n - 1;
+                // a table stored as an element is reachable through the list from now on
+                for (int32_t offset = 0; offset < count && ops[1].value.reg + offset <= 0xFF; ++offset)
+                    if (const auto source = state.find(static_cast<uint8_t>(ops[1].value.reg + offset));
+                        source != state.end() && source->second.kind == Value::Kind::Table && source->first != ops[0].value.reg)
+                        state.erase(source);
+                if (!tableOf(state, ops[0]))
+                    return;
+                reshape(ops[0].value.reg, [&](FoldTableShape &shape) {
+                    if (count < 0 || ops[3].value.imm.n != static_cast<int32_t>(shape.array.size()) + 1)
+                        return false;
+                    for (int32_t offset = 0; offset < count; ++offset) {
+                        const auto source = state.find(static_cast<uint8_t>(ops[1].value.reg + offset));
+                        if (ops[1].value.reg + offset > 0xFF || source == state.end() || !storable(source->second))
+                            return false;
+                        shape.array.push_back(source->second);
+                    }
+                    return true;
+                });
+            }
+            return;
+        case LiftedOperation::SETTABLEN:
+            if (ops.size() >= 3 && tableOf(state, ops[1])) {
+                const auto value = read(state, ops[0]);
+                reshape(ops[1].value.reg, [&](FoldTableShape &shape) {
+                    const auto index = static_cast<size_t>(ops[2].value.imm.n);
+                    if (!storable(value) || index > shape.array.size())
+                        return false;
+                    if (index == shape.array.size())
+                        shape.array.push_back(*value);
+                    else
+                        shape.array[index] = *value;
+                    return true;
+                });
+            }
+            return;
+        case LiftedOperation::SETTABLEKS:
+            if (ops.size() >= 3 && tableOf(state, ops[1])) {
+                const auto value = read(state, ops[0]);
+                const auto key = immediate(ops[2]);
+                reshape(ops[1].value.reg, [&](FoldTableShape &shape) {
+                    if (!value || value->kind == Value::Kind::Table || !key || key->kind != Value::Kind::String)
+                        return false;
+                    const auto at = std::ranges::lower_bound(shape.fields, *key->text, {}, &std::pair<std::string, FoldValue>::first);
+                    const bool present = at != shape.fields.end() && at->first == *key->text;
+                    if (value->kind == Value::Kind::Nil) {
+                        if (present)
+                            shape.fields.erase(at);
+                    } else if (present)
+                        at->second = *value;
+                    else
+                        shape.fields.emplace(at, *key->text, *value);
+                    return true;
+                });
+            }
+            return;
+        case LiftedOperation::SETTABLE:
+            if (ops.size() >= 2 && tableOf(state, ops[1]))
+                state.erase(ops[1].value.reg);
+            return;
+        default:
+            break;
+        }
+        std::optional<Value> result;
+        switch (operation) {
+        case LiftedOperation::NOP:
+        case LiftedOperation::JUMP:
+        case LiftedOperation::RETURN:
+        case LiftedOperation::SETGLOBAL:
+        case LiftedOperation::SETUPVAL:
+        case LiftedOperation::CAPTURE:
+        case LiftedOperation::PREPVARARGS:
+            return;
+        case LiftedOperation::LOAD:
+        case LiftedOperation::LOADNJUMP:
+        case LiftedOperation::MOVE:
+            if (ops.size() >= 2)
+                result = read(state, ops[1]);
+            break;
+        case LiftedOperation::NOT:
+            if (ops.size() >= 2)
+                if (const auto value = read(state, ops[1]))
+                    result = Value{Value::Kind::Bool, !value->Truthy()};
+            break;
+        case LiftedOperation::ADD:
+        case LiftedOperation::SUB:
+        case LiftedOperation::MUL:
+        case LiftedOperation::ADDK:
+        case LiftedOperation::SUBK:
+        case LiftedOperation::MULK:
+            if (ops.size() >= 3) {
+                const auto lhs = read(state, ops[1]), rhs = read(state, ops[2]);
+                if (lhs && rhs && lhs->kind == Value::Kind::Number && rhs->kind == Value::Kind::Number) {
+                    const bool add = operation == LiftedOperation::ADD || operation == LiftedOperation::ADDK;
+                    const bool sub = operation == LiftedOperation::SUB || operation == LiftedOperation::SUBK;
+                    result = Value{Value::Kind::Number, false, add ? lhs->number + rhs->number : sub ? lhs->number - rhs->number : lhs->number * rhs->number};
+                }
+            }
+            break;
+        case LiftedOperation::NEWTABLE:
+        case LiftedOperation::DUPTABLE:
+            result = Value{Value::Kind::Table, false, 0, nullptr, std::make_shared<FoldTableShape>()};
+            break;
+        case LiftedOperation::LENGTH:
+            if (const auto *table = ops.size() >= 2 ? tableOf(state, ops[1]) : nullptr)
+                result = Value{Value::Kind::Number, false, static_cast<double>(table->table->array.size())};
+            else if (const auto value = ops.size() >= 2 ? read(state, ops[1]) : std::nullopt; value && value->kind == Value::Kind::String)
+                result = Value{Value::Kind::Number, false, static_cast<double>(value->text->size())};
+            break;
+        case LiftedOperation::GETTABLEN:
+            if (const auto *table = ops.size() >= 3 ? tableOf(state, ops[1]) : nullptr) {
+                const auto index = static_cast<size_t>(ops[2].value.imm.n);
+                result = index < table->table->array.size() ? table->table->array[index] : Value{Value::Kind::Nil};
+            }
+            break;
+        case LiftedOperation::GETTABLEKS:
+            if (const auto *table = ops.size() >= 3 ? tableOf(state, ops[1]) : nullptr)
+                if (const auto key = immediate(ops[2]); key && key->kind == Value::Kind::String) {
+                    const auto &fields = table->table->fields;
+                    const auto at = std::ranges::lower_bound(fields, *key->text, {}, &std::pair<std::string, FoldValue>::first);
+                    result = at != fields.end() && at->first == *key->text ? at->second : Value{Value::Kind::Nil};
+                }
+            break;
+        case LiftedOperation::GETGLOBAL:
+        case LiftedOperation::GETUPVAL:
+        case LiftedOperation::GETIMPORT:
+        case LiftedOperation::GETTABLE:
+        case LiftedOperation::NEWCLOSURE:
+        case LiftedOperation::DUPCLOSURE:
+        case LiftedOperation::DIV:
+        case LiftedOperation::MOD:
+        case LiftedOperation::POW:
+        case LiftedOperation::DIVK:
+        case LiftedOperation::MODK:
+        case LiftedOperation::POWK:
+        case LiftedOperation::IDIV:
+        case LiftedOperation::IDIVK:
+        case LiftedOperation::SUBRK:
+        case LiftedOperation::DIVRK:
+        case LiftedOperation::AND:
+        case LiftedOperation::OR:
+        case LiftedOperation::ANDK:
+        case LiftedOperation::ORK:
+        case LiftedOperation::CONCAT:
+        case LiftedOperation::MINUS:
+            break;
+        default:
+            // calls can reach captured registers through upvalues, and multi-register writes are not tracked
+            state.clear();
+            return;
+        }
+        if (ops.empty() || ops[0].type != LiftedOperandType::Register)
+            return;
+        if (result)
+            state[ops[0].value.reg] = *result;
+        else
+            state.erase(ops[0].value.reg);
+    };
     const auto transfer = [&](const BasicBlock &block, State state) {
         for (auto *inst = block.lpHead; inst && inst <= block.lpTail; ++inst) {
             if (inst == block.lpTail && isBranch(inst->operation))
                 break;
-            const auto &ops = inst->operands;
-            std::optional<Value> result;
-            switch (inst->operation) {
-            case LiftedOperation::NOP:
-            case LiftedOperation::JUMP:
-            case LiftedOperation::RETURN:
-            case LiftedOperation::SETGLOBAL:
-            case LiftedOperation::SETTABLE:
-            case LiftedOperation::SETTABLEKS:
-            case LiftedOperation::SETTABLEN:
-            case LiftedOperation::SETUPVAL:
-            case LiftedOperation::SETLIST:
-            case LiftedOperation::CAPTURE:
-            case LiftedOperation::PREPVARARGS:
-                continue;
-            case LiftedOperation::LOAD:
-            case LiftedOperation::LOADNJUMP:
-            case LiftedOperation::MOVE:
-                if (ops.size() >= 2)
-                    result = read(state, ops[1]);
-                break;
-            case LiftedOperation::NOT:
-                if (ops.size() >= 2)
-                    if (const auto value = read(state, ops[1]))
-                        result = Value{Value::Kind::Bool, !value->Truthy()};
-                break;
-            case LiftedOperation::ADD:
-            case LiftedOperation::SUB:
-            case LiftedOperation::MUL:
-            case LiftedOperation::ADDK:
-            case LiftedOperation::SUBK:
-            case LiftedOperation::MULK:
-                if (ops.size() >= 3) {
-                    const auto lhs = read(state, ops[1]), rhs = read(state, ops[2]);
-                    if (lhs && rhs && lhs->kind == Value::Kind::Number && rhs->kind == Value::Kind::Number) {
-                        const bool add = inst->operation == LiftedOperation::ADD || inst->operation == LiftedOperation::ADDK;
-                        const bool sub = inst->operation == LiftedOperation::SUB || inst->operation == LiftedOperation::SUBK;
-                        result = Value{Value::Kind::Number, false, add ? lhs->number + rhs->number : sub ? lhs->number - rhs->number : lhs->number * rhs->number};
-                    }
-                }
-                break;
-            case LiftedOperation::GETGLOBAL:
-            case LiftedOperation::GETUPVAL:
-            case LiftedOperation::GETIMPORT:
-            case LiftedOperation::GETTABLE:
-            case LiftedOperation::GETTABLEKS:
-            case LiftedOperation::GETTABLEN:
-            case LiftedOperation::NEWTABLE:
-            case LiftedOperation::DUPTABLE:
-            case LiftedOperation::NEWCLOSURE:
-            case LiftedOperation::DUPCLOSURE:
-            case LiftedOperation::DIV:
-            case LiftedOperation::MOD:
-            case LiftedOperation::POW:
-            case LiftedOperation::DIVK:
-            case LiftedOperation::MODK:
-            case LiftedOperation::POWK:
-            case LiftedOperation::IDIV:
-            case LiftedOperation::IDIVK:
-            case LiftedOperation::SUBRK:
-            case LiftedOperation::DIVRK:
-            case LiftedOperation::AND:
-            case LiftedOperation::OR:
-            case LiftedOperation::ANDK:
-            case LiftedOperation::ORK:
-            case LiftedOperation::CONCAT:
-            case LiftedOperation::MINUS:
-            case LiftedOperation::LENGTH:
-                break;
-            default:
-                // calls can reach captured registers through upvalues, and multi-register writes are not tracked
-                state.clear();
-                continue;
-            }
-            if (ops.empty() || ops[0].type != LiftedOperandType::Register)
-                continue;
-            if (result)
-                state[ops[0].value.reg] = *result;
-            else
-                state.erase(ops[0].value.reg);
+            step(*inst, state);
         }
         return state;
     };
@@ -2920,8 +3081,11 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         const auto lhs = read(state, ops[0]), rhs = read(state, ops[2]);
         if (!lhs || !rhs)
             return std::nullopt;
-        if (branch->operation == LiftedOperation::JUMPIFEQ || branch->operation == LiftedOperation::JUMPIFNOTEQ)
+        if (branch->operation == LiftedOperation::JUMPIFEQ || branch->operation == LiftedOperation::JUMPIFNOTEQ) {
+            if (lhs->kind == Value::Kind::Table && rhs->kind == Value::Kind::Table)
+                return std::nullopt;
             return (*lhs == *rhs) == (branch->operation == LiftedOperation::JUMPIFEQ);
+        }
         if (lhs->kind != Value::Kind::Number || rhs->kind != Value::Kind::Number)
             return std::nullopt;
         if (branch->operation == LiftedOperation::JUMPIFLT || branch->operation == LiftedOperation::JUMPIFNOTLT)
@@ -3173,6 +3337,134 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             Explain(from, "optimize: the state this JUMP carries decides the dispatch ahead; threaded to B{}", at);
             changed = true;
             m_dispatchStates[func.lpLiftedFunction] |= stateRegisters;
+        }
+        // the reverse, for a dispatcher that stays: a JUMP that skips into one state's body (pre-threaded bytecode) goes back
+        // through the dispatch, whose tests land there for the state it carries, so every state body keeps a single entry
+        // reads and fresh-table work whose operands are known run nothing; what they write has to be dead where the walk lands
+        const auto effectFree = [&](const LiftedInstruction &inst, const State &state) {
+            const auto &ops = inst.operands;
+            const auto known = [&](size_t index) {
+                const auto value = index < ops.size() ? read(state, ops[index]) : std::nullopt;
+                return value && value->kind == Value::Kind::Number;
+            };
+            switch (inst.operation) {
+            case LiftedOperation::NOP:
+            case LiftedOperation::JUMP:
+            case LiftedOperation::MOVE:
+            case LiftedOperation::NOT:
+            case LiftedOperation::NEWTABLE:
+            case LiftedOperation::DUPTABLE:
+                return true;
+            case LiftedOperation::LOAD:
+                return pure(inst);
+            case LiftedOperation::ADD:
+            case LiftedOperation::SUB:
+            case LiftedOperation::MUL:
+            case LiftedOperation::ADDK:
+            case LiftedOperation::SUBK:
+            case LiftedOperation::MULK:
+                return known(1) && known(2);
+            case LiftedOperation::LENGTH: {
+                const auto value = ops.size() >= 2 ? read(state, ops[1]) : std::nullopt;
+                return value && (value->kind == Value::Kind::Table || value->kind == Value::Kind::String);
+            }
+            case LiftedOperation::GETTABLEN:
+            case LiftedOperation::GETTABLEKS:
+            case LiftedOperation::SETTABLEN:
+            case LiftedOperation::SETTABLEKS:
+                return ops.size() >= 2 && tableOf(state, ops[1]);
+            case LiftedOperation::SETLIST:
+                return !ops.empty() && tableOf(state, ops[0]);
+            default:
+                return false;
+            }
+        };
+        const auto walkFrom = [&](uint32_t head, State state, std::bitset<256> &written, uint32_t stopAt, uint32_t avoid) -> std::optional<uint32_t> {
+            size_t decided = 0;
+            const auto landed = [&](uint32_t at) { return decided ? std::optional{at} : std::nullopt; };
+            for (size_t steps = 0; steps < blocks.size(); ++steps) {
+                if (head == stopAt)
+                    return landed(head);
+                // a walk through the jump being rerouted would loop on itself
+                if (head == avoid)
+                    return std::nullopt;
+                const auto &block = blocks[head];
+                const auto *tail = block.lpTail;
+                if (!block.lpHead)
+                    return std::nullopt;
+                const bool branch = isBranch(tail->operation);
+                std::bitset<256> writes;
+                bool clean = true;
+                for (const auto *inst = block.lpHead; inst <= tail && clean; ++inst) {
+                    if (inst == tail && branch)
+                        break;
+                    if (!effectFree(*inst, state)) {
+                        clean = false;
+                        break;
+                    }
+                    if (!inst->operands.empty() && inst->operands[0].type == LiftedOperandType::Register)
+                        writes.set(inst->operands[0].value.reg);
+                    if (inst->operands.size() >= 2 && inst->operands[1].type == LiftedOperandType::Register &&
+                        (inst->operation == LiftedOperation::SETTABLEN || inst->operation == LiftedOperation::SETTABLEKS))
+                        writes.set(inst->operands[1].value.reg);
+                    step(*inst, state);
+                }
+                if (!clean)
+                    return landed(head);
+                uint32_t next = 0;
+                if (branch) {
+                    const auto decision = decide(block, state);
+                    if (!decision)
+                        return testsAmong(block, stateRegisters) ? std::nullopt : landed(head);
+                    const auto *takenHead = tail + GetJumpOffset(tail);
+                    const auto it = std::ranges::find_if(block.successors, [&](uint32_t succ) {
+                        return succ < blocks.size() && (blocks[succ].lpHead == takenHead) == *decision;
+                    });
+                    if (it == block.successors.end())
+                        return std::nullopt;
+                    next = *it;
+                    if (testsAmong(block, stateRegisters))
+                        ++decided;
+                } else if (block.successors.size() == 1 && block.successors[0] < blocks.size())
+                    next = block.successors[0];
+                else
+                    return landed(head);
+                written |= writes;
+                head = next;
+            }
+            return std::nullopt;
+        };
+        for (auto &from : blocks) {
+            auto *jump = from.lpTail;
+            if (m_threadingAllowed || m_dispatchStates.contains(func.lpLiftedFunction) || stateRegisters.none() || !in[from.dwBlockId] || !jump ||
+                jump->operation != LiftedOperation::JUMP || jump->operands.empty() || from.successors.size() != 1 || from.successors[0] >= blocks.size())
+                continue;
+            const uint32_t target = from.successors[0];
+            if (blocks[target].predecessors.size() < 2 ||
+                (testsAmong(blocks[target], stateRegisters) && std::all_of<const LiftedInstruction *>(blocks[target].lpHead, blocks[target].lpTail, pure)))
+                continue;
+            const State state = transfer(from, *in[from.dwBlockId]);
+            std::optional<uint32_t> via;
+            for (const auto &head : blocks) {
+                if (head.dwBlockId == target || !head.lpHead || (via && blocks[*via].lpHead > head.lpHead) ||
+                    std::ranges::none_of(head.predecessors, [&](uint32_t pred) { return pred < blocks.size() && blocks[pred].lpHead > head.lpHead; }))
+                    continue;
+                std::bitset<256> written;
+                if (walkFrom(head.dwBlockId, state, written, target, from.dwBlockId) != target)
+                    continue;
+                if (written.any()) {
+                    if (liveIn.empty())
+                        computeLiveness(nullptr);
+                    if ((written & liveIn[target]).any())
+                        continue;
+                }
+                via = head.dwBlockId;
+            }
+            if (!via)
+                continue;
+            jump->operands[0].value.imm.n = static_cast<int32_t>(blocks[*via].lpHead - jump);
+            Explain(from, "optimize: this JUMP skips the dispatch into the body its state selects; routed back through B{}", *via);
+            changed = true;
         }
     }
     threaded = changed;

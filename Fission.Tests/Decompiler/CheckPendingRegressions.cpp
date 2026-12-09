@@ -2157,6 +2157,40 @@ print(acc, k))LUA";
     CheckTraceWith(source, 2, 1);
 }
 
+TEST_CASE("Fresh table tests inside a dispatcher fold unless the table escapes", "[Decompiler][CheckPending][Obfuscation]") {
+    const auto source = R"LUA(local function grow(t) t[#t + 1] = 0 end
+local function f(n)
+    local h, s = 0, 1
+    while s ~= 0 do
+        local t = {35, 37, 43}
+        if #t ~= 3 then print("dead1") end
+        if s == 1 then
+            local u = {} u.k = 4 u.k = 9
+            if u.k ~= 9 then print("dead2") end
+            h += n
+            s = 2
+        elseif s == 2 then
+            local w = {} w[1] = 58 w[2] = 11
+            if #w ~= 2 or w[1] ~= 58 then print("dead3") end
+            h *= 3
+            s = 3
+        elseif s == 3 then
+            local q = {1, 2, 3}
+            grow(q)
+            if #q ~= 3 then h += 100 end
+            s = 0
+        end
+    end
+    return h
+end
+print(f(7), f(2)))LUA";
+    const auto output = DecompileWith(source, 2, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find("dead") == std::string::npos);
+    CHECK(output.find("100") != std::string::npos);
+    CheckTraceWith(source, 2, 1);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";
