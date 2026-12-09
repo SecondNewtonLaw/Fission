@@ -1687,6 +1687,31 @@ print(pcall(f, 300, 4)))LUA";
         CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
 }
 
+TEST_CASE("A concat chain reading a local through its middle register is not moved past a write to it", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local log = {}
+local V = {}
+local function mk(n)
+    return setmetatable({ n = n }, V)
+end
+local function nv(x)
+    return type(x) == "table" and x.n or x
+end
+V.__sub = function(a, b) log[#log + 1] = "sub" .. nv(a) .. "," .. nv(b) return mk((nv(a) - nv(b)) % 9973) end
+V.__div = function(a, b) log[#log + 1] = "div" .. nv(a) .. "," .. nv(b) return mk((nv(a) * 7 + nv(b)) % 9973) end
+V.__unm = function(a) log[#log + 1] = "unm" .. nv(a) return mk((9973 - nv(a)) % 9973) end
+V.__concat = function(a, b) log[#log + 1] = "cat" .. nv(a) .. "," .. nv(b) return mk((nv(a) * 11 + nv(b)) % 9973) end
+V.__call = function(a, x) log[#log + 1] = "call" .. nv(a) .. "," .. nv(x) return mk((nv(a) + nv(x) * 2) % 9973) end
+local function expandPrice8(a, b)
+    local x, y, z = mk(a), mk(b), mk(2)
+    y, x = (x / y(z)), ((z .. z) .. (z .. ((y .. z) .. 1) .. x))
+    x = (z .. (-x - z(2)) .. y)
+    return table.concat(log, " ") .. "/" .. nv(x) .. nv(y) .. nv(z)
+end
+print(pcall(expandPrice8, 11, 5)))LUA";
+    for (const int opt : {0, 1, 2})
+        CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

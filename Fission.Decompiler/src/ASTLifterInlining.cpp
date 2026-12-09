@@ -1681,6 +1681,16 @@ const ASTLifter::ValueReads &ASTLifter::CollectReads(const LiftedInstruction *de
                     argument.ssaVersion = implicit->second[k];
                     inputs.push_back(argument);
                 }
+        // CONCAT reads the whole range B..C; the registers between its operands are implicit uses
+        if (reader->operation == LiftedOperation::CONCAT && reader->operands.size() > 1)
+            if (const auto implicit = m_currentFunction->implicitUses.find(reader); implicit != m_currentFunction->implicitUses.end())
+                for (size_t k = 1; k + 1 < implicit->second.size(); ++k) {
+                    LiftedOperand piece{};
+                    piece.type = LiftedOperandType::Register;
+                    piece.value.reg = static_cast<uint8_t>(reader->operands[1].value.reg + k);
+                    piece.ssaVersion = implicit->second[k];
+                    inputs.push_back(piece);
+                }
         for (const auto &input : inputs) {
             reads.registers.push_back(input);
             if (reader == def)
