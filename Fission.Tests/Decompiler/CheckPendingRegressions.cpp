@@ -1848,6 +1848,71 @@ print(pcall(trackEnvelope2, 1, -1)))LUA";
         CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
 }
 
+TEST_CASE("A captured local first assigned inside a nested repeat is declared per outer iteration", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function pick(...)
+    local n = select("#", ...)
+    return n + (a or 0) * 2 + (b or 0)
+end
+local function scoreCue1(a, b)
+    local sum1 = 1.5
+    return sum1
+end
+local function foldSample3(a, b)
+    repeat
+        local ok54, fault55 = pcall(function()
+            if (5 >= (if tally41 ~= cue44 then b else 31)) == ((a % 4 == 0 or (cue44 >= cue44 and cue44 > 0))) then
+            end
+        end)
+    until cue44 >= 4 or gain45 >= (if (tally41 > b and (b ~= gain45 or 7 ~= gain45)) then (a // 2) else #tostring(cue44))
+end
+local function trackEnvelope4(a, b)
+    local digest64 = (b // 2)
+    do
+        if (scoreCue1(digest64, b) - (if b >= digest64 then digest64 else a)) < a then
+            return (#tostring((b == digest64 and a or a)) + -((a + digest64))), (b // 4)
+        end
+    end
+    local ok125, fault126 = pcall(function()
+        if (a % 3 == 0 and (if total112 < 1.5 then cue114 else 255) > math.floor(a)) then
+        end
+    end)
+end
+local function trimGain8(a, b)
+    local tally155 = a
+    local tasks156 = {}
+    local fade159, gain160 = (if ((b <= a and (a >= 31 or b >= tally155))) == (0.5 % 3 == 1) then b else -3)
+    local cue161 = 0
+    repeat
+        cue161 += 1
+        local gain162 = -1
+        if (gain162 < (fade159 - b)) == (a == (-3 - fade159)) then
+            gain162 = (gain162 * 31 + ((voice163 == a and ((cue161 == 1.5 or fade159 <= fade159) or (-1 < fade159) == (fade159 > 255))) and b or (0.5 - fade159))) % 9973
+        end
+        local fade164 = 0
+        repeat
+            fade164 += 1
+            local bus165 = (if (a > fade164) == (tally155 % 2 == 0) then math.abs((fade159 or 7)) else pick(cue161))
+            a, gain162 = (tally155 % 4 == 0 and (fade159 - (fade159 + 0)) or b), bus165
+            local function mergeEnvelope166(delta167)
+                return bit32.band(((delta167 * bus165) * (if a ~= delta167 then 7 else b)) % 256, 85)
+            end
+            gain162 = (gain162 * 31 + mergeEnvelope166((gain162 * (fade159 <= -3 and tally155 or gain162)))) % 9973
+        until fade164 >= 2 or bus165 % 3 == 0
+        local alignVoice168 = function(delta169)
+            return gain162
+        end
+        tasks156[#tasks156 + 1] = alignVoice168
+    until cue161 >= 4 or gain162 % 3 == 0
+    for i170 = 1, #tasks156 do
+        tally155 = (tally155 * 31 + tasks156[i170](i170)) % 9973
+    end
+    return tally155, bit32.bxor(b % 256, 15), (cue161 + trackEnvelope4((a + cue161), 1.5))
+end
+print(pcall(trimGain8, 8, 6)))LUA";
+    for (const int opt : {0, 1, 2})
+        CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

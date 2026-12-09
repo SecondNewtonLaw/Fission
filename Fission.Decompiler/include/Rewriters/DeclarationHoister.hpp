@@ -854,7 +854,8 @@ class DeclarationHoister {
 
     // Walks `body` in order; false when `name` may be read before this walk assigned it. `assigned` is the state after the body;
     // a declaration of `name` shadows the rest of its block, and loops leave the state as they found it.
-    static bool AssignedBeforeRead(const std::vector<std::shared_ptr<Statement>> &body, const std::string &name, bool &assigned) {
+    // `leftUnassigned` collects whether a `break` or `continue` of the enclosing loop leaves before the assignment
+    static bool AssignedBeforeRead(const std::vector<std::shared_ptr<Statement>> &body, const std::string &name, bool &assigned, bool *leftUnassigned = nullptr) {
         const auto reads = [&](const std::shared_ptr<Expression> &expression) { return !assigned && expression && ExpressionMentions(expression, name); };
         const auto loop = [&](const std::vector<std::shared_ptr<Statement>> &inner) {
             bool state = assigned;
@@ -918,6 +919,8 @@ class DeclarationHoister {
                 break;
             case ASTNodeKind::BreakStatement:
             case ASTNodeKind::ContinueStatement:
+                if (leftUnassigned && !assigned)
+                    *leftUnassigned = true;
                 assigned = true;
                 break;
             case ASTNodeKind::IfStatement: {
@@ -925,9 +928,9 @@ class DeclarationHoister {
                 if (reads(branch->condition))
                     return false;
                 bool thenAssigned = assigned, elseAssigned = assigned;
-                if (branch->thenBranch && !AssignedBeforeRead(branch->thenBranch->body, name, thenAssigned))
+                if (branch->thenBranch && !AssignedBeforeRead(branch->thenBranch->body, name, thenAssigned, leftUnassigned))
                     return false;
-                if (branch->elseBranch && !AssignedBeforeRead(branch->elseBranch->body, name, elseAssigned))
+                if (branch->elseBranch && !AssignedBeforeRead(branch->elseBranch->body, name, elseAssigned, leftUnassigned))
                     return false;
                 assigned = thenAssigned && elseAssigned;
                 break;
@@ -940,11 +943,14 @@ class DeclarationHoister {
             }
             case ASTNodeKind::RepeatStatement: {
                 const auto repeatLoop = std::static_pointer_cast<RepeatStatementNode>(statement);
-                bool state = assigned;
-                if (repeatLoop->body && !AssignedBeforeRead(repeatLoop->body->body, name, state))
+                bool state = assigned, left = false;
+                if (repeatLoop->body && !AssignedBeforeRead(repeatLoop->body->body, name, state, &left))
                     return false;
                 if (!state && repeatLoop->condition && ExpressionMentions(repeatLoop->condition, name))
                     return false;
+                // the body runs at least once
+                if (repeatLoop->body && !left)
+                    assigned = assigned || state;
                 break;
             }
             case ASTNodeKind::ForNumeric: {
@@ -966,7 +972,7 @@ class DeclarationHoister {
             }
             case ASTNodeKind::BlockStatement: {
                 bool state = assigned;
-                if (!AssignedBeforeRead(std::static_pointer_cast<BlockStatementNode>(statement)->body, name, state))
+                if (!AssignedBeforeRead(std::static_pointer_cast<BlockStatementNode>(statement)->body, name, state, leftUnassigned))
                     return false;
                 assigned = state;
                 break;
