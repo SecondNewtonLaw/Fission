@@ -1309,39 +1309,14 @@ class SourceGenerator : public Visitor {
             [&](const auto &components) {
                 const auto [x, y, z, w] = components;
                 (void)w;
-                const auto emitConstructor = [&] {
-                    buffer << (m_vectorConstructorAlias.empty() ? vectorConstructor : m_vectorConstructorAlias) << "(";
-                    emitComponent(x);
-                    buffer << ", ";
-                    emitComponent(y);
-                    buffer << ", ";
-                    emitComponent(z);
-                    buffer << ")";
-                };
-
-                // `Vector3.zero`/`xAxis`/... only exist in Roblox. In plain Luau (or under an alias)
-                // always emit the constructor so the source is valid.
-                if (!m_vectorConstructorAlias.empty() || vectorConstructor.rfind("Vector3.", 0) != 0) {
-                    emitConstructor();
-                    return;
-                }
-
-                if (x == 0 && y == 0 && z == 0)
-                    buffer << "Vector3.zero";
-                else if (x == 1 && y == 0 && z == 0)
-                    buffer << "Vector3.xAxis";
-                else if (x == -1 && y == 0 && z == 0)
-                    buffer << "-Vector3.xAxis";
-                else if (x == 0 && y == 1 && z == 0)
-                    buffer << "Vector3.yAxis";
-                else if (x == 0 && y == -1 && z == 0)
-                    buffer << "-Vector3.yAxis";
-                else if (x == 0 && y == 0 && z == 1)
-                    buffer << "Vector3.zAxis";
-                else if (x == 0 && y == 0 && z == -1)
-                    buffer << "-Vector3.zAxis";
-                else
-                    emitConstructor();
+                // a vector constant only comes from the constructor; `Vector3.zero` and the axes are imports
+                buffer << (m_vectorConstructorAlias.empty() ? vectorConstructor : m_vectorConstructorAlias) << "(";
+                emitComponent(x);
+                buffer << ", ";
+                emitComponent(y);
+                buffer << ", ";
+                emitComponent(z);
+                buffer << ")";
             },
             lpNode->components
         );

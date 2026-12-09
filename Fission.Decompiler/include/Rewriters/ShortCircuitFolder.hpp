@@ -158,6 +158,19 @@ class ShortCircuitFolder : public ASTRewriter {
         return RenderStatements(a) == RenderStatements(b);
     }
 
+    // a call's own result target is the assignment, not a read
+    static bool ValueReads(const std::shared_ptr<Expression> &value, const std::string &name) {
+        const auto any = [&](const std::shared_ptr<Expression> &callee, const std::vector<std::shared_ptr<Expression>> &arguments) {
+            return DeclarationHoister::ExpressionMentions(callee, name) ||
+                   std::ranges::any_of(arguments, [&](const auto &argument) { return DeclarationHoister::ExpressionMentions(argument, name); });
+        };
+        if (const auto call = NodeCast<CallExpressionNode>(value))
+            return any(call->callee, call->arguments);
+        if (const auto method = NodeCast<NameCallExpressionNode>(value))
+            return any(method->calledOn, method->arguments);
+        return DeclarationHoister::ExpressionMentions(value, name);
+    }
+
   protected:
     // `v = X; if v then v = Y end` is `v = X and Y`; with `if not v` it is `v = X or Y`
     static bool TryFoldGuardedValue(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
@@ -180,19 +193,7 @@ class ShortCircuitFolder : public ASTRewriter {
         else
             first = AsAssignToVar(stmts[i], *name);
         const auto second = AsAssignToVar(guard->thenBranch->body.front(), *name);
-        // a call's own result target is the assignment, not a read
-        const auto reads = [&](const std::shared_ptr<Expression> &value) {
-            const auto any = [&](const std::shared_ptr<Expression> &callee, const std::vector<std::shared_ptr<Expression>> &arguments) {
-                return DeclarationHoister::ExpressionMentions(callee, *name) ||
-                       std::ranges::any_of(arguments, [&](const auto &argument) { return DeclarationHoister::ExpressionMentions(argument, *name); });
-            };
-            if (const auto call = NodeCast<CallExpressionNode>(value))
-                return any(call->callee, call->arguments);
-            if (const auto method = NodeCast<NameCallExpressionNode>(value))
-                return any(method->calledOn, method->arguments);
-            return DeclarationHoister::ExpressionMentions(value, *name);
-        };
-        if (!first || !second || reads(second))
+        if (!first || !second || ValueReads(second, *name))
             return false;
         const bool declares = decl || [&] {
             const auto statement = NodeCast<ExpressionStatementNode>(stmts[i]);
@@ -252,10 +253,10 @@ class ShortCircuitFolder : public ASTRewriter {
         if (!name || !preset)
             return false;
         const auto stored = NodeCast<AssignmentStatementNode>(guard->thenBranch->body.front());
-        if (!stored || SimpleIdentName(stored->left).value_or("") != *name || stored->bFromCallTemp)
+        auto value = AsAssignToVar(guard->thenBranch->body.front(), *name);
+        if (!value || (stored && stored->bFromCallTemp))
             return false;
-        auto value = stored->right;
-        if (DeclarationHoister::ExpressionMentions(value, *name) || DeclarationHoister::ExpressionMentions(guard->condition, *name))
+        if (ValueReads(value, *name) || DeclarationHoister::ExpressionMentions(guard->condition, *name))
             return false;
         // `X and true or false` over a boolean X is X itself
         if (const auto either = NodeCast<BinaryExpressionNode>(value); either && either->op == "or" && AsLiteral<BooleanLiteralNode>(either->right) &&

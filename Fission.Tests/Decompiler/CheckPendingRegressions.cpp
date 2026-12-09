@@ -4,6 +4,7 @@
 
 #include "../../Fission.Fuzzing/include/SemanticOracle.hpp"
 #include "Decompiler.hpp"
+#include "SourceGenerator/Generator.hpp"
 #include "LiftingSemanticsTestSupport.hpp"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-parameter"
@@ -1911,6 +1912,24 @@ end
 print(pcall(trimGain8, 8, 6)))LUA";
     for (const int opt : {0, 1, 2})
         CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+}
+
+TEST_CASE("A comparison guarding a call result folds back into an and expression", "[Decompiler][CheckPending][Roundtrip]") {
+    CheckRecompilesIdentically("local function f(a, b)\n    print(a == \"Instance\" and b:GetFullName(), \"x\")\nend\n"
+                               "local function g(a, ...)\n    print(typeof(select(1, ...)) == \"Instance\" and select(1, ...), a)\nend\nf(1, 2)\ng(1, 2)",
+                               1);
+}
+
+TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
+    SourceGenerator generator;
+    generator.vectorConstructor = "Vector3.new";
+    for (const auto &components : {VectorNode::Float{0, 0, 0, 0}, VectorNode::Float{0, 1, 0, 0}}) {
+        VectorNode vector;
+        vector.components = components;
+        vector.Accept(&generator);
+        generator.buffer << ";";
+    }
+    CHECK(generator.buffer.str() == "Vector3.new(0, 0, 0);Vector3.new(0, 1, 0);");
 }
 
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
