@@ -6,6 +6,7 @@
 #include <libassert/assert.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <optional>
 #include <stdexcept>
@@ -34,6 +35,10 @@ namespace Fission {
         ScopedDecompileBudget &operator=(const ScopedDecompileBudget &) = delete;
 
         static void Check() {
+            // reading the clock costs more than most checked iterations; sample it
+            static thread_local uint32_t s_calls = 0;
+            if ((++s_calls & 255) != 0)
+                return;
             if (s_deadline && std::chrono::steady_clock::now() > *s_deadline) {
                 throw DecompilerError("decompilation exceeded its time budget");
             }

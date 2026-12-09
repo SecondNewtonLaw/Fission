@@ -43,7 +43,7 @@ class LocalDeclarationSplitter : public ASTRewriter {
 
     // A closure that captures the name pins it to one binding; splitting would give each branch its
     // own upvalue. Conservative: any nested function mentioning the name rejects the split.
-    using NameSet = std::optional<std::unordered_set<std::string>>; // nullopt: may mention any name
+    using NameSet = std::optional<DeclarationHoister::NameSet>; // nullopt: may mention any name
     std::unordered_map<const Statement *, NameSet> m_closureNames;
 
     static void Merge(NameSet &into, const NameSet &from) {

@@ -23,7 +23,7 @@ class ScopeBlockFlattener {
   private:
     bool m_preserveInlinedRegions = true;
     // per statement of the list being flattened: the names it mentions (inner nullopt: any name)
-    std::vector<std::optional<std::optional<std::unordered_set<std::string>>>> m_mentioned;
+    std::vector<std::optional<std::optional<DeclarationHoister::NameSet>>> m_mentioned;
     static std::string DeclaredName(const std::shared_ptr<Statement> &statement) {
         if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
             if (const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier); identifier && identifier->identifier)

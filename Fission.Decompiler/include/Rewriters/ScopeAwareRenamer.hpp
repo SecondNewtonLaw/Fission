@@ -6,6 +6,7 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 
 #include <algorithm>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <cctype>
 #include <functional>
 #include <memory>
@@ -52,7 +53,7 @@ class ScopeAwareRenamer {
         ScopeMemo *memo = nullptr
     ) {
         bool usedReady = false;
-        std::unordered_set<std::string> usedNames; // computed lazily: only if some scope has candidates
+        boost::unordered_flat_set<std::string> usedNames; // computed lazily: only if some scope has candidates
         ProcessScope(root, root, passes, usedNames, usedReady, enclosingFn, memo, false);
     }
 
@@ -96,7 +97,7 @@ class ScopeAwareRenamer {
     }
 
     // Collect every identifier name appearing in a statement subtree (used for collision checks).
-    static void CollectIdentifierNames(const std::shared_ptr<Statement> &stmt, std::unordered_set<std::string> &out) {
+    template <class Set> static void CollectIdentifierNames(const std::shared_ptr<Statement> &stmt, Set &out) {
         auto collect = [&](const std::shared_ptr<Identifier> &id) {
             if (id)
                 out.insert(id->name);
@@ -147,7 +148,7 @@ class ScopeAwareRenamer {
     // Returns whether the scope and every function nested in it are settled.
     static bool ProcessScope(
         std::vector<std::shared_ptr<Statement>> &scope, std::vector<std::shared_ptr<Statement>> &root, std::span<const Pass> passes,
-        std::unordered_set<std::string> &usedNames, bool &usedReady, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn, ScopeMemo *memo,
+        boost::unordered_flat_set<std::string> &usedNames, bool &usedReady, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn, ScopeMemo *memo,
         bool functionBody
     ) {
         // only a function body: a root block may carry statements appended for this run alone
@@ -171,7 +172,7 @@ class ScopeAwareRenamer {
 
     static void ApplyPass(
         std::vector<std::shared_ptr<Statement>> &scope, std::vector<std::shared_ptr<Statement>> &root, const Detector &detect,
-        std::unordered_set<std::string> &usedNames, bool &usedReady, bool includeParams, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn
+        boost::unordered_flat_set<std::string> &usedNames, bool &usedReady, bool includeParams, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn
     ) {
         auto candidates = detect(scope);
         if (!candidates.empty()) {

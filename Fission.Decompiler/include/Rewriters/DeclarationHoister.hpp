@@ -10,6 +10,8 @@
 #include <memory>
 #include <ranges>
 #include <string>
+#include <boost/unordered/unordered_flat_set.hpp>
+#include <boost/unordered/unordered_node_map.hpp>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -31,7 +33,9 @@ class DeclarationHoister {
     }
 
     // every name the statement mentions; nullopt when it may mention any name
-    static std::optional<std::unordered_set<std::string>> MentionedNames(const std::shared_ptr<Statement> &statement) {
+    using NameSet = boost::unordered_flat_set<std::string>;
+
+    static std::optional<NameSet> MentionedNames(const std::shared_ptr<Statement> &statement) {
         MentionSet set;
         CollectStatementMentions(statement, set);
         if (set.everything)
@@ -43,7 +47,7 @@ class DeclarationHoister {
     // per enclosing level. Keys are node addresses: Forget a statement before it is replaced or freed.
     class MentionCache {
       public:
-        using Names = std::optional<std::unordered_set<std::string>>; // nullopt: may mention any name
+        using Names = std::optional<NameSet>; // nullopt: may mention any name
 
         bool Mentions(const std::shared_ptr<Statement> &statement, const std::string &name) {
             if (!statement)
@@ -81,11 +85,11 @@ class DeclarationHoister {
         void Forget(const Statement *statement) { m_names.erase(statement); }
 
       private:
-        std::unordered_map<const Statement *, Names> m_names;
+        boost::unordered_node_map<const Statement *, Names> m_names;
     };
 
     // every name the expression mentions; nullopt when it may mention any name
-    static std::optional<std::unordered_set<std::string>> ExpressionMentionedNames(const std::shared_ptr<Expression> &expression) {
+    static std::optional<NameSet> ExpressionMentionedNames(const std::shared_ptr<Expression> &expression) {
         MentionSet set;
         CollectExprMentions(expression, set);
         if (set.everything)
@@ -266,10 +270,10 @@ class DeclarationHoister {
     mutable std::vector<int> m_subtreeEnd;
     // what each queried statement mentions (StatementMentions); held by pointer so an entry never outlives its node
     struct MentionSet {
-        std::unordered_set<std::string> names;
+        NameSet names;
         bool everything = false;
     };
-    std::unordered_map<std::shared_ptr<Statement>, MentionSet> m_mentions;
+    boost::unordered_node_map<std::shared_ptr<Statement>, MentionSet> m_mentions;
     // name -> the set of scope ids in which it is read or written
     std::unordered_map<std::string, std::unordered_set<int>> m_access;
     // names that appear as the lhs of a bare `name = expr` assignment. Only these are safe to insert

@@ -13,8 +13,9 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
+#include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
+#include <boost/unordered/unordered_node_map.hpp>
 #include <vector>
 
 class DeadLocalEliminator : public ASTRewriter {
@@ -28,8 +29,8 @@ class DeadLocalEliminator : public ASTRewriter {
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         // Walking backwards, `later` holds what the nearest later statement does with each name: reads it, or redeclares it
         // (reading it only in the new initializer counts as a read). Removing a local can make an earlier declaration dead.
-        std::unordered_map<std::string, bool> later;
-        std::unordered_set<std::string> tail;
+        boost::unordered_flat_map<std::string, bool> later;
+        boost::unordered_flat_set<std::string> tail;
         std::vector<bool> keep(stmts.size(), true);
         // a repeat's until-cond is in body scope; a read there is a real use
         if (m_tailScopeExpr)
@@ -65,20 +66,20 @@ class DeadLocalEliminator : public ASTRewriter {
 
   private:
     struct References {
-        std::unordered_set<std::string> names;
+        boost::unordered_flat_set<std::string> names;
         bool initializerReadsName = false;
     };
-    std::unordered_map<const Statement *, References> m_collected;
+    boost::unordered_node_map<const Statement *, References> m_collected;
     // `local a, b = f(...)` redeclares its results; each stays read only if the call itself reads it
-    template <typename Call> void RecordCallShadows(const std::shared_ptr<Call> &call, std::unordered_map<std::string, bool> &later) {
+    template <typename Call> void RecordCallShadows(const std::shared_ptr<Call> &call, boost::unordered_flat_map<std::string, bool> &later) {
         if (!call || call->inlineCall || !call->bIsLocalDeclaration || call->rets.empty())
             return;
         auto initializer = Fission::MakeShared<Call>(*call);
         initializer->rets.clear();
-        std::unordered_set<std::string> initializerNames;
+        boost::unordered_flat_set<std::string> initializerNames;
         bool collected = false;
         for (const auto &result : call->rets) {
-            std::unordered_set<std::string> declared;
+            boost::unordered_flat_set<std::string> declared;
             CollectExpression(result, declared);
             for (const auto &name : declared) {
                 if (!collected) {
@@ -196,13 +197,13 @@ class DeadLocalEliminator : public ASTRewriter {
         return false;
     }
 
-    void CollectBlock(const std::shared_ptr<BlockStatementNode> &block, std::unordered_set<std::string> &out) {
+    void CollectBlock(const std::shared_ptr<BlockStatementNode> &block, boost::unordered_flat_set<std::string> &out) {
         if (block)
             for (const auto &s : block->body)
                 CollectStatement(s, out);
     }
 
-    void CollectExpression(const std::shared_ptr<Expression> &e, std::unordered_set<std::string> &out) {
+    void CollectExpression(const std::shared_ptr<Expression> &e, boost::unordered_flat_set<std::string> &out) {
         if (auto id = e && e->nodeKind == ASTNodeKind::IdentifierExpression ? std::static_pointer_cast<IdentifierExpressionNode>(e) : nullptr) {
             if (id->identifier)
                 out.insert(id->identifier->name);
@@ -236,14 +237,14 @@ class DeadLocalEliminator : public ASTRewriter {
         return m_collected.emplace(s.get(), std::move(references)).first->second;
     }
 
-    const std::unordered_set<std::string> &CollectStatement(const std::shared_ptr<Statement> &s) { return CollectStatementReferences(s).names; }
+    const boost::unordered_flat_set<std::string> &CollectStatement(const std::shared_ptr<Statement> &s) { return CollectStatementReferences(s).names; }
 
-    void CollectStatement(const std::shared_ptr<Statement> &s, std::unordered_set<std::string> &out) {
+    void CollectStatement(const std::shared_ptr<Statement> &s, boost::unordered_flat_set<std::string> &out) {
         const auto &names = CollectStatement(s);
         out.insert(names.begin(), names.end());
     }
 
-    void CollectStatementUncached(const std::shared_ptr<Statement> &s, std::unordered_set<std::string> &out) {
+    void CollectStatementUncached(const std::shared_ptr<Statement> &s, boost::unordered_flat_set<std::string> &out) {
         if (!s)
             return;
         if (auto fd = NodeCast<FunctionDeclarationNode>(s)) {

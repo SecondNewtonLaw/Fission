@@ -102,7 +102,7 @@ class InlineRegionMarker {
         std::vector<std::shared_ptr<Statement>> rebuilt;
         rebuilt.reserve(statements.size());
         // statements are only ever moved out behind `i`, so a later statement's names stay valid
-        std::vector<std::optional<std::optional<std::unordered_set<std::string>>>> mentioned(statements.size());
+        std::vector<std::optional<std::optional<DeclarationHoister::NameSet>>> mentioned(statements.size());
         for (size_t i = 0; i < statements.size();) {
             const int32_t origin = origins[i];
             if (origin < 0 || origin == enclosing || static_cast<size_t>(origin) >= m_sources->sources.size()) {

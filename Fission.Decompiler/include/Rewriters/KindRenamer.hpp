@@ -4,6 +4,7 @@
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
 #include <algorithm>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <cctype>
 #include <functional>
 #include <memory>
@@ -79,7 +80,7 @@ class KindRenamer {
         std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> &withoutKinds
     ) {
         // Names already present in this function body; sibling functions may reuse them. Collected on first need.
-        std::unordered_set<std::string> occupied;
+        boost::unordered_flat_set<std::string> occupied;
         bool occupiedReady = false;
         std::unordered_set<std::string> claimed;
         // occupied and claimed only grow, so a leaf's first free suffix never moves back

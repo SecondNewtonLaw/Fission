@@ -4,6 +4,7 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <cctype>
 #include <memory>
 #include <string>
@@ -185,7 +186,7 @@ class ParameterRenamer {
         if (!function || !function->lpFunctionBody || function->argumentsNames.empty())
             return;
         std::unordered_set<std::string> usedLeaves;
-        std::unordered_set<std::string> occupiedNames;
+        boost::unordered_flat_set<std::string> occupiedNames;
         for (const auto &statement : function->lpFunctionBody->body)
             ScopeAwareRenamer::CollectIdentifierNames(statement, occupiedNames);
         std::vector<std::pair<std::string, std::string>> candidates;
