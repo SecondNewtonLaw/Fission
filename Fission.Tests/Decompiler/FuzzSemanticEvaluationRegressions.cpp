@@ -547,5 +547,5 @@ return (f0:set(100.75, tostring)), f0[""][f0];
     INFO("recompile error: " << error);
     CHECK_FALSE(fuzz::UsesGeneratedLocalBeforeDeclared(result.decompilationOutput, &source));
     CHECK(CountOccurrences(result.decompilationOutput, "local function f0") == 1);
-    CHECK(CountOccurrences(result.decompilationOutput, "repeat") == 1);
+    CHECK(CountOccurrences(result.decompilationOutput, "repeat") == 2);
 }

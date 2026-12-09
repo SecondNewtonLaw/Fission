@@ -1221,6 +1221,23 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
     struct ValueTerm {
         uint32_t test;
         std::set<uint32_t> region;
+        std::vector<const LiftedInstruction *> leading;
+    };
+    const auto leadsTest = [&](const LiftedInstruction *inst, const BasicBlock &test, const LiftedOperand &joined) {
+        if (inst->operands.empty() || inst->operands[0].type != LiftedOperandType::Register || !test.lpTail)
+            return false;
+        const SSARef ref{static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion};
+        const auto users = m_currentFunction->users.find(ref);
+        if (users == m_currentFunction->users.end() || users->second.size() != 1 || users->second.front() != test.lpTail)
+            return false;
+        const auto &operands = test.lpTail->operands;
+        const auto at = [&](uint8_t reg, int32_t version) {
+            return std::ranges::find_if(operands, [&](const LiftedOperand &operand) {
+                return operand.type == LiftedOperandType::Register && operand.value.reg == reg && operand.ssaVersion == version;
+            });
+        };
+        const auto own = at(ref.regIndex, ref.version), merged = at(static_cast<uint8_t>(joined.value.reg), joined.ssaVersion);
+        return own != operands.end() && merged != operands.end() && own < merged;
     };
     // rebuilds the value flowing from `x` into `join`; with build == false it only checks the shape
     std::map<std::pair<uint32_t, uint32_t>, Expr> valueMemo;
@@ -1359,7 +1376,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             return std::nullopt;
         const auto &phiOut = test.phiNodes.front().operands[0];
         const int32_t valueReg = phiOut.value.reg;
-        ValueTerm term{testId, {}};
+        ValueTerm term{testId, {}, {}};
         std::vector<uint32_t> walk{entryId};
         while (!walk.empty()) {
             const uint32_t id = walk.back();
@@ -1426,11 +1443,25 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                 if (!inst->operands.empty() && inst->operands[0].type == LiftedOperandType::Register && id != testId) {
                     if (readVersions.contains({inst->operands[0].value.reg, inst->operands[0].ssaVersion}))
                         continue;
-                    if (inst->operands[0].value.reg == valueReg)
-                        return std::nullopt;
+                    // a temporary the term reads before reusing the register (`b % 4 == 0` evaluated into it) inlines like any other
+                    if (inst->operands[0].value.reg == valueReg) {
+                        const auto users = m_currentFunction->users.find(SSARef{static_cast<uint8_t>(valueReg), inst->operands[0].ssaVersion});
+                        if (users == m_currentFunction->users.end() || !std::ranges::all_of(users->second, [&](const LiftedInstruction *user) {
+                                const int32_t at = BlockOf(user);
+                                return user->operation != LiftedOperation::PHI && at >= 0 &&
+                                       (term.region.contains(static_cast<uint32_t>(at)) || static_cast<uint32_t>(at) == testId);
+                            }))
+                            return std::nullopt;
+                    }
                 }
-                if (!RendersInline(inst))
+                if (!RendersInline(inst)) {
+                    // the test's operand computed ahead of the term renders ahead of it too: `(b % 4 == 0) == (b ~= 255 and c)`
+                    if (id == entryId && leadsTest(inst, test, phiOut)) {
+                        term.leading.push_back(inst);
+                        continue;
+                    }
                     return std::nullopt;
+                }
             }
         }
         if (!valueOf(term, entryId, testId, false))
@@ -1567,6 +1598,9 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         const auto &block = blocks[*it];
         const auto termEntry = termEntryOf.find(*it);
         if (termEntry != termEntryOf.end()) {
+            for (const auto *leading : valueTerms.at(termEntry->second).leading)
+                m_valueTermOverrides[SSARef{static_cast<uint8_t>(leading->operands[0].value.reg), leading->operands[0].ssaVersion}] =
+                    LiftExpression(leading->operands[0], true);
             const auto &out = block.phiNodes.front().operands[0];
             m_valueTermOverrides[SSARef{static_cast<uint8_t>(out.value.reg), out.ssaVersion}] =
                 *valueOf(valueTerms.at(termEntry->second), termEntry->second, *it, true);

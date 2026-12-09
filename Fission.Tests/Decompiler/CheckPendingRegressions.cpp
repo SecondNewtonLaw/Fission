@@ -1259,6 +1259,26 @@ print(f(3), f(1)))LUA";
     CheckTraceWith(source, 0, 1, flags);
 }
 
+TEST_CASE("A test against a short-circuit value keeps every false edge on the elseif it skips to", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function alignVendor1(a, b)
+    local tally1 = 64
+    local tasks2 = {}
+    if ((b * b) <= 10 and ((b % 4 == 0) == ((b ~= 255 and (a == 7 or 1 ~= tally1))) or not ((b == a or tally1 > b)))) then
+    elseif a % 3 == 0 then
+        if 100 > 13 then
+            return 10, a, ((math.ceil(64) + math.max(a, tally1)) + (#tostring(-3) % 9973))
+        end
+        a, tally1 = ((bit32.bxor(tally1 % 256, 3) + #tostring(a)) - 7), a
+        tally1 = (tally1 * 3 + #tostring((b * tally1))) % 9973
+    end
+    for step16 = 1, #tasks2 do
+    end
+end
+print(pcall(function() return alignVendor1(0, 1.5), alignVendor1(1, 1.5) end)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 0, 0, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
