@@ -2102,6 +2102,41 @@ TEST_CASE("Flattened state machines lose their dispatcher", "[Decompiler][CheckP
     }
 }
 
+TEST_CASE("A call with open results keeps the arguments it reads when dead junk is swept", "[Decompiler][CheckPending][Obfuscation]") {
+    const auto source = R"LUA(local _ob5, _ob7; do if _ob8 == 12559 then _ob2.__concat = function(a, b) end; _ob2.__le = function(a, b) _ob14 = 39899; while true do end end; elseif (function(...) return _ob8 == 1875 end)() then _ob2.__index = function(_, k) _ob17 = 31577; while true do if _ob17 == 31577 then if s == 1 then if c0 < 3 then end end end end end; _ob8 = -66494; do local _ob30 = false _ob30 = _ob30; if _ob30 then print("rlb-dead-8") end end for key in {"", "a" , "hunter2" , "correct horse battery staple" , "\0\1\2\255" , string.rep("ROBLOX-", 9)} do end; do _ob24 = -21 if _ob24 ~= 155 then end end _ob2.__sub = function(a, b) _ob10 = 89306; while true do end end; _ob4 { }; _ob5 = function(x: any): number end; end end)LUA";
+    const auto output = DecompileWith(source, 2, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find(R"(string.rep("ROBLOX-", 9))") != std::string::npos);
+}
+
+TEST_CASE("Junk table tests inside a flattened dispatcher do not pass for its state", "[Decompiler][CheckPending][Obfuscation]") {
+    const auto source = R"LUA(local function f(n)
+    local h = 0
+    local s = 2
+    while s ~= 0 do
+        if s == 1 then
+            h += n
+            local j = {} j.k = 10 if j.k ~= 10 then print("dead1") end
+            if h > 20 then s = 0 else s = 3 end
+        elseif s == 2 then
+            h += 2
+            local j = {} j.k = 20 if j.k ~= 20 then print("dead2") end
+            s = 1
+        elseif s == 3 then
+            h *= 2
+            local j = {} j.k = 30 if j.k ~= 30 then print("dead3") end
+            s = 1
+        end
+    end
+    return h
+end
+print(f(7), f(3)))LUA";
+    const auto output = DecompileWith(source, 2, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK_FALSE(std::regex_search(output, std::regex(R"(== [123] then)")));
+    CheckTraceWith(source, 2, 1);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

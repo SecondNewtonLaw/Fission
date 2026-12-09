@@ -826,6 +826,13 @@ class DeadArmPruner {
                     unreachable = Splice(kept, branch->thenBranch->body);
                     continue;
                 }
+                // an empty arm ahead of an elseif chain is how the source wrote it; flipping would nest the chain
+                if ((!branch->thenBranch || branch->thenBranch->body.empty()) && branch->elseBranch && !branch->elseBranch->body.empty() &&
+                    !(branch->elseBranch->body.size() == 1 && branch->elseBranch->body[0] && branch->elseBranch->body[0]->nodeKind == ASTNodeKind::IfStatement)) {
+                    branch->condition = Negate(branch->condition);
+                    branch->thenBranch = std::move(branch->elseBranch);
+                    branch->bFallthroughInElse = !branch->bFallthroughInElse;
+                }
                 break;
             }
             case ASTNodeKind::WhileStatement: {

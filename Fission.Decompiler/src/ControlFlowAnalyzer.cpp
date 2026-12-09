@@ -2518,6 +2518,10 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         const int32_t base = lowest;
         switch (instruction.operation) {
         case LiftedOperation::CALL:
+        case LiftedOperation::CALLFB:
+            // a fixed argument list is read whatever the result count; a multret result still runs open
+            if (immediate(1) > 0)
+                span(base, immediate(1));
             if (immediate(1) > 0 && immediate(2) > 0) {
                 span(base, (std::max)(immediate(1), immediate(2) - 1));
                 return;
@@ -2532,6 +2536,12 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         case LiftedOperation::NAMECALL:
             span(base, 2);
             return;
+        case LiftedOperation::SETLIST:
+            if (immediate(2) > 0 && instruction.operands.size() > 1) {
+                span(instruction.operands[1].value.reg, immediate(2) - 1);
+                return;
+            }
+            break;
         case LiftedOperation::FORNPREP:
         case LiftedOperation::FORNLOOP:
         case LiftedOperation::FORGPREP:
@@ -2697,8 +2707,29 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
     // a dispatcher's state register is tested for equality against three or more distinct constants
     std::vector<std::vector<Value>> comparands(256);
     std::bitset<256> stateRegisters;
-    const auto note = [&](const LiftedOperand &operand, const std::optional<Value> &value) {
-        if (operand.type != LiftedOperandType::Register || !value)
+    // a register the testing block itself computes holds a fresh value, not a state carried in from elsewhere
+    const auto computedIn = [&](const BasicBlock &block, uint8_t reg) {
+        for (const auto *inst = block.lpHead; inst && inst < block.lpTail; ++inst) {
+            if (inst->operands.empty() || inst->operands[0].type != LiftedOperandType::Register || inst->operands[0].value.reg != reg)
+                continue;
+            switch (inst->operation) {
+            case LiftedOperation::SETGLOBAL:
+            case LiftedOperation::SETTABLE:
+            case LiftedOperation::SETTABLEKS:
+            case LiftedOperation::SETTABLEN:
+            case LiftedOperation::SETUPVAL:
+            case LiftedOperation::SETLIST:
+            case LiftedOperation::CAPTURE:
+            case LiftedOperation::RETURN:
+                continue;
+            default:
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto note = [&](const BasicBlock &block, const LiftedOperand &operand, const std::optional<Value> &value) {
+        if (operand.type != LiftedOperandType::Register || !value || computedIn(block, operand.value.reg))
             return;
         auto &seen = comparands[operand.value.reg];
         if (std::ranges::find(seen, *value) == seen.end())
@@ -2714,7 +2745,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             continue;
         const auto &ops = block.lpTail->operands;
         if (operation == LiftedOperation::JUMPXEQK) {
-            note(ops[0], immediate(ops[2]));
+            note(block, ops[0], immediate(ops[2]));
             continue;
         }
         const auto other = [&](const LiftedOperand &operand) -> std::optional<Value> {
@@ -2723,10 +2754,23 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             const auto *constant = blockConstant(block, operand.value.reg);
             return constant ? immediate(*constant) : std::nullopt;
         };
-        note(ops[0], other(ops[2]));
-        note(ops[2], other(ops[0]));
+        note(block, ops[0], other(ops[2]));
+        note(block, ops[2], other(ops[0]));
     }
 
+    // a test of constants its own block loads, inside a dispatcher: opaque predicates over junk locals (`local t = 1 t = t if t > 0`)
+    const auto testsConstants = [&](const BasicBlock &block) {
+        if (stateRegisters.none() || block.dwBlockId >= reachable.size() || !reachable[block.dwBlockId] || !block.lpTail || !isBranch(block.lpTail->operation))
+            return false;
+        bool any = false;
+        for (const auto &operand : block.lpTail->operands)
+            if (operand.type == LiftedOperandType::Register) {
+                if (!blockConstant(block, operand.value.reg))
+                    return false;
+                any = true;
+            }
+        return any;
+    };
     {
         const auto dominators = AnalyzeDenominators(func);
         const auto dominates = [&](int32_t ancestor, int32_t block) {
@@ -3140,7 +3184,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         if (!in[id])
             continue;
         const bool stateTest = m_dispatchStates.contains(func.lpLiftedFunction) && testsAmong(block, stateRegisters);
-        const bool gated = irreducible || testsScratch(block) || stateTest;
+        const bool gated = irreducible || testsScratch(block) || stateTest || testsConstants(block);
         if (!gated && effective.empty())
             continue;
         const auto decision = decide(block, transfer(block, *in[id]));
