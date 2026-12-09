@@ -1207,6 +1207,32 @@ print(scan(1, 4)))LUA";
     CheckTraceWith(source, optimization, debug, flags);
 }
 
+TEST_CASE("A captured merge read by a loop condition is declared ahead of its branches", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function scoreLease2(a, b, ...)
+    local tally1 = (if 5 >= -(b) then ((a > b and a == b) and #`{13}:{a}` or (a - b)) else b)
+    local shard4 = 0
+    while shard4 < 4 do
+        shard4 += 1
+        local function trackRetry5(arg6)
+            return (if ((arg6 ~= -3 and a == a)) == (1.5 <= tally1) then tally1 else #tostring(0.5))
+        end
+        b = (b * 31 + math.min(-(shard4), ((tally1 < a and b or 7) + (-3 - a)))) % 9973
+    end
+    local packet9 = 0
+    repeat
+        local packet10 = 7
+        local retry11 = ((tally1 // 16) // 4)
+        if (((packet9 >= a or packet9 > b) and (3 <= b) == (b > 64))) == (10 < -(0.5)) then
+            tally1 = (tally1 * 7 + a) % 9973
+        end
+    until packet9 >= 3 or ((packet10 + 2) + a) > ((b <= -1 and packet10 or retry11) + (retry11 + tally1))
+    return tally1
+end
+print(pcall(scoreLease2, -3, 2)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 2, 1, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

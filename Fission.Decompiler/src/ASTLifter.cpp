@@ -4093,8 +4093,12 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             if (inst->operands.empty() || inst->operands[0].type != LiftedOperandType::Register)
                                 continue;
                             const auto &target = inst->operands[0];
-                            if (m_definedRegisters.contains(target.value.reg) ||
-                                !m_referenceCaptureStarts.contains({static_cast<uint8_t>(target.value.reg), target.ssaVersion}))
+                            const SSARef targetRef{static_cast<uint8_t>(target.value.reg), target.ssaVersion};
+                            if (m_definedRegisters.contains(target.value.reg) || !m_referenceCaptureStarts.contains(targetRef))
+                                continue;
+                            // a comparison or store reads its first operand; only a definition opens the cell here
+                            if (const auto defs = m_defsByInstruction.find(inst);
+                                defs == m_defsByInstruction.end() || !std::ranges::contains(defs->second, targetRef))
                                 continue;
                             const auto &closes = m_currentFunction->lpLiftedFunction->upvalueCloses;
                             const bool closedInLoop = std::ranges::any_of(closes, [&](const auto &close) {
