@@ -844,6 +844,7 @@ const std::vector<SSARef> &ASTLifter::UserRefsOfRegister(uint8_t reg) {
     const auto &users = m_currentFunction->users;
     if (m_userRefsFunction != m_currentFunction || m_userRefsIndexed != users.size()) {
         m_userRefsByRegister.clear();
+        m_userSpans.clear();
         for (const auto &[ref, _] : users)
             m_userRefsByRegister[ref.regIndex].push_back(ref);
         m_userRefsFunction = m_currentFunction;
@@ -7473,11 +7474,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                             startsNewBinding = false;
                             break;
                         }
-                        for (const auto *user : users)
-                            if (user->instructionIndex > inst.instructionIndex || (!constructor && user->operation == LiftedOperation::PHI)) {
-                                startsNewBinding = false;
-                                break;
-                            }
+                        if (const auto &span = UserSpanOf(ref, users); span.lastIndex > inst.instructionIndex || (!constructor && span.phi))
+                            startsNewBinding = false;
                         scopeEnded = scopeEnded || reusedDeadLocal || endedScope(ref, users);
                     }
                     if (startsNewBinding && scopeEnded && !constructor)

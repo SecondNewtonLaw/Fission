@@ -22,6 +22,7 @@ class DeadLocalEliminator : public ASTRewriter {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         m_collected.clear();
+        m_nameIds.clear();
         ASTRewriter::Run(statements);
     }
 
@@ -29,8 +30,8 @@ class DeadLocalEliminator : public ASTRewriter {
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         // Walking backwards, `later` holds what the nearest later statement does with each name: reads it, or redeclares it
         // (reading it only in the new initializer counts as a read). Removing a local can make an earlier declaration dead.
-        boost::unordered_flat_map<std::string, bool> later;
-        boost::unordered_flat_set<std::string> tail;
+        boost::unordered_flat_map<uint32_t, bool> later;
+        NameIds tail;
         std::vector<bool> keep(stmts.size(), true);
         // a repeat's until-cond is in body scope; a read there is a real use
         if (m_tailScopeExpr)
@@ -40,9 +41,10 @@ class DeadLocalEliminator : public ASTRewriter {
                 stmts[i] && stmts[i]->nodeKind == ASTNodeKind::VariableDeclaration ? std::static_pointer_cast<VariableDeclarationNode>(stmts[i]) : nullptr;
             std::string name;
             const bool namedLocal = decl && SimpleLocalName(decl, name);
+            const uint32_t nameId = namedLocal ? Intern(name) : 0;
             if (namedLocal && !decl->bRetain && IsPure(decl->value)) {
-                const auto next = later.find(name);
-                if (next == later.end() ? !tail.contains(name) : !next->second) {
+                const auto next = later.find(nameId);
+                if (next == later.end() ? !tail.contains(nameId) : !next->second) {
                     keep[i] = false;
                     continue;
                 }
@@ -51,7 +53,7 @@ class DeadLocalEliminator : public ASTRewriter {
             for (const auto &mentioned : references.names)
                 later[mentioned] = true;
             if (namedLocal)
-                later[name] = references.initializerReadsName;
+                later[nameId] = references.initializerReadsName;
             else if (auto es = NodeCast<ExpressionStatementNode>(stmts[i])) {
                 RecordCallShadows(NodeCast<CallExpressionNode>(es->expression), later);
                 RecordCallShadows(NodeCast<NameCallExpressionNode>(es->expression), later);
@@ -65,21 +67,26 @@ class DeadLocalEliminator : public ASTRewriter {
     }
 
   private:
+    // names are interned per run; sets hold the ids
+    using NameIds = boost::unordered_flat_set<uint32_t>;
+    boost::unordered_flat_map<std::string, uint32_t> m_nameIds;
+    uint32_t Intern(const std::string &name) { return m_nameIds.try_emplace(name, static_cast<uint32_t>(m_nameIds.size())).first->second; }
+
     struct References {
-        boost::unordered_flat_set<std::string> names;
+        NameIds names;
         bool initializerReadsName = false;
     };
     boost::unordered_node_map<const Statement *, References> m_collected;
     // `local a, b = f(...)` redeclares its results; each stays read only if the call itself reads it
-    template <typename Call> void RecordCallShadows(const std::shared_ptr<Call> &call, boost::unordered_flat_map<std::string, bool> &later) {
+    template <typename Call> void RecordCallShadows(const std::shared_ptr<Call> &call, boost::unordered_flat_map<uint32_t, bool> &later) {
         if (!call || call->inlineCall || !call->bIsLocalDeclaration || call->rets.empty())
             return;
         auto initializer = Fission::MakeShared<Call>(*call);
         initializer->rets.clear();
-        boost::unordered_flat_set<std::string> initializerNames;
+        NameIds initializerNames;
         bool collected = false;
         for (const auto &result : call->rets) {
-            boost::unordered_flat_set<std::string> declared;
+            NameIds declared;
             CollectExpression(result, declared);
             for (const auto &name : declared) {
                 if (!collected) {
@@ -197,18 +204,18 @@ class DeadLocalEliminator : public ASTRewriter {
         return false;
     }
 
-    void CollectBlock(const std::shared_ptr<BlockStatementNode> &block, boost::unordered_flat_set<std::string> &out) {
+    void CollectBlock(const std::shared_ptr<BlockStatementNode> &block, NameIds &out) {
         if (block)
             for (const auto &s : block->body)
                 CollectStatement(s, out);
     }
 
-    void CollectExpression(const std::shared_ptr<Expression> &e, boost::unordered_flat_set<std::string> &out) {
+    void CollectExpression(const std::shared_ptr<Expression> &e, NameIds &out) {
         if (auto id = e && e->nodeKind == ASTNodeKind::IdentifierExpression ? std::static_pointer_cast<IdentifierExpressionNode>(e) : nullptr) {
             if (id->identifier)
-                out.insert(id->identifier->name);
+                out.insert(Intern(id->identifier->name));
         } else if (auto identifier = NodeCast<Identifier>(e)) {
-            out.insert(identifier->name);
+            out.insert(Intern(identifier->name));
         } else if (auto fn = e && e->nodeKind == ASTNodeKind::FunctionDeclarationNode ? std::static_pointer_cast<FunctionDeclarationNode>(e) : nullptr) {
             CollectBlock(fn->lpFunctionBody, out);
         } else {
@@ -227,7 +234,7 @@ class DeadLocalEliminator : public ASTRewriter {
         if (auto declaration = s->nodeKind == ASTNodeKind::VariableDeclaration ? std::static_pointer_cast<VariableDeclarationNode>(s) : nullptr;
             declaration && SimpleLocalName(declaration, name)) {
             CollectExpression(declaration->value, references.names);
-            references.initializerReadsName = references.names.contains(name);
+            references.initializerReadsName = references.names.contains(Intern(name));
             CollectExpression(declaration->identifier, references.names);
             if (declaration->type)
                 CollectExpression(*declaration->type, references.names);
@@ -237,19 +244,19 @@ class DeadLocalEliminator : public ASTRewriter {
         return m_collected.emplace(s.get(), std::move(references)).first->second;
     }
 
-    const boost::unordered_flat_set<std::string> &CollectStatement(const std::shared_ptr<Statement> &s) { return CollectStatementReferences(s).names; }
+    const NameIds &CollectStatement(const std::shared_ptr<Statement> &s) { return CollectStatementReferences(s).names; }
 
-    void CollectStatement(const std::shared_ptr<Statement> &s, boost::unordered_flat_set<std::string> &out) {
+    void CollectStatement(const std::shared_ptr<Statement> &s, NameIds &out) {
         const auto &names = CollectStatement(s);
         out.insert(names.begin(), names.end());
     }
 
-    void CollectStatementUncached(const std::shared_ptr<Statement> &s, boost::unordered_flat_set<std::string> &out) {
+    void CollectStatementUncached(const std::shared_ptr<Statement> &s, NameIds &out) {
         if (!s)
             return;
         if (auto fd = NodeCast<FunctionDeclarationNode>(s)) {
             if (const size_t receiverEnd = fd->functionName.find_first_of(".:"); receiverEnd != std::string::npos)
-                out.insert(fd->functionName.substr(0, receiverEnd));
+                out.insert(Intern(fd->functionName.substr(0, receiverEnd)));
             CollectBlock(fd->lpFunctionBody, out);
             return;
         }

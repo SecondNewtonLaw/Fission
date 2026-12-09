@@ -21,8 +21,10 @@ class LocalFusion : public ASTRewriter {
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         m_root = &statements;
         m_settled.clear();
+        m_nameIds.clear();
         boost::unordered_flat_set<const ASTNode *> seen;
-        m_reuseSettled = !SharesNode(statements, seen);        ASTRewriter::Run(statements);
+        m_reuseSettled = !SharesNode(statements, seen);
+        ASTRewriter::Run(statements);
         m_settled.clear();
     }
 
@@ -71,13 +73,18 @@ class LocalFusion : public ASTRewriter {
     const std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
     // the block being fused: per statement every name it may mention and a stable id (ids ascend in block order);
     // per name the ids of statements that mentioned it (erased and stale ids are filtered on visit) and its declaration count
-    std::vector<boost::unordered_flat_set<std::string>> m_names;
+    // names are interned per run; sets hold the ids
+    using NameIds = boost::unordered_flat_set<uint32_t>;
+    boost::unordered_flat_map<std::string, uint32_t> m_nameIds;
+    std::vector<NameIds> m_names;
     std::vector<uint32_t> m_ids;
-    boost::unordered_flat_map<std::string, std::vector<uint32_t>> m_mentions;
+    boost::unordered_flat_map<uint32_t, std::vector<uint32_t>> m_mentions;
     boost::unordered_flat_map<std::string, size_t> m_declarations;
     // names of statements in finished child blocks: children are fused before their parent and a fusion rewrites only the
     // consumer's own expressions, so these stay exact while no node is reachable from two places
-    boost::unordered_flat_map<std::shared_ptr<Statement>, boost::unordered_flat_set<std::string>> m_settled;
+    boost::unordered_flat_map<std::shared_ptr<Statement>, NameIds> m_settled;
+
+    uint32_t Intern(const std::string &name) { return m_nameIds.try_emplace(name, static_cast<uint32_t>(m_nameIds.size())).first->second; }
     bool m_reuseSettled = false;
 
     static bool SharesNode(const std::shared_ptr<Expression> &expression, boost::unordered_flat_set<const ASTNode *> &seen) {
@@ -115,16 +122,17 @@ class LocalFusion : public ASTRewriter {
         return false;
     }
 
-    void CollectNames(const std::shared_ptr<Expression> &expression, boost::unordered_flat_set<std::string> &names) {
+    void CollectNames(const std::shared_ptr<Expression> &expression, NameIds &names) {
         if (!expression)
             return;
         if (const auto identifier = NodeCast<IdentifierExpressionNode>(expression)) {
             if (identifier->identifier)
-                names.insert(identifier->identifier->name);
+                names.insert(Intern(identifier->identifier->name));
             return;
         }
         if (const auto function = NodeCast<FunctionDeclarationNode>(expression)) {
-            names.insert(function->capturedNames.begin(), function->capturedNames.end());
+            for (const auto &captured : function->capturedNames)
+                names.insert(Intern(captured));
             return;
         }
         if (const auto call = NodeCast<CallExpressionNode>(expression)) {
@@ -146,11 +154,12 @@ class LocalFusion : public ASTRewriter {
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectNames(child, names); });
     }
 
-    void CollectNames(const std::shared_ptr<Statement> &statement, boost::unordered_flat_set<std::string> &names) {
+    void CollectNames(const std::shared_ptr<Statement> &statement, NameIds &names) {
         if (!statement)
             return;
         if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
-            names.insert(function->capturedNames.begin(), function->capturedNames.end());
+            for (const auto &captured : function->capturedNames)
+                names.insert(Intern(captured));
             return;
         }
         if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
@@ -185,7 +194,10 @@ class LocalFusion : public ASTRewriter {
 
     // visits the statements in [from, to) that may mention the name, in block order or reversed; stops when `visit` returns false
     template <typename Visit> bool ForEachMention(const std::string &name, size_t from, size_t to, bool backward, Visit &&visit) const {
-        const auto list = m_mentions.find(name);
+        const auto interned = m_nameIds.find(name);
+        if (interned == m_nameIds.end())
+            return true;
+        const auto list = m_mentions.find(interned->second);
         if (list == m_mentions.end() || from >= to || from >= m_ids.size())
             return true;
         const auto &ids = list->second;
@@ -196,7 +208,7 @@ class LocalFusion : public ASTRewriter {
             if (slot == m_ids.end() || *slot != id)
                 return std::nullopt;
             const auto index = static_cast<size_t>(slot - m_ids.begin());
-            return m_names[index].contains(name) ? std::optional(index) : std::nullopt;
+            return m_names[index].contains(interned->second) ? std::optional(index) : std::nullopt;
         };
         if (backward) {
             for (auto it = last; it != first;)

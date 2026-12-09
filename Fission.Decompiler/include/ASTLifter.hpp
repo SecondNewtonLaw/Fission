@@ -12,9 +12,11 @@
 #include "SafetyGuard.hpp"
 #include "lua.h"
 
+#include <algorithm>
 #include <bitset>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -88,6 +90,24 @@ struct ASTLifterFunctionState {
     boost::unordered_flat_map<uint8_t, std::vector<SSARef>> m_userRefsByRegister;
     const void *m_userRefsFunction = nullptr;
     size_t m_userRefsIndexed = 0;
+    // per version: its latest user and whether a PHI reads it; `count` detects a grown user list
+    struct UserSpan {
+        size_t count = 0;
+        int32_t lastIndex = 0;
+        bool phi = false;
+    };
+    boost::unordered_flat_map<SSARef, UserSpan, std::hash<SSARef>> m_userSpans;
+    const UserSpan &UserSpanOf(const SSARef &ref, const std::vector<LiftedInstruction *> &users) {
+        auto &span = m_userSpans[ref];
+        if (span.count != users.size() || users.empty()) {
+            span = {users.size(), std::numeric_limits<int32_t>::min(), false};
+            for (const auto *user : users) {
+                span.lastIndex = (std::max)(span.lastIndex, user->instructionIndex);
+                span.phi = span.phi || user->operation == LiftedOperation::PHI;
+            }
+        }
+        return span;
+    }
     // Registers declared ahead of a loop whose break arms first write them; their first version assigns.
     boost::unordered_flat_set<int32_t> m_hoistedRegisters;
     // Writes to a by-reference captured local after its capture; without debug locals they reassign that local.
