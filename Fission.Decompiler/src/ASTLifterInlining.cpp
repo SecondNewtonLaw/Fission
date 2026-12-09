@@ -1307,10 +1307,16 @@ bool ASTLifter::RebuiltResultFeedsLowerCall(const LiftedInstruction *copy, bool 
     if (adjacent && !rebuilt(copy))
         return false;
     const auto *argument = soleUserOf(copy);
+    const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+    // consumed straight away by work that writes lower, the result was that expression's temporary
+    if (adjacent && argument && !rebuilt(argument) && argument->operation != LiftedOperation::MOVE && argument->instructionIndex > copy->instructionIndex &&
+        !argument->operands.empty() && argument->operands[0].type == LiftedOperandType::Register &&
+        SSABuilder::GetRegisterAccess(*argument, 0) == AccessType::Write && argument->operands[0].value.reg < copy->operands[0].value.reg)
+        return std::all_of(instructions.begin() + copy->instructionIndex + 1, instructions.begin() + argument->instructionIndex,
+                           [](const LiftedInstruction &between) { return between.operation == LiftedOperation::NOP; });
     if (!rebuilt(argument) || argument->operation != LiftedOperation::MOVE || argument->instructionIndex <= copy->instructionIndex)
         return false;
     // only the consuming call's own frame setup may run in between
-    const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
     for (int32_t at = copy->instructionIndex + 1; adjacent && at < argument->instructionIndex; ++at)
         if (instructions[at].operation != LiftedOperation::NOP && calls[at] != calls[argument->instructionIndex])
             return false;

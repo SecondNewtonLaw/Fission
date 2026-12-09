@@ -616,6 +616,38 @@ static std::optional<Recovery> RecoverRegion(
         if (const auto argument = argumentFrom(value))
             bind(store.operands[0].value.reg, *argument);
     }
+    // a parameter the callee never reads still had its argument evaluated, into a temporary nothing reads
+    const auto calleeReads = [&](int32_t parameter) {
+        return std::ranges::any_of(liftedCallee->second->instructions, [&](const LiftedInstruction &instruction) {
+            for (size_t index = 0; index < instruction.operands.size(); ++index)
+                if (instruction.operands[index].type == LiftedOperandType::Register && instruction.operands[index].value.reg == parameter &&
+                    SSABuilder::GetRegisterAccess(instruction, index) != AccessType::Write)
+                    return true;
+            return false;
+        });
+    };
+    int32_t scan = lo - 1;
+    for (int32_t parameter = parameters; parameter-- > 0;) {
+        if (bound[parameter] || calleeReads(parameter))
+            continue;
+        while (scan >= 0 && instructions[scan].operation == LiftedOperation::NOP)
+            --scan;
+        const auto *evaluated = scan >= 0 && (static_cast<size_t>(scan) >= function.inlineOrigin.size() || function.inlineOrigin[scan] < 0) &&
+                                        !instructions[scan].operands.empty() && instructions[scan].operands[0].type == LiftedOperandType::Register &&
+                                        SSABuilder::GetRegisterAccess(instructions[scan], 0) == AccessType::Write
+                                    ? &instructions[scan]
+                                    : nullptr;
+        const SSARef value = evaluated ? SSARef{evaluated->operands[0].value.reg, evaluated->operands[0].ssaVersion} : SSARef{};
+        if (const auto users = evaluated ? analyzed.users.find(value) : analyzed.users.end();
+            evaluated && (users == analyzed.users.end() || users->second.empty())) {
+            bound[parameter] = Argument{std::format("r{}.{}", value.regIndex, value.version), Register(value.regIndex)};
+            --scan;
+        } else {
+            LiftedOperand nil{};
+            nil.type = LiftedOperandType::ImmediateNil;
+            bound[parameter] = Argument{"nil", nil};
+        }
+    }
     if (std::ranges::any_of(bound, [](const auto &argument) { return !argument.has_value(); }))
         return std::nullopt;
     // a read the inliner folded (`m - 1` became `1`) took a constant argument; a register binding came from aligning by shape alone

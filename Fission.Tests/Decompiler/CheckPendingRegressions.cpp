@@ -2001,6 +2001,18 @@ TEST_CASE("An inlined call with an early return recovers when its last instructi
     CheckTraceWith(source, 2, 1, flags);
 }
 
+TEST_CASE("An inlined call that never reads its parameter recovers with its evaluated argument", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local M = {}\nfunction M.f(a, b, s)\n    local pending = {}\n    for i = 1, 3 do\n"
+                               "        local function tally(input)\n            return a\n        end\n        pending[#pending + 1] = tally\n"
+                               "        a = (a * 3 + tally((31 - b) - s + math.min(s + a, 0))) % 9973\n    end\n    return a, #pending\nend\n"
+                               "print(M.f(1, 2, 3))\nreturn M";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(\w+ = \(\w+ \* 3 \+ tally\(31 - \w+ - \w+ \+ math\.min\(\w+ \+ \w+, 0\)\)\) % 9973)")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";
