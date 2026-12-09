@@ -641,6 +641,29 @@ class LocalFusion : public ASTRewriter {
         return false;
     }
 
+    using NameMentions = boost::unordered_flat_map<const Expression *, bool>;
+
+    static bool ContainsName(const std::shared_ptr<Expression> &expression, const std::string &name, NameMentions &mentions) {
+        if (!expression)
+            return false;
+        if (const auto known = mentions.find(expression.get()); known != mentions.end())
+            return known->second;
+        bool found = false;
+        if (expression->nodeKind == ASTNodeKind::IdentifierExpression)
+            found = IdentifierName(expression) == name;
+        else if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode)
+            found = false;
+        else if (const auto field = FieldValue(expression))
+            found = ContainsName(*field, name, mentions);
+        else
+            ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
+                if (!found)
+                    found = ContainsName(child, name, mentions);
+            });
+        mentions.emplace(expression.get(), found);
+        return found;
+    }
+
     static bool ContainsName(const std::shared_ptr<Expression> &expression, const std::string &name) {
         if (!expression)
             return false;
@@ -661,67 +684,73 @@ class LocalFusion : public ASTRewriter {
 
     // True when evaluating this expression performs an observable step before reaching `name`.
     bool PrecededInExpression(const std::shared_ptr<Expression> &expression, const std::string &name) const {
-        if (!expression || !ContainsName(expression, name))
+        NameMentions mentions;
+        return PrecededInExpression(expression, name, mentions);
+    }
+
+    // `mentions` caches ContainsName for `name` over this query; each level otherwise rescans its subtree
+    bool PrecededInExpression(const std::shared_ptr<Expression> &expression, const std::string &name, NameMentions &mentions) const {
+        if (!expression || !ContainsName(expression, name, mentions))
             return false;
         if (expression->nodeKind == ASTNodeKind::IdentifierExpression)
             return false;
         if (const auto binary = NodeCast<BinaryExpressionNode>(expression)) {
-            if (ContainsName(binary->left, name))
-                return PrecededInExpression(binary->left, name);
+            if (ContainsName(binary->left, name, mentions))
+                return PrecededInExpression(binary->left, name, mentions);
             // a short-circuit right operand may never run: the value would lose its unconditional evaluation
             if (binary->op == "and" || binary->op == "or")
                 return true;
-            return !IsPureForOrdering(binary->left) || PrecededInExpression(binary->right, name);
+            return !IsPureForOrdering(binary->left) || PrecededInExpression(binary->right, name, mentions);
         }
         if (const auto unary = NodeCast<UnaryExpressionNode>(expression))
-            return PrecededInExpression(unary->operand, name);
+            return PrecededInExpression(unary->operand, name, mentions);
         if (const auto member = NodeCast<MemberExpressionNode>(expression)) {
-            if (ContainsName(member->table, name))
-                return PrecededInExpression(member->table, name);
-            return !IsPureForOrdering(member->table) || PrecededInExpression(member->key, name);
+            if (ContainsName(member->table, name, mentions))
+                return PrecededInExpression(member->table, name, mentions);
+            return !IsPureForOrdering(member->table) || PrecededInExpression(member->key, name, mentions);
         }
         if (const auto index = NodeCast<IndexExpressionNode>(expression)) {
-            if (ContainsName(index->left, name))
-                return PrecededInExpression(index->left, name);
-            return !IsPureForOrdering(index->left) || PrecededInExpression(index->right, name);
+            if (ContainsName(index->left, name, mentions))
+                return PrecededInExpression(index->left, name, mentions);
+            return !IsPureForOrdering(index->left) || PrecededInExpression(index->right, name, mentions);
         }
         if (const auto call = NodeCast<CallExpressionNode>(expression)) {
-            if (ContainsName(call->callee, name))
-                return PrecededInExpression(call->callee, name);
+            if (ContainsName(call->callee, name, mentions))
+                return PrecededInExpression(call->callee, name, mentions);
             // The callee binding is read before the arguments, but standard/library callees are not
             // affected by a fused arithmetic chain; only argument evaluation counts as an observation.
             bool prior = !IsIdentifierExpression(call->callee) && call->callee->nodeKind != ASTNodeKind::MemberExpression &&
                          !IsPureForOrdering(call->callee);
             for (const auto &argument : call->arguments) {
-                if (ContainsName(argument, name))
-                    return prior || PrecededInExpression(argument, name);
+                if (ContainsName(argument, name, mentions))
+                    return prior || PrecededInExpression(argument, name, mentions);
                 if (!IsPureForOrdering(argument))
                     prior = true;
             }
             return false;
         }
         if (const auto call = NodeCast<NameCallExpressionNode>(expression)) {
-            if (ContainsName(call->calledOn, name))
-                return PrecededInExpression(call->calledOn, name);
+            if (ContainsName(call->calledOn, name, mentions))
+                return PrecededInExpression(call->calledOn, name, mentions);
             bool prior = !IsPureForOrdering(call->calledOn);
             for (const auto &argument : call->arguments) {
-                if (ContainsName(argument, name))
-                    return prior || PrecededInExpression(argument, name);
+                if (ContainsName(argument, name, mentions))
+                    return prior || PrecededInExpression(argument, name, mentions);
                 if (!IsPureForOrdering(argument))
                     prior = true;
             }
             return false;
         }
         if (const auto conditional = NodeCast<IfExpressionNode>(expression)) {
-            if (ContainsName(conditional->condition, name))
-                return PrecededInExpression(conditional->condition, name);
+            if (ContainsName(conditional->condition, name, mentions))
+                return PrecededInExpression(conditional->condition, name, mentions);
             return true;
         }
         if (const auto table = AsLiteral<TableLiteralNode>(expression)) {
             bool prior = false;
             for (const auto &element : table->expressions) {
-                if (ContainsName(element, name))
-                    return prior || PrecededInExpression(element, name);
+                if (ContainsName(element, name, mentions))
+                    return prior || PrecededInExpression(element, name, mentions);
                 if (!IsPureForOrdering(element))
                     prior = true;
             }

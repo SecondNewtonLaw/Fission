@@ -219,6 +219,7 @@ struct ASTLifterFunctionState {
     std::unordered_map<const LiftedInstruction *, ValueReads> m_valueReads;
     // CollectReads never re-enters these traversal buffers.
     std::vector<const LiftedInstruction *> m_valueReadPending;
+    std::vector<LiftedOperand> m_valueReadInputs;
     boost::unordered_flat_set<const LiftedInstruction *> m_valueReadSeen;
     // Materialized LOADB-diamond booleans cannot fold into table literals.
     std::unordered_set<const LiftedInstruction *> m_diamondBoolLoads;

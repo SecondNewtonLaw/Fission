@@ -1709,7 +1709,8 @@ const ASTLifter::ValueReads &ASTLifter::CollectReads(const LiftedInstruction *de
         else if (reader->operation == LiftedOperation::GETUPVAL && reader->operands.size() > 1)
             reads.upvalues.insert(reader->operands[1].value.imm.n);
         // a call reads its arguments R(A+1).. as implicit uses, not operands
-        std::vector<LiftedOperand> inputs;
+        auto &inputs = m_valueReadInputs;
+        inputs.clear();
         for (size_t i = 0; i < reader->operands.size(); ++i) {
             const auto access = SSABuilder::GetRegisterAccess(*reader, i);
             if (reader->operands[i].type == LiftedOperandType::Register && (access == AccessType::Read || access == AccessType::ReadWrite))
