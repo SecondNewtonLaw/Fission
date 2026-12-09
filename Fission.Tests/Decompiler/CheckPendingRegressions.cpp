@@ -1931,6 +1931,32 @@ TEST_CASE("Back-to-back inlined calls of one callee recover as two calls", "[Dec
     CheckTraceWith(source, 2, 1, flags);
 }
 
+TEST_CASE("An inlined call whose callee inlined another recovers beside an unrelated body", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local M = {}\nlocal function vec(x, y, z)\n    return { x = x, y = y, z = z }\nend\n"
+                               "local function add(a, b)\n    return vec(a.x + b.x, a.y + b.y, a.z + b.z)\nend\n"
+                               "function M.f(p, q)\n    local v = vec(1, 2, 3)\n    local w = add(p, q)\n    return v, w\nend\n"
+                               "local v, w = M.f({ x = 1, y = 2, z = 3 }, { x = 4, y = 5, z = 6 })\nprint(v.x, w.x, w.y, w.z)\nreturn M";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(return vec\(\w+\.x \+ \w+\.x, \w+\.y \+ \w+\.y, \w+\.z \+ \w+\.z\))")));
+    CHECK(std::regex_search(output, std::regex(R"([=,] add\(\w+, \w+\))")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
+TEST_CASE("A recovered call's result passed to another recovered call stays an argument", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local M = {}\nlocal function vec(x, y, z)\n    return { x = x, y = y, z = z }\nend\n"
+                               "local function add(a, b)\n    return vec(a.x + b.x, a.y + b.y, a.z + b.z)\nend\n"
+                               "local function scale(a, s)\n    return vec(a.x * s, a.y * s, a.z * s)\nend\n"
+                               "function M.f(o, d, t)\n    local p = add(o, scale(d, t))\n    return p\nend\n"
+                               "local p = M.f({ x = 1, y = 2, z = 3 }, { x = 4, y = 5, z = 6 }, 2)\nprint(p.x, p.y, p.z)\nreturn M";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(add\(\w+, scale\(\w+, \w+\)\))")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

@@ -340,8 +340,10 @@ static std::optional<Recovery> RecoverRegion(
     const auto &instructions = function.instructions;
 
     // a callee that inlines other functions leaves their bodies beside this one as regions of their own, unless recovered as calls
-    if (std::ranges::any_of(liftedCallee->second->inlineOrigin, [](int32_t origin) { return origin >= 0; }))
-        return std::nullopt;
+    const auto &calleeOrigin = liftedCallee->second->inlineOrigin;
+    for (size_t at = 0; at < calleeOrigin.size() && at < liftedCallee->second->instructions.size(); ++at)
+        if (calleeOrigin[at] >= 0 && liftedCallee->second->instructions[at].operation != LiftedOperation::NOP)
+            return std::nullopt;
 
     // the jump closing the caller's `if` arm can carry the body's last line
     while (hi >= lo && instructions[hi].operation == LiftedOperation::JUMP) {
@@ -825,10 +827,28 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
         while (hi + 1 < size && origin[hi + 1] == origin[pc])
             ++hi;
         const std::array neighbours{pc > 0 ? initial[pc - 1] : -1, hi + 1 < size ? initial[hi + 1] : -1};
+        // a body nested at the very start of its encloser is reached before any of the encloser's own work
+        const auto opensWithCall = [&] {
+            const auto lifted = map.lifted.find(map.sources[origin[pc]].function);
+            if (lifted == map.lifted.end())
+                return true;
+            const auto &calleeInstructions = lifted->second->instructions;
+            for (size_t at = 0; at < calleeInstructions.size(); ++at) {
+                const auto operation = calleeInstructions[at].operation;
+                if (operation == LiftedOperation::NOP || operation == LiftedOperation::PREPVARARGS)
+                    continue;
+                if ((at < lifted->second->inlineOrigin.size() && lifted->second->inlineOrigin[at] >= 0) || operation == LiftedOperation::CALL ||
+                    operation == LiftedOperation::CALLFB)
+                    return true;
+                if (operation != LiftedOperation::GETUPVAL && operation != LiftedOperation::MOVE && operation != LiftedOperation::LOAD &&
+                    operation != LiftedOperation::GETIMPORT)
+                    return false;
+            }
+            return true;
+        };
         // a body split by one inlined into it is a fragment; it recovers once the nested call is rebuilt and rejoins it
-        if (!rest && std::ranges::any_of(neighbours, [&](int32_t neighbour) {
-                return neighbour >= 0 && neighbour != origin[pc] && encloses(origin[pc], neighbour);
-            })) {
+        if (!rest && ((neighbours[0] >= 0 && neighbours[0] != origin[pc] && encloses(origin[pc], neighbours[0]) && opensWithCall()) ||
+                      (neighbours[1] >= 0 && neighbours[1] != origin[pc] && encloses(origin[pc], neighbours[1])))) {
             pc = hi + 1;
             continue;
         }

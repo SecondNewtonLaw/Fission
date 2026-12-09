@@ -799,6 +799,11 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             highest = (std::max)(highest, SourceLine(deserialized, static_cast<int32_t>(pc)).value_or(-1));
         }
     }
+    // a rebuilt call's frame sits above the original one, so its registers witness nothing about the source
+    const auto recoveredFrame = [&](const LiftedInstruction *instruction) {
+        const auto &calls = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+        return static_cast<size_t>(instruction->instructionIndex) < calls.size() && calls[instruction->instructionIndex] >= 0;
+    };
     const auto inlinedCode = [&](const LiftedInstruction *instruction) {
         const auto line = SourceLine(deserialized, instruction->instructionIndex);
         return !line || static_cast<size_t>(instruction->instructionIndex) >= m_prefixMaxLine.size() || m_prefixMaxLine[instruction->instructionIndex] > *line;
@@ -839,7 +844,8 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             user && user->operation != LiftedOperation::PHI &&
             (user->operation != LiftedOperation::MOVE || (deserialized->locvars.empty() && !inlinedCode(user))) && !user->operands.empty() &&
             user->operands[0].type == LiftedOperandType::Register &&
-            SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg) {
+            SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg &&
+            !recoveredFrame(user)) {
             ExplainKeep(inst, "its consumer writes above its register", user);
             m_heldRegisterDefs.insert(inst);
             return true;
@@ -1267,7 +1273,11 @@ bool ASTLifter::InlinesCall(const LiftedInstruction *inst) {
             return false;
         const bool assignsLocal = user->operation == LiftedOperation::MOVE && user->operands.size() > 1 &&
                                   user->operands[1].type == LiftedOperandType::Register && user->operands[0].value.reg < user->operands[1].value.reg;
-        if (EvaluatesInlinedCall(user->operation, true) || assignsLocal)
+        // a rebuilt call copies its arguments into a frame of its own; the copy is the argument slot, not a local
+        const auto &rebuiltCalls = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+        const bool rebuiltArgument = user->operation == LiftedOperation::MOVE && static_cast<size_t>(user->instructionIndex) < rebuiltCalls.size() &&
+                                     rebuiltCalls[user->instructionIndex] >= 0;
+        if (EvaluatesInlinedCall(user->operation, true) || assignsLocal || rebuiltArgument)
             return !InliningReordersEffect(inst, user);
         // `f() or k`, `f() + k`: a register and/or evaluates its right operand eagerly, so only the left one defers. A
         // consumer on a later line usually reads a local (`local x = f()` then `x + 1`), so the line must match.
@@ -2115,6 +2125,14 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
     if (useIdx <= defIdx + 1)
         return false;
     const auto &insts = m_currentFunction->lpLiftedFunction->instructions;
+    // a sibling argument's copy into this same call's frame cannot raise, and renders in its argument slot
+    const auto frameCopy = [&](int32_t k) {
+        if (insts[k].operation != LiftedOperation::MOVE || (use->operation != LiftedOperation::CALL && use->operation != LiftedOperation::CALLFB) ||
+            insts[k].operands.empty() || insts[k].operands[0].type != LiftedOperandType::Register)
+            return false;
+        const auto users = m_currentFunction->users.find(SSARef{static_cast<uint8_t>(insts[k].operands[0].value.reg), insts[k].operands[0].ssaVersion});
+        return users != m_currentFunction->users.end() && users->second.size() == 1 && users->second.front() == use;
+    };
     // The scan below consults a decision for every candidate in the window. Resolve that whole set in
     // one batch so the scan starts from the definition once, rather than restarting for each candidate.
     {
@@ -2127,6 +2145,8 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
                 inlineDependencies.push_back(definition);
         };
         for (int32_t k = defIdx + 1; k < useIdx && static_cast<size_t>(k) < insts.size(); ++k) {
+            if (frameCopy(k))
+                continue;
             inlineDependencies.push_back(&insts[k]);
             for (const auto &operand : insts[k].operands)
                 addDefinition(operand);
@@ -2254,7 +2274,7 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
     }
 
     for (int32_t k = defIdx + 1; k < useIdx && static_cast<size_t>(k) < insts.size(); ++k) {
-        if (k == useOwnNameCall || fastCallCallee(k) || ownStore(insts[k]))
+        if (k == useOwnNameCall || fastCallCallee(k) || ownStore(insts[k]) || frameCopy(k))
             continue;
         if (methodCall && InlinedChainInto(insts[k], methodCall)) {
             k = constructorEnd(k);
