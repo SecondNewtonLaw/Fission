@@ -559,6 +559,8 @@ namespace {
     struct InlineDependencyBatch final {
         std::vector<const LiftedInstruction *> instructions;
     };
+    // nested worklists resolve a dependency in place; a throw costs far more than a native frame
+    constexpr uint32_t kInlineResolveNesting = 24;
 } // namespace
 
 // The analysis a decision reads is fixed for the whole function lift, so answers are memoized.
@@ -566,12 +568,13 @@ bool ASTLifter::ShouldInline(const LiftedInstruction *inst) {
     if (const auto it = m_shouldInlineMemo.find(inst); it != m_shouldInlineMemo.end())
         return it->second;
 
-    if (m_inlineResolving) {
+    if (m_inlineResolveDepth > 0) {
         // a query that closes a cycle stays conservative, exactly like the old active-set guard; it is
         // not memoized so the node still receives its final answer after its inputs settle
         if (m_shouldInlineActive.contains(inst))
             return false;
-        throw InlineDependencyBatch{{inst}};
+        if (m_inlineResolveDepth >= kInlineResolveNesting)
+            throw InlineDependencyBatch{{inst}};
     }
 
     std::vector<const LiftedInstruction *> pending{inst};
@@ -583,32 +586,24 @@ bool ASTLifter::ShouldInline(const LiftedInstruction *inst) {
 // Resolve several decisions together. A helper that will inspect a range of instructions calls this
 // once before its scan; the current frame is suspended as a whole instead of once per instruction.
 void ASTLifter::ResolveInlineBatch(const std::vector<const LiftedInstruction *> &instructions) {
-    if (!m_inlineResolving) {
-        std::vector<const LiftedInstruction *> pending;
-        pending.reserve(instructions.size());
-        for (const auto *inst : instructions)
-            if (!m_shouldInlineMemo.contains(inst))
-                pending.push_back(inst);
-        if (!pending.empty())
-            ResolveInlineWorklist(pending);
-        return;
-    }
-
     std::vector<const LiftedInstruction *> missing;
     missing.reserve(instructions.size());
     for (const auto *inst : instructions)
         if (!m_shouldInlineMemo.contains(inst) && !m_shouldInlineActive.contains(inst))
             missing.push_back(inst);
-    if (!missing.empty())
+    if (missing.empty())
+        return;
+    if (m_inlineResolveDepth >= kInlineResolveNesting)
         throw InlineDependencyBatch{std::move(missing)};
+    ResolveInlineWorklist(missing);
 }
 
 void ASTLifter::ResolveInlineWorklist(std::vector<const LiftedInstruction *> &pending) {
     struct ResolvingGuard {
-        bool &resolving;
-        ~ResolvingGuard() { resolving = false; }
-    } resolvingGuard{m_inlineResolving};
-    m_inlineResolving = true;
+        uint32_t &depth;
+        ~ResolvingGuard() { --depth; }
+    } resolvingGuard{m_inlineResolveDepth};
+    ++m_inlineResolveDepth;
 
     struct Frame {
         const LiftedInstruction *instruction;
@@ -650,8 +645,10 @@ void ASTLifter::ResolveInlineWorklist(std::vector<const LiftedInstruction *> &pe
                                 // a batch can resolve the outer operation before its inner operand. Resolve the
                                 // input first instead of memoizing a depth that its answer could still change;
                                 // an active input is a cycle and keeps the conservative result.
-                                if (!m_shouldInlineActive.contains(input) && !m_shouldInlineMemo.contains(input))
-                                    throw InlineDependencyBatch{{input}};
+                                if (!m_shouldInlineActive.contains(input) && !m_shouldInlineMemo.contains(input)) {
+                                    worklist.push_back({input, false});
+                                    continue;
+                                }
                                 r = false;
                             } else {
                                 binaryDepth += prior->second;

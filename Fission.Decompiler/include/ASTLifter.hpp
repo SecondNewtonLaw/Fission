@@ -179,9 +179,9 @@ struct ASTLifterFunctionState {
     boost::unordered_flat_map<const LiftedInstruction *, uint8_t> m_inlineBinaryDepth;
     boost::unordered_flat_map<const LiftedInstruction *, bool> m_constructorElementMemo;
     boost::unordered_flat_set<const LiftedInstruction *> m_shouldInlineActive;
-    // true while ShouldInline's worklist is evaluating an instruction; a nested query then reports its
-    // dependency instead of recursing, so a long SSA chain cannot exhaust the native stack
-    bool m_inlineResolving = false;
+    // nesting of ShouldInline's worklists; past a small depth a nested query reports its dependency
+    // instead of recursing, so a long SSA chain cannot exhaust the native stack
+    uint32_t m_inlineResolveDepth = 0;
     struct ValueReads {
         std::vector<LiftedOperand> registers;
         size_t directRegisters = 0;

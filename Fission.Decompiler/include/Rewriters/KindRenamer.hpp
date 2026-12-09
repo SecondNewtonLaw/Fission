@@ -72,17 +72,23 @@ class KindRenamer {
     }
 
     static void RunRoot(std::vector<std::shared_ptr<Statement>> &body) {
-        // Names already present in this function body; sibling functions may reuse them.
+        // Names already present in this function body; sibling functions may reuse them. Collected on first need.
         std::unordered_set<std::string> occupied;
-        for (const auto &statement : body)
-            ScopeAwareRenamer::CollectIdentifierNames(statement, occupied);
+        bool occupiedReady = false;
         std::unordered_set<std::string> claimed;
-        ScopeAwareRenamer::Run(body, [&occupied, &claimed](const std::vector<std::shared_ptr<Statement>> &scope) {
+        // occupied and claimed only grow, so a leaf's first free suffix never moves back
+        std::unordered_map<std::string, size_t> firstFreeSuffix;
+        ScopeAwareRenamer::Run(body, [&](const std::vector<std::shared_ptr<Statement>> &scope) {
             std::unordered_map<std::string, std::string> kinds;
             std::unordered_map<std::string, int> sources;
             for (const auto &statement : scope)
                 Collect(statement, kinds, sources);
             std::vector<std::pair<std::string, std::string>> candidates;
+            if (!kinds.empty() && !occupiedReady) {
+                for (const auto &statement : body)
+                    ScopeAwareRenamer::CollectIdentifierNames(statement, occupied);
+                occupiedReady = true;
+            }
             for (const auto &[name, kind] : kinds) {
                 const std::vector<std::string> leaves = LeavesFor(kind == "mixed" ? "value" : kind);
                 bool chosen = false;
@@ -96,12 +102,14 @@ class KindRenamer {
                 }
                 if (chosen || leaves.empty())
                     continue;
-                for (size_t suffix = 2; suffix < 1000; ++suffix) {
-                    const std::string candidate = leaves.front() + std::to_string(suffix);
+                auto &next = firstFreeSuffix.try_emplace(leaves.front(), 2).first->second;
+                for (; next < 1000; ++next) {
+                    std::string candidate = leaves.front() + std::to_string(next);
                     if (occupied.contains(candidate) || claimed.contains(candidate))
                         continue;
                     claimed.insert(candidate);
-                    candidates.emplace_back(name, candidate);
+                    candidates.emplace_back(name, std::move(candidate));
+                    ++next;
                     break;
                 }
             }
