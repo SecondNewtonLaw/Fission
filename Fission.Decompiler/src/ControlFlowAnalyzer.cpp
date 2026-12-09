@@ -2923,13 +2923,18 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
                 continue;
             if (decision && (blocks[succ].lpHead == takenHead) != *decision)
                 continue;
-            State edge = out;
-            if (fact && blocks[succ].lpHead == fact->head)
-                edge[fact->reg] = fact->value;
+            State withFact;
+            const State *edgeState = &out;
+            if (fact && blocks[succ].lpHead == fact->head) {
+                withFact = out;
+                withFact[fact->reg] = fact->value;
+                edgeState = &withFact;
+            }
+            const State &edge = *edgeState;
             auto &target = in[succ];
             bool changed = false;
             if (!target) {
-                target = std::move(edge);
+                target = edge;
                 changed = true;
             } else {
                 changed = boost::unordered::erase_if(*target, [&](const auto &entry) {

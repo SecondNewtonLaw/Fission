@@ -34,7 +34,7 @@ class DeadArmPruner {
             m_unwritten.insert(flag);
         m_scopes.emplace_back();
         WalkBlock(statements);
-        m_scopes.pop_back();
+        PopScope();
     }
 
   private:
@@ -48,6 +48,22 @@ class DeadArmPruner {
         std::optional<bool> truthy;
     };
     std::vector<std::unordered_map<std::string, Binding>> m_scopes;
+    // the scopes binding each name, innermost last: a lookup stays flat however deep the nesting
+    std::unordered_map<std::string, std::vector<size_t>> m_depths;
+
+    Binding &Declare(const std::string &name, Binding binding) {
+        auto [it, inserted] = m_scopes.back().insert_or_assign(name, std::move(binding));
+        if (inserted)
+            m_depths[name].push_back(m_scopes.size() - 1);
+        return it->second;
+    }
+
+    void PopScope() {
+        for (const auto &[name, _] : m_scopes.back())
+            if (const auto depths = m_depths.find(name); depths != m_depths.end() && !depths->second.empty())
+                depths->second.pop_back();
+        m_scopes.pop_back();
+    }
     boost::unordered_flat_set<const bool *> m_unwritten;
 
     static bool Truthy(const Constant &value) {
@@ -65,15 +81,15 @@ class DeadArmPruner {
     }
 
     const Binding *Find(const std::string &name) const {
-        for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
-            if (const auto found = scope->find(name); found != scope->end())
-                return &found->second;
-        return nullptr;
+        const auto depths = m_depths.find(name);
+        if (depths == m_depths.end() || depths->second.empty())
+            return nullptr;
+        return &m_scopes[depths->second.back()].at(name);
     }
 
     void Bind(const std::shared_ptr<Expression> &target, std::optional<Constant> value = std::nullopt, const bool fixed = false) {
         if (const auto *name = NameOf(target)) {
-            m_scopes.back()[*name] = Binding{std::move(value), fixed, std::nullopt};
+            Declare(*name, Binding{std::move(value), fixed, std::nullopt});
             return;
         }
         ForEachSubExpression(target, [&](const std::shared_ptr<Expression> &child) { Bind(child); });
@@ -489,7 +505,7 @@ class DeadArmPruner {
         BindEntryValues(kept);
         auto &control = m_scopes.back();
         if (std::ranges::none_of(control, [](const auto &entry) { return entry.second.value.has_value(); })) {
-            m_scopes.pop_back();
+            PopScope();
             return false;
         }
         Unrolling unrolling;
@@ -505,7 +521,7 @@ class DeadArmPruner {
         if (flow == Flow::Break)
             for (const auto &[name, target] : unrolling.written)
                 finals.emplace_back(target, *control.at(name).value);
-        m_scopes.pop_back();
+        PopScope();
         if (flow != Flow::Break && flow != Flow::Return)
             return false;
         for (const auto &[target, value] : finals)
@@ -638,7 +654,7 @@ class DeadArmPruner {
         for (auto statement = first; statement != kept.end(); ++statement) {
             const auto declaration = NodeCast<VariableDeclarationNode>(*statement);
             auto value = declaration->value ? Evaluate(declaration->value) : std::optional<Constant>{std::monostate{}};
-            m_scopes.back()[*NameOf(declaration->identifier)] = Binding{std::move(value), false, std::nullopt};
+            Declare(*NameOf(declaration->identifier), Binding{std::move(value), false, std::nullopt});
         }
     }
 
@@ -687,7 +703,7 @@ class DeadArmPruner {
                 Bind(argument->argumentName);
         if (function.lpFunctionBody)
             WalkBlock(function.lpFunctionBody->body);
-        m_scopes.pop_back();
+        PopScope();
     }
 
     // the name a test reads directly, and whether it holds when the test passes
@@ -707,17 +723,19 @@ class DeadArmPruner {
 
     void WalkScoped(const std::shared_ptr<BlockStatementNode> &block, const std::vector<std::shared_ptr<Expression>> &bindings = {},
                     const std::string *known = nullptr, const bool truthy = false) {
-        auto &scope = m_scopes.emplace_back();
+        std::optional<Binding> fact;
         if (known) {
-            Binding fact = *Find(*known);
-            fact.truthy = truthy;
-            scope.emplace(*known, std::move(fact));
+            fact = *Find(*known);
+            fact->truthy = truthy;
         }
+        m_scopes.emplace_back();
+        if (fact)
+            Declare(*known, std::move(*fact));
         for (const auto &binding : bindings)
             Bind(binding);
         if (block)
             WalkBlock(block->body);
-        m_scopes.pop_back();
+        PopScope();
     }
 
     // a pruned arm can leave `continue` as a loop body's last statement, where it does nothing
@@ -816,7 +834,7 @@ class DeadArmPruner {
                 std::shared_ptr<Expression> residue;
                 BindEntryValues(kept);
                 const auto entered = Decide(loop->condition, residue);
-                m_scopes.pop_back();
+                PopScope();
                 if (entered && !*entered) {
                     if (residue)
                         kept.push_back(residueOf(residue));
@@ -850,7 +868,7 @@ class DeadArmPruner {
                     WalkBlock(loop->body->body);
                 TrimContinue(loop->body);
                 Simplify(loop->condition);
-                m_scopes.pop_back();
+                PopScope();
                 // `if c then break end` right before `until d`, with nothing able to skip it, is `until c or d`
                 while (loop->body && loop->condition && !loop->body->body.empty()) {
                     const auto guard = Guard(loop->body->body.back());
@@ -894,7 +912,7 @@ class DeadArmPruner {
             case ASTNodeKind::FunctionDeclarationNode: {
                 const auto function = std::static_pointer_cast<FunctionDeclarationNode>(subject);
                 if (function->bIsLocalDeclaration)
-                    m_scopes.back()[function->functionName] = Binding{};
+                    Declare(function->functionName, Binding{});
                 WalkFunction(*function);
                 break;
             }
@@ -931,7 +949,7 @@ class DeadArmPruner {
                 ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &nested) {
                     m_scopes.emplace_back();
                     WalkBlock(nested);
-                    m_scopes.pop_back();
+                    PopScope();
                 });
                 break;
             }
