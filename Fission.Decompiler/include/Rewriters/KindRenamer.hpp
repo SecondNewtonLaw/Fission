@@ -77,7 +77,7 @@ class KindRenamer {
         for (const auto &statement : body)
             ScopeAwareRenamer::CollectIdentifierNames(statement, occupied);
         std::unordered_set<std::string> claimed;
-        ScopeAwareRenamer::Run(body, [&occupied, &claimed](const std::vector<std::shared_ptr<Statement>> &scope) {
+        ScopeAwareRenamer::RunScope(body, [&occupied, &claimed](const std::vector<std::shared_ptr<Statement>> &scope) {
             std::unordered_map<std::string, std::string> kinds;
             std::unordered_map<std::string, int> sources;
             for (const auto &statement : scope)
