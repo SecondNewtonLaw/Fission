@@ -1195,8 +1195,10 @@ class DeclarationHoister {
             // A captured local declared in a loop body is already a per-iteration binding. Its closure
             // access is recorded in an outer scope, but demoting the declaration there would make every
             // iteration share it; leave the declaration where the binding is created.
-            if (m_capturedNames.contains(name) && m_scopes[declScope].isLoopBody && !IsSyntheticName(name) && !HasOuterDeclaration(name, declScope) &&
-                !HasOuterWrite(name, declScope))
+            // a register name also read outside the loop carries the last iteration's value out
+            if (m_capturedNames.contains(name) && m_scopes[declScope].isLoopBody && !HasOuterDeclaration(name, declScope) &&
+                !HasOuterWrite(name, declScope) &&
+                (!IsSyntheticName(name) || std::ranges::none_of(m_readSites[name], [&](const auto &read) { return !IsAncestorOrSelf(declScope, read.first); })))
                 continue;
 
             int lca = *accIt->second.begin();

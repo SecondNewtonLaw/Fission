@@ -1712,6 +1712,49 @@ print(pcall(expandPrice8, 11, 5)))LUA";
         CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
 }
 
+TEST_CASE("A captured loop local reusing a dead earlier local's register stays per iteration", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function mergeBanner1(a, b)
+    local sum1 = 2
+    local morale8 = 0
+    return sum1, (((a - 1) - morale8) // 4)
+end
+local function flattenGuard2(a, b)
+    local digest18 = (math.abs((2 + b)) or math.max(a, (b + b)))
+    local handlers19 = {}
+    if ((a + digest18) == digest18) == (not ((a < b and (a <= a or digest18 > digest18)))) then
+        a = (a * 31 + a) % 9973
+    elseif b == a then
+        if not ((-3 + b) == digest18) then
+            local b = b + 7
+            local text22 = ""
+            for index23 = 1, 3 do
+                text22 ..= index23 .. ";" .. (b + math.ceil(b))
+            end
+            local threat24 = ((digest18 - digest18) - -(mergeBanner1(digest18, a)))
+        end
+    end
+    local guard25 = 0
+    repeat
+        guard25 += 1
+        local threat26 = math.max(math.floor(a), math.floor(guard25))
+        local trimRecoil27 = function(amount28)
+            threat26 = (threat26 * 7 + amount28) % 9973
+        end
+        local function sweepThreat29(amount30)
+            return math.min(threat26, (b + a))
+        end
+        handlers19[#handlers19 + 1] = sweepThreat29
+    until guard25 >= 5 or threat26 > math.max((b - mergeBanner1(a, 10)), #`{#tostring(a)}:{bit32.bxor(digest18 % 256, 170)}`)
+    for i31 = 1, #handlers19 do
+        digest18 = (digest18 * 7 + handlers19[i31](i31)) % 9973
+    end
+    return digest18
+end
+print(pcall(flattenGuard2, 0, 2)))LUA";
+    for (const int opt : {1, 2})
+        CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
