@@ -2137,6 +2137,26 @@ print(f(7), f(3)))LUA";
     CheckTraceWith(source, 2, 1);
 }
 
+TEST_CASE("Bounds no number meets fold away when the local only ever holds numbers", "[Decompiler][CheckPending][Optimization]") {
+    const auto source = R"LUA(local n = #{...}
+local acc = n
+if acc > 5 then
+    if acc <= 5 then
+        acc = acc * 100
+    end
+end
+acc += 3
+local k = #{...}
+local function retype() k = tostring(k) end
+if k > 1 and k < 1 then print("retyped") end
+print(acc, k))LUA";
+    const auto output = DecompileWith(source, 2, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find("* 100") == std::string::npos);
+    CHECK(output.find("\"retyped\"") != std::string::npos);
+    CheckTraceWith(source, 2, 1);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

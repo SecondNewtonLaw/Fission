@@ -7,6 +7,9 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "SafetyGuard.hpp"
 
+#include <algorithm>
+#include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -36,10 +39,78 @@ class ConstLocalMarker {
         return unwritten;
     }
 
+    // after UnwrittenFlags: the `bConst` flags of the initialized locals every write of which yields a number
+    std::vector<bool *> NumericFlags() const {
+        boost::unordered_flat_set<bool *> numeric;
+        for (const auto &[flag, _] : m_numericDeps)
+            if (!m_notNumeric.contains(flag))
+                numeric.insert(flag);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (const auto &[flag, deps] : m_numericDeps)
+                if (numeric.contains(flag) && std::ranges::any_of(deps, [&](bool *dep) { return !numeric.contains(dep); })) {
+                    numeric.erase(flag);
+                    changed = true;
+                }
+        }
+        return {numeric.begin(), numeric.end()};
+    }
+
   private:
     // a name's binding: the `bConst` flag of the declaration that may become const, or null for parameters, loop variables and the like
     std::vector<std::unordered_map<std::string, bool *>> m_scopes;
     std::unordered_map<bool *, bool> m_candidates;
+    // per candidate, the locals its written values are numbers given; a write that is no such expression rules it out
+    boost::unordered_flat_map<bool *, std::vector<bool *>> m_numericDeps;
+    boost::unordered_flat_set<bool *> m_notNumeric;
+    const std::shared_ptr<Expression> *m_source = nullptr;
+
+    bool *Lookup(const std::string &name) const {
+        for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
+            if (const auto binding = scope->find(name); binding != scope->end())
+                return binding->second;
+        return nullptr;
+    }
+
+    // arithmetic on numbers and `#` of a fresh table or string run no metamethod and give a number
+    bool Numeric(const std::shared_ptr<Expression> &expression, std::vector<bool *> &deps) const {
+        if (!expression)
+            return false;
+        if (AsLiteral<NumberLiteralNode>(expression))
+            return true;
+        if (const auto *name = NameOf(expression)) {
+            bool *flag = Lookup(*name);
+            if (flag)
+                deps.push_back(flag);
+            return flag != nullptr;
+        }
+        if (const auto unary = NodeCast<UnaryExpressionNode>(expression)) {
+            if (unary->op == "#")
+                return AsLiteral<TableLiteralNode>(unary->operand) || AsLiteral<StringLiteralNode>(unary->operand);
+            return unary->op == "-" && Numeric(unary->operand, deps);
+        }
+        if (const auto choice = NodeCast<IfExpressionNode>(expression))
+            return Numeric(choice->thenExpr, deps) && Numeric(choice->elseExpr, deps);
+        const auto arithmetic = [](const std::string &op) { return op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%" || op == "^"; };
+        if (expression->nodeKind == ASTNodeKind::CompoundAssignment) {
+            const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(expression);
+            return arithmetic(compound->op) && Numeric(compound->left, deps) && Numeric(compound->right, deps);
+        }
+        const auto binary = expression->nodeKind == ASTNodeKind::BinaryExpression ? std::static_pointer_cast<BinaryExpressionNode>(expression) : nullptr;
+        return binary && arithmetic(binary->op) && Numeric(binary->left, deps) && Numeric(binary->right, deps);
+    }
+
+    void Record(bool *flag, const std::shared_ptr<Expression> *source) {
+        if (m_notNumeric.contains(flag))
+            return;
+        std::vector<bool *> deps;
+        if (!source || !Numeric(*source, deps)) {
+            m_notNumeric.insert(flag);
+            return;
+        }
+        auto &known = m_numericDeps[flag];
+        known.insert(known.end(), deps.begin(), deps.end());
+    }
 
     static const std::string *NameOf(const std::shared_ptr<Expression> &expression) {
         const auto id =
@@ -64,8 +135,10 @@ class ConstLocalMarker {
     void Write(const std::string &name) {
         for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
             if (const auto binding = scope->find(name); binding != scope->end()) {
-                if (binding->second)
+                if (binding->second) {
                     m_candidates[binding->second] = true;
+                    Record(binding->second, m_source);
+                }
                 return;
             }
     }
@@ -128,6 +201,7 @@ class ConstLocalMarker {
             return;
         if (call.bIsLocalDeclaration) {
             Declare(call.rets, &call.bConst);
+            m_notNumeric.insert(&call.bConst);
         } else {
             for (const auto &ret : call.rets) {
                 WalkExpression(ret);
@@ -148,6 +222,8 @@ class ConstLocalMarker {
         ) {
             WalkExpression(declaration->value);
             if (declaration->value && !declaration->bExported) {
+                // before the name binds: `local x = x + 1` reads the outer x
+                Record(&declaration->bConst, NameOf(declaration->identifier) ? &declaration->value : nullptr);
                 Declare({declaration->identifier}, &declaration->bConst);
             } else if (NameOf(declaration->identifier)) {
                 Bind(declaration->identifier);
@@ -160,14 +236,20 @@ class ConstLocalMarker {
         ) {
             WalkExpression(assignment->right);
             WalkExpression(assignment->left);
+            if (NameOf(assignment->left))
+                m_source = &assignment->right;
             WriteTargets(assignment->left);
+            m_source = nullptr;
         } else if (
             const auto compound =
                 statement->nodeKind == ASTNodeKind::CompoundAssignment ? std::static_pointer_cast<CompoundBinaryExpressionNode>(statement) : nullptr
         ) {
             WalkExpression(compound->right);
             WalkExpression(compound->left);
+            const std::shared_ptr<Expression> whole = compound;
+            m_source = &whole;
             WriteTargets(compound->left);
+            m_source = nullptr;
         } else if (
             const auto function =
                 statement->nodeKind == ASTNodeKind::FunctionDeclarationNode ? std::static_pointer_cast<FunctionDeclarationNode>(statement) : nullptr

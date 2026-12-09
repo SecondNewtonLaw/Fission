@@ -16,6 +16,7 @@
 #include "SourceGenerator/Generator.hpp"
 #include "SafetyGuard.hpp"
 
+#include <algorithm>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <cmath>
 #include <functional>
@@ -30,8 +31,11 @@
 class DeadArmPruner {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        for (bool *flag : ConstLocalMarker{}.UnwrittenFlags(statements))
+        ConstLocalMarker marker;
+        for (bool *flag : marker.UnwrittenFlags(statements))
             m_unwritten.insert(flag);
+        for (bool *flag : marker.NumericFlags())
+            m_numeric.insert(flag);
         m_scopes.emplace_back();
         WalkBlock(statements);
         PopScope();
@@ -46,6 +50,8 @@ class DeadArmPruner {
         bool fixed = false;
         // what a test inside a guarded arm already established about it
         std::optional<bool> truthy;
+        // every value it ever holds is a number
+        bool number = false;
     };
     std::vector<std::unordered_map<std::string, Binding>> m_scopes;
     // the scopes binding each name, innermost last: a lookup stays flat however deep the nesting
@@ -65,6 +71,7 @@ class DeadArmPruner {
         m_scopes.pop_back();
     }
     boost::unordered_flat_set<const bool *> m_unwritten;
+    boost::unordered_flat_set<const bool *> m_numeric;
 
     static bool Truthy(const Constant &value) {
         if (std::holds_alternative<std::monostate>(value))
@@ -87,9 +94,9 @@ class DeadArmPruner {
         return &m_scopes[depths->second.back()].at(name);
     }
 
-    void Bind(const std::shared_ptr<Expression> &target, std::optional<Constant> value = std::nullopt, const bool fixed = false) {
+    void Bind(const std::shared_ptr<Expression> &target, std::optional<Constant> value = std::nullopt, const bool fixed = false, const bool number = false) {
         if (const auto *name = NameOf(target)) {
-            Declare(*name, Binding{std::move(value), fixed, std::nullopt});
+            Declare(*name, Binding{std::move(value), fixed, std::nullopt, number});
             return;
         }
         ForEachSubExpression(target, [&](const std::shared_ptr<Expression> &child) { Bind(child); });
@@ -197,6 +204,64 @@ class DeadArmPruner {
         return false;
     }
 
+    // `x > 5 and x <= 5` over a local that only holds numbers: comparing numbers runs nothing and no number passes every bound
+    bool Contradicts(const std::shared_ptr<Expression> &expression) const {
+        struct Range {
+            double low = -INFINITY, high = INFINITY;
+            bool lowOpen = false, highOpen = false;
+        };
+        std::unordered_map<std::string, Range> ranges;
+        std::vector<std::shared_ptr<Expression>> pending{expression};
+        bool compared = false;
+        while (!pending.empty()) {
+            const auto term = pending.back();
+            pending.pop_back();
+            const auto binary = term && term->nodeKind == ASTNodeKind::BinaryExpression ? std::static_pointer_cast<BinaryExpressionNode>(term) : nullptr;
+            if (binary && binary->op == "and") {
+                pending.push_back(binary->left);
+                pending.push_back(binary->right);
+                continue;
+            }
+            if (Pure(term))
+                continue;
+            if (!binary)
+                return false;
+            auto op = binary->op;
+            const auto *name = NameOf(binary->left);
+            auto bound = Evaluate(binary->right);
+            if (!name) {
+                name = NameOf(binary->right);
+                bound = Evaluate(binary->left);
+                if (op == "<" || op == ">")
+                    op = op == "<" ? ">" : "<";
+                else if (op == "<=" || op == ">=")
+                    op = op == "<=" ? ">=" : "<=";
+            }
+            const auto *binding = name ? Find(*name) : nullptr;
+            const auto *limit = bound ? std::get_if<double>(&*bound) : nullptr;
+            if (!binding || !binding->number || !limit || (op != "<" && op != "<=" && op != ">" && op != ">=" && op != "=="))
+                return false;
+            if (std::isnan(*limit))
+                return true;
+            auto &range = ranges[*name];
+            if (op == ">" || op == ">=" || op == "==")
+                if (*limit > range.low || (*limit == range.low && op == ">")) {
+                    range.low = *limit;
+                    range.lowOpen = op == ">";
+                }
+            if (op == "<" || op == "<=" || op == "==")
+                if (*limit < range.high || (*limit == range.high && op == "<")) {
+                    range.high = *limit;
+                    range.highOpen = op == "<";
+                }
+            compared = true;
+        }
+        return compared && std::ranges::any_of(ranges, [](const auto &entry) {
+                   const auto &range = entry.second;
+                   return range.low > range.high || (range.low == range.high && (range.lowOpen || range.highOpen));
+               });
+    }
+
     // a test's truthiness when it is fixed; `residue` is the part that still has to run for its effects
     std::optional<bool> Decide(const std::shared_ptr<Expression> &expression, std::shared_ptr<Expression> &residue) const {
         residue = nullptr;
@@ -210,6 +275,8 @@ class DeadArmPruner {
             const auto inner = Decide(unary->operand, residue);
             return inner ? std::optional{!*inner} : std::nullopt;
         }
+        if (Contradicts(expression))
+            return false;
         std::shared_ptr<Expression> first, second;
         if (const auto binary = NodeCast<BinaryExpressionNode>(expression);
             binary && binary->nodeKind == ASTNodeKind::BinaryExpression && (binary->op == "and" || binary->op == "or")) {
@@ -930,7 +997,7 @@ class DeadArmPruner {
                 const bool fixed = declaration->value && m_unwritten.contains(&declaration->bConst);
                 if (fixed)
                     value = Evaluate(declaration->value);
-                Bind(declaration->identifier, std::move(value), fixed);
+                Bind(declaration->identifier, std::move(value), fixed, m_numeric.contains(&declaration->bConst));
                 break;
             }
             case ASTNodeKind::BlockStatement:
