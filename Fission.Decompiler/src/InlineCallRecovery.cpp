@@ -720,6 +720,8 @@ static void Splice(LiftedFunction &function, const std::vector<Recovery> &recove
     std::vector<int32_t> origins, callAt;
     rebuilt.reserve(instructions.size());
     auto next = recoveries.begin();
+    // the padding a recovered range left behind belongs to whatever encloses the rebuilt call
+    std::optional<int32_t> padding;
     for (int32_t pc = 0; pc < size;) {
         if (next != recoveries.end() && next->lo == pc) {
             const auto call = next->source >= 0 ? static_cast<int32_t>(function.recoveredCalls.size()) : -1;
@@ -733,12 +735,15 @@ static void Splice(LiftedFunction &function, const std::vector<Recovery> &recove
                 callAt.push_back(call);
             }
             pc = next->hi + 1;
+            padding = next->enclosing;
             ++next;
             continue;
         }
+        if (instructions[pc].operation != LiftedOperation::NOP)
+            padding.reset();
         moved[pc] = static_cast<int32_t>(rebuilt.size());
         rebuilt.push_back(std::move(instructions[pc]));
-        origins.push_back(pc < static_cast<int32_t>(function.inlineOrigin.size()) ? function.inlineOrigin[pc] : -1);
+        origins.push_back(padding ? *padding : pc < static_cast<int32_t>(function.inlineOrigin.size()) ? function.inlineOrigin[pc] : -1);
         callAt.push_back(pc < static_cast<int32_t>(function.recoveredCallAt.size()) ? function.recoveredCallAt[pc] : -1);
         ++pc;
     }

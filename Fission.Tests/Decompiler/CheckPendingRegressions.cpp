@@ -1957,6 +1957,25 @@ TEST_CASE("A recovered call's result passed to another recovered call stays an a
     CheckTraceWith(source, 2, 1, flags);
 }
 
+TEST_CASE("A recovered call nested in another keeps its register witness", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local M = {}\nlocal function vec(x, y, z)\n    return { x = x, y = y, z = z }\nend\n"
+                               "local function sub(a, b)\n    return vec(a.x - b.x, a.y - b.y, a.z - b.z)\nend\n"
+                               "local function scale(a, s)\n    return vec(a.x * s, a.y * s, a.z * s)\nend\n"
+                               "local function dot(a, b)\n    return a.x * b.x + a.y * b.y + a.z * b.z\nend\n"
+                               "function M.unit(a, l)\n    return scale(a, 1 / l)\nend\n"
+                               "function M.reflect(d, n)\n    return sub(d, scale(n, 2 * dot(d, n)))\nend\n"
+                               "function M.held(d, n)\n    local t = scale(n, 2 * dot(d, n))\n    return sub(d, t)\nend\n"
+                               "local a, b = { x = 1, y = 2, z = 3 }, { x = 0, y = 1, z = 0 }\n"
+                               "print(M.unit(a, 2).x, M.reflect(a, b).y, M.held(a, b).y)\nreturn M";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(return scale\(\w+, 1 / \w+\))")));
+    CHECK(std::regex_search(output, std::regex(R"(return sub\(\w+, scale\(\w+, 2 \* dot\(\w+, \w+\)\)\))")));
+    CHECK(std::regex_search(output, std::regex(R"(local \w+ = scale\(\w+, 2 \* dot\(\w+, \w+\)\)\s+return sub\(\w+, \w+\))")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

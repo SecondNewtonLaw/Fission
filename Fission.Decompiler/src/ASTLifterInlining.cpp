@@ -799,11 +799,6 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             highest = (std::max)(highest, SourceLine(deserialized, static_cast<int32_t>(pc)).value_or(-1));
         }
     }
-    // a rebuilt call's frame sits above the original one, so its registers witness nothing about the source
-    const auto recoveredFrame = [&](const LiftedInstruction *instruction) {
-        const auto &calls = m_currentFunction->lpLiftedFunction->recoveredCallAt;
-        return static_cast<size_t>(instruction->instructionIndex) < calls.size() && calls[instruction->instructionIndex] >= 0;
-    };
     const auto inlinedCode = [&](const LiftedInstruction *instruction) {
         const auto line = SourceLine(deserialized, instruction->instructionIndex);
         return !line || static_cast<size_t>(instruction->instructionIndex) >= m_prefixMaxLine.size() || m_prefixMaxLine[instruction->instructionIndex] > *line;
@@ -845,7 +840,7 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             (user->operation != LiftedOperation::MOVE || (deserialized->locvars.empty() && !inlinedCode(user))) && !user->operands.empty() &&
             user->operands[0].type == LiftedOperandType::Register &&
             SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg &&
-            !recoveredFrame(user)) {
+            !RebuiltResultFeedsLowerCall(inst, false)) {
             ExplainKeep(inst, "its consumer writes above its register", user);
             m_heldRegisterDefs.insert(inst);
             return true;
@@ -1273,11 +1268,7 @@ bool ASTLifter::InlinesCall(const LiftedInstruction *inst) {
             return false;
         const bool assignsLocal = user->operation == LiftedOperation::MOVE && user->operands.size() > 1 &&
                                   user->operands[1].type == LiftedOperandType::Register && user->operands[0].value.reg < user->operands[1].value.reg;
-        // a rebuilt call copies its arguments into a frame of its own; the copy is the argument slot, not a local
-        const auto &rebuiltCalls = m_currentFunction->lpLiftedFunction->recoveredCallAt;
-        const bool rebuiltArgument = user->operation == LiftedOperation::MOVE && static_cast<size_t>(user->instructionIndex) < rebuiltCalls.size() &&
-                                     rebuiltCalls[user->instructionIndex] >= 0;
-        if (EvaluatesInlinedCall(user->operation, true) || assignsLocal || rebuiltArgument)
+        if (EvaluatesInlinedCall(user->operation, true) || assignsLocal || RebuiltResultFeedsLowerCall(inst, false))
             return !InliningReordersEffect(inst, user);
         // `f() or k`, `f() + k`: a register and/or evaluates its right operand eagerly, so only the left one defers. A
         // consumer on a later line usually reads a local (`local x = f()` then `x + 1`), so the line must match.
@@ -1302,12 +1293,51 @@ bool ASTLifter::InlinesCall(const LiftedInstruction *inst) {
     return false;
 }
 
+// A value passed to a rebuilt call that lands below the value's register: the inlined body read it from above its own
+// target, so it was a temporary of that expression. `adjacent` also requires nothing but that call's frame setup between.
+bool ASTLifter::RebuiltResultFeedsLowerCall(const LiftedInstruction *copy, bool adjacent) const {
+    const auto &calls = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+    const auto rebuilt = [&](const LiftedInstruction *instruction) {
+        return instruction && static_cast<size_t>(instruction->instructionIndex) < calls.size() && calls[instruction->instructionIndex] >= 0;
+    };
+    const auto soleUserOf = [&](const LiftedInstruction *instruction) -> const LiftedInstruction * {
+        const auto defs = m_defsByInstruction.find(instruction);
+        return defs != m_defsByInstruction.end() && defs->second.size() == 1 ? SoleUser(defs->second.front()) : nullptr;
+    };
+    if (adjacent && !rebuilt(copy))
+        return false;
+    const auto *argument = soleUserOf(copy);
+    if (!rebuilt(argument) || argument->operation != LiftedOperation::MOVE || argument->instructionIndex <= copy->instructionIndex)
+        return false;
+    // only the consuming call's own frame setup may run in between
+    const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+    for (int32_t at = copy->instructionIndex + 1; adjacent && at < argument->instructionIndex; ++at)
+        if (instructions[at].operation != LiftedOperation::NOP && calls[at] != calls[argument->instructionIndex])
+            return false;
+    const auto *call = soleUserOf(argument);
+    if (!rebuilt(call) || (call->operation != LiftedOperation::CALL && call->operation != LiftedOperation::CALLFB))
+        return false;
+    int32_t target = call->operands[0].value.reg;
+    if (const auto *landing = soleUserOf(call); rebuilt(landing) && landing->operation == LiftedOperation::MOVE)
+        target = landing->operands[0].value.reg;
+    return target < copy->operands[0].value.reg;
+}
+
 bool ASTLifter::InlinesCopy(const LiftedInstruction *inst) {
     if (!SingleUse(inst) || m_currentFunction->IsConsumedByPhi(inst->operands[0]))
         return false;
+    if (RebuiltResultFeedsLowerCall(inst, true))
+        return true;
     // registers are allocated as a stack, so a copy into a lower register writes a live local: `x = value`
-    if (inst->operands.size() > 1 && inst->operands[1].type == LiftedOperandType::Register && inst->operands[0].value.reg < inst->operands[1].value.reg)
+    if (inst->operands.size() > 1 && inst->operands[1].type == LiftedOperandType::Register && inst->operands[0].value.reg < inst->operands[1].value.reg) {
+        // a rebuilt call's result landing where its inlined body left it, then read from above, held that register as a local
+        if (const auto &calls = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+            static_cast<size_t>(inst->instructionIndex) < calls.size() && calls[inst->instructionIndex] >= 0)
+            if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
+                user && user->operation == LiftedOperation::MOVE && user->operands[0].value.reg > inst->operands[0].value.reg)
+                m_heldRegisterDefs.insert(inst);
         return false;
+    }
     // A copy out of a vararg register that feeds a concatenation is the named binding the source
     // declared (`local x = ...`). Inlining it replaces the binding with a parenthesized vararg, which
     // recompiles differently. Other consumers keep the copy inlined: short-circuit chains rely on it.

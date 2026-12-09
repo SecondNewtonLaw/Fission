@@ -412,6 +412,7 @@ class ASTLifter : private ASTLifterFunctionState {
     bool MustMaterialize(const LiftedInstruction *inst);
     std::optional<bool> InlinesConstructor(const LiftedInstruction *inst);
     bool InlinesCall(const LiftedInstruction *inst);
+    bool RebuiltResultFeedsLowerCall(const LiftedInstruction *copy, bool adjacent) const;
     bool InlinesCopy(const LiftedInstruction *inst);
     bool InlinesValue(const LiftedInstruction *inst);
     static bool CanOperationRaise(LiftedOperation op);
