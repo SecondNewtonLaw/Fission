@@ -2042,6 +2042,31 @@ TEST_CASE("An unread local whose arithmetic may run a metamethod stays, with a n
     CheckTraceWith(source, 1, 1, flags);
 }
 
+TEST_CASE("Arms decided by literals and never-written locals are dropped, ones decided by globals stay", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local OFF = false\nlocal n = select(\"#\", ...)\n"
+                               "if 2 * 3 ~= 6 then\n    print(\"dead-a\")\nend\n"
+                               "if #\"abc\" == 4 then\n    print(\"dead-b\")\nend\n"
+                               "local first = OFF and print(\"dead-c\") or n\n"
+                               "if math.pi > 3 then\n    print(\"kept-a\")\nend\n"
+                               "if type(n) == \"number\" then\n    print(\"kept-b\")\nend\n"
+                               "local function f()\n    if true then\n        return 1\n    end\n    return 2\nend\n"
+                               "local box = setmetatable({}, { __lt = function()\n    print(\"lt\")\n    return true\nend })\n"
+                               "if box < box and false then\n    print(\"dead-d\")\nend\n"
+                               "for i = 1, 0 do\n    print(\"dead-e\", i)\nend\n"
+                               "local j = 0\nwhile j > 0 do\n    print(\"dead-f\")\n    j = j - 1\nend\n"
+                               "print(first, f())";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    for (const int opt : {0, 1}) {
+        const auto output = DecompileWith(source, opt, 1, flags);
+        INFO("O" << opt << "\n" << output);
+        CHECK(output.find("dead-") == std::string::npos);
+        CHECK(output.find("kept-a") != std::string::npos);
+        CHECK(output.find("kept-b") != std::string::npos);
+        CHECK(output.find("return 2") == std::string::npos);
+        CheckTraceWith(source, opt, 1, flags);
+    }
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

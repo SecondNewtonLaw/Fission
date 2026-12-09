@@ -547,6 +547,8 @@ class ControlFlowAnalyzer {
     explicit ControlFlowAnalyzer(FissionDebugNotes *debugNotes = nullptr) : m_debugNotes(debugNotes) {}
 
     void SetDebugNotes(FissionDebugNotes *debugNotes) { m_debugNotes = debugNotes; }
+    // keyed by function address, which a later decompile can reuse
+    void ForgetDispatchStates() { m_dispatchStates.clear(); }
 
     // operand holding a jump's relative offset and the bias GetJumpOffset adds to it
     static std::optional<std::pair<size_t, int32_t>> JumpOperand(LiftedOperation operation);

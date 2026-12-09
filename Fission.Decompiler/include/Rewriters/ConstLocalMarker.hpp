@@ -24,6 +24,18 @@ class ConstLocalMarker {
             *flag = !written;
     }
 
+    // the `bConst` flags of the initialized locals no statement writes again, left unmarked
+    std::vector<bool *> UnwrittenFlags(std::vector<std::shared_ptr<Statement>> &statements) {
+        m_scopes.emplace_back();
+        WalkBlock(statements);
+        m_scopes.pop_back();
+        std::vector<bool *> unwritten;
+        for (const auto &[flag, written] : m_candidates)
+            if (!written)
+                unwritten.push_back(flag);
+        return unwritten;
+    }
+
   private:
     // a name's binding: the `bConst` flag of the declaration that may become const, or null for parameters, loop variables and the like
     std::vector<std::unordered_map<std::string, bool *>> m_scopes;

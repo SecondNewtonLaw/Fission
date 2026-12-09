@@ -300,7 +300,7 @@ TEST_CASE("Lift: OptimizeIR removes unreachable constant-false branches", "[Deco
     INFO("optimized decompile:\n" << optimized);
     CHECK(Contains(raw, "Decompile Options: None"));
     CHECK(Contains(optimized, "Decompile Options: OptimizeIR"));
-    CHECK(Contains(raw, "dead"));
+    CHECK_FALSE(Contains(raw, "dead"));
     CHECK_FALSE(Contains(optimized, "dead"));
     CHECK(Contains(optimized, "live"));
     CHECK_FALSE(Contains(optimized, "if not true then"));

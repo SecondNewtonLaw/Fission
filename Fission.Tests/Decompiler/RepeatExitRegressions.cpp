@@ -499,7 +499,7 @@ end)LUA",
                                                      DecompilerFlags::OmitFissionComments, Luau::CompileOptions{0, 1});
     INFO(result.decompilationOutput);
     REQUIRE(result.resultCode == DecompileResult::Success);
-    CHECK(result.decompilationOutput.find("true and") != std::string::npos);
+    CHECK(result.decompilationOutput.find("[\"\"]") != std::string::npos);
     CHECK(result.decompilationOutput.find(", 2, true do") == std::string::npos);
 }
 
