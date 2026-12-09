@@ -1535,6 +1535,31 @@ print(pcall(f, -2.5, 3)))LUA";
     CheckTraceWith(source, 0, 0, flags);
 }
 
+TEST_CASE("A captured value-arm local read by its until stays declared per iteration", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b)
+    local t = b
+    local hs = {}
+    local q = 0
+    repeat
+        q += 1
+        local v = ((q <= b) and t or 1)
+        t = t + v
+        local function h(x)
+            return v + x
+        end
+        hs[#hs + 1] = h
+        local z = bit32.band(math.abs(-(0.5)) % 256, 85)
+    until q >= 2 or not (v ~= t)
+    for i = 1, #hs do
+        t = (t * 7 + hs[i](i)) % 9973
+    end
+    return t
+end
+print(pcall(f, 3, 4)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 0, 0, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

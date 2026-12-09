@@ -1072,6 +1072,12 @@ class DeclarationHoister {
             };
             if (m_scopes[target].isLoopBody && !m_capturedNames.contains(name) && promote(*m_scopes[target].body))
                 continue;
+            // a captured name set before any read in each iteration is that iteration's cell; above the loop all closures would share one
+            if (bool assigned = false; m_scopes[target].isLoopBody && m_capturedNames.contains(name) &&
+                                       AssignedBeforeRead(*m_scopes[target].body, name, assigned) && assigned) {
+                InsertLeadingDeclaration(*m_scopes[target].body, name);
+                continue;
+            }
 
             // hoist above every loop body: a decl inside a loop re-runs per iteration
             while (target >= 0 && m_scopes[target].isLoopBody && m_scopes[target].parent >= 0)
