@@ -577,6 +577,43 @@ static std::optional<Recovery> RecoverRegion(
             if (defined.test(reg))
                 written.insert(reg);
     }
+    // `{ k = parameter }` with a constant argument: the inliner folded the store into the template's value for `k`
+    for (size_t a = 0; a < m; ++a) {
+        const auto &store = *calleeBody[a];
+        if (matchOf[a] >= 0 || store.operation != LiftedOperation::SETTABLEKS || store.operands.size() < 3 ||
+            store.operands[0].type != LiftedOperandType::Register || store.operands[0].value.reg >= parameters || bound[store.operands[0].value.reg] ||
+            store.operands[2].type != LiftedOperandType::ImmediateConstant)
+            continue;
+        size_t table = a;
+        while (table-- > 0 && !(calleeBody[table]->operation == LiftedOperation::DUPTABLE && calleeBody[table]->operands[0].value.reg == store.operands[1].value.reg))
+            ;
+        if (table >= a || matchOf[table] < 0)
+            continue;
+        const auto templateOf = [](const std::vector<LuauConstant> &constants, const LiftedOperand &operand) -> const LuauTable * {
+            if (operand.type != LiftedOperandType::ImmediateConstant || operand.value.imm.k < 0 || static_cast<size_t>(operand.value.imm.k) >= constants.size())
+                return nullptr;
+            return std::get_if<LuauTable>(&constants[operand.value.imm.k].constantData);
+        };
+        const auto *calleeTemplate = templateOf(callee->constants, calleeBody[table]->operands[1]);
+        const auto *bodyTemplate = templateOf(callerConstants, body[matchOf[table]]->operands[1]);
+        const auto *key = store.operands[2].value.imm.k >= 0 && static_cast<size_t>(store.operands[2].value.imm.k) < callee->constants.size()
+                              ? std::get_if<std::string>(&callee->constants[store.operands[2].value.imm.k].constantData)
+                              : nullptr;
+        if (!calleeTemplate || !bodyTemplate || !key)
+            continue;
+        const auto valueOf = [&](const LuauTable &shape) -> int32_t {
+            const auto at = std::ranges::find(shape.keys, *key);
+            const auto index = static_cast<size_t>(at - shape.keys.begin());
+            return at == shape.keys.end() ? -2 : index < shape.valueConstantIndices.size() ? shape.valueConstantIndices[index] : -1;
+        };
+        if (valueOf(*calleeTemplate) != -1 || valueOf(*bodyTemplate) < 0)
+            continue;
+        LiftedOperand value{};
+        value.type = LiftedOperandType::ImmediateConstant;
+        value.value.imm.k = valueOf(*bodyTemplate);
+        if (const auto argument = argumentFrom(value))
+            bind(store.operands[0].value.reg, *argument);
+    }
     if (std::ranges::any_of(bound, [](const auto &argument) { return !argument.has_value(); }))
         return std::nullopt;
     // a read the inliner folded (`m - 1` became `1`) took a constant argument; a register binding came from aligning by shape alone
@@ -833,8 +870,8 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
             ++hi;
         const std::array neighbours{pc > 0 ? initial[pc - 1] : -1, hi + 1 < size ? initial[hi + 1] : -1};
         // a body nested at the very start of its encloser is reached before any of the encloser's own work
-        const auto opensWithCall = [&] {
-            const auto lifted = map.lifted.find(map.sources[origin[pc]].function);
+        const auto opensWithCall = [&](int32_t source) {
+            const auto lifted = map.lifted.find(map.sources[source].function);
             if (lifted == map.lifted.end())
                 return true;
             const auto &calleeInstructions = lifted->second->instructions;
@@ -852,7 +889,7 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
             return true;
         };
         // a body split by one inlined into it is a fragment; it recovers once the nested call is rebuilt and rejoins it
-        if (!rest && ((neighbours[0] >= 0 && neighbours[0] != origin[pc] && encloses(origin[pc], neighbours[0]) && opensWithCall()) ||
+        if (!rest && ((neighbours[0] >= 0 && neighbours[0] != origin[pc] && encloses(origin[pc], neighbours[0]) && opensWithCall(origin[pc])) ||
                       (neighbours[1] >= 0 && neighbours[1] != origin[pc] && encloses(origin[pc], neighbours[1])))) {
             pc = hi + 1;
             continue;
@@ -878,7 +915,7 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
         } else {
             // a FASTCALL carries its argument's line, so the enclosing body's work can trail the recovered range
             for (const int32_t neighbour : neighbours)
-                if (neighbour >= 0 && neighbour != origin[pc] && encloses(neighbour, origin[pc])) {
+                if (neighbour >= 0 && neighbour != origin[pc] && encloses(neighbour, origin[pc]) && (neighbour == neighbours[0] || opensWithCall(neighbour))) {
                     recovery->enclosing = neighbour;
                     break;
                 }

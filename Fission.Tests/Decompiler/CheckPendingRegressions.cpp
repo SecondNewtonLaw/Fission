@@ -1976,6 +1976,18 @@ TEST_CASE("A recovered call nested in another keeps its register witness", "[Dec
     CheckTraceWith(source, 2, 1, flags);
 }
 
+TEST_CASE("An inlined call whose constant argument folded into a table template recovers", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local M = {}\nlocal function makeWallet(balance)\n    local w = { balance = balance, deposits = 0 }\n"
+                               "    local function deposit(amount)\n        w.deposits += 1\n        w.balance += amount\n        return amount\n    end\n"
+                               "    return w, deposit\nend\nfunction M.t()\n    local wallet, deposit = makeWallet(100)\n    deposit(5)\n"
+                               "    return wallet.balance, wallet.deposits\nend\nprint(M.t())\nreturn M";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(local \w+, \w+ = makeWallet\(100\))")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";
