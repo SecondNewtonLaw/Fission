@@ -79,7 +79,9 @@ class KindRenamer {
         std::vector<std::shared_ptr<Statement>> &body, ScopeAwareRenamer::ScopeMemo &memo,
         std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> &withoutKinds
     ) {
-        // Names already present in this function body; sibling functions may reuse them. Collected on first need.
+        // Names already present in this function body; sibling functions may reuse them. Collected on first need, only the
+        // leaf-shaped ones every lookup asks about. The renamer's own used-name set is this one: it would be collected at the
+        // same tree state, and every name it claims later is claimed here first.
         boost::unordered_flat_set<std::string> occupied;
         bool occupiedReady = false;
         std::unordered_set<std::string> claimed;
@@ -94,8 +96,9 @@ class KindRenamer {
                 withoutKinds.insert(&scope);
             std::vector<std::pair<std::string, std::string>> candidates;
             if (!kinds.empty() && !occupiedReady) {
+                LeafShaped shaped{occupied};
                 for (const auto &statement : body)
-                    ScopeAwareRenamer::CollectIdentifierNames(statement, occupied);
+                    ScopeAwareRenamer::CollectIdentifierNames(statement, shaped);
                 occupiedReady = true;
             }
             for (const auto &[name, kind] : kinds) {
@@ -123,8 +126,27 @@ class KindRenamer {
                 }
             }
             return candidates;
-        }, false, nullptr, &memo);
+        }, false, nullptr, &memo, &occupied, &occupiedReady);
     }
+
+    // a leaf, or a leaf followed by digits: the only names `occupied` is asked about
+    struct LeafShaped {
+        boost::unordered_flat_set<std::string> &names;
+        void insert(const std::string &name) {
+            static const boost::unordered_flat_set<std::string> leaves = [] {
+                boost::unordered_flat_set<std::string> all;
+                for (const char *kind : {"boolean", "number", "string", "table", "value"})
+                    for (auto &leaf : LeavesFor(kind))
+                        all.insert(std::move(leaf));
+                return all;
+            }();
+            size_t end = name.size();
+            while (end > 0 && std::isdigit(static_cast<unsigned char>(name[end - 1])))
+                --end;
+            if (end != 0 && leaves.contains(end == name.size() ? name : name.substr(0, end)))
+                names.insert(name);
+        }
+    };
 
   private:
     static bool IsAutoName(const std::string &name) {

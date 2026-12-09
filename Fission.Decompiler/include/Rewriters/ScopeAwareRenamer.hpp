@@ -35,11 +35,13 @@ class ScopeAwareRenamer {
         std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> inert;
     };
 
+    // `usedNames`/`usedReady`: a caller already holding every name of `root` shares that set instead of a fresh walk
     static void
     Run(std::vector<std::shared_ptr<Statement>> &root, const Detector &detect, bool includeParams = false,
-        const std::shared_ptr<FunctionDeclarationNode> &enclosingFn = nullptr, ScopeMemo *memo = nullptr) {
+        const std::shared_ptr<FunctionDeclarationNode> &enclosingFn = nullptr, ScopeMemo *memo = nullptr,
+        boost::unordered_flat_set<std::string> *usedNames = nullptr, bool *usedReady = nullptr) {
         const Pass pass{detect, includeParams};
-        Run(root, std::span{&pass, 1}, enclosingFn, memo);
+        Run(root, std::span{&pass, 1}, enclosingFn, memo, usedNames, usedReady);
     }
 
     struct Pass {
@@ -50,11 +52,14 @@ class ScopeAwareRenamer {
     // Applies each pass in order to a scope before descending into its nested functions, so one walk serves them all.
     static void Run(
         std::vector<std::shared_ptr<Statement>> &root, std::span<const Pass> passes, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn = nullptr,
-        ScopeMemo *memo = nullptr
+        ScopeMemo *memo = nullptr, boost::unordered_flat_set<std::string> *sharedUsed = nullptr, bool *sharedReady = nullptr
     ) {
         bool usedReady = false;
         boost::unordered_flat_set<std::string> usedNames; // computed lazily: only if some scope has candidates
-        ProcessScope(root, root, passes, usedNames, usedReady, enclosingFn, memo, false);
+        if (sharedUsed && sharedReady)
+            ProcessScope(root, root, passes, *sharedUsed, *sharedReady, enclosingFn, memo, false);
+        else
+            ProcessScope(root, root, passes, usedNames, usedReady, enclosingFn, memo, false);
     }
 
     static void PruneStaleRenameComments(std::vector<std::shared_ptr<Statement>> &root) { PruneStaleRenameCommentsInScope(root, nullptr); }
