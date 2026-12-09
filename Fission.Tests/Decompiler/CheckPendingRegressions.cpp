@@ -1279,6 +1279,31 @@ print(pcall(function() return alignVendor1(0, 1.5), alignVendor1(1, 1.5) end)))L
     CheckTraceWith(source, 0, 0, flags);
 }
 
+TEST_CASE("A test whose folded `or false` jumps over its own arm keeps the shared tail on every path", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(bannerRow22 = {}
+local calls = 0
+local function h(x, y) calls += 1 return x + y end
+local function f(a, b)
+    local d = #tostring(b)
+    local s = b * 7 % 13
+    local g = 0
+    repeat
+        g += 1
+        local q = #`{a}:{b}`
+        if (0.5 > a) == (#`{s}:{g}` > h(b, s)) then
+            if -(a - s) <= b + b then
+                b = (b * 3 + ((255 > a and (bannerRow22[g] ~= nil or (100 < 1.5 and q > s))) and ((s + s) - d) or b)) % 9973
+            end
+            local row = { math.max(q, math.floor(1.5)) * g, a, d - math.floor(a), h(q + d, a) }
+        end
+    until g >= 3 or q % 3 == 0
+    return b
+end
+print(f(3, 4), calls))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 1, 0, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

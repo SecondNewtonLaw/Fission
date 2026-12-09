@@ -2797,8 +2797,87 @@ bool ControlFlowAnalyzer::ConstantSelect(
     return true;
 }
 
+// `b ~= nil or false` leaves the folded `false` as `JUMPXEQK b, nil, T; JUMP else; T:`, a test the
+// compiler otherwise emits as one inverted branch to `else`.
+bool ControlFlowAnalyzer::ThreadSkippedJumps(AnalyzedFunction &func) {
+    auto &instructions = func.lpLiftedFunction->instructions;
+    const auto size = static_cast<int32_t>(instructions.size());
+    const auto targetOf = [&](int32_t at) -> std::optional<int32_t> {
+        const auto jump = JumpOperand(instructions[at].operation);
+        if (!jump || instructions[at].operands.size() <= jump->first)
+            return std::nullopt;
+        const int32_t target = at + instructions[at].operands[jump->first].value.imm.n + jump->second;
+        return target >= 0 && target < size ? std::optional{target} : std::nullopt;
+    };
+    std::vector<bool> targeted(instructions.size(), false);
+    for (int32_t at = 0; at < size; ++at)
+        if (const auto target = targetOf(at))
+            targeted[*target] = true;
+    const auto inverse = [](LiftedOperation operation) -> std::optional<LiftedOperation> {
+        switch (operation) {
+        case LiftedOperation::JUMPIF:
+            return LiftedOperation::JUMPIFNOT;
+        case LiftedOperation::JUMPIFNOT:
+            return LiftedOperation::JUMPIF;
+        case LiftedOperation::JUMPIFEQ:
+            return LiftedOperation::JUMPIFNOTEQ;
+        case LiftedOperation::JUMPIFNOTEQ:
+            return LiftedOperation::JUMPIFEQ;
+        case LiftedOperation::JUMPIFLE:
+            return LiftedOperation::JUMPIFNOTLE;
+        case LiftedOperation::JUMPIFNOTLE:
+            return LiftedOperation::JUMPIFLE;
+        case LiftedOperation::JUMPIFLT:
+            return LiftedOperation::JUMPIFNOTLT;
+        case LiftedOperation::JUMPIFNOTLT:
+            return LiftedOperation::JUMPIFLT;
+        case LiftedOperation::JUMPXEQK:
+            return LiftedOperation::JUMPXEQK;
+        default:
+            return std::nullopt;
+        }
+    };
+
+    bool changed = false;
+    for (int32_t at = 0; at < size; ++at) {
+        auto &branch = instructions[at];
+        const auto flipped = inverse(branch.operation);
+        const auto taken = flipped ? targetOf(at) : std::nullopt;
+        if (!taken || *taken <= at)
+            continue;
+        int32_t skip = at + 1;
+        while (skip < size && instructions[skip].operation == LiftedOperation::NOP && !targeted[skip])
+            ++skip;
+        if (skip >= size || targeted[skip] || instructions[skip].operation != LiftedOperation::JUMP)
+            continue;
+        const auto away = targetOf(skip);
+        int32_t next = skip + 1;
+        while (next < *taken && instructions[next].operation == LiftedOperation::NOP && !targeted[next])
+            ++next;
+        if (!away || *away <= skip || next != *taken)
+            continue;
+        const auto bias = JumpOperand(branch.operation)->second;
+        if (branch.operation == LiftedOperation::JUMPXEQK) {
+            if (branch.operands.size() < 4 || branch.operands[3].type != LiftedOperandType::ImmediateBool)
+                continue;
+            branch.operands[3].value.imm.b = !branch.operands[3].value.imm.b;
+        }
+        branch.operation = *flipped;
+        branch.operands[JumpOperand(branch.operation)->first].value.imm.n = *away - at - bias;
+        instructions[skip].operation = LiftedOperation::NOP;
+        instructions[skip].operands.clear();
+        targeted[*away] = true;
+        changed = true;
+    }
+    return changed;
+}
+
 void ControlFlowAnalyzer::OptimizeGraph(AnalyzedFunction &func) {
     SetDebugFunction(func.lpLiftedFunction);
+    if (this->ThreadSkippedJumps(func)) {
+        func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
+        this->LinkBasicBlocks(func.basicBlocks);
+    }
     if (this->FoldConstantBranches(func)) {
         func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
         this->LinkBasicBlocks(func.basicBlocks);

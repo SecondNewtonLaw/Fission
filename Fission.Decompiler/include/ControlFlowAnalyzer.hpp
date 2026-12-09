@@ -512,6 +512,9 @@ class ControlFlowAnalyzer {
     // Rewrites a branch whose two arms only load opposite booleans into one CONDVALUE.
     bool FoldConditionValues(AnalyzedFunction &func);
 
+    // Inverts a branch whose fallthrough is a lone JUMP over its own target, and drops that JUMP.
+    bool ThreadSkippedJumps(AnalyzedFunction &func);
+
     // Resolves a branch whose operands are constants computed in its own block into a JUMP or nothing.
     bool FoldConstantBranches(AnalyzedFunction &func);
 
