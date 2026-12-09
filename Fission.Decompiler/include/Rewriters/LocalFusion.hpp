@@ -5,9 +5,13 @@
 #include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
 
+#include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
+#include <algorithm>
 #include <cctype>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,13 +29,32 @@ class LocalFusion : public ASTRewriter {
         // this statement list, so a body-list usage count can miss reads from it.
         if (m_tailScopeExpr)
             return;
+        m_names.clear();
+        m_ids.clear();
+        m_mentions.clear();
+        m_declarations.clear();
+        m_names.reserve(stmts.size());
+        m_ids.reserve(stmts.size());
+        for (const auto &statement : stmts) {
+            const auto id = static_cast<uint32_t>(m_ids.size());
+            m_ids.push_back(id);
+            auto &names = m_names.emplace_back();
+            CollectNames(statement, names);
+            for (const auto &name : names)
+                m_mentions[name].push_back(id);
+            if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
+                ++m_declarations[IdentifierName(declaration->identifier)];
+        }
+        // a fusion rewrites only its consumer, so the scan resumes at the statement now feeding that consumer
         bool changed = true;
         while (changed) {
             changed = false;
-            for (size_t i = 0; i + 1 < stmts.size(); ++i) {
+            for (size_t i = 0; i + 1 < stmts.size();) {
                 if (TryFuseAt(stmts, i)) {
                     changed = true;
-                    break;
+                    i = i == 0 ? 0 : i - 1;
+                } else {
+                    ++i;
                 }
             }
         }
@@ -39,6 +62,121 @@ class LocalFusion : public ASTRewriter {
 
   private:
     const std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
+    // the block being fused: per statement every name it may mention and a stable id (ids ascend in block order);
+    // per name the ids of statements that mentioned it (erased and stale ids are filtered on visit) and its declaration count
+    std::vector<boost::unordered_flat_set<std::string>> m_names;
+    std::vector<uint32_t> m_ids;
+    boost::unordered_flat_map<std::string, std::vector<uint32_t>> m_mentions;
+    boost::unordered_flat_map<std::string, size_t> m_declarations;
+
+    static void CollectNames(const std::shared_ptr<Expression> &expression, boost::unordered_flat_set<std::string> &names) {
+        if (!expression)
+            return;
+        if (const auto identifier = NodeCast<IdentifierExpressionNode>(expression)) {
+            if (identifier->identifier)
+                names.insert(identifier->identifier->name);
+            return;
+        }
+        if (const auto function = NodeCast<FunctionDeclarationNode>(expression)) {
+            names.insert(function->capturedNames.begin(), function->capturedNames.end());
+            return;
+        }
+        if (const auto call = NodeCast<CallExpressionNode>(expression)) {
+            CollectNames(call->callee, names);
+            for (const auto &argument : call->arguments)
+                CollectNames(argument, names);
+            for (const auto &result : call->rets)
+                CollectNames(result, names);
+            return;
+        }
+        if (const auto call = NodeCast<NameCallExpressionNode>(expression)) {
+            CollectNames(call->calledOn, names);
+            for (const auto &argument : call->arguments)
+                CollectNames(argument, names);
+            for (const auto &result : call->rets)
+                CollectNames(result, names);
+            return;
+        }
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectNames(child, names); });
+    }
+
+    static void CollectNames(const std::shared_ptr<Statement> &statement, boost::unordered_flat_set<std::string> &names) {
+        if (!statement)
+            return;
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
+            names.insert(function->capturedNames.begin(), function->capturedNames.end());
+            return;
+        }
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
+            CollectNames(declaration->identifier, names);
+            CollectNames(declaration->value, names);
+            return;
+        }
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
+            CollectNames(assignment->left, names);
+            CollectNames(assignment->right, names);
+            return;
+        }
+        if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(statement)) {
+            CollectNames(compound->left, names);
+            CollectNames(compound->right, names);
+            return;
+        }
+        if (const auto loop = NodeCast<ForNumericNode>(statement))
+            CollectNames(loop->loopVariable, names);
+        else if (const auto loop = NodeCast<ForGeneralNode>(statement))
+            for (const auto &binding : loop->loopVariables)
+                CollectNames(binding, names);
+        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CollectNames(expression, names); });
+        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                CollectNames(child, names);
+        });
+    }
+
+    // visits the statements in [from, to) that may mention the name, in block order or reversed; stops when `visit` returns false
+    template <typename Visit> bool ForEachMention(const std::string &name, size_t from, size_t to, bool backward, Visit &&visit) const {
+        const auto list = m_mentions.find(name);
+        if (list == m_mentions.end() || from >= to || from >= m_ids.size())
+            return true;
+        const auto &ids = list->second;
+        const auto first = std::lower_bound(ids.begin(), ids.end(), m_ids[from]);
+        const auto last = to >= m_ids.size() ? ids.end() : std::lower_bound(ids.begin(), ids.end(), m_ids[to]);
+        const auto at = [&](uint32_t id) -> std::optional<size_t> {
+            const auto slot = std::lower_bound(m_ids.begin(), m_ids.end(), id);
+            if (slot == m_ids.end() || *slot != id)
+                return std::nullopt;
+            const auto index = static_cast<size_t>(slot - m_ids.begin());
+            return m_names[index].contains(name) ? std::optional(index) : std::nullopt;
+        };
+        if (backward) {
+            for (auto it = last; it != first;)
+                if (const auto index = at(*--it); index && !visit(*index))
+                    return false;
+        } else {
+            for (auto it = first; it != last; ++it)
+                if (const auto index = at(*it); index && !visit(*index))
+                    return false;
+        }
+        return true;
+    }
+
+    void Fused(const std::vector<std::shared_ptr<Statement>> &stmts, size_t index) {
+        if (index + 1 >= m_names.size())
+            return;
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(stmts[index]))
+            --m_declarations[IdentifierName(declaration->identifier)];
+        auto previous = std::move(m_names[index + 1]);
+        m_names[index + 1].clear();
+        CollectNames(stmts[index + 1], m_names[index + 1]);
+        for (const auto &name : m_names[index + 1])
+            if (!previous.contains(name)) {
+                auto &ids = m_mentions[name];
+                ids.insert(std::lower_bound(ids.begin(), ids.end(), m_ids[index + 1]), m_ids[index + 1]);
+            }
+        m_names.erase(m_names.begin() + static_cast<std::ptrdiff_t>(index));
+        m_ids.erase(m_ids.begin() + static_cast<std::ptrdiff_t>(index));
+    }
     // fusion moves closures within a body but never drops one, so a body's capture answer stays valid
     std::map<std::pair<const void *, std::string>, bool> m_capturedMemo;
     std::map<std::pair<const void *, std::string>, size_t> m_readsMemo;
@@ -73,8 +211,10 @@ class LocalFusion : public ASTRewriter {
             entry->second = usage.reads;
         }
         Usage local;
-        for (const auto &statement : stmts)
-            CountStatement(statement, name, local);
+        ForEachMention(name, 0, stmts.size(), false, [&](size_t index) {
+            CountStatement(stmts[index], name, local);
+            return true;
+        });
         return entry->second > local.reads;
     }
 
@@ -789,18 +929,19 @@ class LocalFusion : public ASTRewriter {
         // nothing observable before it.
         if (!movable && !IsFirstEvaluatedRead(stmts[index + 1], name))
             return false;
+        // statements that may mention the name besides the definition and its consumer
         if (fromAssignment) {
             // An assignment to a temp that still has a declaration in this block is a rebind of that
             // local, not a fresh temporary: the source declared it and the store is its use.
-            for (const auto &statement : stmts)
-                if (const auto declaration = NodeCast<VariableDeclarationNode>(statement);
-                    declaration && IdentifierName(declaration->identifier) == name)
-                    return false;
+            if (const auto declarations = m_declarations.find(name); declarations != m_declarations.end() && declarations->second != 0)
+                return false;
             // a value read before this write in the block (or by the write itself) is carried, e.g. across loop iterations
             Usage before;
             CountExpression(sourceValue, name, before, true);
-            for (size_t other = 0; other < index; ++other)
+            ForEachMention(name, 0, index, true, [&](size_t other) {
                 CountStatement(stmts[other], name, before);
+                return before.reads == 0;
+            });
             if (before.reads != 0)
                 return false;
         }
@@ -833,23 +974,26 @@ class LocalFusion : public ASTRewriter {
         // register holds then, which is safe only after an unconditional overwrite of this binding.
         size_t rebind = 0;
         if (consumerRedeclares) {
-            for (size_t other = 0; other < index; ++other) {
-                Usage usage;
-                CountStatement(stmts[other], name, usage);
-                if (usage.reads != 0 || usage.writes != 0 || usage.captured)
-                    return false;
-            }
+            if (!ForEachMention(name, 0, index, false, [&](size_t other) {
+                    Usage usage;
+                    CountStatement(stmts[other], name, usage);
+                    return usage.reads == 0 && usage.writes == 0 && !usage.captured;
+                }))
+                return false;
         } else if (StatementInspectsName(stmts[index + 1], name)) {
-            for (size_t other = index + 2; other < stmts.size(); ++other) {
+            bool clean = true;
+            ForEachMention(name, index + 2, stmts.size(), false, [&](size_t other) {
                 if (IsDirectOverwrite(stmts[other], name)) {
                     rebind = other;
-                    break;
+                    return false;
                 }
                 Usage usage;
                 CountStatement(stmts[other], name, usage);
-                if (usage.reads != 0 || usage.writes != 0 || usage.captured)
-                    return false;
-            }
+                clean = usage.reads == 0 && usage.writes == 0 && !usage.captured;
+                return clean;
+            });
+            if (!clean)
+                return false;
         } else {
             // `local t = expr; target = t` is the source shape `target = expr`; a later temp rebind is
             // not a read of this binding. Other consumers keep the no-other-mention rule: a declaration
@@ -858,19 +1002,22 @@ class LocalFusion : public ASTRewriter {
             if (const auto nextAssignment = NodeCast<AssignmentStatementNode>(stmts[index + 1]); nextAssignment && nextAssignment->right)
                 consumerStoresTemp = IdentifierName(nextAssignment->right) == name;
             const bool allowRebind = fromAssignment || consumerStoresTemp;
-            for (size_t other = 0; other < stmts.size(); ++other) {
+            bool clean = true;
+            ForEachMention(name, 0, stmts.size(), false, [&](size_t other) {
                 if (other == index || other == index + 1)
-                    continue;
+                    return true;
                 // A rebind ends this binding's lifetime; later reads belong to the new value.
                 if (allowRebind && other > index + 1 && IsDirectOverwrite(stmts[other], name)) {
                     rebind = other;
-                    break;
+                    return false;
                 }
                 Usage usage;
                 CountStatement(stmts[other], name, usage);
-                if (usage.reads != 0 || usage.writes != 0 || usage.captured)
-                    return false;
-            }
+                clean = usage.reads == 0 && usage.writes == 0 && !usage.captured;
+                return clean;
+            });
+            if (!clean)
+                return false;
         }
 
         if (fromAssignment && (CapturedInFunction(std::static_pointer_cast<AssignmentStatementNode>(stmts[index])->left, name) || ReadOutside(stmts, name)))
@@ -883,6 +1030,7 @@ class LocalFusion : public ASTRewriter {
         if (!fromAssignment && rebind != 0) {
             if (const auto assignment = NodeCast<AssignmentStatementNode>(stmts[rebind])) {
                 stmts[rebind] = Fission::MakeShared<VariableDeclarationNode>(assignment->left, assignment->right);
+                ++m_declarations[name];
             } else if (const auto expression = NodeCast<ExpressionStatementNode>(stmts[rebind])) {
                 if (const auto call = NodeCast<CallExpressionNode>(expression->expression))
                     call->bIsLocalDeclaration = true;
@@ -890,6 +1038,7 @@ class LocalFusion : public ASTRewriter {
                     method->bIsLocalDeclaration = true;
             }
         }
+        Fused(stmts, index);
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));
         std::erase_if(m_readsMemo, [&](const auto &entry) { return entry.first.second == name; });
         return true;
