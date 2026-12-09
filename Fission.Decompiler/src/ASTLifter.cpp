@@ -1636,10 +1636,29 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                 for (const auto &[mergeRef, merge] : analyzedFunction.definitionMap) {
                                     if (mergeRef.regIndex != reg || !merge || merge->operation != LiftedOperation::PHI || !capturedVersions.contains(mergeRef.version))
                                         continue;
+                                    // at O0 the merge reaches the write through single-use temporaries
                                     const auto readsMerge = [&] {
-                                        return std::any_of(captured->operands.begin() + 1, captured->operands.end(), [&](const LiftedOperand &read) {
-                                            return read.type == LiftedOperandType::Register && read.value.reg == reg && read.ssaVersion == mergeRef.version;
-                                        });
+                                        std::vector<const LiftedInstruction *> pending{captured};
+                                        for (int steps = 0; !pending.empty() && steps < 32; ++steps) {
+                                            const auto *reader = pending.back();
+                                            pending.pop_back();
+                                            for (size_t i = 1; i < reader->operands.size(); ++i) {
+                                                const auto &read = reader->operands[i];
+                                                if (read.type != LiftedOperandType::Register)
+                                                    continue;
+                                                if (read.value.reg == reg) {
+                                                    if (read.ssaVersion == mergeRef.version)
+                                                        return true;
+                                                    continue;
+                                                }
+                                                const auto users = analyzedFunction.users.find(SSARef{static_cast<uint8_t>(read.value.reg), read.ssaVersion});
+                                                const auto *temporary = analyzedFunction.GetDefinition(read);
+                                                if (temporary && temporary->operation != LiftedOperation::PHI && users != analyzedFunction.users.end() &&
+                                                    users->second.size() == 1)
+                                                    pending.push_back(temporary);
+                                            }
+                                        }
+                                        return false;
                                     };
                                     const auto carriesWrite = [&] {
                                         const int32_t owner = DefinitionBlock(merge);

@@ -1499,6 +1499,42 @@ print(pcall(f, 3, 4)))LUA";
     CheckTraceWith(source, 1, 2, flags);
 }
 
+TEST_CASE("An outer-iteration local captured in an inner loop through temporaries is declared in the outer body", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b)
+    local d = (b + b)
+    local hs = {}
+    local acc = setmetatable({}, {})
+    local r = 0
+    repeat
+        local m = d
+        local g = 0
+        repeat
+            g += 1
+            local bn = b
+            m = (m * 7 + d) % 9973
+            a = (a * 31 + bn) % 9973
+            local function mv(x)
+                return m
+            end
+            hs[#hs + 1] = mv
+            m = m + 1
+            local ms = function(x)
+                local row = { a }
+                return 1.5
+            end
+            d = (d * 3 + ms(g)) % 9973
+        until g >= 3
+    until m > (a - b)
+    for i = 1, #hs do
+        d = (d * 7 + hs[i](i)) % 9973
+    end
+    return d
+end
+print(pcall(f, -2.5, 3)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 0, 0, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
