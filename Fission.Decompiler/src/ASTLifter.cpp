@@ -4649,7 +4649,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     ) {
                         uint32_t resolved = ResolveLoopExitFromLatch(m_currentFunction->basicBlocks, *block.loopLatch, block.dwBlockId);
                         boost::unordered_flat_set<uint32_t> exitChain;
-                        while (resolved < m_currentFunction->basicBlocks.size()) {
+                        // a jump bridge that is this region's stop ends the chain, or the walk runs past the merge
+                        while (resolved < m_currentFunction->basicBlocks.size() && resolved != stopBlockId) {
                             if (!exitChain.insert(resolved).second) {
                                 resolved = InvalidBlockId;
                                 break;

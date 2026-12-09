@@ -1431,6 +1431,34 @@ print(pcall(f, 1, 3)))LUA";
     CheckTraceWith(source, 1, 2, flags);
 }
 
+TEST_CASE("A for loop ending an arm stops at the arm's jump-bridge merge", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function c1(a, b) end
+local function f(a, b)
+    local d = (((1.5 + -1) + b) - 255)
+    local rl = function(x) return d + x end
+    if c1(d - b, b) == (13 or (b % 9973)) then
+        local p = 0
+        repeat
+            p += 1
+            local function h(x)
+                local t = { tostring(if x >= p then d else x) }
+            end
+        until p >= 2 or ch % 3 == 0
+        if not (((d <= b or b == b) and (d == 1.5 or (1 <= d) == (-1 < p)))) then
+            for i = 1, 4 do
+                local h = function() end
+            end
+        elseif ((a + p) - d) % 4 == 0 then
+        end
+    elseif b > rl(a) then
+    end
+    return d, 7, (math.ceil(bit32.band(b % 256, 15)) or ((a * b) + (d + b)))
+end
+print(pcall(f, 3, 4)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 1, 1, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
