@@ -2292,6 +2292,13 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
         default:
             break;
         }
+        // a closure (or metamethod) `def` runs reads a by-reference captured local through its cell
+        if (const auto written = m_defsByInstruction.find(&insts[k]);
+            written != m_defsByInstruction.end() && (CanOperationRaise(def->operation) || def->operation == LiftedOperation::CALL || def->operation == LiftedOperation::CALLFB) &&
+            std::ranges::any_of(written->second, [&](const SSARef &ref) { return m_referenceCapturedValues.contains(ref); })) {
+            ExplainKeep(def, "intervening write to a captured local", use, &insts[k]);
+            return true;
+        }
         if (defValue && RendersAfter(insts[k], *defValue, directUse)) {
             k = constructorEnd(k);
             continue;

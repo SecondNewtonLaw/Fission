@@ -1485,6 +1485,20 @@ print(pcall(f, 3, 4)))LUA";
     CheckTraceWith(source, 0, 0, flags);
 }
 
+TEST_CASE("A call reading a captured local is not moved past a write to it", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b)
+    local s = #`{b}:{a}` - a
+    local get = function(x)
+        return a
+    end
+    s, a = -(-(get(b))), s
+    return s, a
+end
+print(pcall(f, 3, 4)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 1, 2, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
