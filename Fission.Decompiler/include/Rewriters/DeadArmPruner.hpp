@@ -11,12 +11,15 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
 #include "Rewriters/ConstLocalMarker.hpp"
+#include "Rewriters/DeclarationHoister.hpp"
+#include "SourceGenerator/Generator.hpp"
 #include "SafetyGuard.hpp"
 
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <cmath>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <variant>
@@ -34,8 +37,15 @@ class DeadArmPruner {
 
   private:
     using Constant = std::variant<std::monostate, bool, double, std::string>;
-    // a binding's literal value, or nullopt for one that is not a known constant
-    std::vector<std::unordered_map<std::string, std::optional<Constant>>> m_scopes;
+    struct Binding {
+        // the literal it holds, when it is a known constant
+        std::optional<Constant> value;
+        // nothing writes it after its declaration
+        bool fixed = false;
+        // what a test inside a guarded arm already established about it
+        std::optional<bool> truthy;
+    };
+    std::vector<std::unordered_map<std::string, Binding>> m_scopes;
     boost::unordered_flat_set<const bool *> m_unwritten;
 
     static bool Truthy(const Constant &value) {
@@ -52,16 +62,16 @@ class DeadArmPruner {
         return id && id->identifier && !id->identifier->bIsGlobal ? &id->identifier->name : nullptr;
     }
 
-    std::optional<Constant> Lookup(const std::string &name) const {
+    const Binding *Find(const std::string &name) const {
         for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
             if (const auto found = scope->find(name); found != scope->end())
-                return found->second;
-        return std::nullopt;
+                return &found->second;
+        return nullptr;
     }
 
-    void Bind(const std::shared_ptr<Expression> &target, std::optional<Constant> value = std::nullopt) {
+    void Bind(const std::shared_ptr<Expression> &target, std::optional<Constant> value = std::nullopt, const bool fixed = false) {
         if (const auto *name = NameOf(target)) {
-            m_scopes.back()[*name] = std::move(value);
+            m_scopes.back()[*name] = Binding{std::move(value), fixed, std::nullopt};
             return;
         }
         ForEachSubExpression(target, [&](const std::shared_ptr<Expression> &child) { Bind(child); });
@@ -78,8 +88,10 @@ class DeadArmPruner {
             return Constant{literal->value};
         if (AsLiteral<NilLiteralNode>(expression))
             return Constant{std::monostate{}};
-        if (const auto *name = NameOf(expression))
-            return Lookup(*name);
+        if (const auto *name = NameOf(expression)) {
+            const auto *binding = Find(*name);
+            return binding ? binding->value : std::nullopt;
+        }
         if (const auto unary = NodeCast<UnaryExpressionNode>(expression)) {
             const auto operand = Evaluate(unary->operand);
             if (!operand)
@@ -172,6 +184,10 @@ class DeadArmPruner {
         residue = nullptr;
         if (const auto value = Evaluate(expression))
             return Truthy(*value);
+        if (const auto *name = NameOf(expression)) {
+            const auto *binding = Find(*name);
+            return binding ? binding->truthy : std::nullopt;
+        }
         if (const auto unary = NodeCast<UnaryExpressionNode>(expression); unary && unary->op == "not ") {
             const auto inner = Decide(unary->operand, residue);
             return inner ? std::optional{!*inner} : std::nullopt;
@@ -212,18 +228,77 @@ class DeadArmPruner {
         return std::nullopt;
     }
 
-    // a test kept only for what evaluating it does
-    static std::shared_ptr<Statement> Residue(std::shared_ptr<Expression> residue) {
+    // a test kept only for what evaluating it does; `local _` unless that would shadow a `_` read later
+    static std::shared_ptr<Statement> Residue(std::shared_ptr<Expression> residue, const bool underscoreFree) {
         while (const auto unary = NodeCast<UnaryExpressionNode>(residue)) {
             if (unary->op != "not ")
                 break;
             residue = unary->operand;
         }
+        if (underscoreFree)
+            return Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>("_")), residue);
         auto test = Fission::MakeShared<IfStatementNode>();
         test->condition = std::move(residue);
         test->thenBranch = Fission::MakeShared<BlockStatementNode>();
         test->elseBranch = Fission::MakeShared<BlockStatementNode>();
         return test;
+    }
+
+    // the one iteration's loop variable value of a numeric `for` whose constant range runs exactly once
+    std::optional<double> SingleIteration(const ForNumericNode &loop) const {
+        const auto start = Evaluate(loop.startVariable), limit = Evaluate(loop.maxIncreased);
+        const auto step = loop.increaseBy ? Evaluate(loop.increaseBy) : std::optional<Constant>{1.0};
+        if (!start || !limit || !step)
+            return std::nullopt;
+        const auto *a = std::get_if<double>(&*start), *b = std::get_if<double>(&*limit), *c = std::get_if<double>(&*step);
+        if (!a || !b || !c || !std::isfinite(*a) || !std::isfinite(*b) || !std::isfinite(*c))
+            return std::nullopt;
+        if ((*c > 0 && *a <= *b && *a + *c > *b) || (*c < 0 && *a >= *b && *a + *c < *b))
+            return *a;
+        return std::nullopt;
+    }
+
+    // a `break` or `continue` that leaves the loop whose body this is, rather than one nested in it
+    static bool LeavesLoop(const std::vector<std::shared_ptr<Statement>> &body) {
+        for (const auto &statement : body) {
+            if (!statement)
+                continue;
+            if (statement->nodeKind == ASTNodeKind::BreakStatement || statement->nodeKind == ASTNodeKind::ContinueStatement)
+                return true;
+            if (const auto branch = NodeCast<IfStatementNode>(statement);
+                branch && ((branch->thenBranch && LeavesLoop(branch->thenBranch->body)) || (branch->elseBranch && LeavesLoop(branch->elseBranch->body))))
+                return true;
+            if (const auto block = NodeCast<BlockStatementNode>(statement); block && LeavesLoop(block->body))
+                return true;
+        }
+        return false;
+    }
+
+    static std::string Render(const std::vector<std::shared_ptr<Statement>> &body) {
+        SourceGenerator generator;
+        for (const auto &statement : body)
+            if (statement)
+                statement->Accept(&generator);
+        return generator.buffer.str();
+    }
+
+    // places a block that runs exactly once where the statement that held it was; true when nothing after it can run
+    static bool Splice(std::vector<std::shared_ptr<Statement>> &kept, std::vector<std::shared_ptr<Statement>> &body) {
+        // nothing after an arm that always leaves can run, and Luau rejects it after a bare `return`
+        const auto last = body.empty() ? nullptr : body.back();
+        const bool leaves = last && (last->nodeKind == ASTNodeKind::ReturnExpression || last->nodeKind == ASTNodeKind::BreakStatement ||
+                                     last->nodeKind == ASTNodeKind::ContinueStatement);
+        // a trailing exit ends this block, so only what comes before it can be stranded
+        if (NeedsScope(std::span<const std::shared_ptr<Statement>>(body).first(body.size() - (leaves ? 1 : 0)))) {
+            auto scope = Fission::MakeShared<BlockStatementNode>();
+            scope->body = std::move(body);
+            scope->bEmitAsDoBlock = true;
+            kept.push_back(std::move(scope));
+        } else {
+            for (auto &inner : body)
+                kept.push_back(std::move(inner));
+        }
+        return leaves;
     }
 
     // a numeric `for` whose constant range runs no iteration
@@ -247,7 +322,7 @@ class DeadArmPruner {
             if (!value)
                 break;
             if (const auto *name = NameOf(declaration->identifier))
-                scope.try_emplace(*name, value);
+                scope.try_emplace(*name, Binding{value, false, std::nullopt});
             else
                 break;
         }
@@ -301,8 +376,29 @@ class DeadArmPruner {
         m_scopes.pop_back();
     }
 
-    void WalkScoped(const std::shared_ptr<BlockStatementNode> &block, const std::vector<std::shared_ptr<Expression>> &bindings = {}) {
-        m_scopes.emplace_back();
+    // the name a test reads directly, and whether it holds when the test passes
+    const std::string *Tested(const std::shared_ptr<Expression> &condition, bool &holds) const {
+        holds = true;
+        auto tested = condition;
+        while (const auto unary = NodeCast<UnaryExpressionNode>(tested)) {
+            if (unary->op != "not ")
+                return nullptr;
+            holds = !holds;
+            tested = unary->operand;
+        }
+        const auto *name = NameOf(tested);
+        const auto *binding = name ? Find(*name) : nullptr;
+        return binding && binding->fixed ? name : nullptr;
+    }
+
+    void WalkScoped(const std::shared_ptr<BlockStatementNode> &block, const std::vector<std::shared_ptr<Expression>> &bindings = {},
+                    const std::string *known = nullptr, const bool truthy = false) {
+        auto &scope = m_scopes.emplace_back();
+        if (known) {
+            Binding fact = *Find(*known);
+            fact.truthy = truthy;
+            scope.emplace(*known, std::move(fact));
+        }
         for (const auto &binding : bindings)
             Bind(binding);
         if (block)
@@ -317,7 +413,7 @@ class DeadArmPruner {
     }
 
     // splicing an arm in place leaks its locals and can strand a `return` or `break` mid-block
-    static bool NeedsScope(const std::vector<std::shared_ptr<Statement>> &body) {
+    static bool NeedsScope(const std::span<const std::shared_ptr<Statement>> body) {
         for (const auto &statement : body) {
             if (!statement)
                 continue;
@@ -351,14 +447,19 @@ class DeadArmPruner {
     template <typename Call> void BindCallResults(Call &call) {
         if (call.bIsLocalDeclaration)
             for (const auto &ret : call.rets)
-                Bind(ret);
+                Bind(ret, std::nullopt, m_unwritten.contains(&call.bConst));
     }
 
     void WalkBlock(std::vector<std::shared_ptr<Statement>> &body) {
         std::vector<std::shared_ptr<Statement>> kept;
         kept.reserve(body.size());
         bool unreachable = false;
-        for (auto &statement : body) {
+        for (size_t index = 0; index < body.size(); ++index) {
+            auto &statement = body[index];
+            const auto residueOf = [&](const std::shared_ptr<Expression> &residue) {
+                return Residue(residue, std::none_of(body.begin() + static_cast<std::ptrdiff_t>(index) + 1, body.end(),
+                                                     [](const std::shared_ptr<Statement> &later) { return DeclarationHoister::Mentions(later, "_"); }));
+            };
             Fission::CheckDecompileDeadline();
             if (unreachable)
                 break;
@@ -374,27 +475,25 @@ class DeadArmPruner {
                 if (const auto condition = Decide(branch->condition, residue)) {
                     const auto chosen = *condition ? branch->thenBranch : branch->elseBranch;
                     if (residue)
-                        kept.push_back(Residue(residue));
+                        kept.push_back(residueOf(residue));
                     if (!chosen || chosen->body.empty())
                         continue;
                     WalkScoped(chosen);
-                    // nothing after an arm that always leaves can run, and Luau rejects it after a bare `return`
-                    const auto last = chosen->body.empty() ? nullptr : chosen->body.back();
-                    unreachable = last && (last->nodeKind == ASTNodeKind::ReturnExpression || last->nodeKind == ASTNodeKind::BreakStatement ||
-                                           last->nodeKind == ASTNodeKind::ContinueStatement);
-                    if (NeedsScope(chosen->body)) {
-                        auto scope = Fission::MakeShared<BlockStatementNode>();
-                        scope->body = std::move(chosen->body);
-                        scope->bEmitAsDoBlock = true;
-                        kept.push_back(std::move(scope));
-                    } else {
-                        for (auto &inner : chosen->body)
-                            kept.push_back(std::move(inner));
-                    }
+                    unreachable = Splice(kept, chosen->body);
                     continue;
                 }
-                WalkScoped(branch->thenBranch);
-                WalkScoped(branch->elseBranch);
+                bool holds = true;
+                const auto *known = Tested(branch->condition, holds);
+                WalkScoped(branch->thenBranch, {}, known, holds);
+                WalkScoped(branch->elseBranch, {}, known, !holds);
+                // both arms do the same: only evaluating the test is left
+                if (branch->thenBranch && branch->elseBranch && !branch->thenBranch->body.empty() &&
+                    branch->thenBranch->body.size() == branch->elseBranch->body.size() && Render(branch->thenBranch->body) == Render(branch->elseBranch->body)) {
+                    if (!Pure(branch->condition))
+                        kept.push_back(residueOf(branch->condition));
+                    unreachable = Splice(kept, branch->thenBranch->body);
+                    continue;
+                }
                 break;
             }
             case ASTNodeKind::WhileStatement: {
@@ -406,11 +505,24 @@ class DeadArmPruner {
                 m_scopes.pop_back();
                 if (entered && !*entered) {
                     if (residue)
-                        kept.push_back(Residue(residue));
+                        kept.push_back(residueOf(residue));
                     continue;
                 }
                 WalkScoped(loop->body);
                 TrimContinue(loop->body);
+                // `while flag do ... flag = false end` entered with `flag` set runs its body once
+                if (entered && *entered && !residue && loop->body && !loop->body->body.empty() && !LeavesLoop(loop->body->body)) {
+                    const auto *flag = NameOf(loop->condition);
+                    const auto reset = NodeCast<AssignmentStatementNode>(loop->body->body.back());
+                    const auto *target = reset ? NameOf(reset->left) : nullptr;
+                    const auto cleared = reset ? Evaluate(reset->right) : std::nullopt;
+                    if (flag && target && *flag == *target && cleared && !Truthy(*cleared) &&
+                        std::none_of(loop->body->body.begin(), loop->body->body.end() - 1,
+                                     [&](const std::shared_ptr<Statement> &inner) { return DeclarationHoister::Mentions(inner, *flag); })) {
+                        unreachable = Splice(kept, loop->body->body);
+                        continue;
+                    }
+                }
                 break;
             }
             case ASTNodeKind::RepeatStatement: {
@@ -433,6 +545,15 @@ class DeadArmPruner {
                     continue;
                 WalkScoped(loop->lpLoopBody, {loop->loopVariable});
                 TrimContinue(loop->lpLoopBody);
+                if (const auto only = SingleIteration(*loop); only && loop->lpLoopBody && !LeavesLoop(loop->lpLoopBody->body)) {
+                    std::vector<std::shared_ptr<Statement>> once;
+                    once.reserve(loop->lpLoopBody->body.size() + 1);
+                    once.push_back(Fission::MakeShared<VariableDeclarationNode>(loop->loopVariable, Fission::MakeShared<NumberLiteralNode>(*only)));
+                    for (auto &inner : loop->lpLoopBody->body)
+                        once.push_back(std::move(inner));
+                    unreachable = Splice(kept, once);
+                    continue;
+                }
                 break;
             }
             case ASTNodeKind::ForGeneral: {
@@ -447,7 +568,7 @@ class DeadArmPruner {
             case ASTNodeKind::FunctionDeclarationNode: {
                 const auto function = std::static_pointer_cast<FunctionDeclarationNode>(subject);
                 if (function->bIsLocalDeclaration)
-                    m_scopes.back()[function->functionName] = std::nullopt;
+                    m_scopes.back()[function->functionName] = Binding{};
                 WalkFunction(*function);
                 break;
             }
@@ -455,9 +576,10 @@ class DeadArmPruner {
                 const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(subject);
                 Simplify(declaration->value);
                 std::optional<Constant> value;
-                if (declaration->value && m_unwritten.contains(&declaration->bConst))
+                const bool fixed = declaration->value && m_unwritten.contains(&declaration->bConst);
+                if (fixed)
                     value = Evaluate(declaration->value);
-                Bind(declaration->identifier, std::move(value));
+                Bind(declaration->identifier, std::move(value), fixed);
                 break;
             }
             case ASTNodeKind::BlockStatement:
