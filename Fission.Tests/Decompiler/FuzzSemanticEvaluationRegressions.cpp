@@ -12,6 +12,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <cctype>
 #include <cstring>
+#include <regex>
 #include <string>
 
 static void EnableLuauFFlagsOnce() {
@@ -404,8 +405,9 @@ end, true;
     REQUIRE(Recompiles(result.decompilationOutput, &error));
     INFO("recompile error: " << error);
     CHECK(result.decompilationOutput.find("while true do") == std::string::npos);
-    const auto untilFunction = result.decompilationOutput.find("until function");
-    REQUIRE(untilFunction != std::string::npos);
+    std::smatch untilMatch;
+    REQUIRE(std::regex_search(result.decompilationOutput, untilMatch, std::regex(R"(until [^\n]*function\()")));
+    const auto untilFunction = static_cast<size_t>(untilMatch.position(0));
     CHECK(result.decompilationOutput.find("return function(", untilFunction) != std::string::npos);
     const bool hasStrandedConditionClosure =
         result.decompilationOutput.find("local function anon_") != std::string::npos && result.decompilationOutput.find("_2(") != std::string::npos;

@@ -555,6 +555,25 @@ class DeadArmPruner {
             ++tests;
         }
         const auto prefix = std::span(body).first(body.size() - tests);
+        // a last `if c then <leave> end` whose arm reads nothing the body declares: repeat until c, then leave
+        if (tests == 0 && body.size() > 1 && !LeavesLoop(std::span(body).first(body.size() - 1)) &&
+            !NeedsScope(std::span(body).first(body.size() - 1))) {
+            const auto guard = Guard(body.back());
+            auto *exit = guard ? &guard->thenBranch->body : nullptr;
+            const auto &last = exit ? exit->back() : nullptr;
+            if (exit && (IsBreak(last) || (last && last->nodeKind == ASTNodeKind::ReturnExpression)) &&
+                !LeavesLoop(std::span(*exit).first(exit->size() - 1))) {
+                auto repeat = Fission::MakeShared<RepeatStatementNode>();
+                repeat->body = Fission::MakeShared<BlockStatementNode>();
+                repeat->body->body.assign(body.begin(), body.end() - 1);
+                repeat->condition = guard->condition;
+                kept.push_back(std::move(repeat));
+                if (IsBreak(exit->back()))
+                    exit->pop_back();
+                unreachable = Splice(kept, *exit);
+                return true;
+            }
+        }
         if (tests == 0 || LeavesLoop(prefix))
             return false;
         auto repeat = Fission::MakeShared<RepeatStatementNode>();
@@ -832,6 +851,15 @@ class DeadArmPruner {
                 TrimContinue(loop->body);
                 Simplify(loop->condition);
                 m_scopes.pop_back();
+                // `if c then break end` right before `until d`, with nothing able to skip it, is `until c or d`
+                while (loop->body && loop->condition && !loop->body->body.empty()) {
+                    const auto guard = Guard(loop->body->body.back());
+                    if (!guard || guard->thenBranch->body.size() != 1 || !IsBreak(guard->thenBranch->body.front()) ||
+                        LeavesLoop(std::span(loop->body->body).first(loop->body->body.size() - 1)))
+                        break;
+                    loop->condition = Fission::MakeShared<BinaryExpressionNode>("or", guard->condition, loop->condition);
+                    loop->body->body.pop_back();
+                }
                 break;
             }
             case ASTNodeKind::ForNumeric: {

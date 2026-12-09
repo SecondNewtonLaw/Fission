@@ -2057,6 +2057,7 @@ TEST_CASE("Arms decided by literals and never-written locals are dropped, ones d
                                "local acc = n\nif box < box then\n    acc += 1\nelse\n    acc += 1\nend\n"
                                "local again = true\nwhile again do\n    acc *= 2\n    again = false\nend\n"
                                "for i = 1, 1 do\n    acc += i\nend\n"
+                               "local k = n\nrepeat\n    k += 1\n    acc += k\n    if k >= 3 then\n        break\n    end\nuntil acc > 1000\n"
                                "print(first, f(), acc)";
     const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
     for (const int opt : {0, 1}) {
@@ -2068,6 +2069,7 @@ TEST_CASE("Arms decided by literals and never-written locals are dropped, ones d
         CHECK(output.find("return 2") == std::string::npos);
         CHECK(output.find("while") == std::string::npos);
         CHECK(output.find("for ") == std::string::npos);
+        CHECK(output.find("break") == std::string::npos);
         CheckTraceWith(source, opt, 1, flags);
     }
 }
