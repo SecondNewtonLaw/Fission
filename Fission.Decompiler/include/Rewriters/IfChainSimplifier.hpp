@@ -19,6 +19,7 @@
 class IfChainSimplifier : public ASTRewriter {
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        FlattenScopedGuardElse(stmts);
         HoistSharedReturn(stmts);
         Simplify(stmts);
         const bool functionBody = m_functionStack.empty() ? m_root == &stmts : &m_functionStack.back()->lpFunctionBody->body == &stmts;
@@ -106,6 +107,60 @@ class IfChainSimplifier : public ASTRewriter {
 
   private:
     const std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
+
+    static bool Mentions(const std::shared_ptr<Expression> &expression, const std::string &name) {
+        if (!expression)
+            return false;
+        if (const auto identifier = NodeCast<IdentifierExpressionNode>(expression); identifier && identifier->identifier && identifier->identifier->name == name)
+            return true;
+        if (const auto function = NodeCast<FunctionDeclarationNode>(expression); function && function->capturedNames.contains(name))
+            return true;
+        bool found = false;
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { found = found || Mentions(child, name); });
+        return found;
+    }
+
+    static bool StatementMentions(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        if (!statement)
+            return false;
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement); function && function->capturedNames.contains(name))
+            return true;
+        bool found = false;
+        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { found = found || Mentions(expression, name); });
+        ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                found = found || StatementMentions(child, name);
+        });
+        return found;
+    }
+
+    // `if c then break else B end; rest`: rest runs only after B, and reads B's locals as the source's flat body did
+    void FlattenScopedGuardElse(std::vector<std::shared_ptr<Statement>> &stmts) const {
+        for (size_t i = 0; i < stmts.size(); ++i) {
+            const auto branch = NodeCast<IfStatementNode>(stmts[i]);
+            if (!branch || !branch->thenBranch || !branch->elseBranch || branch->thenBranch->body.empty())
+                continue;
+            const auto &exit = branch->thenBranch->body.back();
+            if (!NodeCast<BreakStatementNode>(exit) && !NodeCast<ContinueStatementNode>(exit) && !NodeCast<ReturnStatementNode>(exit))
+                continue;
+            const bool readAfter = std::ranges::any_of(branch->elseBranch->body, [&](const std::shared_ptr<Statement> &statement) {
+                std::string name;
+                if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
+                    if (const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier); identifier && identifier->identifier)
+                        name = identifier->identifier->name;
+                if (const auto function = NodeCast<FunctionDeclarationNode>(statement); function && function->bIsLocalDeclaration)
+                    name = function->functionName;
+                return !name.empty() && (Mentions(m_tailScopeExpr, name) || std::any_of(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end(), [&](const auto &later) {
+                                             return StatementMentions(later, name);
+                                         }));
+            });
+            if (!readAfter)
+                continue;
+            const auto rest = std::move(branch->elseBranch->body);
+            branch->elseBranch.reset();
+            stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), rest.begin(), rest.end());
+        }
+    }
 
     // Luau threads an arm's closing `if c then A end` straight to the loop latch, the same jump as a
     // `continue` guard; inside an arm that ends the iteration the plain if is the source shape.

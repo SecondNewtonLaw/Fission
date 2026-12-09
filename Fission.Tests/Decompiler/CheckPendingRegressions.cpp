@@ -1659,6 +1659,34 @@ print(pcall(scanGain3, 3, 4)))LUA";
     CheckTraceWith(source, 1, 1, flags);
 }
 
+TEST_CASE("A guard's else arm declaring locals read after it is flattened into the loop body", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b)
+    local s = 0
+    local l = 5
+    repeat
+        s += 1
+        local r = math.floor(s * 2)
+        b = (b * 3 + a) % 9973
+        if (3 - (s - 64)) < l then
+            break
+        end
+        local g = function(x)
+            l -= 1
+            return x + r
+        end
+        b = (b * 31 + g(l - b)) % 9973
+        local function h(y, ...)
+            return g(y + 1)
+        end
+    until s >= 3 or ((a - 3) > r) == (h(b) > g(l))
+    return b, s
+end
+print(pcall(f, 3, 4))
+print(pcall(f, 300, 4)))LUA";
+    for (const int opt : {0, 1, 2})
+        CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
