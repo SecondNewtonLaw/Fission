@@ -1586,6 +1586,30 @@ print(pcall(f, -2, 4)))LUA";
     CheckTraceWith(source, 1, 1, flags);
 }
 
+TEST_CASE("A comparison against a merged value keeps its operand order for __eq", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local log = {}
+local meta = {}
+meta.__eq = function(l, r) table.insert(log, l.n .. r.n) return false end
+local function P(n) return setmetatable({ n = n }, meta) end
+local function f(a, b)
+    local t = P("t")
+    local m = P("m")
+    pcall(function()
+        local n = P("n")
+        if a == nil then
+            t = n
+        elseif (b ~= (if t == a then m else n)) == ((m == t) == (n == t)) then
+            return 1
+        end
+    end)
+    return 2
+end
+print(pcall(f, P("a"), P("b")))
+print(table.concat(log, ",")))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 1, 1, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

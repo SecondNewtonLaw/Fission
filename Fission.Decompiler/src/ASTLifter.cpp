@@ -2427,7 +2427,14 @@ std::shared_ptr<Expression> ASTLifter::LiftCondition(const LiftedInstruction *in
         if (a.type == LiftedOperandType::Register && b.type == LiftedOperandType::Register) {
             const auto *da = m_currentFunction->GetDefinition(a);
             const auto *db = m_currentFunction->GetDefinition(b);
-            if (da && db && da->instructionIndex > db->instructionIndex && ShouldInline(da) && ShouldInline(db)) {
+            // a merged value is complete where its merge block starts
+            const auto evaluatedAt = [&](const LiftedInstruction *definition) {
+                if (definition->operation != LiftedOperation::PHI)
+                    return definition->instructionIndex;
+                const int32_t merge = DefinitionBlock(definition);
+                return merge >= 0 && m_currentFunction->basicBlocks[merge].lpHead ? m_currentFunction->basicBlocks[merge].lpHead->instructionIndex : -1;
+            };
+            if (da && db && evaluatedAt(da) > evaluatedAt(db) && ShouldInline(da) && ShouldInline(db)) {
                 auto left = LiftExpression(b);
                 auto right = LiftExpression(a);
                 return Fission::MakeShared<BinaryExpressionNode>(mirrored, left, right);
