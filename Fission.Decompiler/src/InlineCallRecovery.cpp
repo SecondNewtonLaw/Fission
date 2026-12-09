@@ -448,8 +448,13 @@ static std::optional<Recovery> RecoverRegion(
             // a call rebuilt from a body nested in this one is this body's own work, never the caller's
             const auto at = static_cast<size_t>(body[b]->instructionIndex);
             const bool nestedCall = at < function.recoveredCallAt.size() && function.recoveredCallAt[at] >= 0;
-            if (b >= matchedEnd && body[b]->instructionIndex > lo && !nestedCall)
-                return RecoverRegion(analyzed, chain, map, state, source, lo, body[b]->instructionIndex - 1, frame);
+            if (b >= matchedEnd && body[b]->instructionIndex > lo && !nestedCall) {
+                if (auto recovery = RecoverRegion(analyzed, chain, map, state, source, lo, body[b]->instructionIndex - 1, frame))
+                    return recovery;
+                // the next body of the same callee can follow on the same line: its argument setup is not this body's return copy
+                if (matchedEnd > 0 && matchedEnd < b)
+                    return RecoverRegion(analyzed, chain, map, state, source, lo, body[matchedEnd]->instructionIndex - 1, frame);
+            }
             return std::nullopt;
         }
     // a callee without branches runs every call it makes: one the body lacks means the body is only part of it
@@ -862,6 +867,9 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
         rest = recovery->hi < hi;
         restEnclosing = recovery->enclosing;
         pc = recovery->hi + 1;
+        // the recovered range drops the padding after its last instruction
+        while (rest && pc < hi && function.instructions[pc].operation == LiftedOperation::NOP)
+            ++pc;
         recoveries.push_back(std::move(*recovery));
     }
     if (const auto insertions = state.insertions.find(&function); insertions != state.insertions.end()) {

@@ -1920,6 +1920,17 @@ TEST_CASE("A comparison guarding a call result folds back into an and expression
                                1);
 }
 
+TEST_CASE("Back-to-back inlined calls of one callee recover as two calls", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local M = {}\nlocal function settle(wallet, deposit)\n    wallet.balance = deposit(25) + wallet.balance\n    return wallet\nend\n"
+                               "function M.t(w, d)\n    settle(w, d)\n    settle(w, d)\n    return w.balance\nend\n"
+                               "print(M.t({ balance = 1 }, function(x) return x end))\nreturn M";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(settle\(\w+, \w+\)\s+settle\(\w+, \w+\))")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";
