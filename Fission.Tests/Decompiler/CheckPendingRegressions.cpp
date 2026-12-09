@@ -1755,6 +1755,58 @@ print(pcall(flattenGuard2, 0, 2)))LUA";
         CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
 }
 
+TEST_CASE("A captured outer local written in an inner for loop stays one binding", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function pick(...)
+    local n = select("#", ...)
+    return n + (a or 0) * 2 + (b or 0)
+end
+local function pair(x)
+end
+local function triple(x)
+end
+local function trackFrame1(a, b)
+    local digest1 = #tostring(((b - a) + 64))
+    for step5 = 1, #`{(if (64 <= a and digest1 > b) then b else (a - digest1))}:{select(2, triple(a))}` % 5 + 2 do
+    end
+    local symbol12 = (digest1 + (1 - (b + a)))
+    local symbol19 = 0
+    return digest1, symbol19, (symbol19 - #`{#`{0.5}:{b}`}:{math.min(digest1, symbol12)}`)
+end
+local function foldPayload2(a, b, ...)
+    local total28 = -3
+    if total28 <= trackFrame1((total28 - a), total28) then
+        return 5
+    end
+end
+local function scanFence8(a, b)
+    local tally119 = a
+    local handlers120 = {}
+    if (1 * (a or b)) % 3 == 0 then
+        local prefix121 = 0
+        while prefix121 < 4 do
+            prefix121 += 1
+            local payload122 = (foldPayload2((tally119 + tally119), (10 - tally119)) - (foldPayload2(prefix121, 1.5) or b))
+            for i123 = 1, 6 do
+                local symbol125 = (prefix121 > a and (i123 + tally119) or tally119)
+                trackPrefix126 = function(arg127)
+                    payload122 = (payload122 * 3 + arg127) % 9973
+                    return (if (payload122 % 2 == 1) == (a <= arg127) then (pick((triple(slice124))) // 4) else ((prefix121 - payload122) - bit32.bxor(b % 256, 85)))
+                end
+                handlers120[#handlers120 + 1] = trackPrefix126
+                payload122 = (payload122 * 31 + trackPrefix126((((3 - symbol125) - prefix121) + (math.min(symbol125, b) // 2)))) % 9973
+            end
+        end
+    end
+    for index136 = 1, #handlers120 do
+        tally119 = (tally119 * 3 + handlers120[index136](index136)) % 9973
+    end
+    return tally119, (a - (if (b ~= a) == (a > a) then (b + a) else (a or tally119))), (pair(((tally119 - 64) or tally119)))
+end
+print(pcall(scanFence8, 3, 4)))LUA";
+    for (const int opt : {0, 1, 2})
+        CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

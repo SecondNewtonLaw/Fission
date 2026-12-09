@@ -1707,7 +1707,12 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                         // only values defined before the merge enter the cell; a value produced
                                         // inside the loop travels around the back edge and is a later write
                                         const auto *inputDef = analyzedFunction.GetDefinition(input);
-                                        if (!inputDef || headIndex < 0 || inputDef->instructionIndex < headIndex)
+                                        int32_t inputAt = inputDef ? inputDef->instructionIndex : -1;
+                                        // a phi has no instruction index; it sits at its merge block's head
+                                        if (inputDef && inputDef->operation == LiftedOperation::PHI)
+                                            if (const int32_t merge = DefinitionBlock(inputDef); merge >= 0 && analyzedFunction.basicBlocks[merge].lpHead)
+                                                inputAt = analyzedFunction.basicBlocks[merge].lpHead->instructionIndex;
+                                        if (!inputDef || headIndex < 0 || inputAt < headIndex)
                                             grew |= starts.insert(input.ssaVersion).second;
                                     }
                                 }
