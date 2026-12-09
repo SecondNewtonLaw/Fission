@@ -20,7 +20,10 @@ class LocalFusion : public ASTRewriter {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         m_root = &statements;
-        ASTRewriter::Run(statements);
+        m_settled.clear();
+        boost::unordered_flat_set<const ASTNode *> seen;
+        m_reuseSettled = !SharesNode(statements, seen);        ASTRewriter::Run(statements);
+        m_settled.clear();
     }
 
   protected:
@@ -58,6 +61,10 @@ class LocalFusion : public ASTRewriter {
                 }
             }
         }
+        if (m_reuseSettled)
+            for (size_t i = 0; i < stmts.size() && i < m_names.size(); ++i)
+                if (stmts[i])
+                    m_settled.insert_or_assign(stmts[i], std::move(m_names[i]));
     }
 
   private:
@@ -68,8 +75,47 @@ class LocalFusion : public ASTRewriter {
     std::vector<uint32_t> m_ids;
     boost::unordered_flat_map<std::string, std::vector<uint32_t>> m_mentions;
     boost::unordered_flat_map<std::string, size_t> m_declarations;
+    // names of statements in finished child blocks: children are fused before their parent and a fusion rewrites only the
+    // consumer's own expressions, so these stay exact while no node is reachable from two places
+    boost::unordered_flat_map<std::shared_ptr<Statement>, boost::unordered_flat_set<std::string>> m_settled;
+    bool m_reuseSettled = false;
 
-    static void CollectNames(const std::shared_ptr<Expression> &expression, boost::unordered_flat_set<std::string> &names) {
+    static bool SharesNode(const std::shared_ptr<Expression> &expression, boost::unordered_flat_set<const ASTNode *> &seen) {
+        if (!expression || expression->nodeKind == ASTNodeKind::IdentifierExpression)
+            return false;
+        if (!seen.insert(expression.get()).second)
+            return true;
+        if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
+            return function->lpFunctionBody && SharesNode(function->lpFunctionBody->body, seen);
+        }
+        bool shared = false;
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { shared = shared || SharesNode(child, seen); });
+        return shared;
+    }
+
+    static bool SharesNode(const std::vector<std::shared_ptr<Statement>> &statements, boost::unordered_flat_set<const ASTNode *> &seen) {
+        for (const auto &statement : statements) {
+            if (!statement)
+                continue;
+            if (!seen.insert(statement.get()).second)
+                return true;
+            if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
+                if (function->lpFunctionBody && SharesNode(function->lpFunctionBody->body, seen))
+                    return true;
+                continue;
+            }
+            bool shared = false;
+            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { shared = shared || SharesNode(expression, seen); });
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { shared = shared || SharesNode(body, seen); });
+            if (shared)
+                return true;
+        }
+        return false;
+    }
+
+    void CollectNames(const std::shared_ptr<Expression> &expression, boost::unordered_flat_set<std::string> &names) {
         if (!expression)
             return;
         if (const auto identifier = NodeCast<IdentifierExpressionNode>(expression)) {
@@ -100,7 +146,7 @@ class LocalFusion : public ASTRewriter {
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectNames(child, names); });
     }
 
-    static void CollectNames(const std::shared_ptr<Statement> &statement, boost::unordered_flat_set<std::string> &names) {
+    void CollectNames(const std::shared_ptr<Statement> &statement, boost::unordered_flat_set<std::string> &names) {
         if (!statement)
             return;
         if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
@@ -130,7 +176,10 @@ class LocalFusion : public ASTRewriter {
         ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CollectNames(expression, names); });
         ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
             for (const auto &child : body)
-                CollectNames(child, names);
+                if (const auto settled = m_reuseSettled && child ? m_settled.find(child) : m_settled.end(); settled != m_settled.end())
+                    names.insert(settled->second.begin(), settled->second.end());
+                else
+                    CollectNames(child, names);
         });
     }
 
