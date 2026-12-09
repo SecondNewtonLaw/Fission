@@ -1610,6 +1610,21 @@ print(table.concat(log, ",")))LUA";
     CheckTraceWith(source, 1, 1, flags);
 }
 
+TEST_CASE("The caller's constant op on an inlined result is not another inlined call", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function pair(x)
+    return x % 9973, (x * 3 + 1) % 9973
+end
+local function f(a, b)
+    local d = b
+    local v = (a > 3) and (d // 16) or bit32.bor((pair(d)) % 256, 170)
+    return v
+end
+print(pcall(f, 1, 1000))
+print(pcall(f, 5, 1000)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 2, 1, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

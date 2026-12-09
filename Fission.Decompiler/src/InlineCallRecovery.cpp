@@ -407,6 +407,13 @@ static std::optional<Recovery> RecoverRegion(
         if (!(calleeOperation == bodyOperation || (calleeOperation == LiftedOperation::GETUPVAL && bodyOperation == LiftedOperation::MOVE)) ||
             calleeBody[a]->operands.size() != body[b]->operands.size())
             return false;
+        // `% 9973` inlined stays `% 9973`; the caller's own `% 256` after the body is not the callee's op
+        for (size_t index = 0; index < calleeBody[a]->operands.size(); ++index)
+            if (calleeBody[a]->operands[index].type == LiftedOperandType::ImmediateConstant)
+                if (const auto calleeConstant = LiteralKey(calleeBody[a]->operands[index], callee->constants),
+                    bodyConstant = LiteralKey(body[b]->operands[index], function.lpDeserialized->constants);
+                    calleeConstant && bodyConstant && calleeConstant != bodyConstant)
+                    return false;
         if (calleeOperation != LiftedOperation::LOAD || calleeBody[a]->operands.size() < 2)
             return true;
         const auto calleeLiteral = LiteralKey(calleeBody[a]->operands[1], callee->constants);
