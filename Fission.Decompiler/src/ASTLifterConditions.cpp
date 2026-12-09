@@ -1512,7 +1512,8 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                     continue;
                 }
             const auto &block = blocks[id];
-            bool conditionOnly = block.bType == BlockType::IfHeader && block.ifStatementTrue && block.ifStatementFalse && block.phiNodes.empty();
+            // the header's own merges join the code before the `if`, not a condition term
+            bool conditionOnly = block.bType == BlockType::IfHeader && block.ifStatementTrue && block.ifStatementFalse && (block.phiNodes.empty() || (id == headerId && std::ranges::all_of(block.predecessors, [&](uint32_t p) { return p < id; })));
             if (conditionOnly && id != headerId)
                 for (auto *inst = block.lpHead; inst < block.lpTail; ++inst)
                     if (inst->operation != LiftedOperation::NOP && !RendersInline(inst))

@@ -1363,6 +1363,25 @@ print(pcall(M.auditBanner6, 3, 4)))LUA";
     CheckTraceWith(source, 2, 1, flags);
 }
 
+TEST_CASE("A compound condition right after a value merge keeps its elseif on every false edge", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function pair(x) return x end
+local function f(a, b)
+    local t = b or (a + (b - a))
+    if (t // 4) % 2 == 1 and (b > math.max(a, 13) or not (b <= 0 and (a > b or t == b))) then
+        for p = 1, 3, 0.5 do end
+        local function r(x) end
+    elseif (#`{7}:{5}` + (b + b)) % 4 == 1 then
+        while true do
+            if a + a - t <= 5 then return 1 end
+        end
+    end
+    local buf = { (b - (if 0.5 >= b then (b + a) else (t - a))), b, t, ((if a >= t then t else a) - b), (pair(#tostring(t))) }
+end
+print(pcall(f, 3, 4)) print(pcall(f, 3, 5)) print(pcall(f, 3, 1)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 1, 0, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
