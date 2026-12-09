@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <limits>
 #include <queue>
 #include <set>
 
@@ -488,6 +489,8 @@ bool ASTLifter::IsInnermostLoopLatch(uint32_t blockId) const {
 
 void ASTLifter::BuildPostDominators() {
     m_postDominators.clear();
+    m_postDominatorParent.clear();
+    m_postDominatorDepth.clear();
     m_postDominatorsBuilt = true;
     if (!m_currentFunction)
         return;
@@ -532,6 +535,29 @@ void ASTLifter::BuildPostDominators() {
         if (idom >= 0 && idom != virtualExit)
             m_postDominators[static_cast<int32_t>(block.dwBlockId)] = idom;
     }
+
+    m_postDominatorParent.assign(blocks.size(), -1);
+    for (const auto &[id, idom] : m_postDominators)
+        if (id >= 0 && static_cast<size_t>(id) < blocks.size() && idom != id && idom >= 0 && static_cast<size_t>(idom) < blocks.size())
+            m_postDominatorParent[static_cast<size_t>(id)] = idom;
+    constexpr uint32_t kUnknown = std::numeric_limits<uint32_t>::max();
+    m_postDominatorDepth.assign(blocks.size(), kUnknown);
+    std::vector<uint32_t> chain;
+    for (size_t start = 0; start < blocks.size(); ++start) {
+        chain.clear();
+        int32_t cursor = static_cast<int32_t>(start);
+        while (cursor >= 0 && m_postDominatorDepth[static_cast<size_t>(cursor)] == kUnknown) {
+            chain.push_back(static_cast<uint32_t>(cursor));
+            m_postDominatorDepth[static_cast<size_t>(cursor)] = kUnknown - 1; // on the current chain
+            cursor = m_postDominatorParent[static_cast<size_t>(cursor)];
+        }
+        // a dominator tree has no cycles; should one appear, the chain is cut into a root there
+        uint32_t depth = cursor < 0 || m_postDominatorDepth[static_cast<size_t>(cursor)] == kUnknown - 1 ? 0 : m_postDominatorDepth[static_cast<size_t>(cursor)] + 1;
+        if (cursor >= 0 && depth == 0)
+            m_postDominatorParent[chain.back()] = -1;
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+            m_postDominatorDepth[*it] = depth++;
+    }
 }
 
 int32_t ASTLifter::NearestCommonPostDominator(uint32_t branchA, uint32_t branchB) {
@@ -544,6 +570,33 @@ int32_t ASTLifter::NearestCommonPostDominator(uint32_t branchA, uint32_t branchB
         BuildPostDominators();
     if (m_postDominators.empty())
         return InvalidBlockId;
+    // a chain within the walks' hop budget answers by tree climbing: B's chain meets A's first at
+    // their lowest common ancestor, and the walk continues outward from there
+    if (m_postDominatorDepth.size() == blocks.size() && m_postDominatorDepth[branchA] < 65536 && m_postDominatorDepth[branchB] < 65536) {
+        int32_t a = static_cast<int32_t>(branchA);
+        int32_t b = static_cast<int32_t>(branchB);
+        while (m_postDominatorDepth[static_cast<size_t>(a)] > m_postDominatorDepth[static_cast<size_t>(b)])
+            a = m_postDominatorParent[static_cast<size_t>(a)];
+        while (m_postDominatorDepth[static_cast<size_t>(b)] > m_postDominatorDepth[static_cast<size_t>(a)])
+            b = m_postDominatorParent[static_cast<size_t>(b)];
+        while (a != b) {
+            a = m_postDominatorParent[static_cast<size_t>(a)];
+            b = m_postDominatorParent[static_cast<size_t>(b)];
+            if (a < 0 || b < 0)
+                return InvalidBlockId;
+        }
+        for (int32_t cursor = a; cursor >= 0; cursor = m_postDominatorParent[static_cast<size_t>(cursor)]) {
+            const uint32_t id = static_cast<uint32_t>(cursor);
+            if (id == branchA || id == branchB)
+                continue;
+            const auto type = blocks[id].bType;
+            const bool boundary = type == BlockType::LoopHeader || type == BlockType::LoopLatch || type == BlockType::Continue || type == BlockType::Break ||
+                                  type == BlockType::Return || IsInnermostLoopLatch(id) || (!m_loopExitStack.empty() && id == m_loopExitStack.back());
+            if (!boundary)
+                return static_cast<int32_t>(id);
+        }
+        return InvalidBlockId;
+    }
     boost::unordered_flat_set<uint32_t> ancestors;
     for (int32_t cursor = static_cast<int32_t>(branchA), hops = 0; cursor >= 0 && hops < 65536; ++hops) {
         ancestors.insert(static_cast<uint32_t>(cursor));
@@ -613,19 +666,11 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
         bool reached = false;
         bool leftRegion = false;
         const auto mergeReaches = [&](uint32_t target) {
-            auto [reach, fresh] = m_forwardReach.try_emplace(m);
-            if (fresh) {
-                std::vector<uint32_t> pending{m};
-                while (!pending.empty()) {
-                    const uint32_t id = pending.back();
-                    pending.pop_back();
-                    if (reach->second.insert(id).second)
-                        for (const uint32_t succ : blocks[id].successors)
-                            if (succ > id)
-                                pending.push_back(succ);
-                }
-            }
-            return reach->second.contains(target);
+            return m_forwardReach.try_emplace(m, m).first->second.Contains(target, [&](uint32_t id, auto &&add) {
+                for (const uint32_t succ : blocks[id].successors)
+                    if (succ > id)
+                        add(succ);
+            });
         };
         while (!stack.empty()) {
             const uint32_t cur = stack.back();
@@ -809,15 +854,16 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             }
         }
         // a block post-dominating branchA is reached from it; the rest need no walk
-        boost::unordered_flat_set<uint32_t> fromA{branchA};
-        if (branchA != loopExit)
-            for (std::vector<uint32_t> pending{branchA}; !pending.empty();) {
-                const uint32_t cur = pending.back();
-                pending.pop_back();
-                for (const uint32_t succ : blocks[cur].successors)
-                    if (follows(blocks[cur], cur, succ) && fromA.insert(succ).second)
-                        pending.push_back(succ);
-            }
+        ForwardReach fromA(branchA);
+        if (branchA == loopExit)
+            fromA.frontier = {};
+        const auto reachedFromA = [&](uint32_t id) {
+            return fromA.Contains(id, [&](uint32_t from, auto &&add) {
+                for (const uint32_t succ : blocks[from].successors)
+                    if (follows(blocks[from], from, succ))
+                        add(succ);
+            });
+        };
         // nearest block (BFS from branchB) that post-dominates both branches is the immediate merge.
         // a block inside a loop both arms reach only later is passed again each iteration; its join is the header
         const auto insideLaterLoop = [&](uint32_t id) {
@@ -834,7 +880,7 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             q.pop();
             // the retry looks for a join before the region's shared exit, not the exit itself
             const bool sharedExit = loopJumpsExit && sharedReturn(cur);
-            if (!sharedExit && (branchA == loopExit || fromA.contains(cur)) && !insideLaterLoop(cur) && postDominates(cur, branchA) &&
+            if (!sharedExit && (branchA == loopExit || reachedFromA(cur)) && !insideLaterLoop(cur) && postDominates(cur, branchA) &&
                 postDominates(cur, branchB)) {
                 result = static_cast<int32_t>(cur);
                 break;
@@ -847,7 +893,8 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
         // one arm may only leave the region; then the join is where the other arm's flow continues
         const auto onlyLeavesRegion = [&](uint32_t x) { return postDominates(InvalidBlockId, x); };
         if (result < 0 && loopJumpsExit && onlyLeavesRegion(branchA) != onlyLeavesRegion(branchB)) {
-            std::set<uint32_t> candidates(fromA.begin(), fromA.end());
+            reachedFromA(std::numeric_limits<uint32_t>::max());
+            std::set<uint32_t> candidates(fromA.reached.begin(), fromA.reached.end());
             candidates.insert(visited.begin(), visited.end());
             // the fallthrough arm is the `then` body, never the join
             for (const uint32_t cur : candidates)

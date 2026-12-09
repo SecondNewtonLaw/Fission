@@ -840,6 +840,20 @@ void ASTLifter::FlushChildLifts(AnalyzedFunction &target) {
     }
 }
 
+const std::vector<SSARef> &ASTLifter::UserRefsOfRegister(uint8_t reg) {
+    const auto &users = m_currentFunction->users;
+    if (m_userRefsFunction != m_currentFunction || m_userRefsIndexed != users.size()) {
+        m_userRefsByRegister.clear();
+        for (const auto &[ref, _] : users)
+            m_userRefsByRegister[ref.regIndex].push_back(ref);
+        m_userRefsFunction = m_currentFunction;
+        m_userRefsIndexed = users.size();
+    }
+    static const std::vector<SSARef> none;
+    const auto found = m_userRefsByRegister.find(reg);
+    return found == m_userRefsByRegister.end() ? none : found->second;
+}
+
 void ASTLifter::DeferChildLift(AnalyzedFunction &function, const std::shared_ptr<BlockStatementNode> &body) {
     t_pendingChildLifts->push_back({&function, body, m_debugNotes, m_inlineSources, {}});
     (*t_pendingChildLiftsByFunction)[&function].push_back(t_pendingChildLifts->size() - 1);
@@ -7438,21 +7452,23 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         return true;
                     };
                     bool reusedDeadLocal = !constructor && here >= 0 && !readsOld;
-                    for (const auto &[ref, users] : m_currentFunction->users) {
+                    for (const auto &ref : UserRefsOfRegister(current.regIndex)) {
                         if (!reusedDeadLocal)
                             break;
-                        if (ref.regIndex != current.regIndex || ref.version >= current.version)
+                        if (ref.version >= current.version)
                             continue;
+                        const auto &users = m_currentFunction->users.find(ref)->second;
                         const auto *definition = m_currentFunction->GetDefinition({LiftedOperandType::Register, {ref.regIndex}, ref.version});
                         const int32_t there = definition ? BlockOf(definition) : -1;
                         reusedDeadLocal = there >= 0 && m_loopsOfBlock[there] == m_loopsOfBlock[here] && mainLine(there) &&
                                           std::ranges::none_of(users, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::CAPTURE; });
                     }
-                    for (const auto &[ref, users] : m_currentFunction->users) {
+                    for (const auto &ref : UserRefsOfRegister(current.regIndex)) {
                         if (!startsNewBinding)
                             break;
-                        if (ref.regIndex != current.regIndex || ref.version >= current.version)
+                        if (ref.version >= current.version)
                             continue;
+                        const auto &users = m_currentFunction->users.find(ref)->second;
                         if (m_referenceCapturedValues.contains(ref)) {
                             startsNewBinding = false;
                             break;

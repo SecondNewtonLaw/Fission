@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <queue>
 #include <set>
 #include <span>
 #include <string>
@@ -34,6 +35,28 @@ struct ASTFunction {
 class ControlFlowTask;
 
 // Everything ASTLifter knows about the function it is lifting; Lift starts each function from a fresh one.
+// Blocks reachable from a start through id-increasing edges, expanded only up to the ids queried so far.
+struct ForwardReach {
+    boost::unordered_flat_set<uint32_t> reached;
+    std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<>> frontier;
+
+    explicit ForwardReach(uint32_t start) : reached{start} { frontier.push(start); }
+    ForwardReach() = default;
+
+    // `expand(id, add)` calls `add` for each successor above `id` the walk may take.
+    template <typename Expand> bool Contains(uint32_t target, Expand &&expand) {
+        while (!frontier.empty() && frontier.top() <= target) {
+            const uint32_t id = frontier.top();
+            frontier.pop();
+            expand(id, [&](uint32_t successor) {
+                if (reached.insert(successor).second)
+                    frontier.push(successor);
+            });
+        }
+        return reached.contains(target);
+    }
+};
+
 struct ASTLifterFunctionState {
     bool m_hasClasses = false;
     boost::unordered_flat_set<int32_t> m_definedRegisters;
@@ -60,7 +83,11 @@ struct ASTLifterFunctionState {
     boost::unordered_flat_map<uint64_t, std::vector<int32_t>> m_versionsByRegBlock;
     std::vector<int32_t> m_idoms;
     // Blocks reachable forward from a merge candidate, per candidate.
-    std::unordered_map<uint32_t, boost::unordered_flat_set<uint32_t>> m_forwardReach;
+    std::unordered_map<uint32_t, ForwardReach> m_forwardReach;
+    // keys of the function's `users` map per register; rebuilt when the map gains keys
+    boost::unordered_flat_map<uint8_t, std::vector<SSARef>> m_userRefsByRegister;
+    const void *m_userRefsFunction = nullptr;
+    size_t m_userRefsIndexed = 0;
     // Registers declared ahead of a loop whose break arms first write them; their first version assigns.
     boost::unordered_flat_set<int32_t> m_hoistedRegisters;
     // Writes to a by-reference captured local after its capture; without debug locals they reassign that local.
@@ -512,8 +539,12 @@ class ASTLifter : private ASTLifterFunctionState {
     // function exit. Computed over the reversed CFG with a virtual exit, so it does not depend on
     // block layout (the hard tier shuffles blocks). InvalidBlockId when the arms never rejoin.
     int32_t NearestCommonPostDominator(uint32_t branchA, uint32_t branchB);
+    const std::vector<SSARef> &UserRefsOfRegister(uint8_t reg);
     void BuildPostDominators();
     std::map<int32_t, int32_t> m_postDominators;
+    // m_postDominators as a tree indexed by block: parent (-1 at a root) and depth below its root
+    std::vector<int32_t> m_postDominatorParent;
+    std::vector<uint32_t> m_postDominatorDepth;
     bool m_postDominatorsBuilt = false;
     // True if `blockId` is the latch of the innermost active loop. A `while`/`repeat` latch jumps
     // back to its own header instead of the exit, so match its recorded exit too.
