@@ -2072,6 +2072,34 @@ TEST_CASE("Arms decided by literals and never-written locals are dropped, ones d
     }
 }
 
+TEST_CASE("Flattened state machines lose their dispatcher", "[Decompiler][CheckPending][Roundtrip]") {
+    // numeric states with an arm that keeps the state, string states, arithmetic transitions, a counter-driven join
+    const std::vector<std::string> sources = {
+        "local n = select(\"#\", ...)\nlocal state = 3\nlocal acc = n\nrepeat\n    if state == 3 then\n        acc += 9\n        state = 1\n"
+        "    elseif state == 1 then\n        if acc > 20 then\n            state = 0\n        else\n            acc += 6\n        end\n    end\n"
+        "until state == 0\nprint(\"live\", acc)\nreturn acc",
+        "local n = select(\"#\", ...)\nlocal state = \"init\"\nlocal acc = n\nwhile state ~= \"done\" do\n    if state == \"init\" then\n"
+        "        acc += 5\n        state = \"loop\"\n    elseif state == \"loop\" then\n        if acc < 40 then\n            acc *= 2\n"
+        "        else\n            state = \"tail\"\n        end\n    elseif state == \"tail\" then\n        acc -= 1\n        state = \"done\"\n"
+        "    end\nend\nprint(\"live\", acc)\nreturn acc",
+        "local n = select(\"#\", ...)\nlocal state = 7\nlocal acc = n\nwhile state ~= 0 do\n    if state == 7 then\n        acc += 2\n"
+        "        state = state - 7 + 10\n    elseif state == 10 then\n        acc *= 3\n        state = state - 10 + 4\n"
+        "    elseif state == 4 then\n        acc = acc + 7\n        state = 0\n    end\nend\nprint(\"live\", acc)\nreturn acc",
+        "local n = select(\"#\", ...)\nlocal state = 1\nlocal acc = n + 5\nlocal step = 0\nwhile state ~= 0 do\n    if state == 1 then\n"
+        "        step += 1\n        if step <= 2 then\n            if step == 1 then\n                state = 4\n            else\n"
+        "                state = 6\n            end\n        else\n            state = 0\n        end\n    elseif state == 4 then\n"
+        "        acc += 10\n        state = 7\n    elseif state == 6 then\n        acc *= 3\n        state = 7\n    elseif state == 7 then\n"
+        "        acc -= 1\n        state = 1\n    end\nend\nprint(\"live\", acc)\nreturn acc",
+    };
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    for (const auto &source : sources) {
+        const auto output = DecompileWith(source, 1, 1, flags);
+        INFO(source << "\n--\n" << output);
+        CHECK_FALSE(std::regex_search(output, std::regex(R"((==|~=) (\d+|"\w+")( then| do|$))")));
+        CheckTraceWith(source, 1, 1, flags);
+    }
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";
