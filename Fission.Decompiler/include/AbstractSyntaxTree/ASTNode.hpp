@@ -436,6 +436,8 @@ class StringLiteralNode : public LiteralNode {
 class TableLiteralNode : public LiteralNode {
   public:
     std::vector<std::shared_ptr<Expression>> expressions;
+    // encoded hash size of the NEWTABLE this literal was lifted from; -1 when it came from elsewhere
+    int32_t newTableHashSize = -1;
     TableLiteralNode() : expressions() {
         this->nodeKind = ASTNodeKind::LiteralValue;
         this->bIsTableLiteral = true;

@@ -957,7 +957,10 @@ std::shared_ptr<TableLiteralNode> ASTLifter::LiftTableLiteral(const LiftedInstru
         }
     }
     const auto plan = PlanTableLiteral(inst, false);
-    return plan ? RenderTableLiteral(inst, *plan) : Fission::MakeShared<TableLiteralNode>();
+    auto table = plan ? RenderTableLiteral(inst, *plan) : Fission::MakeShared<TableLiteralNode>();
+    if (inst.operation == LiftedOperation::NEWTABLE && inst.operands.size() > 2 && inst.operands[2].value.imm.n == 0)
+        table->newTableHashSize = inst.operands[1].value.imm.n;
+    return table;
 }
 
 static std::unordered_set<std::string> TemplateKeys(const LiftedInstruction &inst, const std::vector<LuauConstant> &constants) {
@@ -1081,6 +1084,15 @@ static std::optional<int32_t> TableArrayStoreIndex(const AnalyzedFunction *funct
         }
     }
     return std::nullopt;
+}
+
+// A key a constructor writes as `name = value`, which Luau counts as a record.
+static bool IsRecordKey(const std::string &key) {
+    static const std::unordered_set<std::string_view> keywords = {"and",   "break", "do",  "else", "elseif", "end",    "false", "for",  "function", "if",   "in",
+                                                                  "local", "nil",   "not", "or",   "repeat", "return", "then",  "true", "until",    "while"};
+    if (key.empty() || std::isdigit(static_cast<unsigned char>(key[0])) || keywords.contains(key))
+        return false;
+    return std::ranges::all_of(key, [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; });
 }
 
 // Distinct dot-form key count within the NEWTABLE encoded-hash-size range (0 for v=0,
@@ -1787,6 +1799,21 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
                       : (lengthWindow.hintHashRaw == 0)))) {
                 plan.stores.clear();
             }
+            // Luau compiles a constructor of 1..32 named records as a DUPTABLE; a local NEWTABLE holding only such
+            // stores was an empty `{}` sized by its later stores, which a fold would turn into a template
+            if (plan.tableIsLocal && inst.operation == LiftedOperation::NEWTABLE && !bFoundSetList && !lengthRescue && !plan.stores.empty() && plan.stores.size() <= 32 &&
+                std::ranges::all_of(plan.stores, [&](const auto &store) {
+                    const auto &stored = m_currentFunction->lpLiftedFunction->instructions[store.index];
+                    if (stored.operation != LiftedOperation::SETTABLEKS)
+                        return false;
+                    // a closure stored this way is named by its own declaration only while the constructor holds it
+                    if (const auto *value = m_currentFunction->GetDefinition(stored.operands[0]);
+                        value && (value->operation == LiftedOperation::NEWCLOSURE || value->operation == LiftedOperation::DUPCLOSURE))
+                        return false;
+                    const auto *key = std::get_if<std::string>(&ConstantAt(stored.operands[2].value.imm.k).constantData);
+                    return key && IsRecordKey(*key);
+                }))
+                plan.stores.clear();
             return plan;
         }
         scanEnd = stranded->first;
@@ -1936,6 +1963,18 @@ std::shared_ptr<TableLiteralNode> ASTLifter::RenderTableLiteral(const LiftedInst
         slot->second->right = keyed->right;
         templateSlots.erase(slot);
         elements.erase(elements.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+
+    // Luau keeps 1..32 named records in a DUPTABLE template, so a NEWTABLE built from them had a bracketed key
+    if (inst.operation == LiftedOperation::NEWTABLE && inst.operands[2].value.imm.n == 0 && !bFoundSetList && !elements.empty() && elements.size() <= 32 &&
+        std::ranges::all_of(elements, [](const std::shared_ptr<Expression> &element) {
+            const auto field = NodeCast<BinaryExpressionNode>(element);
+            return field && field->op == "=" && !NodeCast<TableBinaryExpressionNode>(element) && NodeCast<IdentifierExpressionNode>(field->left);
+        })) {
+        const auto last = std::static_pointer_cast<BinaryExpressionNode>(elements.back());
+        const auto name = std::static_pointer_cast<IdentifierExpressionNode>(last->left);
+        if (name->identifier)
+            elements.back() = Fission::MakeShared<BinaryExpressionNode>("=", Fission::MakeShared<StringLiteralNode>(name->identifier->name), last->right);
     }
 
     return elements.empty() ? Fission::MakeShared<TableLiteralNode>() : Fission::MakeShared<TableLiteralNode>(elements);

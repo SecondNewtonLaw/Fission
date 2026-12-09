@@ -2013,6 +2013,19 @@ TEST_CASE("An inlined call that never reads its parameter recovers with its eval
     CheckTraceWith(source, 2, 1, flags);
 }
 
+TEST_CASE("A table sized by its later stores keeps its stores", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local M = {}\nM.x = 1\nM.y = 2\nfunction M.f()\n    return M.x\nend\nfunction M.g()\n    return M.y\nend\n"
+                               "print(M.f(), M.g())\nreturn M";
+    CheckRecompilesIdentically(source, 1);
+}
+
+TEST_CASE("A constructor of named fields compiled as a NEWTABLE keeps a bracketed key", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local I = {}\nfunction I.New(c, p)\n    return p\nend\nlocal function mk(parent)\n"
+                               "    return I.New(\"Frame\", { A = 1, B = 2, Parent = parent, [\"L\"] = { x = 1, y = 2 } })\nend\n"
+                               "print(mk(3).Parent)\nreturn mk";
+    CheckRecompilesIdentically(source, 1);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

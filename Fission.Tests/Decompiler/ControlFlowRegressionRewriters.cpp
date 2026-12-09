@@ -209,7 +209,7 @@ TEST_CASE("Regress: optional fallback preserves value at shared return join", "[
     const auto out = DecompileOrFail(source);
     INFO("decompile:\n" << out);
     REQUIRE(Recompiles(out));
-    CHECK(CountOccurrences(out, "value = selected") == 1);
+    CHECK(CountOccurrences(out, "= selected") == 1);
     const auto verdict = fuzz::CompareSemantics(Luau::compile(source), Luau::compile(out), {Luau::compile("")});
     INFO("original: " << verdict.original.trace << " decompiled: " << verdict.decompiled.trace);
     CHECK(verdict.kind == fuzz::SemVerdict::Kind::Match);

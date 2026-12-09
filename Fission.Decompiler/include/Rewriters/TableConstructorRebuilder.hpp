@@ -58,6 +58,31 @@ class TableConstructorRebuilder : public ASTRewriter {
         return std::nullopt;
     }
 
+    // Luau compiles 1..32 named records as a DUPTABLE template and any other keyed constructor as a NEWTABLE
+    // sized by its item count, so a table lifted from a NEWTABLE keeps its stores unless the constructor
+    // would compile back to that same NEWTABLE.
+    static bool ReproducesNewTable(const TableLiteralNode &table, int32_t hashSize) {
+        if (hashSize < 0)
+            return true;
+        bool records = true;
+        for (const auto &entry : table.expressions) {
+            const auto keyed = NodeCast<TableBinaryExpressionNode>(entry);
+            const auto field = NodeCast<BinaryExpressionNode>(entry);
+            if (!keyed && field && field->op == "=" && NodeCast<IdentifierExpressionNode>(field->left))
+                continue;
+            if (!keyed || AsLiteral<NumberLiteralNode>(keyed->left) || AsLiteral<IntegerLiteralNode>(keyed->left))
+                return false;
+            records = false;
+        }
+        const size_t count = table.expressions.size();
+        if (records && count <= 32)
+            return false;
+        int32_t encoded = 1;
+        while ((size_t{1} << (encoded - 1)) < count)
+            ++encoded;
+        return encoded == hashSize;
+    }
+
     static bool IsPlainLiteral(const std::shared_ptr<Expression> &value) {
         const auto table = AsLiteral<TableLiteralNode>(value);
         return value && value->nodeKind == ASTNodeKind::LiteralValue && (!table || table->expressions.empty());
@@ -151,6 +176,8 @@ class TableConstructorRebuilder : public ASTRewriter {
                 next += 2;
             }
             if (removed.empty())
+                continue;
+            if (const auto original = AsLiteral<TableLiteralNode>(declaration->value); original && !ReproducesNewTable(*table, original->newTableHashSize))
                 continue;
             declaration->value = table;
             for (auto it = removed.rbegin(); it != removed.rend(); ++it)
