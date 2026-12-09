@@ -819,6 +819,12 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
                         pending.push_back(succ);
             }
         // nearest block (BFS from branchB) that post-dominates both branches is the immediate merge.
+        // a block inside a loop both arms reach only later is passed again each iteration; its join is the header
+        const auto insideLaterLoop = [&](uint32_t id) {
+            const auto later = [&](uint32_t header) { return header != id && header > branchA && header > branchB; };
+            return (id < m_loopsOfBlock.size() && std::ranges::any_of(m_loopsOfBlock[id], [&](uint32_t loop) { return loop < m_loops.size() && later(m_loops[loop].header); })) ||
+                   std::ranges::any_of(blocks[id].successors, [&](uint32_t successor) { return successor < id && later(successor); });
+        };
         boost::unordered_flat_set<uint32_t> visited;
         std::queue<uint32_t> q;
         q.push(branchB);
@@ -828,7 +834,8 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             q.pop();
             // the retry looks for a join before the region's shared exit, not the exit itself
             const bool sharedExit = loopJumpsExit && sharedReturn(cur);
-            if (!sharedExit && (branchA == loopExit || fromA.contains(cur)) && postDominates(cur, branchA) && postDominates(cur, branchB)) {
+            if (!sharedExit && (branchA == loopExit || fromA.contains(cur)) && !insideLaterLoop(cur) && postDominates(cur, branchA) &&
+                postDominates(cur, branchB)) {
                 result = static_cast<int32_t>(cur);
                 break;
             }

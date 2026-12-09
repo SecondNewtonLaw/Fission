@@ -1807,6 +1807,47 @@ print(pcall(scanFence8, 3, 4)))LUA";
         CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
 }
 
+TEST_CASE("Arms sharing a body that holds a loop do not join inside that loop", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b)
+    local t = 5
+    if (b % 2 == 1 and (b % 3 == 1 or -3 < 31)) or (t <= 1.5 and a < b) then
+        local c = 0
+        repeat
+            c += 1
+            t = t * 7 % 9973
+            if not (t % 4 == 0) then
+            end
+        until c >= 2
+    end
+    return t
+end
+print(f(1, -1), f(1, 1), f(1, 2)))LUA";
+    for (const int opt : {1, 2})
+        CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+}
+
+TEST_CASE("A shared loop tail entered back through a continue bridge is copied into each arm", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function trackEnvelope2(a, b, ...)
+    local tally8 = ((-1 - 7) == (b - 5) and a or 5)
+    if (not ((tally8 == tally8 and (a < b or 0.5 >= tally8))) and ((b % 2 == 1 and (b % 3 == 1 or -3 < 31)) or (tally8 <= 1.5 and ((a < b or tally8 == tally8) or a ~= tally8)))) then
+        local cue10 = 0
+        repeat
+            routeMix16 = function(delta17)
+                tally8 = (tally8 * 7 + (if #`{voice11}:{b}` >= (tally8 + 1.5) then b else delta17)) % 9973
+                return (((voice11 or b) + (a + -3)) * (bit32.bxor(a % 256, 15) - math.ceil(255)))
+            end
+            b = (b * 31 + routeMix16(cue10)) % 9973
+            if not (math.max(b, tally8) % 4 == 0) then
+            end
+        until cue10 >= 2 or ((b >= 255) == (a ~= b)) == (#{ ... } ~= #tostring(b))
+    end
+    return tally8, (tally8 <= (a + 3) and a or (tally8 or (b or a)))
+end
+print(pcall(trackEnvelope2, 1, -1)))LUA";
+    for (const int opt : {1, 2})
+        CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

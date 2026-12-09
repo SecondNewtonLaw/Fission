@@ -2951,8 +2951,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                          std::ranges::all_of(
                                              visitedBlock.predecessors,
                                              [&](uint32_t p) {
-                                                 // a loop's own back edge does not enter the tail
-                                                 return p < currentBlockId || (visitedBlock.bType == BlockType::LoopHeader && visitedBlock.loopLatch == p);
+                                                 // a loop's own back edge (from its latch or a `continue` bridge) does not enter the tail
+                                                 return p < currentBlockId || visitedBlock.bType == BlockType::LoopHeader;
                                              }
                                          );
                 if (canDupValueArm && IsDuplicableValueArm(currentBlockId, stopBlockId)) {
