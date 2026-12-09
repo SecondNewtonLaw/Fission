@@ -2303,6 +2303,22 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
             k = constructorEnd(k);
             continue;
         }
+        // a read of a location `def` may write, left at its own site, must still see that write
+        const auto readsMutableLocation = [&](const LiftedInstruction &read) {
+            if (read.operation == LiftedOperation::GETUPVAL)
+                // the use's own callee renders ahead of its arguments
+                return !((use->operation == LiftedOperation::CALL || use->operation == LiftedOperation::CALLFB) && !use->operands.empty() &&
+                         SameRegisterValue(use->operands[0], read.operands[0]));
+            return read.operands.size() > 1 && std::ranges::any_of(read.operands.begin() + 1, read.operands.end(), [&](const LiftedOperand &operand) {
+                       return operand.type == LiftedOperandType::Register &&
+                              m_referenceCapturedValues.contains(SSARef{static_cast<uint8_t>(operand.value.reg), operand.ssaVersion});
+                   });
+        };
+        if ((CanOperationRaise(def->operation) || def->operation == LiftedOperation::CALL || def->operation == LiftedOperation::CALLFB) &&
+            insts[k].operation != LiftedOperation::CALL && insts[k].operation != LiftedOperation::CALLFB && readsMutableLocation(insts[k])) {
+            ExplainKeep(def, "intervening read of a location the definition may write", use, &insts[k]);
+            return true;
+        }
         if (insts[k].operation == LiftedOperation::CALL || insts[k].operation == LiftedOperation::CALLFB) {
             ExplainKeep(def, "intervening call would execute first", use, &insts[k]);
             return true;

@@ -1625,6 +1625,40 @@ print(pcall(f, 5, 1000)))LUA";
     CheckTraceWith(source, 2, 1, flags);
 }
 
+TEST_CASE("A call that writes a captured local is not moved past a later read of it", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function scanGain3(a, b, ...)
+    local sum38 = math.max((3 + (b - a)), (31 - a))
+    local function settleBus40(delta41)
+        sum38 = (sum38 * 31 + delta41) % 9973
+        return (sum38 - (a + math.ceil(a)))
+    end
+    local function mergeGain42(input43, ...)
+        a = (a * 3 + b) % 9973
+        return (if (a + a) >= sum38 then input43 else ((input43 % 11) or (b or a)))
+    end
+    local gain45 = 0
+    while gain45 < 6 and not ((not (a < 1)) == ((b < 2 and (3 <= gain45 or sum38 < sum38)))) do
+        b = (b * 3 + mergeGain42(31) + settleBus40(a)) % 9973
+        local foldFade47
+        foldFade47 = function(amount48)
+        end
+        local ok50, fault51 = pcall(function()
+            if (if gain45 == 100 then (31 - a) else a) == gain45 then
+            end
+        end)
+        sum38 = (sum38 * 31 + (if ok50 then 1 else 2) + (if type(fault51) == "number" then fault51 else 5)) % 9973
+    end
+    return sum38, b, (if sum38 % 2 == 1 then a else gain45)
+end
+local function mergeFade7(a, b)
+    if math.ceil((if b <= b then b else a)) ~= math.max(bit32.band(sum91 % 256, 15), sum91) then
+    end
+end
+print(pcall(scanGain3, 3, 4)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 1, 1, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
