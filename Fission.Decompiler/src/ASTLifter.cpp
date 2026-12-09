@@ -1629,14 +1629,43 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             boost::unordered_flat_set<int32_t> starts{cap.operands[1].ssaVersion};
                             // `seen += 1` captured inside a loop updates the cell its header merges; that merge's
                             // entry value opened it
+                            // (at O0 the write reads that merge only through temporaries, so the merge is found by its back-edge input)
                             if (const auto *captured = analyzedFunction.GetDefinition(cap.operands[1]); captured && captured->operation != LiftedOperation::PHI)
-                                for (size_t operand = 1; operand < captured->operands.size(); ++operand) {
-                                    const auto &read = captured->operands[operand];
-                                    const auto *merge = read.type == LiftedOperandType::Register && read.value.reg == reg && capturedVersions.contains(read.ssaVersion)
-                                                            ? analyzedFunction.GetDefinition(read)
-                                                            : nullptr;
-                                    if (merge && merge->operation == LiftedOperation::PHI) {
-                                        starts = {read.ssaVersion};
+                                for (const auto &[mergeRef, merge] : analyzedFunction.definitionMap) {
+                                    if (mergeRef.regIndex != reg || !merge || merge->operation != LiftedOperation::PHI || !capturedVersions.contains(mergeRef.version))
+                                        continue;
+                                    const auto readsMerge = [&] {
+                                        return std::any_of(captured->operands.begin() + 1, captured->operands.end(), [&](const LiftedOperand &read) {
+                                            return read.type == LiftedOperandType::Register && read.value.reg == reg && read.ssaVersion == mergeRef.version;
+                                        });
+                                    };
+                                    const auto carriesWrite = [&] {
+                                        const int32_t owner = DefinitionBlock(merge);
+                                        if (owner < 0)
+                                            return false;
+                                        const auto &header = analyzedFunction.basicBlocks[owner];
+                                        if (!header.loopLatch || !header.lpHead || header.lpHead->instructionIndex > captured->instructionIndex)
+                                            return false;
+                                        boost::unordered_flat_set<int32_t> visited{mergeRef.version};
+                                        std::vector<const LiftedInstruction *> pending{merge};
+                                        while (!pending.empty()) {
+                                            const auto *phi = pending.back();
+                                            pending.pop_back();
+                                            for (size_t input = 1; input < phi->operands.size(); ++input) {
+                                                const auto &read = phi->operands[input];
+                                                if (read.type != LiftedOperandType::Register)
+                                                    continue;
+                                                if (read.ssaVersion == cap.operands[1].ssaVersion)
+                                                    return true;
+                                                const auto *next = capturedVersions.contains(read.ssaVersion) ? analyzedFunction.GetDefinition(read) : nullptr;
+                                                if (next && next->operation == LiftedOperation::PHI && visited.insert(read.ssaVersion).second)
+                                                    pending.push_back(next);
+                                            }
+                                        }
+                                        return false;
+                                    };
+                                    if (readsMerge() || carriesWrite()) {
+                                        starts = {mergeRef.version};
                                         break;
                                     }
                                 }

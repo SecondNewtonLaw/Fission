@@ -1233,6 +1233,32 @@ print(pcall(scoreLease2, -3, 2)))LUA";
     CheckTraceWith(source, 2, 1, flags);
 }
 
+TEST_CASE("A per-iteration captured local written through temporaries stays declared inside its loop", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a)
+    local fs = {}
+    local g = 0
+    repeat
+        g += 1
+        local m = 1.5
+        for i = 0, 7, 3 do
+            m = (m * 31 + i // 4) % 9973
+            fs[#fs + 1] = function(x)
+                m = (m * 7 + x) % 9973
+                return m
+            end
+        end
+    until g >= 3
+    local s = 0
+    for i = 1, #fs do
+        s = (s * 3 + fs[i](i)) % 9973
+    end
+    return s
+end
+print(f(3), f(1)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 0, 1, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
