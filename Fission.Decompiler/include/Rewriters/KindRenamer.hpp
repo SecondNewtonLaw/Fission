@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <boost/unordered/unordered_node_map.hpp>
 #include <cctype>
 #include <functional>
 #include <memory>
@@ -22,13 +23,14 @@ class KindRenamer {
         CollectScopes(statements, roots, seen);
         // a scope without an auto-named declaration never gains one: renames only replace auto names
         std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> withoutKinds;
-        ScopeAwareRenamer::ScopeMemo memo{[&](const std::vector<std::shared_ptr<Statement>> &scope) { return withoutKinds.contains(&scope); }, {}};
+        ScopeAwareRenamer::ScopeMemo memo{[&](const std::vector<std::shared_ptr<Statement>> &scope) { return withoutKinds.contains(&scope); }, {}, {}};
+        Sites sites;
         for (auto *body : roots) {
             // an `until` condition sees the repeat body's locals, so it renames with them
             const auto condition = m_repeatConditions.find(body);
             if (condition != m_repeatConditions.end())
                 body->push_back(Fission::MakeShared<ExpressionStatementNode>(condition->second));
-            RunRoot(*body, memo, withoutKinds);
+            RunRoot(*body, memo, withoutKinds, sites);
             if (condition != m_repeatConditions.end())
                 body->pop_back();
         }
@@ -75,9 +77,53 @@ class KindRenamer {
         }
     }
 
+    using Block = std::vector<std::shared_ptr<Statement>>;
+    // per block, the statements below it that Collect reads (its own kinds, not a block), in walk order. Kept only while
+    // a target was auto-named: renames turn auto names into leaves and never back, and Collect re-reads the names
+    using Sites = boost::unordered_node_map<const Block *, std::vector<std::shared_ptr<Statement>>>;
+
+    static bool IsSite(const std::shared_ptr<Statement> &statement) {
+        switch (statement->nodeKind) {
+        case ASTNodeKind::VariableDeclaration:
+        case ASTNodeKind::AssignmentStatement:
+        case ASTNodeKind::ExpressionStatement:
+        case ASTNodeKind::CompoundAssignment:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    static bool NamesAuto(const std::shared_ptr<Statement> &statement) {
+        std::unordered_map<std::string, std::string> kinds;
+        std::unordered_map<std::string, int> sources;
+        Collect(statement, kinds, sources);
+        return !sources.empty();
+    }
+
+    static const std::vector<std::shared_ptr<Statement>> &SitesOf(const Block &block, Sites &sites) {
+        if (const auto found = sites.find(&block); found != sites.end())
+            return found->second;
+        std::vector<std::shared_ptr<Statement>> collected;
+        for (const auto &statement : block) {
+            if (!statement)
+                continue;
+            if (IsSite(statement)) {
+                if (NamesAuto(statement))
+                    collected.push_back(statement);
+                continue;
+            }
+            ForEachChildBlock(statement, [&](const Block &inner) {
+                const auto &below = SitesOf(inner, sites);
+                collected.insert(collected.end(), below.begin(), below.end());
+            });
+        }
+        return sites.emplace(&block, std::move(collected)).first->second;
+    }
+
     static void RunRoot(
         std::vector<std::shared_ptr<Statement>> &body, ScopeAwareRenamer::ScopeMemo &memo,
-        std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> &withoutKinds
+        std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> &withoutKinds, Sites &sites
     ) {
         // Names already present in this function body; sibling functions may reuse them. Collected on first need, only the
         // leaf-shaped ones every lookup asks about. The renamer's own used-name set is this one: it would be collected at the
@@ -90,8 +136,16 @@ class KindRenamer {
         ScopeAwareRenamer::Run(body, [&](const std::vector<std::shared_ptr<Statement>> &scope) {
             std::unordered_map<std::string, std::string> kinds;
             std::unordered_map<std::string, int> sources;
-            for (const auto &statement : scope)
-                Collect(statement, kinds, sources);
+            for (const auto &statement : scope) {
+                if (!statement || IsSite(statement)) {
+                    Collect(statement, kinds, sources);
+                    continue;
+                }
+                ForEachChildBlock(statement, [&](const Block &inner) {
+                    for (const auto &site : SitesOf(inner, sites))
+                        Collect(site, kinds, sources);
+                });
+            }
             if (kinds.empty())
                 withoutKinds.insert(&scope);
             std::vector<std::pair<std::string, std::string>> candidates;

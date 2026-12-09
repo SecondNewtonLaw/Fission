@@ -7745,24 +7745,43 @@ std::string ASTLifter::ResolveVariableName(const LiftedOperand &op, bool markDef
     return name;
 }
 
-void ASTLifter::SeedEnclosingNames(AnalyzedFunction &target) const {
-    target.enclosingNames = m_currentFunction->enclosingNames;
+void ASTLifter::SeedEnclosingNames(AnalyzedFunction &target) {
+    auto &added = m_enclosingScratch;
+    size_t count = 0;
+    const auto add = [&](const auto &name) {
+        if (count == added.size())
+            added.emplace_back();
+        added[count++] = name;
+    };
     for (const auto &[_, name] : m_currentFunction->upvalueNames)
-        target.enclosingNames.insert(name);
+        add(name);
     for (const auto &[_, name] : m_currentFunction->upvalueNameOverrides)
-        target.enclosingNames.insert(name);
+        add(name);
     for (const int32_t reg : m_definedRegisters) {
         if (const auto it = m_currentFunction->receiverNameOverrides.find(static_cast<uint8_t>(reg)); it != m_currentFunction->receiverNameOverrides.end())
-            target.enclosingNames.insert(it->second);
+            add(it->second);
         else if (const auto it = m_currentFunction->globalRegNames.find(reg); it != m_currentFunction->globalRegNames.end())
-            target.enclosingNames.insert(it->second);
+            add(it->second);
         else
-            target.enclosingNames.insert(std::format("v{}", reg));
+            add(std::format("v{}", reg));
     }
     for (const auto &[ref, name] : m_currentFunction->ssaOverrides)
         if (m_definedRegisters.contains(ref.regIndex))
-            target.enclosingNames.insert(name);
+            add(name);
     for (const auto &[ref, name] : m_currentFunction->variableNames)
         if (m_definedRegisters.contains(ref.regIndex))
-            target.enclosingNames.insert(name);
+            add(name);
+    added.resize(count);
+
+    const auto &parentNames = m_currentFunction->enclosingNames.names;
+    auto &seed = m_enclosingSeed;
+    if (!seed.names || seed.parentNames != parentNames || seed.added != added) {
+        auto names = parentNames ? std::make_shared<boost::unordered_flat_set<std::string>>(*parentNames)
+                                 : std::make_shared<boost::unordered_flat_set<std::string>>();
+        names->insert(added.begin(), added.end());
+        seed.parentNames = parentNames;
+        seed.added = added;
+        seed.names = std::move(names);
+    }
+    target.enclosingNames.names = seed.names;
 }

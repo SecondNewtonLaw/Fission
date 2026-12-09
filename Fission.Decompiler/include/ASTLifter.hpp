@@ -547,7 +547,14 @@ class ASTLifter : private ASTLifterFunctionState {
     std::string ResolveVariableName(const LiftedOperand &op, bool markDefined = true);
     // The register's previous write in this block belongs to a differently named variable.
     bool RegisterHeldOtherVariable(const LiftedInstruction &inst, const LiftedOperand &target);
-    void SeedEnclosingNames(AnalyzedFunction &target) const;
+    void SeedEnclosingNames(AnalyzedFunction &target);
+    // the last seed: the parent set it copied, the names it added in order, and the set built from them
+    struct EnclosingSeed {
+        std::shared_ptr<const boost::unordered_flat_set<std::string>> parentNames;
+        std::vector<std::string> added;
+        std::shared_ptr<const boost::unordered_flat_set<std::string>> names;
+    } m_enclosingSeed;
+    std::vector<std::string> m_enclosingScratch;
     // Lambda-lift a shared closure prototype: its body is emitted once as a local function whose
     // leading parameters are the captured variables, and each site forwards its own captures.
     bool TryLambdaLiftClosure(

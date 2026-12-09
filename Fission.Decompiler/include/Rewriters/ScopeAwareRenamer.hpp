@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <boost/unordered/unordered_node_map.hpp>
 #include <cctype>
 #include <functional>
 #include <memory>
@@ -33,6 +34,8 @@ class ScopeAwareRenamer {
     struct ScopeMemo {
         std::function<bool(const std::vector<std::shared_ptr<Statement>> &)> settled;
         std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> inert;
+        // closures under each child block, in walk order; renames never add or remove a closure
+        boost::unordered_node_map<const std::vector<std::shared_ptr<Statement>> *, std::vector<std::shared_ptr<FunctionDeclarationNode>>> nested;
     };
 
     // `usedNames`/`usedReady`: a caller already holding every name of `root` shares that set instead of a fresh walk
@@ -123,6 +126,30 @@ class ScopeAwareRenamer {
         ForEachPart(stmt, [&](const auto &s) { CollectNestedFunctions(s, out); }, [&](const auto &e) { CollectNestedFunctionsExpr(e, out); });
     }
 
+    // as above, each child block's closures taken from `memo` once collected
+    static void
+    CollectNestedFunctions(const std::shared_ptr<Statement> &stmt, std::vector<std::shared_ptr<FunctionDeclarationNode>> &out, ScopeMemo &memo) {
+        if (!stmt)
+            return;
+        if (stmt->nodeKind == ASTNodeKind::ExpressionStatement || AsExpression(stmt) || stmt->nodeKind == ASTNodeKind::FunctionArgument) {
+            CollectNestedFunctions(stmt, out);
+            return;
+        }
+        const auto expression = [&](const std::shared_ptr<Expression> &e) { CollectNestedFunctionsExpr(e, out); };
+        ForEachLoopBinding(stmt, expression);
+        ForEachStatementExpression(stmt, expression);
+        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            auto found = memo.nested.find(&body);
+            if (found == memo.nested.end()) {
+                std::vector<std::shared_ptr<FunctionDeclarationNode>> inner;
+                for (const auto &child : body)
+                    CollectNestedFunctions(child, inner, memo);
+                found = memo.nested.emplace(&body, std::move(inner)).first;
+            }
+            out.insert(out.end(), found->second.begin(), found->second.end());
+        });
+    }
+
   private:
     static void PruneStaleRenameCommentsInScope(std::vector<std::shared_ptr<Statement>> &scope, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn) {
         std::unordered_map<std::string, int> bindings;
@@ -166,7 +193,10 @@ class ScopeAwareRenamer {
         // Recurse into each nested function as its own scope.
         std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
         for (const auto &s : scope)
-            CollectNestedFunctions(s, fns);
+            if (memo)
+                CollectNestedFunctions(s, fns, *memo);
+            else
+                CollectNestedFunctions(s, fns);
         for (const auto &fn : fns)
             if (fn->lpFunctionBody && !ProcessScope(fn->lpFunctionBody->body, root, passes, usedNames, usedReady, fn, memo, true))
                 settled = false;

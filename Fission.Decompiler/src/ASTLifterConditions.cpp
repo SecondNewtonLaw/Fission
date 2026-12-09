@@ -1159,7 +1159,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
         bool invert;
     };
     std::vector<Link> links;
-    std::set<uint32_t> guard;
+    boost::unordered_flat_set<uint32_t> guard;
     uint32_t cur = headerId;
     uint32_t elseIdx = InvalidBlockId;
     bool complete = false;

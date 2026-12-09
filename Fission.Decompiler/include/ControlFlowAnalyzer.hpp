@@ -12,6 +12,7 @@
 #include "LuauIdentifiers.hpp"
 
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <cctype>
 #include <format>
 #include <map>
@@ -196,7 +197,11 @@ struct AnalyzedFunction {
 
     // Suffix own names that collide with lexically visible outer bindings.
     std::string nameSuffix;
-    std::unordered_set<std::string> enclosingNames;
+    // read-only once seeded; siblings seeded from the same parent state share one set
+    struct SharedNames {
+        std::shared_ptr<const boost::unordered_flat_set<std::string>> names;
+        bool contains(const std::string &name) const { return names && names->contains(name); }
+    } enclosingNames;
     // Maps suffixed names to their original spelling for diagnostics.
     std::unordered_map<std::string, std::string> disambiguatedNames;
 

@@ -5,6 +5,8 @@
 #include "Rewriters/ScopeAwareRenamer.hpp"
 #include "SafetyGuard.hpp"
 
+#include <algorithm>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <cctype>
 #include <memory>
 #include <string>
@@ -14,11 +16,30 @@
 class LoopVariableRenamer {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        std::unordered_set<std::string> active;
+        Names active;
         WalkBlock(statements, active);
     }
 
   private:
+    // `active` is one set shared down the walk; every scope removes the names it added
+    using Names = boost::unordered_flat_set<std::string>;
+
+    // a picked name, optionally with a numeric suffix: the only names a body is asked about
+    struct PickShaped {
+        Names &names;
+        void insert(const std::string &name) {
+            size_t end = name.size();
+            while (end > 0 && std::isdigit(static_cast<unsigned char>(name[end - 1])))
+                --end;
+            if (end == 1 && std::string_view("ijklmnv").find(name[0]) != std::string_view::npos)
+                names.insert(name);
+        }
+    };
+
+    static void Undo(Names &active, const std::vector<std::string> &added) {
+        for (const auto &name : added)
+            active.erase(name);
+    }
     // The lifter's loop-var auto-names: `i_<digits>` (numeric) and `v<digits>[_<digits>]` (generic).
     static bool IsLoopAutoName(const std::string &s) {
         if (s.size() >= 3 && s[0] == 'i' && s[1] == '_') {
@@ -42,12 +63,12 @@ class LoopVariableRenamer {
         return i > 0;
     }
 
-    static bool Taken(const std::string &c, const std::unordered_set<std::string> &active, const std::unordered_set<std::string> &bodyNames) {
-        return active.count(c) || bodyNames.count(c);
+    static bool Taken(const std::string &c, const Names &active, const Names &bodyNames, const std::vector<std::string> &picked = {}) {
+        return active.contains(c) || bodyNames.contains(c) || std::ranges::find(picked, c) != picked.end();
     }
 
     // Prefer i through n, then append numeric suffixes.
-    static std::string PickNumeric(const std::unordered_set<std::string> &active, const std::unordered_set<std::string> &bodyNames) {
+    static std::string PickNumeric(const Names &active, const Names &bodyNames) {
         static const char *letters[] = {"i", "j", "k", "l", "m", "n"};
         for (const char *l : letters)
             if (!Taken(l, active, bodyNames))
@@ -61,7 +82,7 @@ class LoopVariableRenamer {
 
     // Convention name for generic-for variable `idx` of `numVars`; bumped (v -> v2 ...) until free.
     static std::string
-    PickGeneric(size_t idx, size_t numVars, bool ipairsIter, const std::unordered_set<std::string> &active, const std::unordered_set<std::string> &bodyNames) {
+    PickGeneric(size_t idx, size_t numVars, bool ipairsIter, const Names &active, const Names &bodyNames, const std::vector<std::string> &picked) {
         std::string base;
         if (numVars == 1)
             base = "v";
@@ -71,10 +92,10 @@ class LoopVariableRenamer {
             base = "v";
         else
             base = "v" + std::to_string(idx);
-        if (!Taken(base, active, bodyNames))
+        if (!Taken(base, active, bodyNames, picked))
             return base;
         for (int n = 2; n < 1000; ++n)
-            if (const std::string c = base + std::to_string(n); !Taken(c, active, bodyNames))
+            if (const std::string c = base + std::to_string(n); !Taken(c, active, bodyNames, picked))
                 return c;
         return "";
     }
@@ -96,25 +117,24 @@ class LoopVariableRenamer {
         return "";
     }
 
-    void WalkBlock(std::vector<std::shared_ptr<Statement>> &stmts, std::unordered_set<std::string> &active) {
+    void WalkBlock(std::vector<std::shared_ptr<Statement>> &stmts, Names &active) {
         std::vector<std::string> added;
         for (auto &s : stmts) {
             Fission::CheckDecompileDeadline();
             WalkStmt(s, active);
             AddBindings(s, active, added);
         }
-        for (const auto &name : added)
-            active.erase(name);
+        Undo(active, added);
     }
 
-    static void AddBinding(const std::shared_ptr<Expression> &expr, std::unordered_set<std::string> &active, std::vector<std::string> *added = nullptr) {
+    static void AddBinding(const std::shared_ptr<Expression> &expr, Names &active, std::vector<std::string> *added = nullptr) {
         if (expr && expr->nodeKind == ASTNodeKind::IdentifierExpression)
             if (const auto id = std::static_pointer_cast<IdentifierExpressionNode>(expr); id->identifier)
                 if (auto [it, inserted] = active.insert(id->identifier->name); inserted && added)
                     added->push_back(*it);
     }
 
-    static void AddBindings(const std::shared_ptr<Statement> &stmt, std::unordered_set<std::string> &active, std::vector<std::string> &added) {
+    static void AddBindings(const std::shared_ptr<Statement> &stmt, Names &active, std::vector<std::string> &added) {
         if (!stmt)
             return;
         if (stmt->nodeKind == ASTNodeKind::VariableDeclaration) {
@@ -143,55 +163,69 @@ class LoopVariableRenamer {
         }
     }
 
-    void WalkStmt(const std::shared_ptr<Statement> &stmt, std::unordered_set<std::string> &active) {
+    void WalkStmt(const std::shared_ptr<Statement> &stmt, Names &active) {
         if (!stmt)
             return;
 
         switch (stmt->nodeKind) {
         case ASTNodeKind::ForNumeric: {
             const auto fn = std::static_pointer_cast<ForNumericNode>(stmt);
-            std::unordered_set<std::string> active2 = active;
+            std::string picked;
             if (const std::string from = AutoName(fn->loopVariable); !from.empty() && fn->lpLoopBody) {
-                std::unordered_set<std::string> bodyNames;
-                ScopeAwareRenamer::CollectIdentifierNames(fn->lpLoopBody, bodyNames);
+                Names bodyNames;
+                PickShaped shaped{bodyNames};
+                ScopeAwareRenamer::CollectIdentifierNames(fn->lpLoopBody, shaped);
                 if (const std::string to = PickNumeric(active, bodyNames); !to.empty()) {
                     ScopeAwareRenamer::RenameInStatement(fn->loopVariable, from, to);
                     ScopeAwareRenamer::RenameInStatement(fn->lpLoopBody, from, to);
-                    active2.insert(to);
+                    picked = to;
                 }
             }
             // bounds may hold closures; the body carries the loop nesting.
             WalkExpr(fn->startVariable, active);
             WalkExpr(fn->maxIncreased, active);
             WalkExpr(fn->increaseBy, active);
-            if (fn->lpLoopBody)
-                WalkBlock(fn->lpLoopBody->body, active2);
+            if (fn->lpLoopBody) {
+                std::vector<std::string> added;
+                if (!picked.empty() && active.insert(picked).second)
+                    added.push_back(picked);
+                WalkBlock(fn->lpLoopBody->body, active);
+                Undo(active, added);
+            }
             return;
         }
 
         case ASTNodeKind::ForGeneral: {
             const auto fg = std::static_pointer_cast<ForGeneralNode>(stmt);
-            std::unordered_set<std::string> active2 = active;
-            std::unordered_set<std::string> bodyNames;
-            if (fg->body)
-                ScopeAwareRenamer::CollectIdentifierNames(fg->body, bodyNames);
+            std::vector<std::string> picked;
+            Names bodyNames;
+            if (fg->body) {
+                PickShaped shaped{bodyNames};
+                ScopeAwareRenamer::CollectIdentifierNames(fg->body, shaped);
+            }
             const bool ipairsIter = IsCallTo(fg->generator, "ipairs");
             const size_t n = fg->loopVariables.size();
             for (size_t idx = 0; idx < n; ++idx) {
                 const std::string from = AutoName(fg->loopVariables[idx]);
                 if (from.empty())
                     continue;
-                if (const std::string to = PickGeneric(idx, n, ipairsIter, active2, bodyNames); !to.empty()) {
+                if (const std::string to = PickGeneric(idx, n, ipairsIter, active, bodyNames, picked); !to.empty()) {
                     ScopeAwareRenamer::RenameInStatement(fg->loopVariables[idx], from, to);
                     ScopeAwareRenamer::RenameInStatement(fg->body, from, to);
-                    active2.insert(to);
+                    picked.push_back(to);
                 }
             }
             WalkExpr(fg->generator, active);
             WalkExpr(fg->state, active);
             WalkExpr(fg->index, active);
-            if (fg->body)
-                WalkBlock(fg->body->body, active2);
+            if (fg->body) {
+                std::vector<std::string> added;
+                for (const auto &name : picked)
+                    if (active.insert(name).second)
+                        added.push_back(name);
+                WalkBlock(fg->body->body, active);
+                Undo(active, added);
+            }
             return;
         }
 
@@ -261,7 +295,7 @@ class LoopVariableRenamer {
     // Hunt for closures inside an expression. Register namespace is fresh, but lexical parent names remain occupied.
     // Iterative: literals like a 300-term `and` chain nest one binary per term, and recursing per
     // node overflows the stack on branch-heavy code.
-    void WalkExpr(const std::shared_ptr<Expression> &root, const std::unordered_set<std::string> &active) {
+    void WalkExpr(const std::shared_ptr<Expression> &root, Names &active) {
         if (!root)
             return;
         std::vector<std::shared_ptr<Expression>> pending{root};
@@ -275,11 +309,12 @@ class LoopVariableRenamer {
             case ASTNodeKind::FunctionDeclarationNode: {
                 const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
                 if (fn->lpFunctionBody) {
-                    std::unordered_set<std::string> fresh = active;
+                    std::vector<std::string> added;
                     for (const auto &[_, arg] : fn->argumentsNames)
                         if (arg)
-                            AddBinding(arg->argumentName, fresh);
-                    WalkBlock(fn->lpFunctionBody->body, fresh);
+                            AddBinding(arg->argumentName, active, &added);
+                    WalkBlock(fn->lpFunctionBody->body, active);
+                    Undo(active, added);
                 }
                 break;
             }
