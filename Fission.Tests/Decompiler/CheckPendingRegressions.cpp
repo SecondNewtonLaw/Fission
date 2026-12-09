@@ -1988,6 +1988,19 @@ TEST_CASE("An inlined call whose constant argument folded into a table template 
     CheckTraceWith(source, 2, 1, flags);
 }
 
+TEST_CASE("An inlined call with an early return recovers when its last instruction carries padding", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local M = {}\nlocal function vec(x, y, z)\n    return { x = x, y = y, z = z }\nend\n"
+                               "local function scale(a, s)\n    return vec(a.x * s, a.y * s, a.z * s)\nend\n"
+                               "local function normalize(a, l)\n    if l == 0 then\n        return vec(0, 0, 0)\n    end\n    return scale(a, 1 / l)\nend\n"
+                               "function M.n(p, l)\n    local q = normalize(p, l)\n    print(q.x)\n    return q\nend\n"
+                               "M.n({ x = 1, y = 2, z = 3 }, 2)\nM.n({ x = 1, y = 2, z = 3 }, 0)\nreturn M";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(local \w+ = normalize\(\w+, \w+\))")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

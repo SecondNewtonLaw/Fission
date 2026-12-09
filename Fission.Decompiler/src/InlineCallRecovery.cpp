@@ -352,13 +352,15 @@ static std::optional<Recovery> RecoverRegion(
             break;
         --hi;
     }
-    // so can the caller's test of the call's value (`if f(x) then`)
-    while (hi > lo && instructions[hi].operation == LiftedOperation::NOP)
-        --hi;
-    if (hi > lo && (instructions[hi].operation == LiftedOperation::JUMPIF || instructions[hi].operation == LiftedOperation::JUMPIFNOT ||
-                    instructions[hi].operation == LiftedOperation::JUMPXEQK))
-        if (const auto target = JumpTarget(instructions[hi]); target && (*target < lo || *target > hi + 1))
-            --hi;
+    // so can the caller's test of the call's value (`if f(x) then`); padding after the body's last instruction stays with it,
+    // since the body's own exits jump past it
+    int32_t last = hi;
+    while (last > lo && instructions[last].operation == LiftedOperation::NOP)
+        --last;
+    if (last > lo && (instructions[last].operation == LiftedOperation::JUMPIF || instructions[last].operation == LiftedOperation::JUMPIFNOT ||
+                      instructions[last].operation == LiftedOperation::JUMPXEQK))
+        if (const auto target = JumpTarget(instructions[last]); target && (*target < lo || *target > hi + 1))
+            hi = last - 1;
     if (hi < lo)
         return std::nullopt;
 
