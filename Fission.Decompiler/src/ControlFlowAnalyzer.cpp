@@ -1448,8 +1448,31 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                                 return true;
                         return false;
                     };
-                    if (exitArm && exitArm == loopExit && block.lpTail->operation == LiftedOperation::JUMP && blocks[*exitArm].bType == BlockType::Return &&
-                        blocks[*exitArm].successors.empty() && blocks[*exitArm].lpHead < block.lpHead && headerRunsCode()) {
+                    // a return arm may compute its values across several forward blocks before returning
+                    const auto armOnlyReturns = [&](uint32_t start) {
+                        boost::unordered_flat_set<uint32_t> seen;
+                        for (std::vector<uint32_t> pending{start}; !pending.empty();) {
+                            const uint32_t id = pending.back();
+                            pending.pop_back();
+                            if (id >= blocks.size() || id <= successor.dwBlockId || id >= block.dwBlockId)
+                                return false;
+                            if (!seen.insert(id).second)
+                                continue;
+                            if (blocks[id].successors.empty()) {
+                                if (blocks[id].bType != BlockType::Return)
+                                    return false;
+                                continue;
+                            }
+                            for (const uint32_t next : blocks[id].successors)
+                                if (next <= id)
+                                    return false;
+                                else
+                                    pending.push_back(next);
+                        }
+                        return true;
+                    };
+                    if (exitArm && exitArm == loopExit && block.lpTail->operation == LiftedOperation::JUMP && armOnlyReturns(*exitArm) &&
+                        blocks[*exitArm].lpHead < block.lpHead && headerRunsCode()) {
                         Explain(block, "structure: header arm B{} returns inside the infinite loop; it is not the loop exit", *exitArm);
                         loopExit.reset();
                         block.loopExit.reset();

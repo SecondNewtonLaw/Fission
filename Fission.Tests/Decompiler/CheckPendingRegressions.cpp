@@ -1408,6 +1408,29 @@ print(pcall(f, 3, 4)))LUA";
     CheckTraceWith(source, 1, 1, flags);
 }
 
+TEST_CASE("A return arm computing its values over several blocks inside a loop is not the loop exit", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function g(a, b)
+    return a
+end
+local function f(a, b)
+    if b ~= a then
+        repeat
+            local t = #`{10}:{7}`
+            if (g(t, -1) >= 1.5 or (t ~= -1) == ((2 ~= 67) == (67 >= 67))) then
+                return t + (31 - b), (b - ((if b == a then a else 31) or (-1 + t)))
+            end
+            local function h()
+                t = (t * 3 + 1) % 9973
+            end
+        until payout >= 5 or t > a
+    end
+    return 0
+end
+print(pcall(f, 1, 3)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 1, 2, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5
