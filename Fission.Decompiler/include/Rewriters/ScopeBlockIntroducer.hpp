@@ -9,6 +9,8 @@
 #include "SafetyGuard.hpp"
 
 #include <algorithm>
+#include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -19,8 +21,11 @@
 class ScopeBlockIntroducer {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
+        m_nameIds.clear();
+        m_listRefs.clear();
         ScopeDeclarations(statements);
-        std::unordered_set<std::string> sink;
+        m_listRefs.clear();
+        Names sink;
         ProcessList(statements, sink);
         UnwrapHoistedImpls(statements);
     }
@@ -51,17 +56,30 @@ class ScopeBlockIntroducer {
     }
 
   private:
+    // names are interned per run; sets hold the ids
+    using Names = boost::unordered_flat_set<uint32_t>;
+    boost::unordered_flat_map<std::string, uint32_t> m_nameIds;
+    // refs of a list ScopeDeclarations finished: wrapping in blocks never changes what a list references
+    boost::unordered_flat_map<const std::vector<std::shared_ptr<Statement>> *, Names> m_listRefs;
+
+    uint32_t Intern(const std::string &name) { return m_nameIds.try_emplace(name, static_cast<uint32_t>(m_nameIds.size())).first->second; }
+
+    template <class Captured> void InsertAll(const Captured &names, Names &out) {
+        for (const auto &name : names)
+            out.insert(Intern(name));
+    }
+
     // Names a statement reads (or writes) at this lexical level. A nested function body is another
     // scope: only the names it captures from here count as uses here.
-    static void CollectExprRefs(const std::shared_ptr<Expression> &expr, std::unordered_set<std::string> &refs) {
+    void CollectExprRefs(const std::shared_ptr<Expression> &expr, Names &refs) {
         if (!expr)
             return;
         if (auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier) {
-            refs.insert(id->identifier->name);
+            refs.insert(Intern(id->identifier->name));
             return;
         }
         if (auto fn = NodeCast<FunctionDeclarationNode>(expr)) {
-            refs.insert(fn->capturedNames.begin(), fn->capturedNames.end());
+            InsertAll(fn->capturedNames, refs);
             return;
         }
         ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectExprRefs(child, refs); });
@@ -70,11 +88,11 @@ class ScopeBlockIntroducer {
     // A binding's own name is not a use of an outer binding: counting it made every redeclaration
     // look like a use of the previous one, so lifetimes of repeated `local temporary` phases chained
     // into one ever-growing block.
-    static void CollectStatementRefs(const std::shared_ptr<Statement> &stmt, std::unordered_set<std::string> &refs) {
+    void CollectStatementRefs(const std::shared_ptr<Statement> &stmt, Names &refs) {
         if (!stmt)
             return;
         if (auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
-            refs.insert(fn->capturedNames.begin(), fn->capturedNames.end());
+            InsertAll(fn->capturedNames, refs);
             return;
         }
         if (auto declaration = NodeCast<VariableDeclarationNode>(stmt)) {
@@ -97,6 +115,10 @@ class ScopeBlockIntroducer {
         }
         ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectExprRefs(expr, refs); });
         ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
+            if (const auto settled = m_listRefs.find(&body); settled != m_listRefs.end()) {
+                refs.insert(settled->second.begin(), settled->second.end());
+                return;
+            }
             for (const auto &child : body)
                 CollectStatementRefs(child, refs);
         });
@@ -105,7 +127,7 @@ class ScopeBlockIntroducer {
     // Scope every nested list, not just function bodies: an inlined region can put hundreds of
     // temporaries in one branch body, and Luau rejects a function with more than 200 locals in
     // scope. Each child block is its own lifetime window.
-    static void RecurseFunctionBodies(const std::shared_ptr<Statement> &stmt) {
+    void RecurseFunctionBodies(const std::shared_ptr<Statement> &stmt) {
         if (!stmt)
             return;
         ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) {
@@ -194,19 +216,19 @@ class ScopeBlockIntroducer {
     // Per-binding last use in this list. A use extends the latest declaration of that name at or before
     // it, so a later declaration of the same name opens a fresh binding instead of reusing the old one:
     // phases like `do local temporary = {...}; use(temporary) end` stay separate.
-    static std::vector<size_t> BindingLastUses(
-        const std::vector<std::shared_ptr<Statement>> &body, const std::vector<std::unordered_set<std::string>> &refs,
+    std::vector<size_t> BindingLastUses(
+        const std::vector<std::shared_ptr<Statement>> &body, const std::vector<Names> &refs,
         const std::vector<std::vector<std::string>> &declNames
     ) {
         const size_t n = body.size();
         std::vector<size_t> lifeLastUse(n, 0);
-        std::unordered_map<std::string, size_t> currentDecl;
+        boost::unordered_flat_map<uint32_t, size_t> currentDecl;
         for (size_t i = 0; i < n; ++i) {
-            for (const auto &name : refs[i])
+            for (const auto name : refs[i])
                 if (const auto it = currentDecl.find(name); it != currentDecl.end())
                     lifeLastUse[it->second] = i;
             for (const auto &name : declNames[i])
-                currentDecl[name] = i;
+                currentDecl[Intern(name)] = i;
         }
         return lifeLastUse;
     }
@@ -231,19 +253,23 @@ class ScopeBlockIntroducer {
     // script that leaves dozens of function-scope locals alive to the end, and Luau's 200-register
     // limit rejects the recompile although the original compiled fine. Wrapping ends the binding's
     // lifetime at its last use.
-    static void ScopeDeclarations(std::vector<std::shared_ptr<Statement>> &body) {
+    void ScopeDeclarations(std::vector<std::shared_ptr<Statement>> &body) {
         for (const auto &stmt : body)
             RecurseFunctionBodies(stmt);
 
         const size_t n = body.size();
+        std::vector<Names> refs(n);
+        for (size_t i = 0; i < n; ++i)
+            CollectStatementRefs(body[i], refs[i]);
+        auto &listRefs = m_listRefs[&body];
+        listRefs.clear();
+        for (const auto &statementRefs : refs)
+            listRefs.insert(statementRefs.begin(), statementRefs.end());
         if (n < 3)
             return;
-        std::vector<std::unordered_set<std::string>> refs(n);
         std::vector<std::vector<std::string>> declNames(n);
-        for (size_t i = 0; i < n; ++i) {
-            CollectStatementRefs(body[i], refs[i]);
+        for (size_t i = 0; i < n; ++i)
             CollectDeclaredNames(body[i], declNames[i]);
-        }
         const std::vector<size_t> lifeLastUse = BindingLastUses(body, refs, declNames);
 
         std::vector<std::pair<size_t, size_t>> intervals;
@@ -307,16 +333,15 @@ class ScopeBlockIntroducer {
 
     // Scope each child list before splitting this list at local redefinitions.
     void ProcessList(
-        std::vector<std::shared_ptr<Statement>> &stmts, std::unordered_set<std::string> &refsOut, const std::unordered_set<std::string> *liveOut = nullptr,
-        std::unordered_set<std::string> *capturesOut = nullptr
+        std::vector<std::shared_ptr<Statement>> &stmts, Names &refsOut, const Names *liveOut = nullptr, Names *capturesOut = nullptr
     ) {
         MergeSplitDeclarations(stmts);
         const size_t n = stmts.size();
         if (n == 0)
             return;
 
-        std::vector<std::unordered_set<std::string>> refs(n);
-        std::vector<std::unordered_set<std::string>> captures(n);
+        std::vector<Names> refs(n);
+        std::vector<Names> captures(n);
         std::vector<std::string> declName(n);
         bool bailMulti = false;
         for (size_t i = 0; i < n; ++i) {
@@ -372,7 +397,7 @@ class ScopeBlockIntroducer {
         // later redefinition of the same name (uses after the redefinition belong to the new binding).
         // A declaration's own bound name is excluded from its ref-set by ProcessStatement, so a
         // redefinition whose RHS does not read the old binding does not block its own cut.
-        std::unordered_map<std::string, size_t> currentDecl;
+        boost::unordered_flat_map<uint32_t, size_t> currentDecl;
         std::vector<size_t> lifeLastUse(n);
         std::vector<size_t> previousDeclaration(n, n);
         for (size_t i = 0; i < n; ++i) {
@@ -382,7 +407,7 @@ class ScopeBlockIntroducer {
                     lifeLastUse[it->second] = i;
             }
             if (!declName[i].empty()) {
-                const auto [current, inserted] = currentDecl.try_emplace(declName[i], i);
+                const auto [current, inserted] = currentDecl.try_emplace(Intern(declName[i]), i);
                 if (!inserted) {
                     previousDeclaration[i] = current->second;
                     current->second = i;
@@ -432,12 +457,13 @@ class ScopeBlockIntroducer {
         for (size_t i = n; i-- > 0;) {
             if (declName[i].empty() || !crossing[i] || previousDeclaration[i] == n || !CanDemoteLocal(stmts[i]))
                 continue;
-            const bool initializerCapturesPrevious = captures[i].contains(declName[i]) && !NodeCast<FunctionDeclarationNode>(stmts[i]);
+            const uint32_t declared = Intern(declName[i]);
+            const bool initializerCapturesPrevious = captures[i].contains(declared) && !NodeCast<FunctionDeclarationNode>(stmts[i]);
             const bool previousFunctionCapturesSelf =
-                captures[previousDeclaration[i]].contains(declName[i]) && NodeCast<FunctionDeclarationNode>(stmts[previousDeclaration[i]]);
+                captures[previousDeclaration[i]].contains(declared) && NodeCast<FunctionDeclarationNode>(stmts[previousDeclaration[i]]);
             if (initializerCapturesPrevious || previousFunctionCapturesSelf ||
                 std::any_of(captures.begin() + previousDeclaration[i] + 1, captures.begin() + i, [&](const auto &names) {
-                    return names.contains(declName[i]);
+                    return names.contains(declared);
                 }))
                 continue;
             crossing[previousDeclaration[i]] = true;
@@ -599,7 +625,7 @@ class ScopeBlockIntroducer {
     // Collect the names a statement REFERENCES (uses/writes), recursing into nested blocks and inline
     // closures (which are scoped in passing). A declaration's own bound name is excluded so it does
     // not count as a use of itself.
-    void ProcessStatement(const std::shared_ptr<Statement> &stmt, std::unordered_set<std::string> &refs, std::unordered_set<std::string> &captures) {
+    void ProcessStatement(const std::shared_ptr<Statement> &stmt, Names &refs, Names &captures) {
         if (!stmt)
             return;
         if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
@@ -607,7 +633,7 @@ class ScopeBlockIntroducer {
             return;
         }
         if (auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
-            captures.insert(fn->capturedNames.begin(), fn->capturedNames.end());
+            InsertAll(fn->capturedNames, captures);
             if (fn->lpFunctionBody)
                 ProcessList(fn->lpFunctionBody->body, refs);
             return;
@@ -626,7 +652,7 @@ class ScopeBlockIntroducer {
         }
         // an assignment's bare-identifier LHS write to a scoped-away local is unsafe, so targets count as uses
         const auto repeat = NodeCast<RepeatStatementNode>(stmt);
-        std::unordered_set<std::string> conditionRefs;
+        Names conditionRefs;
         ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &e) { ScanExpr(e, repeat ? conditionRefs : refs, captures); });
         refs.insert(conditionRefs.begin(), conditionRefs.end());
         ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) { ProcessList(body, refs, repeat ? &conditionRefs : nullptr, &captures); });
@@ -635,7 +661,7 @@ class ScopeBlockIntroducer {
     // Scan a call used as a statement: callee/args are uses; rets are uses only when the call is NOT
     // a local declaration (a local decl's rets are the bound names). Falls back to a plain expression
     // scan when `e` is not a call.
-    void ScanCallOrExpr(const std::shared_ptr<Expression> &e, std::unordered_set<std::string> &refs, std::unordered_set<std::string> &captures) {
+    void ScanCallOrExpr(const std::shared_ptr<Expression> &e, Names &refs, Names &captures) {
         if (auto c = NodeCast<CallExpressionNode>(e)) {
             ScanExpr(c->callee, refs, captures);
             for (const auto &a : c->arguments)
@@ -657,18 +683,18 @@ class ScopeBlockIntroducer {
         ScanExpr(e, refs, captures);
     }
 
-    void ScanExpr(const std::shared_ptr<Expression> &expr, std::unordered_set<std::string> &refs, std::unordered_set<std::string> &captures) {
+    void ScanExpr(const std::shared_ptr<Expression> &expr, Names &refs, Names &captures) {
         if (!expr)
             return;
         if (expr->nodeKind == ASTNodeKind::IdentifierExpression) {
             const auto id = std::static_pointer_cast<IdentifierExpressionNode>(expr);
             if (id->identifier)
-                refs.insert(id->identifier->name);
+                refs.insert(Intern(id->identifier->name));
             return;
         }
         if (expr->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
             const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
-            captures.insert(fn->capturedNames.begin(), fn->capturedNames.end());
+            InsertAll(fn->capturedNames, captures);
             if (fn->lpFunctionBody)
                 ProcessList(fn->lpFunctionBody->body, refs); // scope inside inline closures too
             return;

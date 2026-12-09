@@ -20,16 +20,16 @@ class DeclarationHoister {
   public:
     // true when `statement` may read or write `name`
     static bool Mentions(const std::shared_ptr<Statement> &statement, const std::string &name) {
-        MentionSet set;
-        CollectStatementMentions(statement, set);
-        return set.everything || set.names.contains(name);
+        NameProbe probe{name};
+        CollectStatementMentions(statement, probe);
+        return probe.Found();
     }
 
     // an expression walked as a statement yields only the names its statement kinds expose
     static bool Mentions(const std::shared_ptr<Expression> &expression, const std::string &name) {
-        MentionSet set;
-        CollectExprMentions(expression, set);
-        return set.everything || set.names.contains(name);
+        NameProbe probe{name};
+        CollectExprMentions(expression, probe);
+        return probe.Found();
     }
 
     // every name the statement mentions; nullopt when it may mention any name
@@ -98,9 +98,9 @@ class DeclarationHoister {
     }
 
     static bool ExpressionMentions(const std::shared_ptr<Expression> &expression, const std::string &name) {
-        MentionSet set;
-        CollectExprMentions(expression, set);
-        return set.everything || set.names.contains(name);
+        NameProbe probe{name};
+        CollectExprMentions(expression, probe);
+        return probe.Found();
     }
 
     static bool CapturesNameInClosure(const std::shared_ptr<Expression> &expr, const std::string &name) {
@@ -272,6 +272,15 @@ class DeclarationHoister {
     struct MentionSet {
         NameSet names;
         bool everything = false;
+        void Add(const std::string &name) { names.insert(name); }
+    };
+    // answers whether one name is among the mentions without collecting the set
+    struct NameProbe {
+        const std::string &name;
+        bool everything = false;
+        bool hit = false;
+        void Add(const std::string &mentioned) { hit = hit || mentioned == name; }
+        bool Found() const { return everything || hit; }
     };
     boost::unordered_node_map<std::shared_ptr<Statement>, MentionSet> m_mentions;
     // name -> the set of scope ids in which it is read or written
@@ -1346,7 +1355,7 @@ class DeclarationHoister {
     }
 
     // Every name `s` may read or write, with `everything` for a node of unknown shape.
-    static void CollectStatementMentions(const std::shared_ptr<Statement> &s, MentionSet &out) {
+    template <class Out> static void CollectStatementMentions(const std::shared_ptr<Statement> &s, Out &out) {
         if (!s)
             return;
         if (auto fdn = NodeCast<FunctionDeclarationNode>(s)) {
@@ -1400,13 +1409,13 @@ class DeclarationHoister {
                 DeclareName(scopes, argument->argumentName);
     }
 
-    static void WalkExprOuterReads(const std::shared_ptr<Expression> &expression, ScopeChain &scopes, MentionSet &out) {
+    template <class Out> static void WalkExprOuterReads(const std::shared_ptr<Expression> &expression, ScopeChain &scopes, Out &out) {
         if (!expression)
             return;
         switch (expression->nodeKind) {
         case ASTNodeKind::IdentifierExpression:
             if (const auto id = std::static_pointer_cast<IdentifierExpressionNode>(expression); id->identifier && !IsActive(scopes, id->identifier->name))
-                out.names.insert(id->identifier->name);
+                out.Add(id->identifier->name);
             return;
         case ASTNodeKind::MemberExpression: {
             const auto member = std::static_pointer_cast<MemberExpressionNode>(expression);
@@ -1475,7 +1484,7 @@ class DeclarationHoister {
                 DeclareName(scopes, ret);
     }
 
-    static void WalkStmtOuterReads(const std::shared_ptr<Statement> &statement, ScopeChain &scopes, MentionSet &out) {
+    template <class Out> static void WalkStmtOuterReads(const std::shared_ptr<Statement> &statement, ScopeChain &scopes, Out &out) {
         if (!statement)
             return;
         switch (statement->nodeKind) {
@@ -1489,7 +1498,7 @@ class DeclarationHoister {
             const auto assignment = std::static_pointer_cast<AssignmentStatementNode>(statement);
             if (const auto id = NodeCast<IdentifierExpressionNode>(assignment->left); id && id->identifier) {
                 if (!IsActive(scopes, id->identifier->name))
-                    out.names.insert(id->identifier->name);
+                    out.Add(id->identifier->name);
             } else {
                 WalkExprOuterReads(assignment->left, scopes, out);
             }
@@ -1613,32 +1622,28 @@ class DeclarationHoister {
     }
 
     // a closure reaches outer locals only through captures; its own same-named locals are not outer uses
-    static void CollectFunctionMentions(const FunctionDeclarationNode &fn, MentionSet &out) {
+    template <class Out> static void CollectFunctionMentions(const FunctionDeclarationNode &fn, Out &out) {
         if (!fn.lpFunctionBody)
             return;
-        MentionSet inner;
         ScopeChain scopes(1);
         DeclareFunctionArguments(fn, scopes);
         for (const auto &c : fn.lpFunctionBody->body)
-            WalkStmtOuterReads(c, scopes, inner);
-        out.everything |= inner.everything;
-        for (const auto &name : inner.names)
-            out.names.insert(name);
+            WalkStmtOuterReads(c, scopes, out);
         for (const auto &name : fn.capturedNames)
-            out.names.insert(name);
+            out.Add(name);
     }
 
-    static void CollectExprMentions(const std::shared_ptr<Expression> &e, MentionSet &out) {
+    template <class Out> static void CollectExprMentions(const std::shared_ptr<Expression> &e, Out &out) {
         if (!e)
             return;
         switch (e->nodeKind) {
         case ASTNodeKind::IdentifierExpression:
             if (auto id = std::static_pointer_cast<IdentifierExpressionNode>(e); id->identifier)
-                out.names.insert(id->identifier->name);
+                out.Add(id->identifier->name);
             return;
         case ASTNodeKind::Identifier:
             if (auto id = NodeCast<Identifier>(e))
-                out.names.insert(id->name);
+                out.Add(id->name);
             return;
         case ASTNodeKind::BinaryExpression:
         case ASTNodeKind::TableBinaryExpression: {
