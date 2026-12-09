@@ -1459,6 +1459,32 @@ print(pcall(f, 3, 4)))LUA";
     CheckTraceWith(source, 1, 1, flags);
 }
 
+TEST_CASE("A temporary feeding a captured loop local only through another local does not open its cell", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function g(a) return a * 2 end
+local function f(a, b)
+    local t = #`{(a ~= 100 and a or 1.5) + (a % 7)}:{g(a) + g(b)}`
+    local hs = {}
+    local c = 0
+    while c < 7 and ((7 + a) % 3) >= -(t) do
+        c += 1
+        local function p() end
+        local fr = a - b - t
+        local s = function(x)
+            return math.abs(a + fr - c)
+        end
+        hs[#hs + 1] = s
+        fr = (fr * 3 + s(3)) % 9973
+    end
+    for i = 1, #hs do
+        t = (t * 7 + hs[i](i)) % 9973
+    end
+    return t
+end
+print(pcall(f, 3, 4)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 0, 0, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

@@ -1551,7 +1551,9 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         for (const SSARef &output : outputs->second) {
                             if (output.regIndex == reg && versions.contains(output.version))
                                 return true;
-                            if (output.regIndex != reg)
+                            // a value read more than once is a local of its own, not a temporary of the write
+                            if (const auto outputUsers = analyzedFunction.users.find(output);
+                                output.regIndex != reg && outputUsers != analyzedFunction.users.end() && outputUsers->second.size() == 1)
                                 pending.push_back(output);
                         }
                     }
