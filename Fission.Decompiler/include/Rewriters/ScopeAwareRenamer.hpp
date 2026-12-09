@@ -46,13 +46,6 @@ class ScopeAwareRenamer {
         ProcessScope(root, root, passes, usedNames, usedReady, enclosingFn);
     }
 
-    // `scope` alone, for a caller that visits every nested scope itself
-    static void RunScope(std::vector<std::shared_ptr<Statement>> &scope, const Detector &detect) {
-        bool usedReady = false;
-        std::unordered_set<std::string> usedNames;
-        ApplyPass(scope, scope, detect, usedNames, usedReady, false, nullptr);
-    }
-
     static void PruneStaleRenameComments(std::vector<std::shared_ptr<Statement>> &root) { PruneStaleRenameCommentsInScope(root, nullptr); }
 
     static bool IsBareIdentifier(const std::string &s) {
@@ -232,16 +225,9 @@ class ScopeAwareRenamer {
 
             // a declaration nested in one block does not bind the same name in a sibling block or after it
             {
-                // a name declared once, directly in this scope, binds every later mention; only nested declarations need the walk
-                std::unordered_map<std::string, int> direct;
-                for (const auto &s : scope)
-                    if (s && (s->nodeKind == ASTNodeKind::VariableDeclaration || s->nodeKind == ASTNodeKind::ExpressionStatement ||
-                              s->nodeKind == ASTNodeKind::FunctionDeclarationNode))
-                        CountScopeDecls(s, direct);
                 std::vector<std::string> names;
                 for (const auto &[var, leaf] : candidates)
-                    if (!direct.contains(var))
-                        names.push_back(var);
+                    names.push_back(var);
                 std::unordered_set<std::string> bound, unbound;
                 if (includeParams && enclosingFn)
                     for (const auto &[idx, arg] : enclosingFn->argumentsNames)
