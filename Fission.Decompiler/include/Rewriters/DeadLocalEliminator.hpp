@@ -2,15 +2,18 @@
 // Created by Dottik on 8/6/2026.
 //
 
-// Removes unread local declarations only when their initializer cannot raise or have effects.
+// Removes unread local declarations only when their initializer cannot raise or have effects. In note mode it removes
+// nothing and marks each unread local kept only because its initializer may invoke a metamethod.
 
 #pragma once
+#include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
 #include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <string>
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -20,6 +23,8 @@
 
 class DeadLocalEliminator : public ASTRewriter {
   public:
+    explicit DeadLocalEliminator(bool noteKept = false) : m_noteKept(noteKept) {}
+
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         m_collected.clear();
         m_nameIds.clear();
@@ -33,6 +38,7 @@ class DeadLocalEliminator : public ASTRewriter {
         boost::unordered_flat_map<uint32_t, bool> later;
         NameIds tail;
         std::vector<bool> keep(stmts.size(), true);
+        std::vector<std::string> notes(m_noteKept ? stmts.size() : 0);
         // a repeat's until-cond is in body scope; a read there is a real use
         if (m_tailScopeExpr)
             CollectExpression(m_tailScopeExpr, tail);
@@ -42,11 +48,15 @@ class DeadLocalEliminator : public ASTRewriter {
             std::string name;
             const bool namedLocal = decl && SimpleLocalName(decl, name);
             const uint32_t nameId = namedLocal ? Intern(name) : 0;
-            if (namedLocal && !decl->bRetain && IsPure(decl->value)) {
+            if (namedLocal && !decl->bRetain && (m_noteKept || IsPure(decl->value))) {
                 const auto next = later.find(nameId);
                 if (next == later.end() ? !tail.contains(nameId) : !next->second) {
-                    keep[i] = false;
-                    continue;
+                    if (!m_noteKept) {
+                        keep[i] = false;
+                        continue;
+                    }
+                    if (const auto op = MetamethodOperator(decl->value); !op.empty())
+                        notes[i] = std::format("Fission: INFO: '{}' is never read, but its '{}' may invoke a metamethod, so it is not optimized away", name, op);
                 }
             }
             const auto &references = CollectStatementReferences(stmts[i]);
@@ -59,6 +69,19 @@ class DeadLocalEliminator : public ASTRewriter {
                 RecordCallShadows(NodeCast<NameCallExpressionNode>(es->expression), later);
             }
         }
+        if (m_noteKept) {
+            if (std::ranges::all_of(notes, [](const std::string &note) { return note.empty(); }))
+                return;
+            std::vector<std::shared_ptr<Statement>> noted;
+            noted.reserve(stmts.size() + notes.size());
+            for (size_t i = 0; i < stmts.size(); ++i) {
+                if (!notes[i].empty())
+                    noted.push_back(Fission::MakeShared<CommentNode>(notes[i], true, true));
+                noted.push_back(std::move(stmts[i]));
+            }
+            stmts = std::move(noted);
+            return;
+        }
         size_t write = 0;
         for (size_t read = 0; read < stmts.size(); ++read)
             if (keep[read])
@@ -67,6 +90,7 @@ class DeadLocalEliminator : public ASTRewriter {
     }
 
   private:
+    bool m_noteKept = false;
     // names are interned per run; sets hold the ids
     using NameIds = boost::unordered_flat_set<uint32_t>;
     boost::unordered_flat_map<std::string, uint32_t> m_nameIds;
@@ -184,6 +208,30 @@ class DeadLocalEliminator : public ASTRewriter {
         if (NodeCast<FunctionDeclarationNode>(e))
             return true; // closure creation
         return false;
+    }
+
+    // the first operator in `e` whose operand types leave a metamethod possible, or empty
+    static std::string MetamethodOperator(const std::shared_ptr<Expression> &e) {
+        if (auto un = NodeCast<UnaryExpressionNode>(e)) {
+            if (auto inner = MetamethodOperator(un->operand); !inner.empty())
+                return inner;
+            const Ty t = TypeOf(un->operand);
+            if ((un->op == "-" && t != Ty::Number && t != Ty::Vector) || (un->op == "#" && t != Ty::String && t != Ty::Table))
+                return un->op;
+            return {};
+        }
+        const auto binary = [](const std::string &op, const std::shared_ptr<Expression> &l, const std::shared_ptr<Expression> &r) -> std::string {
+            if (auto inner = MetamethodOperator(l); !inner.empty())
+                return inner;
+            if (auto inner = MetamethodOperator(r); !inner.empty())
+                return inner;
+            return op != "and" && op != "or" && !OpIsThrowFree(op, l, r) ? op : std::string{};
+        };
+        if (auto bin = NodeCast<BinaryExpressionNode>(e))
+            return binary(bin->op, bin->left, bin->right);
+        if (auto cbin = NodeCast<CompoundBinaryExpressionNode>(e))
+            return binary(cbin->op, cbin->left, cbin->right);
+        return {};
     }
 
     static bool OpIsThrowFree(const std::string &op, const std::shared_ptr<Expression> &l, const std::shared_ptr<Expression> &r) {

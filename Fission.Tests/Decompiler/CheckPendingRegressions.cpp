@@ -2026,6 +2026,22 @@ TEST_CASE("A constructor of named fields compiled as a NEWTABLE keeps a brackete
     CheckRecompilesIdentically(source, 1);
 }
 
+TEST_CASE("An unread local whose arithmetic may run a metamethod stays, with a note saying why", "[Decompiler][CheckPending][Roundtrip]") {
+    const std::string source = "local mt = { __add = function(x, y)\n    print(\"add\")\n    return 0\nend }\n"
+                               "local function f(a, b)\n    local unused = a + b\n    return 1\nend\n"
+                               "print(f(setmetatable({}, mt), 2))\nreturn f";
+    const auto noted = DecompileWith(source, 1, 1, DecompilerFlags::VanillaEnvironment);
+    INFO(noted);
+    CHECK(std::regex_search(noted, std::regex(R"(local \w+ = \w+ \+ \w+)")));
+    CHECK(noted.find("may invoke a metamethod") != std::string::npos);
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto quiet = DecompileWith(source, 1, 1, flags);
+    INFO(quiet);
+    CHECK(std::regex_search(quiet, std::regex(R"(local \w+ = \w+ \+ \w+)")));
+    CHECK(quiet.find("metamethod") == std::string::npos);
+    CheckTraceWith(source, 1, 1, flags);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

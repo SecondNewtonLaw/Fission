@@ -12,6 +12,7 @@
 #include "LuauIdentifiers.hpp"
 
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <bitset>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <cctype>
 #include <format>
@@ -520,11 +521,16 @@ class ControlFlowAnalyzer {
     // Inverts a branch whose fallthrough is a lone JUMP over its own target, and drops that JUMP.
     bool ThreadSkippedJumps(AnalyzedFunction &func);
 
-    // Resolves a branch whose operands are constants computed in its own block into a JUMP or nothing.
-    bool FoldConstantBranches(AnalyzedFunction &func);
+    // Resolves a branch whose operands are constants computed in its own block into a JUMP or nothing. `threaded`
+    // is set when a constant-state dispatcher was threaded past or folded, which a rerun can resolve further.
+    bool FoldConstantBranches(AnalyzedFunction &func, bool &threaded);
+    // state registers of each function a JUMP was threaded past a constant-state dispatcher in; only there do its tests
+    // fold on the state's constants
+    boost::unordered_flat_map<const LiftedFunction *, std::bitset<256>> m_dispatchStates;
+    bool m_threadingAllowed = false;
 
     // Lays shuffled code back out in compiler order; true when the instruction stream was rewritten.
-    bool NormalizeLayout(AnalyzedFunction &func);
+    bool NormalizeLayout(AnalyzedFunction &func, bool force = false);
     static bool ConstantSelect(
         AnalyzedFunction &func, const BasicBlock &header, LiftedInstruction *&fallLoad, LiftedInstruction *&fallJump, LiftedInstruction *&takenLoad
     );

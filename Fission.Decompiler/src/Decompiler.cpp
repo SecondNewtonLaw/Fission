@@ -1139,6 +1139,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // ConstantConditionFolder{}.Run(liftedAST.statements);
     const auto robloxPropagationEnd = std::chrono::steady_clock::now();
 
+    // an unread local left in place for its possible metamethod gets a note saying why
+    if ((flags & DecompilerFlags::OmitFissionComments) == static_cast<DecompilerFlags>(0))
+        DeadLocalEliminator{true}.Run(liftedAST.statements);
+
     RootNode root{liftedAST.statements};
 
     sourceGenerator.bOmitInformationalComments = (flags & DecompilerFlags::OmitFissionComments) == DecompilerFlags::OmitFissionComments;
