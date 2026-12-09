@@ -1756,6 +1756,12 @@ bool ControlFlowAnalyzer::NormalizeLayout(AnalyzedFunction &func, bool force) {
     const auto fallsInto = [&](size_t chain) {
         return chain + 1 < chains.size() && !ends(chains[chain].second - 1) ? static_cast<int32_t>(chain + 1) : -1;
     };
+    // forced for a dispatcher: every way into a join keeps a jump of its own, so each can be threaded apart
+    std::vector<uint8_t> joined(chains.size(), 0);
+    if (force)
+        for (int32_t at = 0; at < size; ++at)
+            if (const auto target = resolve(at); target && chainOf[*target] != chainOf[at])
+                joined[chainOf[*target]] = 1;
 
     std::vector<std::vector<int32_t>> successors(chains.size());
     for (size_t chain = 0; chain < chains.size(); ++chain) {
@@ -1805,13 +1811,14 @@ bool ControlFlowAnalyzer::NormalizeLayout(AnalyzedFunction &func, bool force) {
         const bool hasNext = index + 1 < order.size();
         for (int32_t at = begin; at < end; ++at) {
             moved[at] = static_cast<int32_t>(rebuilt.size());
-            if (at + 1 == end && hasNext && instructions[at].operation == LiftedOperation::JUMP && resolve(at) == chains[order[index + 1]].first)
+            if (at + 1 == end && hasNext && instructions[at].operation == LiftedOperation::JUMP && resolve(at) == chains[order[index + 1]].first &&
+                !joined[order[index + 1]])
                 continue;
             origin.push_back(at);
             forced.push_back(-1);
             rebuilt.push_back(instructions[at]);
         }
-        if (const auto next = fallsInto(order[index]); next != -1 && (!hasNext || order[index + 1] != next)) {
+        if (const auto next = fallsInto(order[index]); next != -1 && (!hasNext || order[index + 1] != next || joined[next])) {
             LiftedOperand offset{};
             offset.type = LiftedOperandType::ImmediateInteger;
             rebuilt.push_back(LiftedInstruction{LiftedOperation::JUMP, 0, {offset}});
@@ -2405,12 +2412,25 @@ bool ControlFlowAnalyzer::FoldConditionValues(AnalyzedFunction &func) {
 // Optimistic propagation over executable edges only: a branch decided by constants never feeds its dead arm.
 bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &threaded) {
     struct Value {
-        enum class Kind { Nil, Bool, Number } kind;
+        enum class Kind { Nil, Bool, Number, String } kind;
         bool boolean = false;
         double number = 0;
-        bool Truthy() const { return kind == Kind::Number || (kind == Kind::Bool && boolean); }
+        const std::string *text = nullptr;
+        bool Truthy() const { return kind != Kind::Nil && (kind != Kind::Bool || boolean); }
         bool operator==(const Value &other) const {
-            return kind == other.kind && (kind == Kind::Nil || (kind == Kind::Bool ? boolean == other.boolean : number == other.number));
+            if (kind != other.kind)
+                return false;
+            switch (kind) {
+            case Kind::Nil:
+                return true;
+            case Kind::Bool:
+                return boolean == other.boolean;
+            case Kind::Number:
+                return number == other.number;
+            case Kind::String:
+                return *text == *other.text;
+            }
+            return false;
         }
     };
     using State = boost::unordered_flat_map<uint8_t, Value>;
@@ -2644,8 +2664,13 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             return Value{Value::Kind::Number, false, static_cast<double>(operand.value.imm.n)};
         case LiftedOperandType::ImmediateConstant:
             if (operand.value.imm.k >= 0 && static_cast<size_t>(operand.value.imm.k) < constants.size())
-                if (const auto *number = std::get_if<LuauNumber>(&constants[operand.value.imm.k].constantData))
+            {
+                const auto &data = constants[operand.value.imm.k].constantData;
+                if (const auto *number = std::get_if<LuauNumber>(&data))
                     return Value{Value::Kind::Number, false, *number};
+                if (const auto *text = std::get_if<LuauString>(&data))
+                    return Value{Value::Kind::String, false, 0, text};
+            }
             return std::nullopt;
         default:
             return std::nullopt;
@@ -2842,6 +2867,42 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         return (lhs->number <= rhs->number) == (branch->operation == LiftedOperation::JUMPIFLE);
     };
 
+    // `reg == K` holds along one edge of an equality test against a constant: numbers, strings, booleans and nil compare raw
+    struct EdgeFact {
+        uint8_t reg;
+        Value value;
+        const LiftedInstruction *head;
+    };
+    const auto equalEdge = [&](const BasicBlock &block) -> std::optional<EdgeFact> {
+        const auto *branch = block.lpTail;
+        if (!branch || block.successors.size() != 2 || block.successors[0] == block.successors[1] || branch->operands.size() < 3)
+            return std::nullopt;
+        const auto &ops = branch->operands;
+        const auto *taken = branch + GetJumpOffset(branch), *fallthrough = branch + 1;
+        if (branch->operation == LiftedOperation::JUMPXEQK) {
+            const auto value = immediate(ops[2]);
+            if (ops[0].type != LiftedOperandType::Register || !value || ops.size() < 4 || ops[3].type != LiftedOperandType::ImmediateBool)
+                return std::nullopt;
+            return EdgeFact{ops[0].value.reg, *value, ops[3].value.imm.b ? fallthrough : taken};
+        }
+        if (branch->operation != LiftedOperation::JUMPIFEQ && branch->operation != LiftedOperation::JUMPIFNOTEQ)
+            return std::nullopt;
+        const auto *head = branch->operation == LiftedOperation::JUMPIFEQ ? taken : fallthrough;
+        const auto constantOf = [&](const LiftedOperand &operand) -> std::optional<Value> {
+            if (operand.type != LiftedOperandType::Register)
+                return immediate(operand);
+            const auto *constant = blockConstant(block, operand.value.reg);
+            return constant ? immediate(*constant) : std::nullopt;
+        };
+        if (ops[0].type == LiftedOperandType::Register && !blockConstant(block, ops[0].value.reg))
+            if (const auto value = constantOf(ops[2]))
+                return EdgeFact{ops[0].value.reg, *value, head};
+        if (ops[2].type == LiftedOperandType::Register && !blockConstant(block, ops[2].value.reg))
+            if (const auto value = constantOf(ops[0]))
+                return EdgeFact{ops[2].value.reg, *value, head};
+        return std::nullopt;
+    };
+
     std::vector<std::optional<State>> in(blocks.size());
     State entry;
     for (uint32_t reg = func.lpLiftedFunction->numparams; reg < deserialized->maxstacksize && reg <= 0xFF; ++reg)
@@ -2856,20 +2917,24 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         const State out = transfer(block, *in[id]);
         const auto decision = decide(block, out);
         const LiftedInstruction *takenHead = decision ? block.lpTail + GetJumpOffset(block.lpTail) : nullptr;
+        const auto fact = equalEdge(block);
         for (const uint32_t succ : block.successors) {
             if (succ >= blocks.size())
                 continue;
             if (decision && (blocks[succ].lpHead == takenHead) != *decision)
                 continue;
+            State edge = out;
+            if (fact && blocks[succ].lpHead == fact->head)
+                edge[fact->reg] = fact->value;
             auto &target = in[succ];
             bool changed = false;
             if (!target) {
-                target = out;
+                target = std::move(edge);
                 changed = true;
             } else {
                 changed = boost::unordered::erase_if(*target, [&](const auto &entry) {
-                    const auto it = out.find(entry.first);
-                    return it == out.end() || !(it->second == entry.second);
+                    const auto it = edge.find(entry.first);
+                    return it == edge.end() || !(it->second == entry.second);
                 }) != 0;
             }
             if (changed)

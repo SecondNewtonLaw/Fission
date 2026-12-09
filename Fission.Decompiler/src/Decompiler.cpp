@@ -15,6 +15,7 @@
 #include "Rewriters/ConstantConditionFolder.hpp"
 #include "Rewriters/ConstructorResultRenamer.hpp"
 #include "Rewriters/DeadArmPruner.hpp"
+#include "Rewriters/WriteOnlyLocalEliminator.hpp"
 #include "Rewriters/DeadLocalEliminator.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 #include "Rewriters/DeepChainSplitter.hpp"
@@ -1061,7 +1062,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // terminal shape is complete here; dead-local elimination below then drops the emptied bindings.
     timeRewriter("Guarded Value Folder", [&] { GuardedValueFolder{}.Run(liftedAST.statements); });
     timeRewriter("And-Chain Folder", [&] { AndChainFolder{}.Run(liftedAST.statements); });
+    timeRewriter("Write-Only Local Eliminator", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("Dead Arm Pruner", [&] { DeadArmPruner{}.Run(liftedAST.statements); });
+    timeRewriter("Write-Only Local Eliminator 2", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("Dead Local Eliminator 2", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
 
     // Export folding reads the module's statements in their unwrapped shape, so it has to run before
