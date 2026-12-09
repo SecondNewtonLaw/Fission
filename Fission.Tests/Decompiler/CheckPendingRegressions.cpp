@@ -1382,6 +1382,32 @@ print(pcall(f, 3, 4)) print(pcall(f, 3, 5)) print(pcall(f, 3, 1)))LUA";
     CheckTraceWith(source, 1, 0, flags);
 }
 
+TEST_CASE("A value arm that reaches the merge's continuation directly does not make the other arm the merge", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function f(a, b)
+    local tr = function(x)
+        return -1
+    end
+    local r = 0
+    while true do
+        r += 1
+        if r > 5 then
+            break
+        end
+        a = (a * 3 + ((r >= a and a ~= b) and (math.max(a, 3) or b) or #tostring(0))) % 9973
+        local ack = r + a
+        for i = 1, 3 do
+            local c = (ack >= 64 and 10 or tr(b - r))
+            if r ~= 64 or c == 13 then
+                return i, a
+            end
+        end
+    end
+end
+print(pcall(f, 3, 4)))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 1, 1, flags);
+}
+
 TEST_CASE("A captured local stays one binding across a loop whose branch returns", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function f(a, b)
     local sum = a + 0.5

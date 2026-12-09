@@ -635,6 +635,9 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             if (!seen.insert(cur).second)
                 continue;
             const auto &block = blocks[cur];
+            // flow that reaches M's own continuation without passing M joins past it, whatever exit it takes later
+            if (cur != x && m < blocks.size() && block.bType != BlockType::Return && mergeReaches(cur))
+                return false;
             for (const uint32_t succ : block.successors) {
                 // block ids follow instruction order, so a backward edge continues a loop (bridges and latches alike)
                 if (succ <= cur) {
