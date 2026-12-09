@@ -43,7 +43,7 @@ struct Options {
     InputKind kind = InputKind::Source;
     int optimizationLevel = 1;
     int debugLevel = 1;
-    DecompilerFlags flags = DecompilerFlags::PrintTimingBreakdown | DecompilerFlags::AutoNameVariables;
+    DecompilerFlags flags = DecompilerFlags::PrintTimingBreakdown | DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline;
     std::chrono::milliseconds budget{120000};
     std::string extension;
     std::string outPath;
@@ -198,7 +198,10 @@ static boost::json::object DecompileBytes(
     decompiler.SetDecompileBudget(options.budget);
     const auto start = std::chrono::steady_clock::now();
     const bool roblox = options.kind == InputKind::Roblox || options.kind == InputKind::RobloxBase64;
-    const auto flags = options.includeIR ? options.flags : options.flags | DecompilerFlags::OmitIR;
+    auto flags = options.includeIR ? options.flags : options.flags | DecompilerFlags::OmitIR;
+    // like the server's vanilla mode: plain Luau input has no Roblox host to name calls after
+    if (!roblox)
+        flags |= DecompilerFlags::VanillaEnvironment;
     const auto result = roblox ? decompiler.DecompileRobloxBytecode(bytecode, flags) : decompiler.DecompileVanillaBytecode(bytecode, flags);
     const auto end = std::chrono::steady_clock::now();
 
