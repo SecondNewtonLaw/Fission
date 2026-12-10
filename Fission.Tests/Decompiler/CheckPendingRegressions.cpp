@@ -2481,6 +2481,27 @@ print(pcall(tick, 2, setmetatable({ id = 1 }, meta))))LUA";
     }
 }
 
+TEST_CASE("Junk sweeping keeps unread tables and table reads in values", "[Decompiler][CheckPending][Roundtrip]") {
+    const auto source = R"LUA(local UNIT = { name = "kilobyte", factor = 1024 }
+local codes = { 10, 20 }
+local function label(count)
+    local junk = 7
+    for i = 1, 3 do
+        junk = junk * 3 + i
+    end
+    return string.format("%d %s", count, UNIT.name), (codes[3] or 3) + #codes
+end
+print(label(4)))LUA";
+    for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 0}}) {
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("factor = 1024") != std::string::npos);
+        CHECK(output.find("[3] or 3") != std::string::npos);
+        CHECK(output.find("* 3") == std::string::npos);
+        CheckTraceWith(source, optimization, debug);
+    }
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

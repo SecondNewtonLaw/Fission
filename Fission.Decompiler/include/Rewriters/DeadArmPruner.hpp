@@ -18,6 +18,7 @@
 #include "SafetyGuard.hpp"
 
 #include <algorithm>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <charconv>
 #include <cmath>
@@ -89,6 +90,7 @@ class DeadArmPruner {
     std::optional<Constant> Field(const TableLiteralNode &table, const Constant &key) const {
         // the entries were evaluated where the table was built
         const auto *straight = std::exchange(m_straight, nullptr);
+        auto *env = std::exchange(m_env, nullptr);
         std::optional<Constant> found = Constant{std::monostate{}};
         double position = 0;
         int matches = 0;
@@ -134,6 +136,7 @@ class DeadArmPruner {
                 found = Evaluate(value);
         }
         m_straight = straight;
+        m_env = env;
         return found;
     }
     // the statements already run in the block a test sits in, while that test is decided
@@ -141,6 +144,8 @@ class DeadArmPruner {
 
     // a local declared in this block holds what its last plain write stored, while no closure could write it since
     std::optional<Constant> Current(const std::string &name) const {
+        if (auto forward = Forward(*m_straight, name))
+            return forward;
         // a stored value is read where it was stored, not here
         const auto *straight = std::exchange(m_straight, nullptr);
         const auto restore = [&](std::optional<Constant> value) {
@@ -169,6 +174,296 @@ class DeadArmPruner {
         // declared further out: the last write here still holds when no closure can write it behind this block's back
         const auto *binding = stored ? Find(name) : nullptr;
         return restore(binding && binding->open ? stored : std::nullopt);
+    }
+
+    // the locals a forward run over a block's statements tracks; an empty value is one the run lost track of
+    using Env = boost::unordered_flat_map<std::string, std::optional<Constant>>;
+    mutable Env *m_env = nullptr;
+    // cleared when the run meets a statement or value it cannot account for, which may then have effects
+    mutable bool m_exact = true;
+    // per enclosing block up to the function, the statements still to run after the one being walked; a repeat adds its test
+    std::vector<std::span<const std::shared_ptr<Statement>>> m_continuation;
+
+    // every local a statement may write through plain stores, compound stores or call results, nested blocks included
+    static void Writes(const std::shared_ptr<Statement> &statement, std::vector<std::string> &names) {
+        if (!statement)
+            return;
+        const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
+        const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : statement;
+        const auto targets = [&](const std::shared_ptr<Expression> &target) {
+            if (const auto *name = NameOf(target))
+                names.push_back(*name);
+            else if (target && target->nodeKind != ASTNodeKind::MemberExpression && target->nodeKind != ASTNodeKind::IndexExpression)
+                ForEachSubExpression(target, [&](const std::shared_ptr<Expression> &child) {
+                    if (const auto *name = NameOf(child))
+                        names.push_back(*name);
+                });
+        };
+        switch (subject->nodeKind) {
+        case ASTNodeKind::AssignmentStatement:
+            targets(std::static_pointer_cast<AssignmentStatementNode>(subject)->left);
+            return;
+        case ASTNodeKind::CompoundAssignment:
+            targets(std::static_pointer_cast<CompoundBinaryExpressionNode>(subject)->left);
+            return;
+        case ASTNodeKind::CallExpression:
+            for (const auto &ret : std::static_pointer_cast<CallExpressionNode>(subject)->rets)
+                targets(ret);
+            return;
+        case ASTNodeKind::MethodCallExpression:
+            for (const auto &ret : std::static_pointer_cast<NameCallExpressionNode>(subject)->rets)
+                targets(ret);
+            return;
+        default:
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+                for (const auto &inner : body)
+                    Writes(inner, names);
+            });
+            return;
+        }
+    }
+
+    void Forget(const std::shared_ptr<Statement> &statement, Env &env) const {
+        std::vector<std::string> written;
+        Writes(statement, written);
+        for (const auto &name : written)
+            if (const auto it = env.find(name); it != env.end())
+                it->second.reset();
+    }
+
+    // runs `statements` forward over `env`, running out numeric loops whose range is known; false when control may leave
+    // the run (a return, a break, a value-dependent loop exit) or the budget runs out. A scoped run drops its own locals.
+    bool Simulate(std::span<const std::shared_ptr<Statement>> statements, Env &env, int &budget, const bool scoped = true) const {
+        std::vector<std::pair<std::string, std::optional<std::optional<Constant>>>> shadowed;
+        const auto declare = [&](const std::string &name, std::optional<Constant> value) {
+            if (scoped && std::ranges::none_of(shadowed, [&](const auto &entry) { return entry.first == name; })) {
+                const auto it = env.find(name);
+                shadowed.emplace_back(name, it == env.end() ? std::nullopt : std::optional{it->second});
+            }
+            env[name] = std::move(value);
+        };
+        const auto known = [&](std::optional<Constant> value) {
+            m_exact = m_exact && value.has_value();
+            return value;
+        };
+        bool ok = true;
+        for (const auto &raw : statements) {
+            if (!raw)
+                continue;
+            if (--budget < 0 || (HasNestedClosure(raw) && std::ranges::any_of(env, [&](const auto &entry) {
+                                     return DeclarationHoister::Mentions(raw, entry.first);
+                                 }))) {
+                ok = false;
+                break;
+            }
+            const auto wrapped = NodeCast<ExpressionStatementNode>(raw);
+            const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : raw;
+            switch (subject->nodeKind) {
+            case ASTNodeKind::VariableDeclaration: {
+                const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(subject);
+                const auto *name = NameOf(declaration->identifier);
+                if (!name) {
+                    ok = false;
+                    break;
+                }
+                const auto constructor = AsLiteral<TableLiteralNode>(declaration->value);
+                if (constructor)
+                    for (const auto &entry : constructor->expressions) {
+                        const auto pair = NodeCast<BinaryExpressionNode>(entry);
+                        const bool named = pair && pair->op == "=" && NodeCast<IdentifierExpressionNode>(pair->left);
+                        m_exact = m_exact && entry && entry->nodeKind != ASTNodeKind::TableBinaryExpression && Evaluate(named ? pair->right : entry).has_value();
+                    }
+                auto value = declaration->value ? (constructor ? std::nullopt : known(Evaluate(declaration->value))) : std::optional<Constant>{std::monostate{}};
+                declare(*name, std::move(value));
+                continue;
+            }
+            case ASTNodeKind::AssignmentStatement: {
+                const auto write = std::static_pointer_cast<AssignmentStatementNode>(subject);
+                if (const auto *name = NameOf(write->left)) {
+                    auto value = known(Evaluate(write->right));
+                    if (const auto it = env.find(*name); it != env.end())
+                        it->second = std::move(value);
+                    continue;
+                }
+                m_exact = false;
+                Forget(raw, env);
+                continue;
+            }
+            case ASTNodeKind::CompoundAssignment: {
+                const auto update = std::static_pointer_cast<CompoundBinaryExpressionNode>(subject);
+                const auto *name = NameOf(update->left);
+                const auto it = name ? env.find(*name) : env.end();
+                if (it == env.end()) {
+                    m_exact = false;
+                    Forget(raw, env);
+                    continue;
+                }
+                const auto combined = Fission::MakeShared<BinaryExpressionNode>(update->op, update->left, update->right);
+                it->second = known(Evaluate(combined));
+                continue;
+            }
+            case ASTNodeKind::ForNumeric: {
+                const auto loop = std::static_pointer_cast<ForNumericNode>(subject);
+                const auto start = Evaluate(loop->startVariable), limit = Evaluate(loop->maxIncreased);
+                const auto step = loop->increaseBy ? Evaluate(loop->increaseBy) : std::optional<Constant>{1.0};
+                const auto *a = start ? std::get_if<double>(&*start) : nullptr;
+                const auto *b = limit ? std::get_if<double>(&*limit) : nullptr;
+                const auto *c = step ? std::get_if<double>(&*step) : nullptr;
+                const auto *variable = NameOf(loop->loopVariable);
+                if (!a || !b || !c || !variable || !loop->lpLoopBody || !Fission::IsFiniteDouble(*a) || !Fission::IsFiniteDouble(*b) || !Fission::IsFiniteDouble(*c) || *c == 0 ||
+                    LeavesLoop(loop->lpLoopBody->body) || (*b - *a) / *c > budget) {
+                    m_exact = false;
+                    Forget(raw, env);
+                    continue;
+                }
+                for (double at = *a; ok && (*c > 0 ? at <= *b : at >= *b); at += *c) {
+                    const auto before = env.find(*variable);
+                    const std::optional<std::optional<Constant>> outer = before == env.end() ? std::nullopt : std::optional{before->second};
+                    env[*variable] = Constant{at};
+                    ok = Simulate(loop->lpLoopBody->body, env, budget);
+                    if (outer)
+                        env[*variable] = *outer;
+                    else
+                        env.erase(*variable);
+                }
+                if (!ok)
+                    break;
+                continue;
+            }
+            case ASTNodeKind::IfStatement: {
+                const auto branch = std::static_pointer_cast<IfStatementNode>(subject);
+                const auto condition = known(Evaluate(branch->condition));
+                if (!condition) {
+                    Forget(raw, env);
+                    continue;
+                }
+                const auto chosen = Truthy(*condition) ? branch->thenBranch : branch->elseBranch;
+                if (chosen && !Simulate(chosen->body, env, budget)) {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            case ASTNodeKind::BlockStatement:
+                if (!Simulate(std::static_pointer_cast<BlockStatementNode>(subject)->body, env, budget)) {
+                    ok = false;
+                    break;
+                }
+                continue;
+            case ASTNodeKind::ReturnExpression:
+            case ASTNodeKind::BreakStatement:
+            case ASTNodeKind::ContinueStatement:
+                ok = false;
+                break;
+            case ASTNodeKind::Comment:
+                continue;
+            case ASTNodeKind::CallExpression:
+            case ASTNodeKind::MethodCallExpression: {
+                m_exact = false;
+                const auto call = NodeCast<CallExpressionNode>(subject);
+                const auto method = NodeCast<NameCallExpressionNode>(subject);
+                const auto &rets = call ? call->rets : method->rets;
+                if (call ? call->bIsLocalDeclaration : method->bIsLocalDeclaration)
+                    for (const auto &ret : rets)
+                        if (const auto *name = NameOf(ret))
+                            declare(*name, std::nullopt);
+                Forget(raw, env);
+                continue;
+            }
+            default:
+                // a loop whose trip count depends on values: what it writes is lost, and it may never end
+                m_exact = false;
+                Forget(raw, env);
+                continue;
+            }
+            break;
+        }
+        for (auto it = shadowed.rbegin(); it != shadowed.rend(); ++it)
+            if (it->second)
+                env[it->first] = *it->second;
+            else
+                env.erase(it->first);
+        return ok;
+    }
+
+    // `name`'s value after the block's statements so far, run forward from its declaration in the block
+    std::optional<Constant> Forward(const std::vector<std::shared_ptr<Statement>> &straight, const std::string &name) const {
+        for (size_t index = straight.size(); index-- > 0;) {
+            const auto declaration = NodeCast<VariableDeclarationNode>(straight[index]);
+            if (!declaration || !NameOf(declaration->identifier) || *NameOf(declaration->identifier) != name)
+                continue;
+            Env env;
+            int budget = 4096;
+            auto *outerEnv = std::exchange(m_env, &env);
+            const auto *outerStraight = std::exchange(m_straight, nullptr);
+            const bool outerExact = std::exchange(m_exact, true);
+            const bool ok = Simulate(std::span(straight).subspan(index), env, budget, false);
+            m_env = outerEnv;
+            m_straight = outerStraight;
+            m_exact = outerExact;
+            const auto it = env.find(name);
+            return ok && it != env.end() ? it->second : std::nullopt;
+        }
+        return std::nullopt;
+    }
+
+    // junk an obfuscator leaves behind: a local, or a numeric loop over this block's locals, whose run has no effect but on
+    // locals nothing reads afterwards
+    void DropDeadJunk(std::vector<std::shared_ptr<Statement>> &kept) const {
+        for (size_t index = kept.size(); index-- > 0;) {
+            const auto declaration = NodeCast<VariableDeclarationNode>(kept[index]);
+            const auto loop = NodeCast<ForNumericNode>(kept[index]);
+            std::vector<std::string> written;
+            // an unread table is source the compiler kept after folding the reads of its constant fields
+            if (declaration && NameOf(declaration->identifier) && !declaration->bExported && !declaration->bRetain && !declaration->type &&
+                !AsLiteral<TableLiteralNode>(declaration->value))
+                written.push_back(*NameOf(declaration->identifier));
+            else if (loop)
+                Writes(kept[index], written);
+            else
+                continue;
+            const auto later = std::span(kept).subspan(index + 1);
+            if (std::ranges::any_of(written, [&](const std::string &name) {
+                    const auto read = [&](const std::shared_ptr<Statement> &statement) { return statement && DeclarationHoister::Mentions(statement, name); };
+                    return std::ranges::any_of(later, read) ||
+                           std::ranges::any_of(m_continuation, [&](const auto &rest) { return std::ranges::any_of(rest, read); });
+                }))
+                continue;
+            // a loop's stores must land in this block's own locals; the run starts at the first of their declarations
+            size_t from = index;
+            for (const auto &name : loop ? written : std::vector<std::string>{}) {
+                if (NameOf(loop->loopVariable) && name == *NameOf(loop->loopVariable))
+                    continue;
+                size_t at = index;
+                while (at-- > 0) {
+                    const auto earlier = NodeCast<VariableDeclarationNode>(kept[at]);
+                    if (earlier && NameOf(earlier->identifier) && *NameOf(earlier->identifier) == name)
+                        break;
+                }
+                if (at == static_cast<size_t>(-1)) {
+                    from = static_cast<size_t>(-1);
+                    break;
+                }
+                from = std::min(from, at);
+            }
+            if (from == static_cast<size_t>(-1))
+                continue;
+            const std::vector<std::shared_ptr<Statement>> prefix(kept.begin(), kept.begin() + static_cast<std::ptrdiff_t>(from));
+            Env env;
+            int budget = 4096;
+            auto *outerEnv = std::exchange(m_env, &env);
+            const auto *outerStraight = std::exchange(m_straight, &prefix);
+            const bool outerExact = std::exchange(m_exact, true);
+            bool ok = Simulate(std::span(kept).subspan(from, index - from), env, budget, false);
+            m_exact = true;
+            ok = ok && Simulate(std::span(kept).subspan(index, 1), env, budget, false);
+            ok = ok && m_exact;
+            m_env = outerEnv;
+            m_straight = outerStraight;
+            m_exact = outerExact;
+            if (ok)
+                kept.erase(kept.begin() + static_cast<std::ptrdiff_t>(index));
+        }
     }
 
     static bool Truthy(const Constant &value) {
@@ -290,12 +585,17 @@ class DeadArmPruner {
         if (AsLiteral<NilLiteralNode>(expression))
             return Constant{std::monostate{}};
         if (const auto *name = NameOf(expression)) {
+            if (m_env)
+                if (const auto it = m_env->find(*name); it != m_env->end())
+                    return it->second;
             const auto *binding = Find(*name);
             if (binding && binding->value)
                 return binding->value;
             return m_straight ? Current(*name) : std::nullopt;
         }
         if (std::shared_ptr<Expression> base, index; Access(expression, base, index)) {
+            if (m_inValue)
+                return std::nullopt;
             const auto *table = NameOf(base);
             const auto *binding = table ? Find(*table) : nullptr;
             const auto key = binding && binding->table ? Evaluate(index) : std::nullopt;
@@ -303,13 +603,25 @@ class DeadArmPruner {
         }
         if (const auto unary = NodeCast<UnaryExpressionNode>(expression)) {
             // a constructor of constant, non-nil, positional entries has no border but its count
-            if (const auto table = unary->op == "#" ? AsLiteral<TableLiteralNode>(unary->operand) : nullptr) {
-                for (const auto &entry : table->expressions) {
-                    const auto value = entry && entry->nodeKind != ASTNodeKind::TableBinaryExpression ? Evaluate(entry) : std::nullopt;
-                    if (!value || std::holds_alternative<std::monostate>(*value))
-                        return std::nullopt;
+            std::shared_ptr<TableLiteralNode> table = unary->op == "#" ? AsLiteral<TableLiteralNode>(unary->operand) : nullptr;
+            const auto *straight = m_straight;
+            if (const auto *name = unary->op == "#" && !table && !m_inValue ? NameOf(unary->operand) : nullptr)
+                if (const auto *binding = Find(*name); binding && binding->table) {
+                    // a sealed local's entries were evaluated where the table was built
+                    table = binding->table;
+                    straight = nullptr;
                 }
-                return Constant{static_cast<double>(table->expressions.size())};
+            if (table) {
+                const auto *outer = std::exchange(m_straight, straight);
+                auto *env = straight ? m_env : nullptr;
+                std::swap(env, m_env);
+                const bool counted = std::ranges::all_of(table->expressions, [&](const std::shared_ptr<Expression> &entry) {
+                    const auto value = entry && entry->nodeKind != ASTNodeKind::TableBinaryExpression ? Evaluate(entry) : std::nullopt;
+                    return value && !std::holds_alternative<std::monostate>(*value);
+                });
+                m_straight = outer;
+                m_env = env;
+                return counted ? std::optional{Constant{static_cast<double>(table->expressions.size())}} : std::nullopt;
             }
             const auto operand = Evaluate(unary->operand);
             if (!operand)
@@ -934,6 +1246,14 @@ class DeadArmPruner {
         }
     }
 
+    // a value keeps the table reads it was written with; only a test's outcome may rest on a sealed table's entries
+    mutable bool m_inValue = false;
+    void SimplifyValue(std::shared_ptr<Expression> &slot) {
+        const bool outer = std::exchange(m_inValue, true);
+        Simplify(slot);
+        m_inValue = outer;
+    }
+
     void Simplify(std::shared_ptr<Expression> &slot) {
         if (!slot)
             return;
@@ -977,8 +1297,10 @@ class DeadArmPruner {
         for (const auto &[_, argument] : function.argumentsNames)
             if (argument)
                 Bind(argument->argumentName);
+        auto continuation = std::exchange(m_continuation, {});
         if (function.lpFunctionBody)
             WalkBlock(function.lpFunctionBody->body);
+        m_continuation = std::move(continuation);
         PopScope();
     }
 
@@ -1153,6 +1475,11 @@ class DeadArmPruner {
                 break;
             if (!statement)
                 continue;
+            m_continuation.emplace_back(std::span(body).subspan(index + 1));
+            struct Resume {
+                std::vector<std::span<const std::shared_ptr<Statement>>> &continuation;
+                ~Resume() { continuation.pop_back(); }
+            } resume{m_continuation};
             const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
             const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : statement;
             switch (subject->nodeKind) {
@@ -1232,8 +1559,11 @@ class DeadArmPruner {
                 // the condition sees the body's locals
                 const auto loop = std::static_pointer_cast<RepeatStatementNode>(subject);
                 m_scopes.emplace_back();
+                const std::vector<std::shared_ptr<Statement>> test{Fission::MakeShared<ExpressionStatementNode>(loop->condition)};
+                m_continuation.emplace_back(test);
                 if (loop->body)
                     WalkBlock(loop->body->body);
+                m_continuation.pop_back();
                 TrimContinue(loop->body);
                 Simplify(loop->condition);
                 PopScope();
@@ -1272,9 +1602,9 @@ class DeadArmPruner {
             }
             case ASTNodeKind::ForGeneral: {
                 const auto loop = std::static_pointer_cast<ForGeneralNode>(subject);
-                Simplify(loop->generator);
-                Simplify(loop->state);
-                Simplify(loop->index);
+                SimplifyValue(loop->generator);
+                SimplifyValue(loop->state);
+                SimplifyValue(loop->index);
                 WalkScoped(loop->body, loop->loopVariables);
                 TrimContinue(loop->body);
                 break;
@@ -1288,7 +1618,7 @@ class DeadArmPruner {
             }
             case ASTNodeKind::VariableDeclaration: {
                 const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(subject);
-                Simplify(declaration->value);
+                SimplifyValue(declaration->value);
                 std::optional<Constant> value;
                 const bool fixed = declaration->value && m_unwritten.contains(&declaration->bConst);
                 if (fixed)
@@ -1312,7 +1642,7 @@ class DeadArmPruner {
                 const auto &rets = plain ? std::static_pointer_cast<CallExpressionNode>(expression)->rets : std::static_pointer_cast<NameCallExpressionNode>(expression)->rets;
                 ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
                     if (!std::ranges::contains(rets, child))
-                        Simplify(const_cast<std::shared_ptr<Expression> &>(child));
+                        SimplifyValue(const_cast<std::shared_ptr<Expression> &>(child));
                 });
                 if (plain)
                     BindCallResults(*std::static_pointer_cast<CallExpressionNode>(expression));
@@ -1321,7 +1651,7 @@ class DeadArmPruner {
                 break;
             }
             default:
-                ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { Simplify(const_cast<std::shared_ptr<Expression> &>(slot)); });
+                ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { SimplifyValue(const_cast<std::shared_ptr<Expression> &>(slot)); });
                 ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &nested) {
                     m_scopes.emplace_back();
                     WalkBlock(nested);
@@ -1333,6 +1663,7 @@ class DeadArmPruner {
             unreachable = unreachable || endless;
         }
         DropOverwrittenFields(kept);
+        DropDeadJunk(kept);
         MergeRepeatedGuards(kept);
         body = std::move(kept);
     }

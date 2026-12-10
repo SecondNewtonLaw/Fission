@@ -1359,7 +1359,18 @@ class DeclarationHoister {
         if (!s)
             return;
         if (auto fdn = NodeCast<FunctionDeclarationNode>(s)) {
+            // `function t.f()` reads `t`
+            if (!fdn->bIsLocalDeclaration && !fdn->functionName.empty())
+                out.Add(fdn->functionName.substr(0, fdn->functionName.find_first_of(".:")));
             CollectFunctionMentions(*fdn, out);
+            return;
+        }
+        if (auto cls = NodeCast<ClassDeclarationNode>(s)) {
+            out.Add(cls->className);
+            CollectExprMentions(cls->superclass, out);
+            for (const auto &method : cls->methods)
+                if (method)
+                    CollectFunctionMentions(*method, out);
             return;
         }
         ForEachStatementExpression(s, [&](const std::shared_ptr<Expression> &e) { CollectExprMentions(e, out); });

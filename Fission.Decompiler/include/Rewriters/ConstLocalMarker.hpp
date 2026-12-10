@@ -226,6 +226,11 @@ class ConstLocalMarker {
             Escape(expression);
             return;
         }
+        // the length of a table nothing else touches reads it like a field does
+        if (const auto unary = NodeCast<UnaryExpressionNode>(expression); unary && unary->op == "#" && NameOf(unary->operand)) {
+            Touch(*NameOf(unary->operand));
+            return;
+        }
         if (const auto base = AccessBase(expression); base && NameOf(base)) {
             Touch(*NameOf(base));
             if (m_anyStore)
