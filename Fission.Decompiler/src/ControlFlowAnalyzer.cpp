@@ -2995,9 +2995,33 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             }
             break;
         case LiftedOperation::NEWTABLE:
-        case LiftedOperation::DUPTABLE:
             result = Value{Value::Kind::Table, false, 0, nullptr, std::make_shared<FoldTableShape>()};
             break;
+        case LiftedOperation::DUPTABLE: {
+            // the template's keys start nil unless the constant carries their values
+            const auto k = ops.size() >= 2 && ops[1].type == LiftedOperandType::ImmediateConstant ? ops[1].value.imm.k : -1;
+            const auto *layout = k >= 0 && static_cast<size_t>(k) < constants.size() ? std::get_if<LuauTable>(&constants[k].constantData) : nullptr;
+            if (!layout)
+                break;
+            auto shape = std::make_shared<FoldTableShape>();
+            bool known = true;
+            for (size_t i = 0; i < layout->valueConstantIndices.size() && known; ++i) {
+                const int32_t valueIndex = layout->valueConstantIndices[i];
+                if (valueIndex < 0)
+                    continue;
+                LiftedOperand constant{LiftedOperandType::ImmediateConstant, {}};
+                constant.value.imm.k = valueIndex;
+                const auto value = immediate(constant);
+                known = value && i < layout->keys.size() && (i >= layout->nonStringKeyConstants.size() || layout->nonStringKeyConstants[i] < 0);
+                if (known)
+                    shape->fields.emplace_back(layout->keys[i], *value);
+            }
+            if (!known)
+                break;
+            std::ranges::sort(shape->fields, {}, &std::pair<std::string, FoldValue>::first);
+            result = Value{Value::Kind::Table, false, 0, nullptr, std::move(shape)};
+            break;
+        }
         case LiftedOperation::LENGTH:
             if (const auto *table = ops.size() >= 2 ? tableOf(state, ops[1]) : nullptr)
                 result = Value{Value::Kind::Number, false, static_cast<double>(table->table->array.size())};

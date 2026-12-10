@@ -7682,8 +7682,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                                     )
                                 );
                             }
-                if (forceDefinitions || inst.operation == LiftedOperation::NEWTABLE || inst.operation == LiftedOperation::DUPTABLE ||
-                    inst.operation == LiftedOperation::GETVARARGS)
+                // a constructor stays open so a block walked again (a shared state body) builds its table again
+                if (forceDefinitions || inst.operation == LiftedOperation::GETVARARGS)
                     m_emission.MarkEmitted(inst.instructionIndex);
             }
             break;

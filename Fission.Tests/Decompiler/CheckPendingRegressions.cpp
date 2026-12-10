@@ -2502,6 +2502,23 @@ print(label(4)))LUA";
     }
 }
 
+TEST_CASE("A constant table's own field values decide a test on them", "[Decompiler][CheckPending][Semantics]") {
+    const auto source = R"LUA(local function probe(s)
+    if s == 1 then print("a") elseif s == 2 then print("b") elseif s == 3 then print("c") end
+    local t = { x = 7, y = 53 }
+    if t.x == nil then
+        print("unset")
+    end
+    return t.x + t.y
+end
+print(probe(0), probe(2)))LUA";
+    for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 0}}) {
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CheckTraceWith(source, optimization, debug);
+    }
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";
