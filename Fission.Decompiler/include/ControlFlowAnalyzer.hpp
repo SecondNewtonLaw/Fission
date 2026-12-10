@@ -592,6 +592,7 @@ class ControlFlowAnalyzer {
 
     // Lays shuffled code back out in compiler order; true when the instruction stream was rewritten.
     bool NormalizeLayout(AnalyzedFunction &func, bool force = false);
+    bool SplitStateBodies(AnalyzedFunction &func, const std::vector<std::pair<uint32_t, uint32_t>> &splits);
     static bool ConstantSelect(
         AnalyzedFunction &func, const BasicBlock &header, LiftedInstruction *&fallLoad, LiftedInstruction *&fallJump, LiftedInstruction *&takenLoad
     );

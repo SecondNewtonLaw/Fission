@@ -3263,6 +3263,8 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
     // a flattened state machine whose transitions were threaded past its dispatcher: a JUMP whose known state decides
     // every dispatch test ahead goes straight to where the dispatch lands, so the dispatcher's own entry folds later
     bool changed = false;
+    // threaded jumps no dispatch walk can stand in for; each gets a copy of the state body it enters once nothing else changes
+    std::vector<std::pair<uint32_t, uint32_t>> splits;
     {
         const auto pure = [](const LiftedInstruction &inst) {
             return inst.operation == LiftedOperation::NOP || inst.operation == LiftedOperation::JUMP ||
@@ -3434,11 +3436,29 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             }
             return std::nullopt;
         };
+        // a transition stores its state itself on the straight-line way into the jump, as `s = K`; a test that merely
+        // left the register known is no transition
+        const auto storesState = [&](const BasicBlock &start, uint8_t reg) {
+            const BasicBlock *block = &start;
+            for (size_t hops = 0; hops < blocks.size(); ++hops) {
+                for (const auto *inst = block->lpTail; inst && inst >= block->lpHead; --inst) {
+                    if (inst->operands.empty() || inst->operands[0].type != LiftedOperandType::Register || inst->operands[0].value.reg != reg ||
+                        !definesFirst(*inst))
+                        continue;
+                    return inst->operation == LiftedOperation::LOAD && inst->operands.size() >= 2 && inst->operands[1].type != LiftedOperandType::Register;
+                }
+                if (block->predecessors.size() != 1 || block->predecessors[0] >= blocks.size() || blocks[block->predecessors[0]].successors.size() != 1)
+                    return false;
+                block = &blocks[block->predecessors[0]];
+            }
+            return false;
+        };
         for (auto &from : blocks) {
             auto *jump = from.lpTail;
             if (m_threadingAllowed || m_dispatchStates.contains(func.lpLiftedFunction) || stateRegisters.none() || !in[from.dwBlockId] || !jump ||
-                jump->operation != LiftedOperation::JUMP || jump->operands.empty() || from.successors.size() != 1 || from.successors[0] >= blocks.size())
+                isBranch(jump->operation) || jump->operation == LiftedOperation::RETURN || from.successors.size() != 1 || from.successors[0] >= blocks.size())
                 continue;
+            const bool jumps = jump->operation == LiftedOperation::JUMP && !jump->operands.empty();
             const uint32_t target = from.successors[0];
             if (blocks[target].predecessors.size() < 2 ||
                 (testsAmong(blocks[target], stateRegisters) && std::all_of<const LiftedInstruction *>(blocks[target].lpHead, blocks[target].lpTail, pure)))
@@ -3446,6 +3466,8 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             const State state = transfer(from, *in[from.dwBlockId]);
             std::optional<uint32_t> via;
             for (const auto &head : blocks) {
+                if (!jumps)
+                    break;
                 if (head.dwBlockId == target || !head.lpHead || (via && blocks[*via].lpHead > head.lpHead) ||
                     std::ranges::none_of(head.predecessors, [&](uint32_t pred) { return pred < blocks.size() && blocks[pred].lpHead > head.lpHead; }))
                     continue;
@@ -3460,8 +3482,36 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
                 }
                 via = head.dwBlockId;
             }
-            if (!via)
+            if (!via) {
+                // it still carries the state whose dispatch arm enters the same body; the jump takes the copy, or the
+                // arm does when the threaded way in is a fallthrough
+                for (const uint32_t pred : blocks[target].predecessors) {
+                    if (pred == from.dwBlockId || pred >= blocks.size())
+                        continue;
+                    uint32_t armId = pred;
+                    for (size_t hops = 0; hops < blocks.size() && blocks[armId].lpHead && blocks[armId].predecessors.size() == 1 &&
+                                          blocks[armId].predecessors[0] < blocks.size() &&
+                                          std::all_of<const LiftedInstruction *>(blocks[armId].lpHead, blocks[armId].lpTail + 1,
+                                                                                 [](const LiftedInstruction &skipped) { return skipped.operation == LiftedOperation::NOP; });
+                         ++hops)
+                        armId = blocks[armId].predecessors[0];
+                    const auto fact = equalEdge(blocks[armId]);
+                    // the arm can fall through a pruned run of NOPs before reaching the body
+                    if (!fact || fact->head > blocks[target].lpHead || !stateRegisters.test(fact->reg) ||
+                        !std::all_of<const LiftedInstruction *>(fact->head, blocks[target].lpHead, [](const LiftedInstruction &skipped) { return skipped.operation == LiftedOperation::NOP; }))
+                        continue;
+                    const auto carried = state.find(fact->reg);
+                    if (carried == state.end() || !(carried->second == fact->value) || !storesState(from, fact->reg))
+                        continue;
+                    const auto *arm = blocks[armId].lpTail;
+                    if (jumps)
+                        splits.emplace_back(from.dwBlockId, target);
+                    else if (arm + GetJumpOffset(arm) == blocks[target].lpHead)
+                        splits.emplace_back(pred, target);
+                    break;
+                }
                 continue;
+            }
             jump->operands[0].value.imm.n = static_cast<int32_t>(blocks[*via].lpHead - jump);
             Explain(from, "optimize: this JUMP skips the dispatch into the body its state selects; routed back through B{}", *via);
             changed = true;
@@ -3559,7 +3609,150 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             }
         }
     }
+    if (!changed && !splits.empty() && SplitStateBodies(func, splits)) {
+        threaded = true;
+        return true;
+    }
     return changed;
+}
+
+// A state body entered both by its dispatch arm and by a threaded jump has no structured form. The jump gets a copy of
+// everything the body reaches inside the dispatch loop, appended past the end, so every copy has a single entry.
+bool ControlFlowAnalyzer::SplitStateBodies(AnalyzedFunction &func, const std::vector<std::pair<uint32_t, uint32_t>> &splits) {
+    auto *lifted = func.lpLiftedFunction;
+    auto &instructions = lifted->instructions;
+    auto &blocks = func.basicBlocks;
+    const auto size = static_cast<int32_t>(instructions.size());
+    const size_t budget = lifted->lpDeserialized->instructions.size() * 3 / 2 + 256;
+    constexpr size_t regionBudget = 128;
+    const auto dominators = AnalyzeDenominators(func);
+    const auto idom = [&](int32_t block) {
+        const auto it = dominators.find(block);
+        return it == dominators.end() ? -1 : it->second.idom;
+    };
+    const auto dominates = [&](int32_t ancestor, int32_t block) {
+        for (int32_t cursor = block; cursor != -1; cursor = idom(cursor))
+            if (cursor == ancestor)
+                return true;
+        return false;
+    };
+    const auto pcOf = [&](const LiftedInstruction *instruction) { return static_cast<int32_t>(instruction - instructions.data()); };
+    // a latch operand names the word before the body, as NormalizeLayout reads it
+    const auto latchBias = [](LiftedOperation operation) { return operation == LiftedOperation::FORNLOOP || operation == LiftedOperation::FORGLOOP ? 1 : 0; };
+    const auto fallsThrough = [](LiftedOperation operation) {
+        return operation != LiftedOperation::JUMP && operation != LiftedOperation::LOADNJUMP && operation != LiftedOperation::RETURN;
+    };
+
+    std::vector<LiftedInstruction> appended;
+    std::vector<int32_t> origin;
+    std::vector<std::pair<int32_t, int32_t>> redirects;
+    boost::unordered_flat_set<uint32_t> rerouted;
+    for (const auto &[fromId, targetId] : splits) {
+        if (!rerouted.insert(fromId).second || !dominators.contains(static_cast<int32_t>(targetId)))
+            continue;
+        // the dispatch loop's head: the nearest block above the body that dominates the jump and is entered by a back edge
+        int32_t head = idom(static_cast<int32_t>(targetId));
+        for (; head != -1; head = idom(head))
+            if (dominates(head, static_cast<int32_t>(fromId)) &&
+                std::ranges::any_of(blocks[head].predecessors, [&](uint32_t pred) { return dominates(head, static_cast<int32_t>(pred)); }))
+                break;
+        if (head == -1)
+            continue;
+        std::vector<uint32_t> region;
+        std::vector<uint8_t> inRegion(blocks.size(), 0);
+        std::vector<uint32_t> pending{targetId};
+        inRegion[targetId] = 1;
+        size_t words = 0;
+        bool loopsBack = false;
+        while (!pending.empty() && words <= regionBudget) {
+            const uint32_t id = pending.back();
+            pending.pop_back();
+            region.push_back(id);
+            if (blocks[id].lpHead)
+                words += static_cast<size_t>(blocks[id].lpTail - blocks[id].lpHead) + 2;
+            for (const uint32_t succ : blocks[id].successors)
+                if (static_cast<int32_t>(succ) == head)
+                    loopsBack = true;
+                else if (succ < blocks.size() && !inRegion[succ] && dominates(head, static_cast<int32_t>(succ))) {
+                    inRegion[succ] = 1;
+                    pending.push_back(succ);
+                }
+        }
+        // a state body runs back into the dispatch; a block the loop only leaves through is its exit, shared on purpose
+        if (!loopsBack || !pending.empty() || words > regionBudget || static_cast<size_t>(size) + appended.size() + words > budget)
+            continue;
+        std::ranges::sort(region, {}, [&](uint32_t id) { return blocks[id].lpHead; });
+        std::unordered_map<int32_t, int32_t> copyOf;
+        const size_t first = appended.size();
+        std::vector<std::pair<size_t, int32_t>> glue; // appended index, original target
+        for (size_t index = 0; index < region.size(); ++index) {
+            const auto &block = blocks[region[index]];
+            if (!block.lpHead)
+                continue;
+            for (auto *instruction = block.lpHead; instruction <= block.lpTail; ++instruction) {
+                copyOf[pcOf(instruction)] = size + static_cast<int32_t>(appended.size());
+                appended.push_back(*instruction);
+                origin.push_back(pcOf(instruction));
+            }
+            const int32_t next = pcOf(block.lpTail) + 1;
+            const bool adjacent = index + 1 < region.size() && blocks[region[index + 1]].lpHead && pcOf(blocks[region[index + 1]].lpHead) == next;
+            if (fallsThrough(block.lpTail->operation) && !adjacent) {
+                LiftedOperand offset{};
+                offset.type = LiftedOperandType::ImmediateInteger;
+                glue.emplace_back(appended.size(), next);
+                appended.push_back(LiftedInstruction{LiftedOperation::JUMP, 0, {offset}});
+                origin.push_back(-1);
+            }
+        }
+        const auto mapped = [&](int32_t target) {
+            const auto it = copyOf.find(target);
+            return it == copyOf.end() ? target : it->second;
+        };
+        for (size_t index = first; index < appended.size(); ++index) {
+            auto &instruction = appended[index];
+            const auto jump = JumpOperand(instruction.operation);
+            if (!jump || instruction.operands.size() <= jump->first)
+                continue;
+            const auto at = size + static_cast<int32_t>(index);
+            const auto glued = std::ranges::find(glue, index, &std::pair<size_t, int32_t>::first);
+            const int32_t oldTarget = glued != glue.end() ? glued->second
+                                                          : origin[index] + instruction.operands[jump->first].value.imm.n + jump->second + latchBias(instruction.operation);
+            instruction.operands[jump->first].value.imm.n = mapped(oldTarget) - at - jump->second - latchBias(instruction.operation);
+        }
+        redirects.emplace_back(pcOf(blocks[fromId].lpTail), copyOf.at(pcOf(blocks[targetId].lpHead)));
+        if (!JumpOperand(blocks[fromId].lpTail->operation)) {
+            redirects.pop_back();
+            appended.resize(first);
+            origin.resize(first);
+            continue;
+        }
+        Explain(blocks[fromId], "optimize: this threaded JUMP enters a state body its dispatch arm also enters; given a copy of its own");
+    }
+    if (redirects.empty())
+        return false;
+    for (const auto &[jumpAt, copy] : redirects) {
+        auto &entry = instructions[jumpAt];
+        const auto jump = *JumpOperand(entry.operation);
+        entry.operands[jump.first].value.imm.n = copy - jumpAt - jump.second - latchBias(entry.operation);
+    }
+    const auto extend = [&](std::vector<int32_t> &table) {
+        if (table.size() != static_cast<size_t>(size))
+            return;
+        for (const int32_t source : origin)
+            table.push_back(source < 0 ? -1 : table[source]);
+    };
+    extend(lifted->inlineOrigin);
+    extend(lifted->recoveredCallAt);
+    const auto closes = lifted->upvalueCloses;
+    for (size_t index = 0; index < origin.size(); ++index)
+        for (const auto &[pc, reg] : closes)
+            if (pc == origin[index])
+                lifted->upvalueCloses.emplace_back(size + static_cast<int32_t>(index), reg);
+    std::ranges::sort(lifted->upvalueCloses);
+    for (size_t index = 0; index < appended.size(); ++index)
+        appended[index].instructionIndex = size + static_cast<int32_t>(index);
+    instructions.insert(instructions.end(), std::make_move_iterator(appended.begin()), std::make_move_iterator(appended.end()));
+    return true;
 }
 
 // `c and K1 or K2`: the fallthrough loads one constant and jumps over the taken arm, which loads another into
