@@ -2382,6 +2382,22 @@ TEST_CASE("A threaded state body below a dead loop is split under its own dispat
     CHECK(result.decompilationOutput.find("rlb-dead") == std::string::npos);
 }
 
+TEST_CASE("coroutine.finally types its thread and names the callback status", "[Decompiler][CheckPending][TypeInference]") {
+    const auto source = R"LUA(local function watch(co)
+    coroutine.finally(co, function(status, ...)
+        print(status, ...)
+    end)
+end
+watch(coroutine.create(print)))LUA";
+    for (const int optimization : {1, 2}) {
+        const auto output = DecompileWith(source, optimization, 0, DecompilerFlags::InferTypes);
+        INFO(output);
+        CHECK(output.find("co: thread") != std::string::npos);
+        CHECK(output.find("function(status: string") != std::string::npos);
+        CheckTraceWith(source, optimization, 0, DecompilerFlags::InferTypes);
+    }
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

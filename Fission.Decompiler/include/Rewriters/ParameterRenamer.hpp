@@ -19,8 +19,19 @@ class ParameterRenamer {
         ProcessStatements(statements);
     }
 
+    // `coroutine.finally(co, callback)`: the callback runs as `callback(status, ...)` once `co` finishes, errors or closes.
+    static bool IsCoroutineFinally(const std::shared_ptr<Expression> &callee) {
+        const auto member = NodeCast<MemberExpressionNode>(callee);
+        if (!member || !IsNamed(member->table, "coroutine"))
+            return false;
+        if (const auto key = AsLiteral<StringLiteralNode>(member->key))
+            return key->value == "finally";
+        return IsNamed(member->key, "finally");
+    }
+
   private:
     bool m_inferUntyped = false;
+    std::unordered_set<const FunctionDeclarationNode *> m_finallyCallbacks;
     static bool IsGeneratedArgument(const std::string &name) {
         if (name.size() < 4 || name.compare(0, 3, "arg") != 0 || !std::isdigit(static_cast<unsigned char>(name[3])))
             return false;
@@ -45,6 +56,8 @@ class ParameterRenamer {
             return {"text", "message", "format"};
         if (type == "table")
             return {"data", "object", "source", "target"};
+        if (type == "thread")
+            return {"co", "thread"};
         if (type == "any")
             return {"value", "object", "data"};
         return {};
@@ -199,7 +212,8 @@ class ParameterRenamer {
             std::string type = argument->type ? TypeName(*argument->type) : std::string{};
             if (type.empty() && m_inferUntyped)
                 type = InferredType(function, identifier->identifier->name);
-            const std::vector<std::string> leaves = PreferredNames(type);
+            const std::vector<std::string> leaves =
+                index == 0 && m_finallyCallbacks.contains(function.get()) ? std::vector<std::string>{"status"} : PreferredNames(type);
             bool chosen = false;
             for (const std::string &leaf : leaves) {
                 if (usedLeaves.contains(leaf) || occupiedNames.contains(leaf))
@@ -242,6 +256,9 @@ class ParameterRenamer {
                 ProcessStatements(function->lpFunctionBody->body);
             return;
         }
+        if (const auto call = NodeCast<CallExpressionNode>(expression); call && call->arguments.size() >= 2 && IsCoroutineFinally(call->callee))
+            if (const auto callback = NodeCast<FunctionDeclarationNode>(call->arguments[1]))
+                m_finallyCallbacks.insert(callback.get());
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { ProcessExpression(child); });
     }
 

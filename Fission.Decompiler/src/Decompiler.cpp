@@ -592,6 +592,9 @@ static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> 
         AddIdentifierUseFact(member->table, argName, "table", fact);
     } else if (auto nameCall = NodeCast<NameCallExpressionNode>(expr)) {
         AddIdentifierUseFact(nameCall->calledOn, argName, "table", fact);
+    } else if (auto call = NodeCast<CallExpressionNode>(expr); call && call->arguments.size() >= 2 && ParameterRenamer::IsCoroutineFinally(call->callee)) {
+        AddIdentifierUseFact(call->arguments[0], argName, "thread", fact);
+        AddIdentifierUseFact(call->arguments[1], argName, "(string, ...any) -> ()", fact);
     }
     ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectBodyUseFactsFromExpression(child, argName, fact); });
 }
@@ -641,6 +644,10 @@ static void CollectCallFactsFromExpression(const std::shared_ptr<Expression> &ex
             for (size_t i = 0; i < call->arguments.size() && i < fnFacts.size(); ++i)
                 fnFacts[i].Add(InferExpressionType(call->arguments[i]));
         }
+        if (call->arguments.size() >= 2 && ParameterRenamer::IsCoroutineFinally(call->callee))
+            if (const auto callback = NodeCast<FunctionDeclarationNode>(call->arguments[1]);
+                callback && callback->argumentsNames.contains(0) && !callback->argumentsNames.at(0)->type)
+                callback->argumentsNames.at(0)->type = MakeTypeAnnotation("string");
     }
     if (expr->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
         const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
