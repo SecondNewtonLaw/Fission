@@ -2680,7 +2680,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         if (block.dwBlockId >= reachable.size() || !reachable[block.dwBlockId])
             return false;
         const auto *branch = block.lpTail;
-        if (!branch || branch->operands.empty())
+        if (!branch || branch->operands.empty() || !isBranch(branch->operation))
             return false;
         bool any = false;
         for (const auto &operand : branch->operands)
@@ -3523,14 +3523,16 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
     bool stateFolded = false;
     for (size_t id = 0; id < blocks.size(); ++id) {
         auto &block = blocks[id];
-        if (!in[id])
+        // a block the dataflow never enters still settles a test on its own constants; left standing, it reads as a live
+        // latch of a loop its header always leaves
+        if (!in[id] && !testsConstants(block))
             continue;
-        const bool stateTest = m_dispatchStates.contains(func.lpLiftedFunction) && testsAmong(block, stateRegisters);
+        const bool stateTest = in[id] && m_dispatchStates.contains(func.lpLiftedFunction) && testsAmong(block, stateRegisters);
         const bool gated = irreducible || testsScratch(block) || stateTest || testsConstants(block);
         if (!gated && effective.empty())
             continue;
-        const auto decision = decide(block, transfer(block, *in[id]));
-        if (!effective.empty()) {
+        const auto decision = decide(block, transfer(block, in[id] ? *in[id] : State{}));
+        if (!effective.empty() && in[id]) {
             const LiftedInstruction *takenHead = decision ? block.lpTail + GetJumpOffset(block.lpTail) : nullptr;
             for (const uint32_t succ : block.successors)
                 if (succ < blocks.size() && in[succ] && (!decision || (blocks[succ].lpHead == takenHead) == *decision))
@@ -3650,33 +3652,35 @@ bool ControlFlowAnalyzer::SplitStateBodies(AnalyzedFunction &func, const std::ve
     for (const auto &[fromId, targetId] : splits) {
         if (!rerouted.insert(fromId).second || !dominators.contains(static_cast<int32_t>(targetId)))
             continue;
-        // the dispatch loop's head: the nearest block above the body that dominates the jump and is entered by a back edge
-        int32_t head = idom(static_cast<int32_t>(targetId));
-        for (; head != -1; head = idom(head))
-            if (dominates(head, static_cast<int32_t>(fromId)) &&
-                std::ranges::any_of(blocks[head].predecessors, [&](uint32_t pred) { return dominates(head, static_cast<int32_t>(pred)); }))
-                break;
-        if (head == -1)
-            continue;
         std::vector<uint32_t> region;
-        std::vector<uint8_t> inRegion(blocks.size(), 0);
-        std::vector<uint32_t> pending{targetId};
-        inRegion[targetId] = 1;
+        std::vector<uint32_t> pending;
         size_t words = 0;
         bool loopsBack = false;
-        while (!pending.empty() && words <= regionBudget) {
-            const uint32_t id = pending.back();
-            pending.pop_back();
-            region.push_back(id);
-            if (blocks[id].lpHead)
-                words += static_cast<size_t>(blocks[id].lpTail - blocks[id].lpHead) + 2;
-            for (const uint32_t succ : blocks[id].successors)
-                if (static_cast<int32_t>(succ) == head)
-                    loopsBack = true;
-                else if (succ < blocks.size() && !inRegion[succ] && dominates(head, static_cast<int32_t>(succ))) {
-                    inRegion[succ] = 1;
-                    pending.push_back(succ);
-                }
+        // the dispatch loop's head: the nearest dominator of body and jump whose back edge the body runs into; a loop
+        // nested above the body in the same arm (a dead `for`) does not hold it
+        for (int32_t head = idom(static_cast<int32_t>(targetId)); head != -1 && !loopsBack; head = idom(head)) {
+            if (!dominates(head, static_cast<int32_t>(fromId)) ||
+                std::ranges::none_of(blocks[head].predecessors, [&](uint32_t pred) { return dominates(head, static_cast<int32_t>(pred)); }))
+                continue;
+            std::vector<uint8_t> inRegion(blocks.size(), 0);
+            region.clear();
+            pending.assign(1, targetId);
+            inRegion[targetId] = 1;
+            words = 0;
+            while (!pending.empty() && words <= regionBudget) {
+                const uint32_t id = pending.back();
+                pending.pop_back();
+                region.push_back(id);
+                if (blocks[id].lpHead)
+                    words += static_cast<size_t>(blocks[id].lpTail - blocks[id].lpHead) + 2;
+                for (const uint32_t succ : blocks[id].successors)
+                    if (static_cast<int32_t>(succ) == head)
+                        loopsBack = true;
+                    else if (succ < blocks.size() && !inRegion[succ] && dominates(head, static_cast<int32_t>(succ))) {
+                        inRegion[succ] = 1;
+                        pending.push_back(succ);
+                    }
+            }
         }
         // a state body runs back into the dispatch; a block the loop only leaves through is its exit, shared on purpose
         if (!loopsBack || !pending.empty() || words > regionBudget || static_cast<size_t>(size) + appended.size() + words > budget)
