@@ -548,7 +548,7 @@ class SourceGenerator : public Visitor {
 
     void Visit(FunctionArgumentExpression *lpNode) override {
         lpNode->argumentName->Accept(this);
-        if (lpNode->type && ShouldEmitTypeAnnotation(*lpNode->type)) {
+        if (lpNode->type) {
             buffer << ": ";
             lpNode->type.value()->Accept(this);
         }

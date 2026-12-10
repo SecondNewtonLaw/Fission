@@ -763,7 +763,7 @@ static void ApplyFunctionArgumentFacts(const FunctionMap &functions, const Infer
                     type = InferArgumentTypeFromBody(fn, i);
                 if (!type)
                     type = "unknown";
-                if (*type != "table")
+                if (*type != "table" && *type != "nil")
                     fn->argumentsNames.at(i)->type = MakeTypeAnnotation(*type);
             }
         }

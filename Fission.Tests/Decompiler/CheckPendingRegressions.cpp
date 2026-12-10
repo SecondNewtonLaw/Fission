@@ -2303,9 +2303,12 @@ end
 local function receiver(value)
     return (false):set(value)
 end
-local function hosted(record: { x: number }, signal: Signal)
+local function hosted(record: { x: number }, signal: Signal, nothing: nil)
     store.record = record
-    return signal
+    local out = {}
+    local count: number = record.count
+    out[1] = count
+    return signal, out
 end
 print(load, pair, receiver, hosted))LUA";
     lifting_semantics_test::EnableLuauFFlagsOnce();
@@ -2317,10 +2320,11 @@ print(load, pair, receiver, hosted))LUA";
         REQUIRE(result.resultCode == DecompileResult::Success);
         const auto &output = result.decompilationOutput;
         INFO("O" << optimization << "\n" << output);
-        for (const auto *typed : {": number = ", ": string = ", ": vector = rawget(", ": { [any]: any }, ", ": userdata)"})
+        for (const auto *typed : {": number = ", ": string = ", ": vector = rawget(", ": { [any]: any }, ", ": userdata, ", ": nil)"})
             CHECK(output.find(typed) != std::string::npos);
         CHECK(std::regex_search(output, std::regex(R"((local|const) \w+: string = \w+\[1\]\s+(local|const) \w+: number = \w+\[2\])")));
         CHECK(std::regex_search(output, std::regex(R"(return \(false\):set\()")));
+        CHECK(std::regex_search(output, std::regex(R"(: number = \w+\.count\s+\w+\[1\] = )")));
         CHECK(!Luau::compile(output, options).empty());
     }
 }

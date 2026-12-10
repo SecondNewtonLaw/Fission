@@ -150,7 +150,7 @@ class TableConstructorRebuilder : public ASTRewriter {
                 }
                 // `local v = expr; t.k = v` is the same field as `t.k = expr`; inline the temporary.
                 const auto temporary = NodeCast<VariableDeclarationNode>(stmts[next]);
-                if (!temporary || !temporary->value || next + 1 >= stmts.size())
+                if (!temporary || !temporary->value || temporary->type || next + 1 >= stmts.size())
                     break;
                 const auto temporaryIdentifier = NodeCast<IdentifierExpressionNode>(temporary->identifier);
                 const auto assignment = NodeCast<AssignmentStatementNode>(stmts[next + 1]);
