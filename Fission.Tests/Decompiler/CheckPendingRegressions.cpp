@@ -2693,6 +2693,26 @@ end)LUA";
     }
 }
 
+TEST_CASE("Twin arms that each continue a loop stay apart", "[Decompiler][CheckPending][ControlFlow]") {
+    const auto source = R"LUA(do if 38349 then _ob4 { }; do _ob20 = _ob1128; if _ob1128 then repeat do if -95 then _ob216 = 54 if 54 then _ob217 {(94 + 5)} do do local
+_ob567 do _ob1553 = _ob1553; if (_ob1553 + 0) then elseif nil then end end end end end end end; until print("rlb-dead-925") end end _ob1105
+= _ob1105; if _ob1105 then _ob7 = function(key: string): number do if _ob1156 then local _ob95 if _ob96 then do local _ob248 = {79, 51}
+local _ob249 = #_ob248 do if 1 then if _ob1161 then _ob600 = _ob600 end end _ob249 = _ob249 end if _ob249 ~= 173 then end print(("rlb-d" ..
+"ead-422")) end end end _ob241 {51, 84} end while s do if 10 then if s == 1 then s = 2 elseif s == 7 then do local _ob679; do do _ob286 =
+#_ob284 if 217 then do do local _ob288 if _ob289 then print(("rlb-dead-1" .. "42")) if _ob1212 then local _ob690 _ob690 = _ob690; if _ob690
+then if _ob1213 then end end end end end end end end end local _ob281 = _ob281; do _ob693 = _ob1216; if _ob1216 then do local _ob291 = {11,
+84} end end end if 512 then do local _ob697 = _ob697; if _ob697 then _ob1218 = _ob1218; elseif _ob697 ~= nil then end end print(("rlb-de" ..
+"9")) while _ob696 do end end end s = 2 elseif 8 then if _ob1230 then do local _ob34 = _ob34; do if (_ob1680 or _ob1680) ~= false then end
+_ob118 = 5 if 3 then _ob1685 = -36 % (1 / _ob1684) if _ob1685 then do while _ob745 do do local _ob1687 = "9" _ob1687 = _ob1687; local
+_ob1688 = "10" if _ob1687 < _ob1688 then end end end end end end end end end end end end end; end; end end)LUA";
+    const auto output = DecompileWith(source, 2, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(lifting_semantics_test::Contains(output, "while s do"));
+    CHECK(lifting_semantics_test::Contains(output, "while _ob745 do"));
+    CHECK(output.find("until \"9\"") == std::string::npos);
+    CHECK(output.find("while true do") == std::string::npos);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

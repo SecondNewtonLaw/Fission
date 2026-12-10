@@ -2054,7 +2054,8 @@ static bool FoldTwinArms(LiftedFunction &lifted) {
                 keep = settle(*keep + 1);
                 drop = settle(*drop + 1);
             }
-            if (!matched || !keep || keep != drop)
+            // copies that meet again only at a loop header each end an iteration; merged, one of them would run another's continue
+            if (!matched || !keep || keep != drop || *keep <= kept)
                 continue;
             retarget(dropped, kept, std::nullopt);
             gone.insert(dropped);
