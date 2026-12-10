@@ -2303,7 +2303,11 @@ end
 local function receiver(value)
     return (false):set(value)
 end
-print(load, pair, receiver))LUA";
+local function hosted(record: { x: number }, signal: Signal)
+    store.record = record
+    return signal
+end
+print(load, pair, receiver, hosted))LUA";
     lifting_semantics_test::EnableLuauFFlagsOnce();
     for (const int optimization : {0, 1, 2}) {
         Luau::CompileOptions options{optimization, 0};
@@ -2313,7 +2317,7 @@ print(load, pair, receiver))LUA";
         REQUIRE(result.resultCode == DecompileResult::Success);
         const auto &output = result.decompilationOutput;
         INFO("O" << optimization << "\n" << output);
-        for (const auto *typed : {": number = ", ": string = ", ": vector = rawget("})
+        for (const auto *typed : {": number = ", ": string = ", ": vector = rawget(", ": { [any]: any }, ", ": userdata)"})
             CHECK(output.find(typed) != std::string::npos);
         CHECK(std::regex_search(output, std::regex(R"((local|const) \w+: string = \w+\[1\]\s+(local|const) \w+: number = \w+\[2\])")));
         CHECK(std::regex_search(output, std::regex(R"(return \(false\):set\()")));

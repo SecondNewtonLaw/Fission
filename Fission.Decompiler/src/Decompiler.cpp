@@ -1117,7 +1117,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         OptimizeAST(liftedAST);
 
     const auto typeInferenceStart = std::chrono::steady_clock::now();
-    if ((flags & DecompilerFlags::InferTypes) == DecompilerFlags::InferTypes)
+    // bytecode type info is the source's own annotations: an untyped slot there was untyped in the source
+    if ((flags & DecompilerFlags::InferTypes) == DecompilerFlags::InferTypes &&
+        std::ranges::none_of(deserializedBytecode->functions, [](const DeserializedFunction &function) { return !function.typeinfo.empty(); }))
         InferTypes(liftedAST);
     const auto typeInferenceEnd = std::chrono::steady_clock::now();
 

@@ -223,7 +223,7 @@ class Deserializer {
                 typeName = "string";
                 break;
             case LBC_TYPE_TABLE:
-                typeName = "table";
+                typeName = "{ [any]: any }";
                 break;
             case LBC_TYPE_FUNCTION:
                 typeName = "(...any) -> ...any";
@@ -275,8 +275,6 @@ class Deserializer {
         auto types = reader.GetCurrentReaderPosition();
         const auto typeByte = types[2 + arg];
         const auto baseType = typeByte & ~LBC_TYPE_OPTIONAL_BIT;
-        if (baseType == LBC_TYPE_TABLE || baseType == LBC_TYPE_USERDATA)
-            return std::nullopt;
         if (baseType >= LBC_TYPE_TAGGED_USERDATA_BASE && baseType < LBC_TYPE_TAGGED_USERDATA_END &&
             (!lpFunc->userdataTypeNames || !IsValidTypeName((*lpFunc->userdataTypeNames)[baseType - LBC_TYPE_TAGGED_USERDATA_BASE])))
             return std::nullopt;
@@ -290,7 +288,7 @@ class Deserializer {
         std::string typeName;
     };
 
-    // Locals the compiler annotated with a concrete type; untyped (`any`) and unnamed table/userdata entries are skipped.
+    // Locals the compiler annotated with a concrete type; untyped (`any`) entries are skipped.
     static std::vector<TypedLocal> GetTypedLocals(DeserializedFunction *lpFunc) {
         std::vector<TypedLocal> result{};
         if (lpFunc == nullptr || lpFunc->typeinfo.empty())
@@ -312,7 +310,7 @@ class Deserializer {
             if (reader.HasFailed())
                 break;
             const auto baseType = typeByte & ~LBC_TYPE_OPTIONAL_BIT;
-            if (baseType == LBC_TYPE_ANY || baseType == LBC_TYPE_TABLE || baseType == LBC_TYPE_USERDATA || baseType == LBC_TYPE_NIL)
+            if (baseType == LBC_TYPE_ANY || baseType == LBC_TYPE_NIL)
                 continue;
             if (baseType >= LBC_TYPE_TAGGED_USERDATA_BASE && baseType < LBC_TYPE_TAGGED_USERDATA_END &&
                 (!lpFunc->userdataTypeNames || !IsValidTypeName((*lpFunc->userdataTypeNames)[baseType - LBC_TYPE_TAGGED_USERDATA_BASE])))
