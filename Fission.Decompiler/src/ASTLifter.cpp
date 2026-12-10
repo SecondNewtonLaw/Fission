@@ -4144,6 +4144,12 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     const uint32_t exit = conditionBlock.successors.front() == predId ? conditionBlock.successors.back() : conditionBlock.successors.front();
                     if (exit == currentBlockId || exit == *block.loopLatch)
                         continue;
+                    // an exit that runs back into the header through another latch is not one
+                    if (std::ranges::any_of(block.predecessors, [&](uint32_t latch) {
+                            return latch != predId && BlockDominates(static_cast<int32_t>(currentBlockId), static_cast<int32_t>(latch)) &&
+                                   CanReach(exit, latch, currentBlockId, {currentBlockId});
+                        }))
+                        continue;
                     sharedOuterRepeatCondition = conditionId;
                     sharedOuterRepeatLatch = predId;
                     sharedOuterRepeatExit = exit;
@@ -5763,7 +5769,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         while (!path.empty()) {
                             const uint32_t id = path.back();
                             path.pop_back();
-                            if (id == *infiniteWhileLatch)
+                            // any back-edge into the shared header keeps the path inside the wrap
+                            if (id == *infiniteWhileLatch ||
+                                (std::ranges::contains(block.predecessors, id) && BlockDominates(static_cast<int32_t>(currentBlockId), static_cast<int32_t>(id))))
                                 return true;
                             if (id == currentBlockId || id >= m_currentFunction->basicBlocks.size() || !pathSeen.insert(id).second)
                                 continue;

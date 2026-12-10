@@ -3468,7 +3468,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             for (const auto &head : blocks) {
                 if (!jumps)
                     break;
-                if (head.dwBlockId == target || !head.lpHead || (via && blocks[*via].lpHead > head.lpHead) ||
+                if (head.dwBlockId == target || !head.lpHead || (via && blocks[*via].lpHead > head.lpHead) || !testsAmong(head, stateRegisters) ||
                     std::ranges::none_of(head.predecessors, [&](uint32_t pred) { return pred < blocks.size() && blocks[pred].lpHead > head.lpHead; }))
                     continue;
                 std::bitset<256> written;
