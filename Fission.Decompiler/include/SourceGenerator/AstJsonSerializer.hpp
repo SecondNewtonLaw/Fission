@@ -1,4 +1,5 @@
 #pragma once
+#include "FloatingPointClassify.hpp"
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
 #include "AbstractSyntaxTree/Nodes/RootNode.hpp"
 #include "AbstractSyntaxTree/Visitor.hpp"
@@ -63,7 +64,7 @@ class AstJsonSerializer : public Visitor {
 
     template <typename T> static std::string Num(T v) {
         // JSON has no NaN or infinity values.
-        if (!std::isfinite(v))
+        if (!Fission::IsFiniteDouble(v))
             return Quote(std::format("{}", v));
         return std::format("{}", v);
     }

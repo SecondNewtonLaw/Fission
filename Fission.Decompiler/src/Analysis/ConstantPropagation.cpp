@@ -1,6 +1,7 @@
 #include "Analysis/ConstantPropagation.hpp"
 
 #include "Deserializer.hpp"
+#include "FloatingPointClassify.hpp"
 #include "SSABuilder.hpp"
 #include "SafetyGuard.hpp"
 
@@ -142,7 +143,7 @@ namespace Fission::ConstantPropagationDetail {
     static std::optional<std::string> FieldKey(const Constant &constant) {
         if (const auto *string = std::get_if<StringValue>(&constant))
             return "s:" + string->value;
-        if (const auto *number = std::get_if<double>(&constant); number && std::isfinite(*number) && std::trunc(*number) == *number)
+        if (const auto *number = std::get_if<double>(&constant); number && IsFiniteDouble(*number) && std::trunc(*number) == *number)
             return "n:" + std::to_string(static_cast<int64_t>(*number));
         if (const auto *boolean = std::get_if<bool>(&constant))
             return *boolean ? "b:1" : "b:0";
@@ -222,7 +223,7 @@ namespace Fission::ConstantPropagationDetail {
             return {};
         const auto *a = std::get_if<double>(&left.constant);
         const auto *b = std::get_if<double>(&right.constant);
-        if (!a || !b || !std::isfinite(*a) || !std::isfinite(*b))
+        if (!a || !b || !IsFiniteDouble(*a) || !IsFiniteDouble(*b))
             return Value::Overdefined();
 
         double result = 0;
@@ -266,7 +267,7 @@ namespace Fission::ConstantPropagationDetail {
         default:
             return Value::Overdefined();
         }
-        if (!std::isfinite(result))
+        if (!IsFiniteDouble(result))
             return Value::Overdefined();
         return Value::Known(result);
     }
@@ -279,7 +280,7 @@ namespace Fission::ConstantPropagationDetail {
             number = *floating;
         else
             return std::nullopt;
-        if (!std::isfinite(number) || std::trunc(number) != number || std::abs(number) > 9007199254740991.0)
+        if (!IsFiniteDouble(number) || std::trunc(number) != number || std::abs(number) > 9007199254740991.0)
             return std::nullopt;
         double reduced = std::fmod(number, 4294967296.0);
         if (reduced < 0)
@@ -732,7 +733,7 @@ namespace Fission::ConstantPropagationDetail {
             if (value.state == LatticeState::Unknown)
                 return {};
             if (value.state == LatticeState::Constant)
-                if (const auto *number = std::get_if<double>(&value.constant); number && std::isfinite(*number))
+                if (const auto *number = std::get_if<double>(&value.constant); number && IsFiniteDouble(*number))
                     return Value::Known(-*number);
             return Value::Overdefined();
         }
@@ -865,7 +866,7 @@ namespace Fission::ConstantPropagationDetail {
             value.type = LiftedOperandType::ImmediateBool;
             value.value.imm.b = *boolean;
         } else if (
-            const auto *number = std::get_if<double>(&constant); number && std::isfinite(*number) && !(*number == 0 && std::signbit(*number)) &&
+            const auto *number = std::get_if<double>(&constant); number && IsFiniteDouble(*number) && !(*number == 0 && std::signbit(*number)) &&
                                                                  std::trunc(*number) == *number && *number >= std::numeric_limits<int32_t>::min() &&
                                                                  *number <= std::numeric_limits<int32_t>::max()
         ) {

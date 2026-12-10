@@ -7,6 +7,7 @@
 // the environment, so calls and globals (which a caller can swap out) never decide a test.
 
 #pragma once
+#include "FloatingPointClassify.hpp"
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "AbstractSyntaxTree/Clone.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
@@ -180,9 +181,9 @@ class DeadArmPruner {
 
     // `tostring` of a number as the VM prints it: shortest round-trip digits, fixed point while the dot sits in -5..21
     static std::string NumberText(const double number) {
-        if (std::isnan(number))
+        if (Fission::IsNaNDouble(number))
             return "nan";
-        if (std::isinf(number))
+        if (!Fission::IsFiniteDouble(number))
             return number < 0 ? "-inf" : "inf";
         const std::string sign = std::signbit(number) ? "-" : "";
         if (number == 0)
@@ -407,7 +408,7 @@ class DeadArmPruner {
     // `x > 5 and x <= 5` over a local that only holds numbers: comparing numbers runs nothing and no number passes every bound
     bool Contradicts(const std::shared_ptr<Expression> &expression) const {
         struct Range {
-            double low = -INFINITY, high = INFINITY;
+            double low = -Fission::InfinityDouble, high = Fission::InfinityDouble;
             bool lowOpen = false, highOpen = false;
         };
         std::unordered_map<std::string, Range> ranges;
@@ -441,7 +442,7 @@ class DeadArmPruner {
             const auto *limit = bound ? std::get_if<double>(&*bound) : nullptr;
             if (!binding || !binding->number || !limit || (op != "<" && op != "<=" && op != ">" && op != ">=" && op != "=="))
                 return false;
-            if (std::isnan(*limit))
+            if (Fission::IsNaNDouble(*limit))
                 return true;
             auto &range = ranges[*name];
             if (op == ">" || op == ">=" || op == "==")
@@ -536,7 +537,7 @@ class DeadArmPruner {
         if (!start || !limit || !step)
             return std::nullopt;
         const auto *a = std::get_if<double>(&*start), *b = std::get_if<double>(&*limit), *c = std::get_if<double>(&*step);
-        if (!a || !b || !c || !std::isfinite(*a) || !std::isfinite(*b) || !std::isfinite(*c))
+        if (!a || !b || !c || !Fission::IsFiniteDouble(*a) || !Fission::IsFiniteDouble(*b) || !Fission::IsFiniteDouble(*c))
             return std::nullopt;
         if ((*c > 0 && *a <= *b && *a + *c > *b) || (*c < 0 && *a >= *b && *a + *c < *b))
             return *a;
@@ -912,7 +913,7 @@ class DeadArmPruner {
         if (!start || !limit || !step)
             return false;
         const auto *a = std::get_if<double>(&*start), *b = std::get_if<double>(&*limit), *c = std::get_if<double>(&*step);
-        return a && b && c && std::isfinite(*a) && std::isfinite(*b) && ((*c > 0 && *a > *b) || (*c < 0 && *a < *b));
+        return a && b && c && Fission::IsFiniteDouble(*a) && Fission::IsFiniteDouble(*b) && ((*c > 0 && *a > *b) || (*c < 0 && *a < *b));
     }
 
     // the values the locals declared right before `kept`'s end hold when control reaches it
