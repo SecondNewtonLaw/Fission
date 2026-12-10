@@ -14,6 +14,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // Emits `const` for initialized locals no statement writes again.
@@ -56,6 +57,18 @@ class ConstLocalMarker {
         return {numeric.begin(), numeric.end()};
     }
 
+    // after UnwrittenFlags: the `bConst` flags of the locals a nested function reads or writes
+    const boost::unordered_flat_set<bool *> &CapturedFlags() const { return m_captured; }
+
+    // after UnwrittenFlags: the `bConst` flags of locals holding a constructor nothing but field reads ever touch
+    std::vector<bool *> SealedFlags() const {
+        std::vector<bool *> sealed;
+        for (bool *flag : m_tables)
+            if (const auto written = m_candidates.find(flag); written != m_candidates.end() && !written->second && !m_escaped.contains(flag))
+                sealed.push_back(flag);
+        return sealed;
+    }
+
   private:
     // a name's binding: the `bConst` flag of the declaration that may become const, or null for parameters, loop variables and the like
     std::vector<std::unordered_map<std::string, bool *>> m_scopes;
@@ -64,6 +77,44 @@ class ConstLocalMarker {
     boost::unordered_flat_map<bool *, std::vector<bool *>> m_numericDeps;
     boost::unordered_flat_set<bool *> m_notNumeric;
     const std::shared_ptr<Expression> *m_source = nullptr;
+    // the function nesting each declaration sits at, and the ones a deeper function mentions
+    boost::unordered_flat_map<bool *, size_t> m_level;
+    boost::unordered_flat_set<bool *> m_captured;
+    size_t m_function = 0;
+    // locals initialized with a constructor, and those mentioned other than as the table of a field read
+    boost::unordered_flat_set<bool *> m_tables;
+    boost::unordered_flat_set<bool *> m_escaped;
+    // inside a statement whose field accesses may be stores
+    bool m_anyStore = false;
+
+    void Escape(const std::shared_ptr<Expression> &expression) {
+        if (const auto *name = NameOf(expression))
+            if (bool *flag = Lookup(*name))
+                m_escaped.insert(flag);
+    }
+
+    // the table `t.k` and `t[k]` read from
+    static std::shared_ptr<Expression> AccessBase(const std::shared_ptr<Expression> &expression) {
+        if (!expression)
+            return nullptr;
+        if (expression->nodeKind == ASTNodeKind::IndexExpression)
+            return std::static_pointer_cast<IndexExpressionNode>(expression)->left;
+        if (expression->nodeKind == ASTNodeKind::MemberExpression)
+            return std::static_pointer_cast<MemberExpressionNode>(expression)->table;
+        return nullptr;
+    }
+
+    // `t.k = v` and `t.k += v` change the table behind `t`
+    void EscapeStoreTarget(const std::shared_ptr<Expression> &target) {
+        if (const auto base = AccessBase(target))
+            Escape(base);
+    }
+
+    void Touch(const std::string &name) {
+        if (bool *flag = Lookup(name))
+            if (const auto level = m_level.find(flag); level != m_level.end() && level->second < m_function)
+                m_captured.insert(flag);
+    }
 
     bool *Lookup(const std::string &name) const {
         for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
@@ -128,11 +179,13 @@ class ConstLocalMarker {
     // every name a declaration binds shares its one keyword
     void Declare(const std::vector<std::shared_ptr<Expression>> &names, bool *flag) {
         m_candidates.emplace(flag, false);
+        m_level[flag] = m_function;
         for (const auto &name : names)
             Bind(name, flag);
     }
 
     void Write(const std::string &name) {
+        Touch(name);
         for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
             if (const auto binding = scope->find(name); binding != scope->end()) {
                 if (binding->second) {
@@ -154,6 +207,7 @@ class ConstLocalMarker {
     }
 
     void WalkFunction(FunctionDeclarationNode &function) {
+        ++m_function;
         m_scopes.emplace_back();
         for (const auto &[_, argument] : function.argumentsNames)
             if (argument)
@@ -161,11 +215,27 @@ class ConstLocalMarker {
         if (function.lpFunctionBody)
             WalkBlock(function.lpFunctionBody->body);
         m_scopes.pop_back();
+        --m_function;
     }
 
     void WalkExpression(const std::shared_ptr<Expression> &expression) {
         if (!expression)
             return;
+        if (const auto *name = NameOf(expression)) {
+            Touch(*name);
+            Escape(expression);
+            return;
+        }
+        if (const auto base = AccessBase(expression); base && NameOf(base)) {
+            Touch(*NameOf(base));
+            if (m_anyStore)
+                Escape(base);
+            ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
+                if (child != base)
+                    WalkExpression(child);
+            });
+            return;
+        }
         if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
             const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
             WalkFunction(*function);
@@ -205,6 +275,7 @@ class ConstLocalMarker {
         } else {
             for (const auto &ret : call.rets) {
                 WalkExpression(ret);
+                EscapeStoreTarget(ret);
                 WriteTargets(ret);
             }
         }
@@ -221,12 +292,17 @@ class ConstLocalMarker {
                 statement->nodeKind == ASTNodeKind::VariableDeclaration ? std::static_pointer_cast<VariableDeclarationNode>(statement) : nullptr
         ) {
             WalkExpression(declaration->value);
+            if (AsLiteral<TableLiteralNode>(declaration->value))
+                m_tables.insert(&declaration->bConst);
             if (declaration->value && !declaration->bExported) {
                 // before the name binds: `local x = x + 1` reads the outer x
                 Record(&declaration->bConst, NameOf(declaration->identifier) ? &declaration->value : nullptr);
                 Declare({declaration->identifier}, &declaration->bConst);
             } else if (NameOf(declaration->identifier)) {
-                Bind(declaration->identifier);
+                // never const, but a value later writes give it can still be tracked while nothing captures it
+                Declare({declaration->identifier}, &declaration->bConst);
+                m_candidates[&declaration->bConst] = true;
+                m_notNumeric.insert(&declaration->bConst);
             } else {
                 WriteTargets(declaration->identifier);
             }
@@ -236,6 +312,7 @@ class ConstLocalMarker {
         ) {
             WalkExpression(assignment->right);
             WalkExpression(assignment->left);
+            EscapeStoreTarget(assignment->left);
             if (NameOf(assignment->left))
                 m_source = &assignment->right;
             WriteTargets(assignment->left);
@@ -246,6 +323,7 @@ class ConstLocalMarker {
         ) {
             WalkExpression(compound->right);
             WalkExpression(compound->left);
+            EscapeStoreTarget(compound->left);
             const std::shared_ptr<Expression> whole = compound;
             m_source = &whole;
             WriteTargets(compound->left);
@@ -257,8 +335,13 @@ class ConstLocalMarker {
             // `local function f` sees itself; `function f` assigns an existing binding
             if (function->bIsLocalDeclaration)
                 m_scopes.back()[function->functionName] = nullptr;
-            else if (!function->bAnonymousInline)
+            else if (!function->bAnonymousInline) {
                 Write(function->functionName);
+                // `function t.f()` stores into `t`
+                if (const auto dot = function->functionName.find_first_of(".:"); dot != std::string::npos)
+                    if (bool *flag = Lookup(function->functionName.substr(0, dot)))
+                        m_escaped.insert(flag);
+            }
             WalkFunction(*function);
         } else if (const auto call = statement->nodeKind == ASTNodeKind::CallExpression ? std::static_pointer_cast<CallExpressionNode>(statement) : nullptr) {
             WalkCallStatement(*call);
@@ -304,9 +387,11 @@ class ConstLocalMarker {
                 if (method)
                     WalkFunction(*method);
         } else {
+            const bool outer = std::exchange(m_anyStore, true);
             ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { WalkExpression(expression); });
             if (const auto expression = AsExpression(statement))
                 WalkExpression(expression);
+            m_anyStore = outer;
         }
     }
 };

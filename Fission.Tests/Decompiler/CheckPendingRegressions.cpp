@@ -2191,6 +2191,84 @@ print(f(7), f(2)))LUA";
     CheckTraceWith(source, 2, 1);
 }
 
+TEST_CASE("Tests over string order, numeric strings and printed numbers fold as the VM decides them", "[Decompiler][CheckPending][Optimization]") {
+    const auto source = R"LUA(local n = select("#", ...)
+local small, big = "9", "10"
+if small < big then print("dead-order") else print("live", n) end
+if "Z" < "a" then print("live-upper") else print("dead-upper") end
+local text = "10"
+if text == 10 then print("dead-eq") end
+if text + 0 == 10 then print("live-coerce") else print("dead-coerce") end
+if 1e15 .. "" ~= "1000000000000000" then print("dead-fixed") end
+if 2 ^ 53 .. "" ~= "9007199254740992" then print("dead-pow") end
+if 1e22 .. "" ~= "1e+22" then print("dead-sci") end
+if 0.1 + 0.2 .. "" == "0.3" then print("dead-sum") end
+if 1e-5 .. "" ~= "0.00001" then print("dead-small") end
+if 1e-7 .. "" ~= "1e-07" then print("dead-tiny") end
+local none = nil
+if (none or false) ~= false then print("dead-or") end
+if (none and 1) ~= nil then print("dead-and") end
+local rec = {x = 26, y = 72, 4}
+if rec.x + rec.y ~= 98 or rec[1] ~= 4 or rec.z ~= nil then print("dead-rec") end
+local grown = {x = 1}
+grown.x = 2
+if grown.x ~= 1 then print("live-grown") end
+local w = 0
+for i = 1, 2 do
+    w = 0.1
+    if w + 0.2 == 0.3 then print("dead-float") end
+end
+local c = 1
+local function bump() c = 2 end
+c = 1
+bump()
+if c == 2 then print("live-captured") end
+print(...))LUA";
+    const auto output = DecompileWith(source, 0, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find("dead-") == std::string::npos);
+    CHECK(output.find("live-upper") != std::string::npos);
+    CHECK(output.find("live-coerce") != std::string::npos);
+    CHECK(output.find("live-grown") != std::string::npos);
+    CHECK(output.find("live-captured") != std::string::npos);
+    CheckTraceWith(source, 0, 1);
+}
+
+TEST_CASE("Overwritten fresh fields, code after endless loops and repeated guards are pruned", "[Decompiler][CheckPending][Optimization]") {
+    const auto source = R"LUA(local n = select("#", ...)
+local config = {}
+config.mode = "dead-store"
+config.mode = "fast"
+print(config.mode)
+local seen = {}
+seen.mode = "kept-store"
+print(seen)
+seen.mode = "after"
+local function spin(limit)
+    local i = 0
+    repeat
+        i += 2
+        if i > limit then return i end
+    until false
+    print("dead-after")
+    return -1
+end
+local ok = n >= 1
+if ok then print("a") end
+if ok then print("b") end
+while ok do print("c") break end
+print(spin(n + 5), ...))LUA";
+    const auto output = DecompileWith(source, 0, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find("dead-") == std::string::npos);
+    CHECK(output.find("kept-store") != std::string::npos);
+    size_t tests = 0;
+    for (size_t at = output.find("if "); at != std::string::npos; at = output.find("if ", at + 1))
+        ++tests;
+    CHECK(tests == 2);
+    CheckTraceWith(source, 0, 1);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

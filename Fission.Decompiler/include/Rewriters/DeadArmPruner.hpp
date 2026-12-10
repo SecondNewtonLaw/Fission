@@ -18,7 +18,9 @@
 
 #include <algorithm>
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -36,6 +38,9 @@ class DeadArmPruner {
             m_unwritten.insert(flag);
         for (bool *flag : marker.NumericFlags())
             m_numeric.insert(flag);
+        m_captured = marker.CapturedFlags();
+        for (bool *flag : marker.SealedFlags())
+            m_sealed.insert(flag);
         m_scopes.emplace_back();
         WalkBlock(statements);
         PopScope();
@@ -52,6 +57,10 @@ class DeadArmPruner {
         std::optional<bool> truthy;
         // every value it ever holds is a number
         bool number = false;
+        // a local no nested function mentions: only the statements of its own function write it
+        bool open = false;
+        // the constructor it holds, when only field reads ever touch it
+        std::shared_ptr<TableLiteralNode> table = nullptr;
     };
     std::vector<std::unordered_map<std::string, Binding>> m_scopes;
     // the scopes binding each name, innermost last: a lookup stays flat however deep the nesting
@@ -72,6 +81,94 @@ class DeadArmPruner {
     }
     boost::unordered_flat_set<const bool *> m_unwritten;
     boost::unordered_flat_set<const bool *> m_numeric;
+    boost::unordered_flat_set<bool *> m_captured;
+    boost::unordered_flat_set<bool *> m_sealed;
+
+    // a field of a constructor no store reaches: a fresh table has no metatable, so a key it lacks reads nil
+    std::optional<Constant> Field(const TableLiteralNode &table, const Constant &key) const {
+        // the entries were evaluated where the table was built
+        const auto *straight = std::exchange(m_straight, nullptr);
+        std::optional<Constant> found = Constant{std::monostate{}};
+        double position = 0;
+        int matches = 0;
+        for (const auto &entry : table.expressions) {
+            if (!entry) {
+                found.reset();
+                break;
+            }
+            std::optional<Constant> entryKey;
+            std::shared_ptr<Expression> value;
+            const auto pair = entry->nodeKind == ASTNodeKind::BinaryExpression || entry->nodeKind == ASTNodeKind::TableBinaryExpression
+                                  ? std::static_pointer_cast<BinaryExpressionNode>(entry)
+                                  : nullptr;
+            if (pair && pair->op == "=") {
+                value = pair->right;
+                if (const auto id = pair->left && pair->left->nodeKind == ASTNodeKind::IdentifierExpression
+                                        ? std::static_pointer_cast<IdentifierExpressionNode>(pair->left)
+                                        : nullptr;
+                    id && id->identifier && entry->nodeKind == ASTNodeKind::BinaryExpression)
+                    entryKey = Constant{id->identifier->name};
+                else if (const auto member = NodeCast<MemberExpressionNode>(pair->left); member && !member->table)
+                    entryKey = Evaluate(member->key);
+                else
+                    entryKey = Evaluate(pair->left);
+            } else {
+                if (Multiple(entry)) {
+                    found.reset();
+                    break;
+                }
+                entryKey = Constant{++position};
+                value = entry;
+            }
+            if (!entryKey) {
+                found.reset();
+                break;
+            }
+            // a key given twice depends on which store the constructor makes last
+            if (*entryKey == key && ++matches > 1) {
+                found.reset();
+                break;
+            }
+            if (*entryKey == key)
+                found = Evaluate(value);
+        }
+        m_straight = straight;
+        return found;
+    }
+    // the statements already run in the block a test sits in, while that test is decided
+    mutable const std::vector<std::shared_ptr<Statement>> *m_straight = nullptr;
+
+    // a local declared in this block holds what its last plain write stored, while no closure could write it since
+    std::optional<Constant> Current(const std::string &name) const {
+        // a stored value is read where it was stored, not here
+        const auto *straight = std::exchange(m_straight, nullptr);
+        const auto restore = [&](std::optional<Constant> value) {
+            m_straight = straight;
+            return value;
+        };
+        std::optional<Constant> stored;
+        for (auto it = straight->rbegin(); it != straight->rend(); ++it) {
+            const auto &statement = *it;
+            if (!statement || !DeclarationHoister::Mentions(statement, name))
+                continue;
+            if (HasNestedClosure(statement))
+                return restore(std::nullopt);
+            if (const auto declaration = NodeCast<VariableDeclarationNode>(statement);
+                declaration && NameOf(declaration->identifier) && *NameOf(declaration->identifier) == name) {
+                if (!stored)
+                    stored = declaration->value ? Evaluate(declaration->value) : std::optional<Constant>{std::monostate{}};
+                return restore(stored);
+            }
+            const auto write = NodeCast<AssignmentStatementNode>(statement);
+            if (stored)
+                continue;
+            if (!write || !NameOf(write->left) || *NameOf(write->left) != name || !(stored = Evaluate(write->right)))
+                return restore(std::nullopt);
+        }
+        // declared further out: the last write here still holds when no closure can write it behind this block's back
+        const auto *binding = stored ? Find(name) : nullptr;
+        return restore(binding && binding->open ? stored : std::nullopt);
+    }
 
     static bool Truthy(const Constant &value) {
         if (std::holds_alternative<std::monostate>(value))
@@ -79,6 +176,84 @@ class DeadArmPruner {
         if (const auto *boolean = std::get_if<bool>(&value))
             return *boolean;
         return true;
+    }
+
+    // `tostring` of a number as the VM prints it: shortest round-trip digits, fixed point while the dot sits in -5..21
+    static std::string NumberText(const double number) {
+        if (std::isnan(number))
+            return "nan";
+        if (std::isinf(number))
+            return number < 0 ? "-inf" : "inf";
+        const std::string sign = std::signbit(number) ? "-" : "";
+        if (number == 0)
+            return sign + "0";
+        char raw[64];
+        const auto printed = std::to_chars(raw, raw + sizeof(raw), std::fabs(number), std::chars_format::scientific).ptr;
+        const std::string text(raw, printed);
+        const auto e = text.find('e');
+        std::string digits = text.substr(0, e);
+        std::erase(digits, '.');
+        while (digits.size() > 1 && digits.back() == '0')
+            digits.pop_back();
+        const int exponent = std::stoi(text.substr(e + 1));
+        const int length = static_cast<int>(digits.size()), dot = exponent + 1;
+        if (dot >= -5 && dot <= 21) {
+            if (dot <= 0)
+                return sign + "0." + std::string(-dot, '0') + digits;
+            if (dot >= length)
+                return sign + digits + std::string(dot - length, '0');
+            return sign + digits.substr(0, dot) + "." + digits.substr(dot);
+        }
+        const int power = std::abs(dot - 1);
+        return sign + digits.substr(0, 1) + (length > 1 ? "." + digits.substr(1) : "") + "e" + (dot - 1 < 0 ? "-" : "+") +
+               (power < 10 ? "0" : "") + std::to_string(power);
+    }
+
+    // the number arithmetic coerces a string to; only plain decimal spellings, which every C library reads alike
+    static std::optional<double> NumberOf(const Constant &value) {
+        if (const auto *number = std::get_if<double>(&value))
+            return *number;
+        const auto *text = std::get_if<std::string>(&value);
+        if (!text || text->empty())
+            return std::nullopt;
+        size_t at = *text->begin() == '-' || *text->begin() == '+' ? 1 : 0;
+        size_t digits = 0;
+        const auto run = [&] {
+            for (; at < text->size() && (*text)[at] >= '0' && (*text)[at] <= '9'; ++at)
+                ++digits;
+        };
+        run();
+        if (at < text->size() && (*text)[at] == '.') {
+            ++at;
+            run();
+        }
+        if (!digits)
+            return std::nullopt;
+        if (at < text->size() && ((*text)[at] == 'e' || (*text)[at] == 'E')) {
+            ++at;
+            if (at < text->size() && ((*text)[at] == '-' || (*text)[at] == '+'))
+                ++at;
+            digits = 0;
+            run();
+            if (!digits)
+                return std::nullopt;
+        }
+        return at == text->size() ? std::optional{std::strtod(text->c_str(), nullptr)} : std::nullopt;
+    }
+
+    // `t.k` and `t[k]`: the table and the key read
+    static bool Access(const std::shared_ptr<Expression> &expression, std::shared_ptr<Expression> &base, std::shared_ptr<Expression> &key) {
+        if (const auto index = NodeCast<IndexExpressionNode>(expression)) {
+            base = index->left;
+            key = index->right;
+            return true;
+        }
+        if (const auto member = NodeCast<MemberExpressionNode>(expression); member && member->table) {
+            base = member->table;
+            key = member->key;
+            return true;
+        }
+        return false;
     }
 
     static const std::string *NameOf(const std::shared_ptr<Expression> &expression) {
@@ -115,9 +290,26 @@ class DeadArmPruner {
             return Constant{std::monostate{}};
         if (const auto *name = NameOf(expression)) {
             const auto *binding = Find(*name);
-            return binding ? binding->value : std::nullopt;
+            if (binding && binding->value)
+                return binding->value;
+            return m_straight ? Current(*name) : std::nullopt;
+        }
+        if (std::shared_ptr<Expression> base, index; Access(expression, base, index)) {
+            const auto *table = NameOf(base);
+            const auto *binding = table ? Find(*table) : nullptr;
+            const auto key = binding && binding->table ? Evaluate(index) : std::nullopt;
+            return key ? Field(*binding->table, *key) : std::nullopt;
         }
         if (const auto unary = NodeCast<UnaryExpressionNode>(expression)) {
+            // a constructor of constant, non-nil, positional entries has no border but its count
+            if (const auto table = unary->op == "#" ? AsLiteral<TableLiteralNode>(unary->operand) : nullptr) {
+                for (const auto &entry : table->expressions) {
+                    const auto value = entry && entry->nodeKind != ASTNodeKind::TableBinaryExpression ? Evaluate(entry) : std::nullopt;
+                    if (!value || std::holds_alternative<std::monostate>(*value))
+                        return std::nullopt;
+                }
+                return Constant{static_cast<double>(table->expressions.size())};
+            }
             const auto operand = Evaluate(unary->operand);
             if (!operand)
                 return std::nullopt;
@@ -147,22 +339,25 @@ class DeadArmPruner {
         if (!right)
             return std::nullopt;
         const auto *a = std::get_if<double>(&*left), *b = std::get_if<double>(&*right);
-        if (a && b) {
-            const auto &op = binary->op;
+        const auto &op = binary->op;
+        // arithmetic reads a numeric string as its number; comparison never does
+        if (const auto x = NumberOf(*left), y = NumberOf(*right); x && y) {
             if (op == "+")
-                return Constant{*a + *b};
+                return Constant{*x + *y};
             if (op == "-")
-                return Constant{*a - *b};
+                return Constant{*x - *y};
             if (op == "*")
-                return Constant{*a * *b};
+                return Constant{*x * *y};
             if (op == "/")
-                return Constant{*a / *b};
+                return Constant{*x / *y};
             if (op == "//")
-                return Constant{std::floor(*a / *b)};
+                return Constant{std::floor(*x / *y)};
             if (op == "%")
-                return Constant{*a - std::floor(*a / *b) * *b};
+                return Constant{*x - std::floor(*x / *y) * *y};
             if (op == "^")
-                return Constant{std::pow(*a, *b)};
+                return Constant{std::pow(*x, *y)};
+        }
+        if (a && b) {
             if (op == "<")
                 return Constant{*a < *b};
             if (op == "<=")
@@ -173,9 +368,14 @@ class DeadArmPruner {
                 return Constant{*a >= *b};
         }
         const auto *s = std::get_if<std::string>(&*left), *t = std::get_if<std::string>(&*right);
-        if (s && t && binary->op == "..")
-            return Constant{*s + *t};
-        // primitives compare by value and never reach __eq; string ordering follows the locale, so it stays
+        if ((s || a) && (t || b) && op == "..")
+            return Constant{(s ? *s : NumberText(*a)) + (t ? *t : NumberText(*b))};
+        // strings order bytewise, as memcmp does
+        if (s && t && (op == "<" || op == "<=" || op == ">" || op == ">=")) {
+            const int order = s->compare(*t);
+            return Constant{op == "<" ? order < 0 : op == "<=" ? order <= 0 : op == ">" ? order > 0 : order >= 0};
+        }
+        // primitives compare by value and never reach __eq
         if (binary->op == "==" || binary->op == "~=")
             return Constant{(*left == *right) == (binary->op == "==")};
         return std::nullopt;
@@ -406,6 +606,14 @@ class DeadArmPruner {
             return;
         }
         ForEachSubExpression(slot, [&](const std::shared_ptr<Expression> &child) { Substitute(const_cast<std::shared_ptr<Expression> &>(child), control); });
+    }
+
+    static bool HasNestedClosure(const std::shared_ptr<Statement> &statement) {
+        bool found = HasClosure(statement);
+        ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &nested) {
+            found = found || std::ranges::any_of(nested, [](const std::shared_ptr<Statement> &inner) { return inner && HasNestedClosure(inner); });
+        });
+        return found;
     }
 
     static bool HasClosure(const std::shared_ptr<Statement> &statement) {
@@ -849,12 +1057,92 @@ class DeadArmPruner {
                 Bind(ret, std::nullopt, m_unwritten.contains(&call.bConst));
     }
 
+    // `t.k = a` right before `t.k = b`, where `t = {}` was built here and only had fields stored since: with no
+    // metatable and nobody else holding it, the first store is never seen
+    static void DropOverwrittenFields(std::vector<std::shared_ptr<Statement>> &body) {
+        const auto store = [](const std::shared_ptr<Statement> &statement, const std::string &table) -> const std::string * {
+            const auto assignment = NodeCast<AssignmentStatementNode>(statement);
+            std::shared_ptr<Expression> base, index;
+            if (!assignment || !Access(assignment->left, base, index))
+                return nullptr;
+            const auto key = AsLiteral<StringLiteralNode>(index);
+            const auto *name = NameOf(base);
+            return key && name && *name == table && !DeclarationHoister::Mentions(assignment->right, table) ? &key->value : nullptr;
+        };
+        for (size_t at = 0; at < body.size(); ++at) {
+            const auto declaration = NodeCast<VariableDeclarationNode>(body[at]);
+            const auto fresh = declaration ? AsLiteral<TableLiteralNode>(declaration->value) : nullptr;
+            const auto *table = fresh && fresh->expressions.empty() ? NameOf(declaration->identifier) : nullptr;
+            if (!table)
+                continue;
+            for (size_t next = at + 1; next < body.size(); ++next) {
+                if (!body[next] || !DeclarationHoister::Mentions(body[next], *table))
+                    continue;
+                const auto *key = store(body[next], *table);
+                if (!key)
+                    break;
+                const auto *again = next + 1 < body.size() ? store(body[next + 1], *table) : nullptr;
+                if (again && *again == *key && Pure(NodeCast<AssignmentStatementNode>(body[next])->right))
+                    body.erase(body.begin() + static_cast<std::ptrdiff_t>(next--));
+            }
+        }
+    }
+
+    // a statement that declares a name the rest of its block sees, or ends the block early
+    static bool Binds(const std::shared_ptr<Statement> &statement) {
+        if (!statement)
+            return false;
+        switch (statement->nodeKind) {
+        case ASTNodeKind::VariableDeclaration:
+        case ASTNodeKind::ReturnExpression:
+        case ASTNodeKind::BreakStatement:
+        case ASTNodeKind::ContinueStatement:
+            return true;
+        case ASTNodeKind::FunctionDeclarationNode:
+            return std::static_pointer_cast<FunctionDeclarationNode>(statement)->bIsLocalDeclaration;
+        case ASTNodeKind::CallExpression: {
+            const auto call = std::static_pointer_cast<CallExpressionNode>(statement);
+            return call->bIsLocalDeclaration && !call->rets.empty();
+        }
+        case ASTNodeKind::MethodCallExpression: {
+            const auto call = std::static_pointer_cast<NameCallExpressionNode>(statement);
+            return call->bIsLocalDeclaration && !call->rets.empty();
+        }
+        default:
+            if (const auto wrapped = NodeCast<ExpressionStatementNode>(statement))
+                return wrapped->expression && wrapped->expression != statement && Binds(wrapped->expression);
+            return false;
+        }
+    }
+
+    // `if c then A end if c then B end` over a local nothing writes again tests once, when A leaves nothing B could see
+    void MergeRepeatedGuards(std::vector<std::shared_ptr<Statement>> &body) const {
+        const auto lone = [](const std::shared_ptr<IfStatementNode> &branch) {
+            return branch && branch->thenBranch && (!branch->elseBranch || branch->elseBranch->body.empty());
+        };
+        for (size_t at = 0; at + 1 < body.size();) {
+            const auto first = NodeCast<IfStatementNode>(body[at]), second = NodeCast<IfStatementNode>(body[at + 1]);
+            bool holds = true, again = true;
+            const auto *name = lone(first) ? Tested(first->condition, holds) : nullptr;
+            const auto *other = lone(second) ? Tested(second->condition, again) : nullptr;
+            if (!name || !other || *name != *other || holds != again || std::ranges::any_of(first->thenBranch->body, Binds)) {
+                ++at;
+                continue;
+            }
+            auto &into = first->thenBranch->body;
+            into.insert(into.end(), second->thenBranch->body.begin(), second->thenBranch->body.end());
+            body.erase(body.begin() + static_cast<std::ptrdiff_t>(at) + 1);
+        }
+    }
+
     void WalkBlock(std::vector<std::shared_ptr<Statement>> &body) {
         std::vector<std::shared_ptr<Statement>> kept;
         kept.reserve(body.size());
         bool unreachable = false;
         for (size_t index = 0; index < body.size(); ++index) {
             auto &statement = body[index];
+            // a loop nothing breaks out of and that never ends on its own: what follows it never runs
+            bool endless = false;
             const auto residueOf = [&](const std::shared_ptr<Expression> &residue) {
                 return Residue(residue, std::none_of(body.begin() + static_cast<std::ptrdiff_t>(index) + 1, body.end(),
                                                      [](const std::shared_ptr<Statement> &later) { return DeclarationHoister::Mentions(later, "_"); }));
@@ -869,9 +1157,12 @@ class DeadArmPruner {
             switch (subject->nodeKind) {
             case ASTNodeKind::IfStatement: {
                 const auto branch = std::static_pointer_cast<IfStatementNode>(subject);
+                m_straight = &kept;
                 Simplify(branch->condition);
                 std::shared_ptr<Expression> residue;
-                if (const auto condition = Decide(branch->condition, residue)) {
+                const auto decided = Decide(branch->condition, residue);
+                m_straight = nullptr;
+                if (const auto condition = decided) {
                     const auto chosen = *condition ? branch->thenBranch : branch->elseBranch;
                     if (residue)
                         kept.push_back(residueOf(residue));
@@ -932,6 +1223,8 @@ class DeadArmPruner {
                         continue;
                     }
                 }
+                if (const auto forever = Evaluate(loop->condition); forever && Truthy(*forever) && loop->body && !LeavesLoop(loop->body->body, false))
+                    endless = true;
                 break;
             }
             case ASTNodeKind::RepeatStatement: {
@@ -952,6 +1245,8 @@ class DeadArmPruner {
                     loop->condition = Fission::MakeShared<BinaryExpressionNode>("or", guard->condition, loop->condition);
                     loop->body->body.pop_back();
                 }
+                if (const auto until = Evaluate(loop->condition); until && !Truthy(*until) && loop->body && !LeavesLoop(loop->body->body, false))
+                    endless = true;
                 break;
             }
             case ASTNodeKind::ForNumeric: {
@@ -998,6 +1293,12 @@ class DeadArmPruner {
                 if (fixed)
                     value = Evaluate(declaration->value);
                 Bind(declaration->identifier, std::move(value), fixed, m_numeric.contains(&declaration->bConst));
+                if (const auto *name = NameOf(declaration->identifier); name && !declaration->bExported) {
+                    auto &binding = m_scopes.back().at(*name);
+                    binding.open = !m_captured.contains(&declaration->bConst);
+                    if (m_sealed.contains(&declaration->bConst))
+                        binding.table = AsLiteral<TableLiteralNode>(declaration->value);
+                }
                 break;
             }
             case ASTNodeKind::BlockStatement:
@@ -1028,7 +1329,10 @@ class DeadArmPruner {
                 break;
             }
             kept.push_back(std::move(statement));
+            unreachable = unreachable || endless;
         }
+        DropOverwrittenFields(kept);
+        MergeRepeatedGuards(kept);
         body = std::move(kept);
     }
 };
