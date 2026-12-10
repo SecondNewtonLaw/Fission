@@ -34,6 +34,28 @@ namespace Fission {
         return 0; // lone continuation (0x80-0xBF), 0xC0/0xC1, 0xF5-0xFF
     }
 
+    // Every non-ASCII byte belongs to a valid multi-byte sequence.
+    inline bool IsValidUtf8(const std::string &v) {
+        for (size_t i = 0; i < v.size();) {
+            const int len = static_cast<unsigned char>(v[i]) < 0x80 ? 1 : ValidUtf8Length(v, i);
+            if (len == 0)
+                return false;
+            i += static_cast<size_t>(len);
+        }
+        return true;
+    }
+
+    // The code point of the valid `len`-byte sequence at `i`.
+    inline char32_t Utf8CodePoint(const std::string &v, const size_t i, const int len) {
+        char32_t point = static_cast<unsigned char>(v[i]) & (0xFFu >> (len + 1));
+        for (int k = 1; k < len; ++k)
+            point = (point << 6) | (static_cast<unsigned char>(v[i + static_cast<size_t>(k)]) & 0x3Fu);
+        return point;
+    }
+
+    // A C1 control, line/paragraph separator or BOM: printed raw it vanishes or breaks lines.
+    inline bool IsUtf8Control(const char32_t point) { return point < 0xA0 || point == 0x2028 || point == 0x2029 || point == 0xFEFF; }
+
     // Whole-string UTF-8 text without C1 controls, line/paragraph separators or BOMs. Anything else is binary data and is escaped byte-for-byte,
     // so the emitted source stays ASCII and survives transports that re-encode text.
     inline bool IsUtf8Text(const std::string &v) {

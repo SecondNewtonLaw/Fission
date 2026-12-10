@@ -190,7 +190,8 @@ class SourceGenerator : public Visitor {
     // `quote` is escaped; an interpolated (backtick) body also escapes `{`.
     void EmitStringBody(const std::string &value, char quote) {
         const size_t n = value.size();
-        const bool text = Fission::IsUtf8Text(value);
+        // valid UTF-8 keeps its visible characters raw; only its controls are escaped, as code points
+        const bool text = Fission::IsValidUtf8(value);
         for (size_t i = 0; i < n;) {
             const unsigned char c = static_cast<unsigned char>(value[i]);
             if (c == static_cast<unsigned char>(quote) || (quote == '`' && c == '{')) {
@@ -230,7 +231,10 @@ class SourceGenerator : public Visitor {
                 continue;
             }
             if (const int len = text ? Fission::ValidUtf8Length(value, i) : 0; len > 0) {
-                buffer.write(value.data() + i, len);
+                if (const char32_t point = Fission::Utf8CodePoint(value, i, len); Fission::IsUtf8Control(point))
+                    buffer << std::format("\\u{{{:x}}}", static_cast<uint32_t>(point));
+                else
+                    buffer.write(value.data() + i, len);
                 i += static_cast<size_t>(len);
             } else {
                 buffer << std::format("\\{:03}", static_cast<int>(c));

@@ -2600,6 +2600,20 @@ print(#out, turns))LUA";
     }
 }
 
+TEST_CASE("A UTF-8 string with a control character keeps its visible characters raw", "[Decompiler][CheckPending][Roundtrip]") {
+    const auto source = R"LUA(local samples = { "\u{7f}\u{80}\u{801}\u{10000}", "caf\u{e9}" }
+for _, text in samples do
+    print(#text, string.byte(text, 1, -1))
+end)LUA";
+    for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 0}}) {
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(lifting_semantics_test::Contains(output, "\\127\\u{80}\xE0\xA0\x81\xF0\x90\x80\x80"));
+        CHECK(lifting_semantics_test::Contains(output, "caf\xC3\xA9"));
+        CheckTraceWith(source, optimization, debug);
+    }
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";
