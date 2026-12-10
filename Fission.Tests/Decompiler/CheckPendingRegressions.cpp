@@ -2428,6 +2428,19 @@ TEST_CASE("A comment quoting bytecode-controlled text cannot end early or carry 
     CHECK(std::ranges::none_of(output, [](const char c) { return static_cast<unsigned char>(c) >= 0x80; }));
 }
 
+TEST_CASE("AST JSON keeps binary strings lossless and the document valid UTF-8", "[Decompiler][CheckPending][Roundtrip]") {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileTestCode(
+        R"LUA(print("\128\200\226\130\170", "h\195\169llo"))LUA", DecompilerFlags::CaptureAST, Luau::CompileOptions{1, 1}
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.astJson);
+    CHECK(result.astJson.find("\"value\":\"\\u0080\\u00c8\\u00e2\\u0082\\u00aa\",\"encoding\":\"latin1\"") != std::string::npos);
+    CHECK(result.astJson.find("\"value\":\"h\xC3\xA9llo\",\"encoding\":\"utf8\"") != std::string::npos);
+    CHECK(Fission::IsUtf8Text(result.astJson));
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

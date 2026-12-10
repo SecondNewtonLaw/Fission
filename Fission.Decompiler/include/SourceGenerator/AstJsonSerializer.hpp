@@ -3,6 +3,7 @@
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
 #include "AbstractSyntaxTree/Nodes/RootNode.hpp"
 #include "AbstractSyntaxTree/Visitor.hpp"
+#include "Utf8Text.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -26,6 +27,7 @@ class AstJsonSerializer : public Visitor {
         std::string out;
         out.reserve(value.size() + 2);
         out.push_back('"');
+        const bool text = Fission::IsUtf8Text(value);
         for (unsigned char c : value) {
             switch (c) {
             case '\\':
@@ -50,8 +52,9 @@ class AstJsonSerializer : public Visitor {
                 out += "\\f";
                 break;
             default:
-                // JSON forbids raw control bytes in strings.
-                if (c < 0x20)
+                // JSON forbids raw control bytes, and raw bytes that are not UTF-8 text make the document invalid: those map byte-for-byte to
+                // U+0000-U+00FF (latin1).
+                if (c < 0x20 || (c >= 0x80 && !text))
                     out += std::format("\\u{:04x}", static_cast<int>(c));
                 else
                     out.push_back(static_cast<char>(c));
@@ -340,7 +343,9 @@ class AstJsonSerializer : public Visitor {
         Obj(lpNode, "CompoundBinaryExpression", {{"op", Quote(lpNode->op)}, {"left", Render(lpNode->left)}, {"right", Render(lpNode->right)}});
     }
 
-    void Visit(StringLiteralNode *lpNode) override { Obj(lpNode, "StringLiteral", {{"value", Quote(lpNode->value)}}); }
+    void Visit(StringLiteralNode *lpNode) override {
+        Obj(lpNode, "StringLiteral", {{"value", Quote(lpNode->value)}, {"encoding", Fission::IsUtf8Text(lpNode->value) ? "\"utf8\"" : "\"latin1\""}});
+    }
 
     void Visit(NumberLiteralNode *lpNode) override { Obj(lpNode, "NumberLiteral", {{"value", Num(lpNode->value)}}); }
 
