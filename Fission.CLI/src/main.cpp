@@ -9,7 +9,6 @@
 #include "InstructionDecoder.hpp"
 #include "SSABuilder.hpp"
 #include "libassert/assert.hpp"
-#include "luacode.h"
 
 #include <Luau/Ast.h>
 #include <Luau/Compiler.h>
@@ -17,6 +16,7 @@
 
 #include <Windows.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,7 +24,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
+#include <string_view>
+#include <vector>
 
 static void CliFailureHandler(const libassert::assertion_info &info) {
     libassert::enable_virtual_terminal_processing_if_needed();
@@ -38,6 +41,66 @@ struct InitCliHandler {
     InitCliHandler() { libassert::set_failure_handler(CliFailureHandler); }
 };
 static InitCliHandler g_cliHandlerInit;
+
+struct CliJob {
+    std::string mode, path, extra;
+};
+
+static constexpr std::array<std::string_view, 8> kInputModes{
+    "--vanilla-file", "--roblox-file", "--roblox-b64", "--roblox-ast", "--decompile-test", "--decompile-test-ast", "--ssa-dump", "--parse-check"
+};
+
+static std::optional<DecompilerFlags> OutputFlagFor(const std::string_view arg) {
+    if (arg == "--omit-comments")
+        return DecompilerFlags::OmitFissionComments;
+    if (arg == "--optimize-ir")
+        return DecompilerFlags::OptimizeIR;
+    if (arg == "--debug-notes")
+        return DecompilerFlags::FissionDebugNotes;
+    if (arg == "--write-ir")
+        return DecompilerFlags::WriteIRToFile;
+    if (arg == "--recover-inline")
+        return DecompilerFlags::RecoverInline;
+    if (arg == "--auto-name")
+        return DecompilerFlags::AutoNameVariables;
+    return std::nullopt;
+}
+
+static void PrintUsage(const char *program) {
+    std::fprintf(
+        stdout,
+        "Usage: %s <mode> <file> [options]\n"
+        "\n"
+        "Decompile bytecode:\n"
+        "  --vanilla-file <file>        Decompile raw (unencoded) Luau bytecode\n"
+        "  --roblox-file <file>         Decompile raw Roblox-encoded bytecode\n"
+        "  --roblox-b64 <file>          Decompile base64 Roblox-encoded bytecode\n"
+        "  --roblox-ast <file>          Base64 Roblox bytecode -> lifted AST as JSON\n"
+        "  (the bytecode modes accept several files in one run)\n"
+        "\n"
+        "Compile Luau source, then decompile it:\n"
+        "  --decompile-test <file>      Round-trip source; IR written to ir_out.txt\n"
+        "  --decompile-test-ast <file>  Round-trip source -> post-rewrite AST as JSON\n"
+        "  --ssa-dump <file>            Print SSA IR with register versions and access modes\n"
+        "  --compile-to <src> <out>     Write raw bytecode (decompile with --vanilla-file)\n"
+        "  --parse-check <file>         Parse only, report syntax errors\n"
+        "\n"
+        "Options:\n"
+        "  --opt <0-2>                  Compiler optimization level for source modes (default 1)\n"
+        "  --debug <0-2>                Compiler debug level for source modes (default 2)\n"
+        "  --auto-name                  Name variables from usage\n"
+        "  --recover-inline             Recover calls the compiler inlined\n"
+        "  --optimize-ir                Run IR optimizations\n"
+        "  --omit-comments              Drop the Fission header and notes from the output\n"
+        "  --debug-notes                Print decompiler debug notes to stderr\n"
+        "  --write-ir                   Write the lifted IR to ir_out.txt\n"
+        "  -o, --output <file>          Write the decompiled source (or AST JSON) to <file> instead of stdout\n"
+        "  -h, --help                   Show this help\n"
+        "\n"
+        "No arguments: decompile ./test.txt (Luau source) and render cfg.svg via graph_generator.bat.\n",
+        program
+    );
+}
 
 static void PrintDecompileError(const DecompilationResult &result) {
     if (!result.errorMessage.empty())
@@ -90,40 +153,79 @@ std::string DecodeBase64FileToBinary(const std::wstring &filepath) {
 }
 
 int main(int argc, char **argv) {
-    Decompiler decompiler{};
-    const bool omitComments = std::any_of(argv + 1, argv + argc, [](const char *arg) { return std::strcmp(arg, "--omit-comments") == 0; });
-    const bool optimizeIR = std::any_of(argv + 1, argv + argc, [](const char *arg) { return std::strcmp(arg, "--optimize-ir") == 0; });
-    const bool debugNotes = std::any_of(argv + 1, argv + argc, [](const char *arg) { return std::strcmp(arg, "--debug-notes") == 0; });
+    std::vector<CliJob> jobs;
     auto outputFlags = static_cast<DecompilerFlags>(0);
-    if (omitComments)
-        outputFlags |= DecompilerFlags::OmitFissionComments;
-    if (optimizeIR)
-        outputFlags |= DecompilerFlags::OptimizeIR;
-    if (debugNotes)
-        outputFlags |= DecompilerFlags::FissionDebugNotes;
-    if (std::any_of(argv + 1, argv + argc, [](const char *arg) { return std::strcmp(arg, "--write-ir") == 0; }))
-        outputFlags |= DecompilerFlags::WriteIRToFile;
-    if (std::any_of(argv + 1, argv + argc, [](const char *arg) { return std::strcmp(arg, "--recover-inline") == 0; }))
-        outputFlags |= DecompilerFlags::RecoverInline;
-    if (std::any_of(argv + 1, argv + argc, [](const char *arg) { return std::strcmp(arg, "--auto-name") == 0; }))
-        outputFlags |= DecompilerFlags::AutoNameVariables;
     int testOptimizationLevel = 1, testDebugLevel = 2;
-    for (int i = 1; i + 1 < argc; ++i)
-        if (std::strcmp(argv[i], "--opt") == 0)
-            testOptimizationLevel = std::clamp(std::atoi(argv[i + 1]), 0, 2);
-        else if (std::strcmp(argv[i], "--debug") == 0)
-            testDebugLevel = std::clamp(std::atoi(argv[i + 1]), 0, 2);
+    std::string outputPath;
+    const auto fail = [](const std::string &message) {
+        std::fprintf(stderr, "error: %s\nRun with --help for usage.\n", message.c_str());
+        return 2;
+    };
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        const auto value = [&]() -> const char * { return i + 1 < argc ? argv[++i] : nullptr; };
+        if (arg == "-h" || arg == "--help" || arg == "/?" || arg == "?") {
+            PrintUsage(argv[0]);
+            return 0;
+        }
+        if (arg == "--opt" || arg == "--debug") {
+            const char *raw = value();
+            const std::string_view level = raw ? raw : "";
+            if (level != "0" && level != "1" && level != "2")
+                return fail(arg + " expects 0, 1 or 2");
+            (arg == "--opt" ? testOptimizationLevel : testDebugLevel) = level[0] - '0';
+        } else if (arg == "-o" || arg == "--output") {
+            const char *path = value();
+            if (!path)
+                return fail(arg + " expects a file");
+            outputPath = path;
+        } else if (arg == "--compile-to") {
+            const char *source = value();
+            const char *output = value();
+            if (!source || !output)
+                return fail("--compile-to expects <src> <out>");
+            jobs.push_back({arg, source, output});
+        } else if (std::ranges::find(kInputModes, arg) != kInputModes.end()) {
+            const char *path = value();
+            if (!path)
+                return fail(arg + " expects a file");
+            jobs.push_back({arg, path, {}});
+        } else if (const auto flag = OutputFlagFor(arg)) {
+            outputFlags |= *flag;
+        } else {
+            return fail("unknown argument '" + arg + "'");
+        }
+    }
+    if (argc > 1 && jobs.empty())
+        return fail("no input given");
+    if (!outputPath.empty() && jobs.size() > 1)
+        return fail("--output takes a single input");
+    if (argc == 1 && !std::filesystem::exists("test.txt")) {
+        PrintUsage(argv[0]);
+        return 2;
+    }
+    const auto emit = [&](const std::string &text, const bool markers) {
+        if (!outputPath.empty()) {
+            std::ofstream(outputPath, std::ios::binary) << text;
+            std::fprintf(stderr, "wrote %s\n", outputPath.c_str());
+        } else if (markers) {
+            std::cout << "\n===SOURCE===\n" << text << "\n===END===\n";
+        } else {
+            std::cout << text << "\n";
+        }
+    };
+    Decompiler decompiler{};
     int inputExitCode = 0;
     bool handledInputs = false;
 
-    // Decompile raw or base64-encoded Roblox bytecode with an optional time budget.
-    for (int i = 1; i + 1 < argc; ++i) {
-        const std::string arg = argv[i];
+    for (const auto &job : jobs) {
+        const std::string &arg = job.mode;
+        const char *path = job.path.c_str();
         // Compile source and print SSA IR with register versions and access modes.
         if (arg == "--ssa-dump") {
-            std::ifstream sin(argv[i + 1], std::ios::binary);
+            std::ifstream sin(path, std::ios::binary);
             if (!sin) {
-                std::fprintf(stderr, "open failed: %s\n", argv[i + 1]);
+                std::fprintf(stderr, "open failed: %s\n", path);
                 return 2;
             }
             std::stringstream sss;
@@ -298,9 +400,9 @@ int main(int argc, char **argv) {
         }
         // Parse without compiling, avoiding Luau's 200-local compiler limit.
         if (arg == "--parse-check") {
-            std::ifstream pin(argv[i + 1], std::ios::binary);
+            std::ifstream pin(path, std::ios::binary);
             if (!pin) {
-                std::fprintf(stderr, "open failed: %s\n", argv[i + 1]);
+                std::fprintf(stderr, "open failed: %s\n", path);
                 return 2;
             }
             std::stringstream pss;
@@ -313,12 +415,11 @@ int main(int argc, char **argv) {
             Luau::AstNameTable names(allocator);
             Luau::ParseResult res = Luau::Parser::parse(psrc.data(), psrc.size(), names, allocator, Luau::ParseOptions{});
             if (res.errors.empty()) {
-                std::fprintf(stderr, "[parse-check] OK: %s (%zu bytes)\n", argv[i + 1], psrc.size());
+                std::fprintf(stderr, "[parse-check] OK: %s (%zu bytes)\n", path, psrc.size());
                 handledInputs = true;
-                ++i;
                 continue;
             }
-            std::fprintf(stderr, "[parse-check] FAIL: %zu error(s) in %s\n", res.errors.size(), argv[i + 1]);
+            std::fprintf(stderr, "[parse-check] FAIL: %zu error(s) in %s\n", res.errors.size(), path);
             size_t shown = 0;
             for (const auto &e : res.errors) {
                 if (shown++ >= 100) {
@@ -330,30 +431,29 @@ int main(int argc, char **argv) {
             }
             inputExitCode = 1;
             handledInputs = true;
-            ++i;
             continue;
         }
         // Decode Roblox bytecode and print its lifted AST as JSON.
         if (arg == "--roblox-ast") {
-            const std::string p(argv[i + 1]);
+            const std::string p(path);
             const std::string bytecode = DecodeBase64FileToBinary(std::wstring(p.begin(), p.end()));
             for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
                 if (strncmp(flag->name, "Luau", 4) == 0)
                     flag->value = true;
             decompiler.SetDecompileBudget(std::chrono::seconds(120));
             const auto r = decompiler.DecompileRobloxBytecode(bytecode, DecompilerFlags::CaptureAST | outputFlags);
-            std::fprintf(stderr, "[roblox-ast] %s: code=%d\n", argv[i + 1], static_cast<int>(r.resultCode));
+            std::fprintf(stderr, "[roblox-ast] %s: code=%d\n", path, static_cast<int>(r.resultCode));
             PrintDecompileError(r);
             if (!r.debugNotes.empty())
                 std::fprintf(stderr, "%s", r.debugNotes.c_str());
-            std::cout << r.astJson << "\n";
+            emit(r.astJson, false);
             return r.resultCode == DecompileResult::Success ? 0 : 1;
         }
         // Compile source and print its post-rewrite AST as JSON.
         if (arg == "--decompile-test-ast") {
-            std::ifstream din(argv[i + 1], std::ios::binary);
+            std::ifstream din(path, std::ios::binary);
             if (!din) {
-                std::fprintf(stderr, "open failed: %s\n", argv[i + 1]);
+                std::fprintf(stderr, "open failed: %s\n", path);
                 return 2;
             }
             std::stringstream dss;
@@ -367,18 +467,18 @@ int main(int argc, char **argv) {
             dopts.optimizationLevel = testOptimizationLevel;
             dopts.debugLevel = testDebugLevel;
             const auto dr = decompiler.DecompileTestCode(dsrc, DecompilerFlags::AutoNameVariables | DecompilerFlags::CaptureAST | outputFlags, dopts);
-            std::fprintf(stderr, "[decompile-test-ast] %s: code=%d\n", argv[i + 1], static_cast<int>(dr.resultCode));
+            std::fprintf(stderr, "[decompile-test-ast] %s: code=%d\n", path, static_cast<int>(dr.resultCode));
             PrintDecompileError(dr);
             if (!dr.debugNotes.empty())
                 std::fprintf(stderr, "%s", dr.debugNotes.c_str());
-            std::cout << dr.astJson << "\n";
+            emit(dr.astJson, false);
             return dr.resultCode == DecompileResult::Success ? 0 : 1;
         }
         // Compile source to raw bytecode at --opt/--debug; decompile it with --vanilla-file.
-        if (arg == "--compile-to" && i + 2 < argc) {
-            std::ifstream cin_(argv[i + 1], std::ios::binary);
+        if (arg == "--compile-to") {
+            std::ifstream cin_(path, std::ios::binary);
             if (!cin_) {
-                std::fprintf(stderr, "open failed: %s\n", argv[i + 1]);
+                std::fprintf(stderr, "open failed: %s\n", path);
                 return 2;
             }
             std::stringstream css;
@@ -394,15 +494,15 @@ int main(int argc, char **argv) {
                 std::fprintf(stderr, "[compile-to] compile failed\n");
                 return 1;
             }
-            std::ofstream(argv[i + 2], std::ios::binary).write(cbc.data(), static_cast<std::streamsize>(cbc.size()));
-            std::fprintf(stderr, "[compile-to] %s -> %s (%zu bytes)\n", argv[i + 1], argv[i + 2], cbc.size());
+            std::ofstream(job.extra.c_str(), std::ios::binary).write(cbc.data(), static_cast<std::streamsize>(cbc.size()));
+            std::fprintf(stderr, "[compile-to] %s -> %s (%zu bytes)\n", path, job.extra.c_str(), cbc.size());
             return 0;
         }
         // Compile and decompile source without generating a CFG graph.
         if (arg == "--decompile-test") {
-            std::ifstream din(argv[i + 1], std::ios::binary);
+            std::ifstream din(path, std::ios::binary);
             if (!din) {
-                std::fprintf(stderr, "open failed: %s\n", argv[i + 1]);
+                std::fprintf(stderr, "open failed: %s\n", path);
                 return 2;
             }
             std::stringstream dss;
@@ -416,11 +516,11 @@ int main(int argc, char **argv) {
             dopts.optimizationLevel = testOptimizationLevel;
             dopts.debugLevel = testDebugLevel;
             const auto dr = decompiler.DecompileTestCode(dsrc, DecompilerFlags::AutoNameVariables | DecompilerFlags::WriteIRToFile | outputFlags, dopts);
-            std::fprintf(stderr, "[decompile-test] %s: code=%d (IR -> ir_out.txt)\n", argv[i + 1], static_cast<int>(dr.resultCode));
+            std::fprintf(stderr, "[decompile-test] %s: code=%d (IR -> ir_out.txt)\n", path, static_cast<int>(dr.resultCode));
             PrintDecompileError(dr);
             if (!dr.debugNotes.empty())
                 std::fprintf(stderr, "%s", dr.debugNotes.c_str());
-            std::cout << "\n===SOURCE===\n" << dr.decompilationOutput << "\n===END===\n";
+            emit(dr.decompilationOutput, true);
             return dr.resultCode == DecompileResult::Success ? 0 : 1;
         }
         const bool isVanilla = (arg == "--vanilla-file");
@@ -430,16 +530,16 @@ int main(int argc, char **argv) {
             continue;
         std::string bytecode;
         if (isBin) {
-            std::ifstream in(argv[i + 1], std::ios::binary);
+            std::ifstream in(path, std::ios::binary);
             if (!in) {
-                std::fprintf(stderr, "open failed: %s\n", argv[i + 1]);
+                std::fprintf(stderr, "open failed: %s\n", path);
                 return 2;
             }
             std::stringstream ss;
             ss << in.rdbuf();
             bytecode = ss.str();
         } else {
-            const std::string p(argv[i + 1]);
+            const std::string p(path);
             bytecode = DecodeBase64FileToBinary(std::wstring(p.begin(), p.end()));
         }
         for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
@@ -452,7 +552,7 @@ int main(int argc, char **argv) {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         const size_t lines = static_cast<size_t>(std::count(r.decompilationOutput.begin(), r.decompilationOutput.end(), '\n'));
         std::fprintf(
-            stderr, "[roblox] %s: code=%d %lldms %zu lines %zu bytes\n", argv[i + 1], static_cast<int>(r.resultCode), static_cast<long long>(ms), lines,
+            stderr, "[roblox] %s: code=%d %lldms %zu lines %zu bytes\n", path, static_cast<int>(r.resultCode), static_cast<long long>(ms), lines,
             r.decompilationOutput.size()
         );
         PrintDecompileError(r);
@@ -460,28 +560,16 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "%s", r.debugNotes.c_str());
         if (!r.timingStatistics.empty())
             std::fprintf(stderr, "%s\n", r.timingStatistics.c_str());
-        std::cout << "\n===SOURCE===\n" << r.decompilationOutput << "\n===END===\n";
+        emit(r.decompilationOutput, true);
         const std::string recompiled = Luau::compile(r.decompilationOutput, Luau::CompileOptions{});
         const bool recompiles = !recompiled.empty() && recompiled.front() != '\0';
         std::fprintf(stderr, "[roblox] recompile: %s\n", recompiles ? "ok" : recompiled.empty() ? "(empty)" : recompiled.c_str() + 1);
         if (r.resultCode != DecompileResult::Success || !recompiles)
             inputExitCode = 1;
         handledInputs = true;
-        ++i;
     }
     if (handledInputs)
         return inputExitCode;
-
-    std::string s = "____";
-    uintptr_t size = 0;
-    auto sz = luau_compile(
-        "print(\"hi\", 0, vector.create(1,1,1), { a = 2 }, nil, 0.2)", sizeof("print(\"hi\", 0, vector.create(1,1,1), { a = 2 }, nil, 0.2)"), nullptr, &size
-    );
-    s.resize(size);
-    memcpy(s.data(), sz, size);
-    for (unsigned char c : s) {
-        std::cout << std::format("0x{:02x}, ", c);
-    }
 
     for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
         if (strncmp(flag->name, "Luau", 4) == 0)
@@ -496,9 +584,12 @@ int main(int argc, char **argv) {
             DecompilerFlags::InferRobloxTypes | DecompilerFlags::InferTypes | DecompilerFlags::AutoNameVariables,
         tmpOpts
     );
-    ASSERT(decompileResult.resultCode == DecompileResult::Success, "Decompilation failed.");
+    if (decompileResult.resultCode != DecompileResult::Success) {
+        PrintDecompileError(decompileResult);
+        return 1;
+    }
 
-    std::cout << "\n===SOURCE===\n" << decompileResult.decompilationOutput << "\n===END===\n";
+    emit(decompileResult.decompilationOutput, true);
 
     if (!decompileResult.timingStatistics.empty())
         std::cout << decompileResult.timingStatistics << std::endl;
