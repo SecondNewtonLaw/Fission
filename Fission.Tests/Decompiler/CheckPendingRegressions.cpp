@@ -2519,6 +2519,87 @@ print(probe(0), probe(2)))LUA";
     }
 }
 
+TEST_CASE("Junk tests over fresh tables, loops and stores run out to their constant outcome", "[Decompiler][CheckPending][Semantics]") {
+    const auto source = R"LUA(local zero = 0
+local hash = 0
+local poke = function(t) t.k = 1 end
+local run
+local state = tonumber("1")
+while state ~= 0 do
+    if state == 1 then
+        run = function(value)
+            local t = { 4, 58, zero + 89 }
+            local s = 0
+            for i = 1, #t do
+                if i < 1 then print("dead-range") end
+                s += t[i]
+            end
+            if s ~= 151 then print("dead-sum") end
+            local f = {}
+            f.k = 92
+            f.k = 69
+            if f.k ~= 69 then print("dead-field") end
+            local b = { [1] = 10 }
+            b[2] = 18
+            if #b ~= 2 or b[1 - zero] ~= 10 then print("dead-border") end
+            local n = 1
+            while n < 133 do n *= zero + 2 end
+            if n ~= 256 then print("dead-while") end
+            local m = 22
+            m = m * 3 + (zero + 47)
+            if m ~= 113 then print("dead-write") end
+            local e = { k = 5 }
+            poke(e)
+            if e.k ~= 5 then print("live-escape") end
+            local c = 3
+            local bump = function() c = 4 end
+            bump()
+            if c ~= 3 then print("live-capture") end
+            hash = (hash * 31 + value + s + n + m) % 4294967296
+        end
+        state = 2
+    elseif state == 2 then
+        run(5)
+        state = 0
+    end
+end
+print(hash))LUA";
+    for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 0}}) {
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("dead-") == std::string::npos);
+        CHECK(lifting_semantics_test::Contains(output, "live-escape"));
+        CHECK(lifting_semantics_test::Contains(output, "live-capture"));
+        CheckTraceWith(source, optimization, debug);
+    }
+}
+
+TEST_CASE("A loop's entry test reads each local as it stood, not as a later one of its name", "[Decompiler][CheckPending][Semantics]") {
+    const auto source = R"LUA(local function spiral(matrix)
+    local rows, cols = #matrix, #matrix[1]
+    local top, bottom, left, right = 1, rows, 1, cols
+    local out = {}
+    local turns = 0
+    while top <= bottom and left <= right do
+        for c = left, right do
+            out[#out + 1] = matrix[top][c]
+        end
+        top += 1
+        right -= 1
+        turns += 1
+    end
+    return out, turns
+end
+local out, turns = spiral({ { 1, 2 }, { 3, 4 } })
+print(#out, turns))LUA";
+    for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 0}}) {
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(lifting_semantics_test::Contains(output, "while "));
+        CheckTraceWith(source, optimization, debug);
+    }
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";
