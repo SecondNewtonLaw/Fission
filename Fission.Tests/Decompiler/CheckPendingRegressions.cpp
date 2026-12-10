@@ -2398,6 +2398,36 @@ watch(coroutine.create(print)))LUA";
     }
 }
 
+TEST_CASE("A binary string renders as ASCII escapes while UTF-8 text stays readable", "[Decompiler][CheckPending][Roundtrip]") {
+    const auto source = R"LUA(local blob = "\128\200\255\226\130\170\195\169\194\133\226\128\168\239\187\191tail"
+local text = "h\195\169llo \226\130\172"
+local out = {}
+for i = 1, #blob do out[i] = string.byte(blob, i) end
+print(table.concat(out, ","), text, #text))LUA";
+    for (const auto &[optimization, debug] : {std::pair{0, 2}, std::pair{1, 1}, std::pair{2, 0}}) {
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find(R"(\226\130\170\195\169)") != std::string::npos);
+        CHECK(output.find("h\xC3\xA9llo \xE2\x82\xAC") != std::string::npos);
+        CheckTraceWith(source, optimization, debug);
+    }
+}
+
+TEST_CASE("A comment quoting bytecode-controlled text cannot end early or carry raw bytes", "[Decompiler][CheckPending][Roundtrip]") {
+    SourceGenerator generator;
+    CommentNode block("name]]print(1)--[[\n\x80\x01", false);
+    block.Accept(&generator);
+    CommentNode line(std::string("tail\r\xFF"), false);
+    line.Accept(&generator);
+    const auto output = generator.buffer.str();
+    INFO(output);
+    CHECK(output.find("--[=[ name]]print(1)--[[") != std::string::npos);
+    CHECK(output.find(R"(\128\001)") != std::string::npos);
+    CHECK(output.find("]=]") != std::string::npos);
+    CHECK(output.find(R"(-- tail\013\255)") != std::string::npos);
+    CHECK(std::ranges::none_of(output, [](const char c) { return static_cast<unsigned char>(c) >= 0x80; }));
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

@@ -207,6 +207,30 @@ class SourceGenerator : public Visitor {
         return 0; // lone continuation (0x80-0xBF), 0xC0/0xC1, 0xF5-0xFF
     }
 
+    // Whole-string UTF-8 text without C1 controls, line/paragraph separators or BOMs. Anything else is binary data and is escaped byte-for-byte,
+    // so the emitted source stays ASCII and survives transports that re-encode text.
+    static bool IsUtf8Text(const std::string &v) {
+        for (size_t i = 0; i < v.size();) {
+            if (static_cast<unsigned char>(v[i]) < 0x80) {
+                ++i;
+                continue;
+            }
+            const int len = ValidUtf8Length(v, i);
+            if (len == 0)
+                return false;
+            const auto b1 = static_cast<unsigned char>(v[i + 1]);
+            const auto b2 = len > 2 ? static_cast<unsigned char>(v[i + 2]) : 0;
+            if (static_cast<unsigned char>(v[i]) == 0xC2 && b1 < 0xA0)
+                return false;
+            if (static_cast<unsigned char>(v[i]) == 0xE2 && b1 == 0x80 && (b2 == 0xA8 || b2 == 0xA9))
+                return false;
+            if (static_cast<unsigned char>(v[i]) == 0xEF && b1 == 0xBB && b2 == 0xBF)
+                return false;
+            i += static_cast<size_t>(len);
+        }
+        return true;
+    }
+
     void EmitQuotedString(const std::string &value) {
         buffer << "\"";
         EmitStringBody(value, '"');
@@ -216,6 +240,7 @@ class SourceGenerator : public Visitor {
     // `quote` is escaped; an interpolated (backtick) body also escapes `{`.
     void EmitStringBody(const std::string &value, char quote) {
         const size_t n = value.size();
+        const bool text = IsUtf8Text(value);
         for (size_t i = 0; i < n;) {
             const unsigned char c = static_cast<unsigned char>(value[i]);
             if (c == static_cast<unsigned char>(quote) || (quote == '`' && c == '{')) {
@@ -254,8 +279,7 @@ class SourceGenerator : public Visitor {
                 ++i;
                 continue;
             }
-            // Preserve valid UTF-8; escape lone high bytes without changing string bytes.
-            if (const int len = ValidUtf8Length(value, i); len > 0) {
+            if (const int len = text ? ValidUtf8Length(value, i) : 0; len > 0) {
                 buffer.write(value.data() + i, len);
                 i += static_cast<size_t>(len);
             } else {
@@ -518,17 +542,30 @@ class SourceGenerator : public Visitor {
         if (bOmitInformationalComments && lpNode->bIsInformational)
             return;
 
-        if (lpNode->comment.find('\n') == std::string::npos) {
-            buffer << this->GetIndentation() << "-- " << RestoreReservedNames(lpNode->comment);
+        // Comments quote debug names and other bytecode-controlled text: escape what could end the comment or break the encoding.
+        const bool utf8 = IsUtf8Text(lpNode->comment);
+        std::string text;
+        for (const char ch : lpNode->comment) {
+            const auto c = static_cast<unsigned char>(ch);
+            if ((c < 0x20 && c != '\n' && c != '\t') || c == 0x7f || (c >= 0x80 && !utf8))
+                text += std::format("\\{:03}", static_cast<int>(c));
+            else
+                text.push_back(ch);
+        }
+
+        if (text.find('\n') == std::string::npos) {
+            buffer << this->GetIndentation() << "-- " << RestoreReservedNames(text);
             if (lpNode->bNewLine)
                 this->NextLine();
             return;
         }
 
         std::string indent = this->GetIndentation();
-        buffer << indent << "--[[ ";
+        std::string level;
+        while (text.find("]" + level + "]") != std::string::npos)
+            level += '=';
+        buffer << indent << "--[" << level << "[ ";
 
-        const std::string &text = lpNode->comment;
         for (size_t i = 0; i < text.length(); ++i) {
             buffer << text[i];
 
@@ -540,7 +577,7 @@ class SourceGenerator : public Visitor {
         if (*text.rbegin() != '\n')
             this->NextLine();
 
-        buffer << indent << "]]";
+        buffer << indent << "]" << level << "]";
 
         if (lpNode->bNewLine)
             this->NextLine();

@@ -415,13 +415,13 @@ TEST_CASE("Regress: high-byte string constant is not double-escaped", "[Decompil
 // Mixed string: a valid UTF-8 sequence stays raw (readable) while invalid/lone
 // high bytes are escaped as \ddd, so the emitted file is always valid UTF-8 and
 // still round-trips to the identical bytes.
-TEST_CASE("Regress: invalid UTF-8 bytes are escaped, valid stays raw", "[Decompiler][Cleanup][Regression]") {
+TEST_CASE("Regress: a string with invalid UTF-8 escapes every high byte", "[Decompiler][Cleanup][Regression]") {
     const auto out = DecompileOrFail("return \"\\206\\188\\255x\"", 1, 2, ""); // CE BC (mu, valid) + FF (invalid) + x
 
     INFO("decompile:\n" << out);
-    CHECK(Contains(out, "\xCE\xBC"));   // valid 2-byte sequence kept raw
-    CHECK(Contains(out, "\\255"));      // lone 0xFF escaped to decimal
-    CHECK_FALSE(Contains(out, "\xFF")); // no raw invalid byte leaked into the file
+    CHECK(Contains(out, "\\206\\188\\255x")); // binary data: the valid-looking sequence is escaped too
+    CHECK_FALSE(Contains(out, "\xCE\xBC"));
+    CHECK_FALSE(Contains(out, "\xFF"));
     CHECK(Recompiles(out));
 }
 
