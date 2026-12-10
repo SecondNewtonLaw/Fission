@@ -2441,6 +2441,14 @@ TEST_CASE("AST JSON keeps binary strings lossless and the document valid UTF-8",
     CHECK(Fission::IsUtf8Text(result.astJson));
 }
 
+TEST_CASE("A Random.new result is named rng, not the random global", "[Decompiler][CheckPending][Naming]") {
+    const auto output = DecompileWith(R"LUA(local r = Random.new(7)
+print(r:NextNumber(), r:NextInteger(1, 6)))LUA", 1, 0, DecompilerFlags::AutoNameVariables);
+    INFO(output);
+    CHECK(output.find("rng = Random.new(7)") != std::string::npos);
+    CHECK(output.find("random") == std::string::npos);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

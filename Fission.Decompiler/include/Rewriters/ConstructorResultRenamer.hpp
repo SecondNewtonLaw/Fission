@@ -84,6 +84,9 @@ class ConstructorResultRenamer {
             if (auto s = AsLiteral<StringLiteralNode>(call->arguments[0]); s && ScopeAwareRenamer::IsBareIdentifier(s->value))
                 return ScopeAwareRenamer::LowerFirst(s->value);
 
+        // `random` is a global.
+        if (type == "Random")
+            return "rng";
         return ScopeAwareRenamer::LowerFirst(type);
     }
 

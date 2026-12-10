@@ -692,7 +692,7 @@ class ScopeAwareRenamer {
             "bit32", "buffer", "coroutine", "debug", "math", "os", "string", "table", "task", "utf8", "vector",
             // Roblox runtime globals (incl. deprecated/function globals)
             "game", "workspace", "script", "shared", "plugin", "Enum", "delay", "spawn", "tick", "time", "wait", "warn", "settings", "stats", "version",
-            "elapsedTime", "UserSettings", "PluginManager", "DebuggerManager",
+            "elapsedTime", "UserSettings", "PluginManager", "DebuggerManager", "random", "ypcall", "printidentity",
             // Roblox datatype constructors
             "Instance", "Vector3", "Vector3int16", "Vector2", "Vector2int16", "CFrame", "Color3", "ColorSequence", "ColorSequenceKeypoint", "BrickColor",
             "UDim", "UDim2", "Ray", "Rect", "Region3", "Region3int16", "TweenInfo", "NumberRange", "NumberSequence", "NumberSequenceKeypoint",
