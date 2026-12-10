@@ -283,5 +283,46 @@ class Deserializer {
         return GetBytecodeTypeName(typeByte, lpFunc->userdataTypeNames.get());
     }
 
+    struct TypedLocal {
+        uint8_t reg;
+        uint32_t startpc;
+        uint32_t endpc;
+        std::string typeName;
+    };
+
+    // Locals the compiler annotated with a concrete type; untyped (`any`) and unnamed table/userdata entries are skipped.
+    static std::vector<TypedLocal> GetTypedLocals(DeserializedFunction *lpFunc) {
+        std::vector<TypedLocal> result{};
+        if (lpFunc == nullptr || lpFunc->typeinfo.empty())
+            return result;
+
+        BinaryReader reader{lpFunc->typeinfo.data(), lpFunc->typeinfo.size()};
+        const auto typeSize = reader.ReadVariableInteger32();
+        const auto upvalCount = reader.ReadVariableInteger32();
+        const auto localCount = reader.ReadVariableInteger32();
+        if (reader.HasFailed() || !reader.CanRead(static_cast<size_t>(typeSize) + upvalCount))
+            return result;
+        reader.AdvanceBy(static_cast<size_t>(typeSize) + upvalCount);
+
+        for (uint32_t i = 0; i < localCount && !reader.HasFailed(); ++i) {
+            const auto typeByte = reader.Read<uint8_t>();
+            const auto reg = reader.Read<uint8_t>();
+            const auto startpc = reader.ReadVariableInteger32();
+            const auto length = reader.ReadVariableInteger32();
+            if (reader.HasFailed())
+                break;
+            const auto baseType = typeByte & ~LBC_TYPE_OPTIONAL_BIT;
+            if (baseType == LBC_TYPE_ANY || baseType == LBC_TYPE_TABLE || baseType == LBC_TYPE_USERDATA || baseType == LBC_TYPE_NIL)
+                continue;
+            if (baseType >= LBC_TYPE_TAGGED_USERDATA_BASE && baseType < LBC_TYPE_TAGGED_USERDATA_END &&
+                (!lpFunc->userdataTypeNames || !IsValidTypeName((*lpFunc->userdataTypeNames)[baseType - LBC_TYPE_TAGGED_USERDATA_BASE])))
+                continue;
+            if (baseType > LBC_TYPE_BUFFER && baseType < LBC_TYPE_TAGGED_USERDATA_BASE)
+                continue;
+            result.push_back({reg, startpc, startpc + length, GetBytecodeTypeName(typeByte, lpFunc->userdataTypeNames.get())});
+        }
+        return result;
+    }
+
     std::optional<DeserializedBytecode> Deserialize(const std::string &bytecode);
 };

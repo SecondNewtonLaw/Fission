@@ -494,6 +494,8 @@ struct AnalyzedFunction {
     std::unordered_set<std::string> reservedDebugNames{};
     // (instruction index, register): the write that initializes a debug local opening later on every path
     std::set<std::pair<int32_t, int32_t>> debugLocalInitializers{};
+    // (instruction index, register): the initializer of a local the bytecode type info annotates
+    std::map<std::pair<int32_t, int32_t>, std::string> typedLocalInitializers{};
     std::unordered_map<std::string, std::string> prefixedLocalRenames{};
     bool globalCollisionsComputed{false}; // globalAutoNameCollisions is built once (immutable per function)
     std::unordered_map<std::string, std::string> disambiguatedByOriginal{};

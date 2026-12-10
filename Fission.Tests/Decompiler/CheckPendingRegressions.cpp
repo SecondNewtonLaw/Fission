@@ -2288,7 +2288,40 @@ print(retry(3, function(attempt) return attempt > 1 end)))LUA";
     CheckTraceWith(source, 2, 1, DecompilerFlags::InferTypes);
 }
 
-TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
+TEST_CASE("Locals the bytecode type info annotates keep their declaration and type", "[Decompiler][CheckPending][TypeInference]") {
+    const auto source = R"LUA(local store = {}
+local function load(key)
+    local id: number = store[key]
+    local title: string = store[key .. ":title"]
+    local position: vector = rawget(store, "position")
+    return id, title, position
+end
+local function pair(source)
+    local first: string, second: number = source[1], source[2]
+    return first, second
+end
+local function receiver(value)
+    return (false):set(value)
+end
+print(load, pair, receiver))LUA";
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    for (const int optimization : {0, 1, 2}) {
+        Luau::CompileOptions options{optimization, 0};
+        options.typeInfoLevel = 1;
+        Decompiler decompiler{};
+        const auto result = decompiler.DecompileVanillaBytecode(Luau::compile(source, options), static_cast<DecompilerFlags>(0));
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        const auto &output = result.decompilationOutput;
+        INFO("O" << optimization << "\n" << output);
+        for (const auto *typed : {": number = ", ": string = ", ": vector = rawget("})
+            CHECK(output.find(typed) != std::string::npos);
+        CHECK(std::regex_search(output, std::regex(R"((local|const) \w+: string = \w+\[1\]\s+(local|const) \w+: number = \w+\[2\])")));
+        CHECK(std::regex_search(output, std::regex(R"(return \(false\):set\()")));
+        CHECK(!Luau::compile(output, options).empty());
+    }
+}
+
+TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";
     for (const auto &components : {VectorNode::Float{0, 0, 0, 0}, VectorNode::Float{0, 1, 0, 0}}) {

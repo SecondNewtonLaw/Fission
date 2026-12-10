@@ -667,7 +667,7 @@ static void CollectCallFactsFromStatements(const std::vector<std::shared_ptr<Sta
 static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &stmts) {
     for (auto &stmt : stmts) {
         if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
-            auto type = InferExpressionType(decl->value);
+            auto type = decl->type ? std::nullopt : InferExpressionType(decl->value);
             if (type && *type != "nil" && *type != "table")
                 decl->type = MakeTypeAnnotation(*type);
         } else if (auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->lpFunctionBody) {

@@ -748,6 +748,10 @@ bool ASTLifter::UnreadNilDeclaration(const LiftedInstruction *def) const {
 }
 
 bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
+    if (inst->operands[0].type == LiftedOperandType::Register &&
+        m_currentFunction->typedLocalInitializers.contains({inst->instructionIndex, inst->operands[0].value.reg}))
+        return true;
+
     for (size_t i = 1; i < inst->operands.size(); ++i)
         if (IsDiamondBoolLoad(inst->operands[i]))
             return true;

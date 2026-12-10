@@ -1865,6 +1865,42 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         // local that overlaps a same-named local in another register (a shadow) keeps a distinct name.
         const auto &locals = analyzedFunction.lpLiftedFunction->lpDeserialized->locvars;
         analyzedFunction.debugLocalInitializers.clear();
+        analyzedFunction.typedLocalInitializers.clear();
+        if (const auto typedLocals = Deserializer::GetTypedLocals(analyzedFunction.lpLiftedFunction->lpDeserialized); !typedLocals.empty()) {
+            std::unordered_map<uint8_t, std::vector<std::pair<int32_t, SSARef>>> writes;
+            for (const auto &[ref, definition] : analyzedFunction.definitionMap)
+                if (definition && definition->operation != LiftedOperation::PHI)
+                    writes[ref.regIndex].emplace_back(definition->instructionIndex, ref);
+            for (auto &entry : writes)
+                std::ranges::sort(entry.second, {}, &std::pair<int32_t, SSARef>::first);
+            for (const auto &typed : typedLocals) {
+                if (typed.reg < analyzedFunction.lpLiftedFunction->numparams)
+                    continue;
+                // a temporary's hint opens on the instruction consuming it; a local's range opens before its initializer
+                if (typed.startpc >= instrs.size())
+                    continue;
+                const auto &opener = instrs[typed.startpc];
+                bool consumed = false;
+                for (size_t operand = 0; operand < opener.operands.size() && !consumed; ++operand)
+                    consumed = opener.operands[operand].type == LiftedOperandType::Register && opener.operands[operand].value.reg == typed.reg &&
+                               SSABuilder::GetRegisterAccess(opener, operand) == AccessType::Read;
+                if (consumed)
+                    continue;
+                const auto &regWrites = writes[typed.reg];
+                auto first = std::ranges::lower_bound(regWrites, static_cast<int32_t>(typed.startpc), {}, &std::pair<int32_t, SSARef>::first);
+                if (first == regWrites.end() || first->first >= static_cast<int32_t>(typed.endpc))
+                    continue;
+                // the initializer may stage its operands in the local's own register; its value is the last link of that chain
+                for (auto next = std::next(first); next != regWrites.end() && next->first < static_cast<int32_t>(typed.endpc); first = next++) {
+                    const auto users = analyzedFunction.users.find(first->second);
+                    if (users == analyzedFunction.users.end() || users->second.size() != 1 || users->second[0]->instructionIndex != next->first)
+                        break;
+                }
+                analyzedFunction.typedLocalInitializers.emplace(std::pair{first->first, static_cast<int32_t>(typed.reg)}, typed.typeName);
+                if (locals.empty())
+                    analyzedFunction.debugLocalInitializers.emplace(first->first, typed.reg);
+            }
+        }
         if (!locals.empty()) {
             std::vector<std::string> debugNames(locals.size());
             // locvars close innermost-first; the outer local of a shadow pair keeps the plain name
@@ -6680,13 +6716,23 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             const bool freshResult = !folded && !keptUnread && defs.size() == 1 && deserializedProto->locvars.empty() &&
                                      defs.front().regIndex >= deserializedProto->numparams && m_definedRegisters.contains(defs.front().regIndex) &&
                                      BlockOf(&inst) >= 0 && !OlderLocalEncloses(defs.front(), BlockOf(&inst));
+            std::vector<std::shared_ptr<Expression>> retTypes;
+            if (!folded)
+                for (size_t r = 0; r < defs.size(); ++r)
+                    if (const auto typed = m_currentFunction->typedLocalInitializers.find({resultInst.instructionIndex, defs[r].regIndex});
+                        typed != m_currentFunction->typedLocalInitializers.end()) {
+                        retTypes.resize(defs.size());
+                        retTypes[r] = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(typed->second));
+                    }
             if (!lhs.empty()) {
                 if (auto callNode = NodeCast<CallExpressionNode>(callExpr)) {
                     callNode->rets = lhs;
+                    callNode->retTypes = retTypes;
                     if (folded || keptUnread || freshResult)
                         callNode->bIsLocalDeclaration = declares || keptUnread || freshResult;
                 } else if (auto nameCallNode = NodeCast<NameCallExpressionNode>(callExpr)) {
                     nameCallNode->rets = lhs;
+                    nameCallNode->retTypes = retTypes;
                     if (folded || keptUnread || freshResult)
                         nameCallNode->bIsLocalDeclaration = declares || keptUnread || freshResult;
                 }
@@ -7610,7 +7656,11 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     const bool unreadNil = inst.operation == LiftedOperation::LOAD && inst.operands.size() > 1 &&
                                            inst.operands[1].type == LiftedOperandType::ImmediateNil &&
                                            (users == m_currentFunction->users.end() || users->second.empty());
-                    statements.push_back(Fission::MakeShared<VariableDeclarationNode>(target, unreadNil ? nullptr : val));
+                    auto declaration = Fission::MakeShared<VariableDeclarationNode>(target, unreadNil ? nullptr : val);
+                    if (const auto typed = m_currentFunction->typedLocalInitializers.find({inst.instructionIndex, inst.operands[0].value.reg});
+                        typed != m_currentFunction->typedLocalInitializers.end())
+                        declaration->type = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(typed->second));
+                    statements.push_back(declaration);
                 } else {
                     const auto binary = NodeCast<BinaryExpressionNode>(val);
                     const auto left = binary ? NodeCast<IdentifierExpressionNode>(binary->left) : nullptr;
