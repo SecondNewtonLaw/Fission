@@ -2449,6 +2449,38 @@ print(r:NextNumber(), r:NextInteger(1, 6)))LUA", 1, 0, DecompilerFlags::AutoName
     CHECK(output.find("random") == std::string::npos);
 }
 
+TEST_CASE("A branch storing opposite booleans becomes one store of the test", "[Decompiler][CheckPending][Roundtrip]") {
+    const auto source = R"LUA(local meta = { __eq = function(a, b) print("eq", a.id, b.id) return a.id == b.id end }
+local handle = { setmetatable({ id = 1 }, meta), setmetatable({ id = 2 }, meta) }
+local idle = true
+local busy = false
+local function tick(v, other)
+    if idle then
+        if handle[v] ~= other then
+            idle = false
+        else
+            idle = true
+        end
+    end
+    if handle[v] < 3 then
+        busy = true
+    else
+        busy = false
+    end
+    return idle, busy
+end
+print(pcall(tick, 1, setmetatable({ id = 1 }, meta)))
+print(pcall(tick, 2, setmetatable({ id = 1 }, meta))))LUA";
+    for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 0}}) {
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("] == ") != std::string::npos);
+        CHECK(output.find("] < 3") != std::string::npos);
+        CHECK(output.find("else") == std::string::npos);
+        CheckTraceWith(source, optimization, debug);
+    }
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

@@ -14,21 +14,42 @@
 
 class IfExpressionToLogical : public ASTRewriter {
   public:
-    void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        if (HasFlattenedStateMachine(statements))
-            return;
+    // `logical` also rewrites value arms into `C and A or B`; the boolean folds are exact and always run.
+    void Run(std::vector<std::shared_ptr<Statement>> &statements, const bool logical = true) {
+        m_logical = logical && !HasFlattenedStateMachine(statements);
         ASTRewriter::Run(statements);
     }
 
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
-        for (auto &statement : stmts)
+        for (auto &statement : stmts) {
+            FoldBooleanBranch(statement);
             ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) {
-                Transform(const_cast<std::shared_ptr<Expression> &>(expression));
+                Transform(const_cast<std::shared_ptr<Expression> &>(expression), m_logical);
             });
+        }
     }
 
   private:
+    bool m_logical = true;
+
+    // `if c then x = false else x = true end` is the compiler's shape for `x = not c`: the test runs before the store either way
+    static void FoldBooleanBranch(std::shared_ptr<Statement> &statement) {
+        const auto branch = NodeCast<IfStatementNode>(statement);
+        if (!branch || !branch->thenBranch || !branch->elseBranch || branch->thenBranch->body.size() != 1 || branch->elseBranch->body.size() != 1)
+            return;
+        const auto first = NodeCast<AssignmentStatementNode>(branch->thenBranch->body.front());
+        const auto second = NodeCast<AssignmentStatementNode>(branch->elseBranch->body.front());
+        bool thenValue = false, elseValue = false;
+        if (!first || !second || IdentifierName(first->left).empty() || IdentifierName(first->left) != IdentifierName(second->left) ||
+            !BooleanValue(first->right, thenValue) || !BooleanValue(second->right, elseValue) || thenValue == elseValue)
+            return;
+        std::shared_ptr<Expression> value = Fission::MakeShared<IfExpressionNode>(branch->condition, first->right, second->right);
+        Transform(value, false);
+        if (!NodeCast<IfExpressionNode>(value))
+            statement = Fission::MakeShared<AssignmentStatementNode>(first->left, value);
+    }
+
     static std::string IdentifierName(const std::shared_ptr<Expression> &expression) {
         const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
         return identifier && identifier->identifier ? identifier->identifier->name : std::string{};
@@ -114,10 +135,10 @@ class IfExpressionToLogical : public ASTRewriter {
         return true;
     }
 
-    static void Transform(std::shared_ptr<Expression> &slot) {
+    static void Transform(std::shared_ptr<Expression> &slot, const bool logical) {
         if (!slot)
             return;
-        ForEachSubExpression(slot, [&](const std::shared_ptr<Expression> &child) { Transform(const_cast<std::shared_ptr<Expression> &>(child)); });
+        ForEachSubExpression(slot, [&](const std::shared_ptr<Expression> &child) { Transform(const_cast<std::shared_ptr<Expression> &>(child), logical); });
 
         auto conditional = NodeCast<IfExpressionNode>(slot);
         if (!conditional)
@@ -130,14 +151,19 @@ class IfExpressionToLogical : public ASTRewriter {
             slot = Negate(conditional->condition);
             return;
         }
-        // a comparison read as a value is already the boolean `if c then true else false` picks
-        if (const auto compare = NodeCast<BinaryExpressionNode>(conditional->condition);
-            compare && conditional->thenExpr && conditional->elseExpr && BooleanValue(conditional->thenExpr, thenValue) &&
+        // a comparison or `not` read as a value is already the boolean `if c then true else false` picks
+        const auto compare = NodeCast<BinaryExpressionNode>(conditional->condition);
+        const auto negation = NodeCast<UnaryExpressionNode>(conditional->condition);
+        if (conditional->thenExpr && conditional->elseExpr && BooleanValue(conditional->thenExpr, thenValue) &&
             BooleanValue(conditional->elseExpr, elseValue) && thenValue && !elseValue &&
-            (compare->op == "==" || compare->op == "~=" || compare->op == "<" || compare->op == "<=" || compare->op == ">" || compare->op == ">=")) {
+            ((negation && negation->op == "not ") ||
+             (compare && (compare->op == "==" || compare->op == "~=" || compare->op == "<" || compare->op == "<=" || compare->op == ">" || compare->op == ">=")))) {
             slot = conditional->condition;
             return;
         }
+
+        if (!logical)
+            return;
 
         // `if c then a or b else b` is `c and a or b` for any `a`
         if (const auto either = NodeCast<BinaryExpressionNode>(conditional->thenExpr);
