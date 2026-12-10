@@ -223,8 +223,9 @@ set_target_properties(
         Luau.Compiler
         Luau.CodeGen
         Luau.Ast
+        Luau.Bytecode
         PROPERTIES
-        INTERFACE_SYSTEM ON
+        SYSTEM ON
 )
 
 if (ENABLE_UBSAN AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
