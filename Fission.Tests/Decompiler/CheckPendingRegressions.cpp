@@ -840,7 +840,7 @@ TEST_CASE("Automatic service names stop at a redeclaration of the same local", "
         DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
     INFO(output);
     std::smatch module;
-    REQUIRE(std::regex_search(output, module, std::regex(R"(local (\w+) = \{\})")));
+    REQUIRE(std::regex_search(output, module, std::regex(R"((?:local|const) (\w+) = \{\})")));
     CHECK(std::regex_search(output, std::regex("return " + module[1].str() + R"(\s*$)")));
     CHECK(lifting_semantics_test::Contains(output, "= game:GetService(\"ReplicatedFirst\")"));
 }
@@ -851,10 +851,10 @@ TEST_CASE("Automatic names keep services PascalCase and camelCase looked-up inst
     const auto output =
         DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
     INFO(output);
-    CHECK(lifting_semantics_test::Contains(output, "local SoundService = game:GetService(\"SoundService\")"));
-    CHECK(lifting_semantics_test::Contains(output, "local humanoid = workspace:WaitForChild(\"Humanoid\")"));
-    CHECK(lifting_semantics_test::Contains(output, "local ui = workspace:FindFirstChild(\"UI\")"));
-    CHECK(lifting_semantics_test::Contains(output, "local hudFrame = workspace:WaitForChild(\"HUDFrame\")"));
+    CHECK(lifting_semantics_test::Contains(output, "const SoundService = game:GetService(\"SoundService\")"));
+    CHECK(lifting_semantics_test::Contains(output, "const humanoid = workspace:WaitForChild(\"Humanoid\")"));
+    CHECK(lifting_semantics_test::Contains(output, "const ui = workspace:FindFirstChild(\"UI\")"));
+    CHECK(lifting_semantics_test::Contains(output, "const hudFrame = workspace:WaitForChild(\"HUDFrame\")"));
 }
 TEST_CASE("Blank lines set off runs of calls and compound statements", "[Decompiler][CheckPending][SourceGen]") {
     const std::string source = "local function f(a)\n    a.x = 1\n    a.y = 2\n    print(a.x)\n    print(a.y)\n    if a.x > 0 then\n        print(\"pos\")\n"
@@ -1972,7 +1972,7 @@ TEST_CASE("A recovered call nested in another keeps its register witness", "[Dec
     INFO(output);
     CHECK(std::regex_search(output, std::regex(R"(return scale\(\w+, 1 / \w+\))")));
     CHECK(std::regex_search(output, std::regex(R"(return sub\(\w+, scale\(\w+, 2 \* dot\(\w+, \w+\)\)\))")));
-    CHECK(std::regex_search(output, std::regex(R"(local \w+ = scale\(\w+, 2 \* dot\(\w+, \w+\)\)\s+return sub\(\w+, \w+\))")));
+    CHECK(std::regex_search(output, std::regex(R"((?:local|const) \w+ = scale\(\w+, 2 \* dot\(\w+, \w+\)\)\s+return sub\(\w+, \w+\))")));
     CheckTraceWith(source, 2, 1, flags);
 }
 
@@ -1984,7 +1984,7 @@ TEST_CASE("An inlined call whose constant argument folded into a table template 
     const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
     const auto output = DecompileWith(source, 2, 1, flags);
     INFO(output);
-    CHECK(std::regex_search(output, std::regex(R"(local \w+, \w+ = makeWallet\(100\))")));
+    CHECK(std::regex_search(output, std::regex(R"((?:local|const) \w+, \w+ = makeWallet\(100\))")));
     CheckTraceWith(source, 2, 1, flags);
 }
 
@@ -1997,7 +1997,7 @@ TEST_CASE("An inlined call with an early return recovers when its last instructi
     const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
     const auto output = DecompileWith(source, 2, 1, flags);
     INFO(output);
-    CHECK(std::regex_search(output, std::regex(R"(local \w+ = normalize\(\w+, \w+\))")));
+    CHECK(std::regex_search(output, std::regex(R"((?:local|const) \w+ = normalize\(\w+, \w+\))")));
     CheckTraceWith(source, 2, 1, flags);
 }
 
@@ -2032,12 +2032,12 @@ TEST_CASE("An unread local whose arithmetic may run a metamethod stays, with a n
                                "print(f(setmetatable({}, mt), 2))\nreturn f";
     const auto noted = DecompileWith(source, 1, 1, DecompilerFlags::VanillaEnvironment);
     INFO(noted);
-    CHECK(std::regex_search(noted, std::regex(R"(local \w+ = \w+ \+ \w+)")));
+    CHECK(std::regex_search(noted, std::regex(R"((?:local|const) \w+ = \w+ \+ \w+)")));
     CHECK(noted.find("may invoke a metamethod") != std::string::npos);
     const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
     const auto quiet = DecompileWith(source, 1, 1, flags);
     INFO(quiet);
-    CHECK(std::regex_search(quiet, std::regex(R"(local \w+ = \w+ \+ \w+)")));
+    CHECK(std::regex_search(quiet, std::regex(R"((?:local|const) \w+ = \w+ \+ \w+)")));
     CHECK(quiet.find("metamethod") == std::string::npos);
     CheckTraceWith(source, 1, 1, flags);
 }
