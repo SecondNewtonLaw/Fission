@@ -484,7 +484,7 @@ static std::optional<std::string> InferExpressionType(const std::shared_ptr<Expr
     if (AsLiteral<TableLiteralNode>(expr))
         return "table";
     if (NodeCast<FunctionDeclarationNode>(expr))
-        return "function";
+        return "((...any) -> ...any)";
     if (auto unary = NodeCast<UnaryExpressionNode>(expr)) {
         if (unary->op == "not ")
             return "boolean";

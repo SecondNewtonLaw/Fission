@@ -2269,6 +2269,25 @@ print(spin(n + 5), ...))LUA";
     CheckTraceWith(source, 0, 1);
 }
 
+TEST_CASE("An inferred function type annotation parses", "[Decompiler][CheckPending][TypeInference]") {
+    const auto source = R"LUA(local function every(interval, name, job)
+    return function()
+        print(interval, name)
+        job()
+    end
+end
+local function retry(times, action)
+    for attempt = 1, times do
+        if action(attempt) then return true end
+    end
+    return false
+end
+every(1, "tick", function() end)()
+print(retry(3, function(attempt) return attempt > 1 end)))LUA";
+    CheckTraceWith(source, 1, 1, DecompilerFlags::InferTypes);
+    CheckTraceWith(source, 2, 1, DecompilerFlags::InferTypes);
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor", "[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";
