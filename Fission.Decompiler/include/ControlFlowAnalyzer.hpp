@@ -591,6 +591,8 @@ class ControlFlowAnalyzer {
     // fold on the state's constants
     boost::unordered_flat_map<const LiftedFunction *, std::bitset<256>> m_dispatchStates;
     bool m_threadingAllowed = false;
+    // a JUMP was threaded past, or routed back through, a constant-state dispatcher in this decompile
+    bool m_flattened = false;
 
     // Lays shuffled code back out in compiler order; true when the instruction stream was rewritten.
     bool NormalizeLayout(AnalyzedFunction &func, bool force = false);
@@ -615,7 +617,11 @@ class ControlFlowAnalyzer {
     void ForgetDispatchStates() {
         m_dispatchStates.clear();
         m_threadingAllowed = false;
+        m_flattened = false;
     }
+
+    // the program carries a flattened state machine: junk around it is the obfuscator's, not the source's
+    [[nodiscard]] bool Flattened() const { return m_flattened; }
 
     // operand holding a jump's relative offset and the bias GetJumpOffset adds to it
     static std::optional<std::pair<size_t, int32_t>> JumpOperand(LiftedOperation operation);

@@ -2614,6 +2614,85 @@ end)LUA";
     }
 }
 
+TEST_CASE("A diamond storing true or false stores the test itself", "[Decompiler][CheckPending][Semantics]") {
+    const auto source = R"LUA(local function both(a, b)
+    local r
+    if a > 0 then
+        if b > 0 then r = true else r = false end
+    else
+        r = false
+    end
+    return r
+end
+local function truthy(v)
+    local ok
+    if v then ok = true else ok = false end
+    return ok
+end
+local function notBelow(a, b)
+    local r
+    if a < b then r = false else r = true end
+    return r
+end
+print(both(1, 1), both(1, -1), both(-1, 1), truthy(nil), truthy(0), notBelow(0 / 0, 1), notBelow(2, 1)))LUA";
+    for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 1}}) {
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("if ") == std::string::npos);
+        CHECK(lifting_semantics_test::Contains(output, "not not "));
+        CheckTraceWith(source, optimization, debug);
+    }
+}
+
+TEST_CASE("A diamond whose arms store the same value still runs its test", "[Decompiler][CheckPending][Semantics]") {
+    const auto source = R"LUA(local calls = 0
+local function check(x)
+    calls += 1
+    return x > 0
+end
+local function settle(x)
+    local r
+    if check(x) then r = 1 else r = 1 end
+    return r
+end
+print(settle(5), settle(-5), calls))LUA";
+    for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 1}}) {
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("if ") == std::string::npos);
+        CHECK(lifting_semantics_test::Contains(output, "check("));
+        CheckTraceWith(source, optimization, debug);
+    }
+}
+
+TEST_CASE("In a flattened program a junk store overwritten before any read goes", "[Decompiler][CheckPending][Semantics]") {
+    const auto source = R"LUA(local zero = 0
+local acc = 0
+local state = 1
+local junk = 0
+while true do
+    if state == 1 then
+        junk = zero + 4471
+        for i = 1, 9 do junk += i end
+        junk = 0
+        acc += 3
+        state = 2
+    elseif state == 2 then
+        acc *= 7
+        state = 3
+    elseif state == 3 then
+        print(acc, junk)
+        break
+    end
+end)LUA";
+    for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 0}}) {
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("4471") == std::string::npos);
+        CheckTraceWith(source, optimization, debug);
+    }
+}
+
 TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
     SourceGenerator generator;
     generator.vectorConstructor = "Vector3.new";

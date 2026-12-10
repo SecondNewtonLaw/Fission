@@ -14,6 +14,7 @@
 #include "Rewriters/ConstLocalMarker.hpp"
 #include "Rewriters/ConstantConditionFolder.hpp"
 #include "Rewriters/ConstructorResultRenamer.hpp"
+#include "Rewriters/BoolStoreFolder.hpp"
 #include "Rewriters/DeadArmPruner.hpp"
 #include "Rewriters/WriteOnlyLocalEliminator.hpp"
 #include "Rewriters/DeadLocalEliminator.hpp"
@@ -1070,7 +1071,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Guarded Value Folder", [&] { GuardedValueFolder{}.Run(liftedAST.statements); });
     timeRewriter("And-Chain Folder", [&] { AndChainFolder{}.Run(liftedAST.statements); });
     timeRewriter("Write-Only Local Eliminator", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
-    timeRewriter("Dead Arm Pruner", [&] { DeadArmPruner{}.Run(liftedAST.statements); });
+    timeRewriter("Bool Store Folder", [&] { BoolStoreFolder{}.Run(liftedAST.statements); });
+    timeRewriter("Dead Arm Pruner", [&] { DeadArmPruner{controlFlowAnalyzer.Flattened()}.Run(liftedAST.statements); });
     timeRewriter("Write-Only Local Eliminator 2", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("Dead Local Eliminator 2", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
 

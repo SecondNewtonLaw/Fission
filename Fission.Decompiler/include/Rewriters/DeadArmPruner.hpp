@@ -34,6 +34,9 @@
 
 class DeadArmPruner {
   public:
+    // `deep` runs junk out through tables, loops and stores: for a flattened program, whose dead code is the obfuscator's
+    explicit DeadArmPruner(const bool deep = true) : m_deep(deep) {}
+
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         ConstLocalMarker marker;
         for (bool *flag : marker.UnwrittenFlags(statements))
@@ -49,6 +52,7 @@ class DeadArmPruner {
     }
 
   private:
+    bool m_deep = true;
     using Constant = std::variant<std::monostate, bool, double, std::string>;
     struct Binding {
         // the literal it holds, when it is a known constant
@@ -324,6 +328,15 @@ class DeadArmPruner {
             m_exact = m_exact && value.has_value();
             return value;
         };
+        // building a constructor runs nothing only when every entry is a known value
+        const auto exactEntries = [&](const std::shared_ptr<TableLiteralNode> &constructor) {
+            if (constructor)
+                for (const auto &entry : constructor->expressions) {
+                    const auto pair = NodeCast<BinaryExpressionNode>(entry);
+                    const bool named = pair && pair->op == "=" && NodeCast<IdentifierExpressionNode>(pair->left);
+                    m_exact = m_exact && entry && entry->nodeKind != ASTNodeKind::TableBinaryExpression && Evaluate(named ? pair->right : entry).has_value();
+                }
+        };
         bool ok = true;
         for (const auto &raw : statements) {
             if (!raw)
@@ -347,12 +360,7 @@ class DeadArmPruner {
                     break;
                 }
                 const auto constructor = AsLiteral<TableLiteralNode>(declaration->value);
-                if (constructor)
-                    for (const auto &entry : constructor->expressions) {
-                        const auto pair = NodeCast<BinaryExpressionNode>(entry);
-                        const bool named = pair && pair->op == "=" && NodeCast<IdentifierExpressionNode>(pair->left);
-                        m_exact = m_exact && entry && entry->nodeKind != ASTNodeKind::TableBinaryExpression && Evaluate(named ? pair->right : entry).has_value();
-                    }
+                exactEntries(constructor);
                 auto value = declaration->value ? (constructor ? std::nullopt : known(Evaluate(declaration->value))) : std::optional<Constant>{std::monostate{}};
                 releaseEscapes(declaration->value);
                 declare(*name, std::move(value), constructor);
@@ -362,6 +370,7 @@ class DeadArmPruner {
                 const auto write = std::static_pointer_cast<AssignmentStatementNode>(subject);
                 if (const auto *name = NameOf(write->left)) {
                     const auto constructor = AsLiteral<TableLiteralNode>(write->right);
+                    exactEntries(constructor);
                     auto value = constructor ? std::nullopt : known(Evaluate(write->right));
                     releaseEscapes(write->right);
                     tables.erase(*name);
@@ -374,7 +383,7 @@ class DeadArmPruner {
                 }
                 m_exact = false;
                 // a constant stored into a tracked table changes only that table
-                if (std::shared_ptr<Expression> base, index; Access(write->left, base, index) && NameOf(base))
+                if (std::shared_ptr<Expression> base, index; m_deep && Access(write->left, base, index) && NameOf(base))
                     if (const auto it = tables.find(*NameOf(base)); it != tables.end()) {
                         const auto key = Evaluate(index);
                         const auto value = key ? Evaluate(write->right) : std::nullopt;
@@ -439,7 +448,7 @@ class DeadArmPruner {
             case ASTNodeKind::WhileStatement: {
                 // runs out while each test is known; a test it loses track of drops whatever the loop writes
                 const auto loop = std::static_pointer_cast<WhileStatementNode>(subject);
-                bool tracked = loop->body && !LeavesLoop(loop->body->body);
+                bool tracked = m_deep && loop->body && !LeavesLoop(loop->body->body);
                 while (tracked && ok) {
                     const auto condition = Evaluate(loop->condition);
                     if (!condition)
@@ -559,7 +568,8 @@ class DeadArmPruner {
         if (auto table = StraightTable(name))
             return table;
         std::shared_ptr<TableLiteralNode> table;
-        Forward(*m_straight, name, &table);
+        if (m_deep)
+            Forward(*m_straight, name, &table);
         return table;
     }
 
@@ -574,6 +584,8 @@ class DeadArmPruner {
                                   ? std::static_pointer_cast<BinaryExpressionNode>(entry)
                                   : nullptr;
             const bool keyed = pair && pair->op == "=";
+            if (keyed && !m_deep)
+                return std::nullopt;
             if (keyed && entry->nodeKind == ASTNodeKind::BinaryExpression && NodeCast<IdentifierExpressionNode>(pair->left))
                 continue;
             const auto member = keyed ? NodeCast<MemberExpressionNode>(pair->left) : nullptr;
@@ -673,7 +685,7 @@ class DeadArmPruner {
             const auto write = NodeCast<AssignmentStatementNode>(straight[index]);
             // a plain store to a local no closure holds starts the run as well as its declaration
             if (!(declaration && NameOf(declaration->identifier) && *NameOf(declaration->identifier) == name) &&
-                !(write && NameOf(write->left) && *NameOf(write->left) == name && Uncaptured(straight, index, name)))
+                !(m_deep && write && NameOf(write->left) && *NameOf(write->left) == name && Uncaptured(straight, index, name)))
                 continue;
             const Past past{m_past};
             // constructors stored ahead of the run that nothing has touched since enter it tracked
@@ -681,9 +693,10 @@ class DeadArmPruner {
             const std::vector<std::shared_ptr<Statement>> prefix(straight.begin(), straight.begin() + static_cast<std::ptrdiff_t>(index));
             const auto *outerStraight = std::exchange(m_straight, &prefix);
             auto *outerTables = std::exchange(m_tables, nullptr);
-            SeedTables(seeded);
+            if (m_deep)
+                SeedTables(seeded);
             // locals the run reads but did not store resolve against the statements ahead of it, a few runs deep
-            if (m_forwardDepth >= kForwardDepth)
+            if (!m_deep || m_forwardDepth >= kForwardDepth)
                 m_straight = nullptr;
             ++m_forwardDepth;
             Env env;
@@ -712,12 +725,24 @@ class DeadArmPruner {
         return std::nullopt;
     }
 
+    // `statement` gives `name` a value without reading the one it held
+    static bool Overwrites(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
+        const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : statement;
+        if (const auto write = NodeCast<AssignmentStatementNode>(subject); write && NameOf(write->left) && *NameOf(write->left) == name)
+            return !DeclarationHoister::Mentions(write->right, name);
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(subject); declaration && NameOf(declaration->identifier) && *NameOf(declaration->identifier) == name)
+            return !declaration->value || !DeclarationHoister::Mentions(declaration->value, name);
+        return false;
+    }
+
     // junk an obfuscator leaves behind: a local, or a numeric loop over this block's locals, whose run has no effect but on
     // locals nothing reads afterwards
     void DropDeadJunk(std::vector<std::shared_ptr<Statement>> &kept) const {
         for (size_t index = kept.size(); index-- > 0;) {
             const auto declaration = NodeCast<VariableDeclarationNode>(kept[index]);
             const auto loop = NodeCast<ForNumericNode>(kept[index]);
+            const auto store = NodeCast<AssignmentStatementNode>(kept[index]);
             std::vector<std::string> written;
             // an unread table is source the compiler kept after folding the reads of its constant fields
             if (declaration && NameOf(declaration->identifier) && !declaration->bExported && !declaration->bRetain && !declaration->type &&
@@ -725,33 +750,54 @@ class DeadArmPruner {
                 written.push_back(*NameOf(declaration->identifier));
             else if (loop)
                 Writes(kept[index], written);
+            else if (m_deep && store && NameOf(store->left) && IsLocal(*NameOf(store->left)))
+                written.push_back(*NameOf(store->left));
             else
                 continue;
             const auto later = std::span(kept).subspan(index + 1);
-            if (std::ranges::any_of(written, [&](const std::string &name) {
-                    const auto read = [&](const std::shared_ptr<Statement> &statement) { return statement && DeclarationHoister::Mentions(statement, name); };
-                    return std::ranges::any_of(later, read) ||
-                           std::ranges::any_of(m_continuation, [&](const auto &rest) { return std::ranges::any_of(rest, read); });
-                }))
-                continue;
-            // a loop's stores must land in this block's own locals; the run starts at the first of their declarations
+            const auto declaredAt = [&](const std::string &name) {
+                for (size_t at = index; at-- > 0;)
+                    if (const auto earlier = NodeCast<VariableDeclarationNode>(kept[at]); earlier && NameOf(earlier->identifier) && *NameOf(earlier->identifier) == name)
+                        return at;
+                return static_cast<size_t>(-1);
+            };
+            const auto read = [](const std::string &name) {
+                return [&name](const std::shared_ptr<Statement> &statement) { return statement && DeclarationHoister::Mentions(statement, name); };
+            };
+            // a store is dead once a plain store that does not read it comes first; a declaration must go unmentioned
+            const auto dead = [&](const std::string &name, const bool own) {
+                for (const auto &statement : later) {
+                    if (read(name)(statement))
+                        return !declaration && m_deep && Overwrites(statement, name);
+                    // a `break` or `continue` ahead of the store reaches code that may read it
+                    if (!declaration && LeavesLoop(std::span(&statement, 1)))
+                        return false;
+                }
+                return own && std::ranges::none_of(m_continuation, [&](const auto &rest) { return std::ranges::any_of(rest, read(name)); });
+            };
+            // the run starts at the first declaration of a local the statement stores into; one from further out must be
+            // one no closure holds, its value ended by a later store in this block
             size_t from = index;
-            for (const auto &name : loop ? written : std::vector<std::string>{}) {
-                if (NameOf(loop->loopVariable) && name == *NameOf(loop->loopVariable))
-                    continue;
-                size_t at = index;
-                while (at-- > 0) {
-                    const auto earlier = NodeCast<VariableDeclarationNode>(kept[at]);
-                    if (earlier && NameOf(earlier->identifier) && *NameOf(earlier->identifier) == name)
+            bool live = false;
+            {
+                const auto *outerBlock = m_block;
+                Decides(&kept);
+                const Past past{m_past};
+                for (const auto &name : written) {
+                    if (loop && NameOf(loop->loopVariable) && name == *NameOf(loop->loopVariable))
+                        continue;
+                    const size_t at = declaration ? index : declaredAt(name);
+                    const bool own = at != static_cast<size_t>(-1);
+                    if (!dead(name, own) || (!own && (!m_deep || !Uncaptured(kept, index, name)))) {
+                        live = true;
                         break;
+                    }
+                    if (own)
+                        from = std::min(from, at);
                 }
-                if (at == static_cast<size_t>(-1)) {
-                    from = static_cast<size_t>(-1);
-                    break;
-                }
-                from = std::min(from, at);
+                Decides(outerBlock);
             }
-            if (from == static_cast<size_t>(-1))
+            if (live)
                 continue;
             const std::vector<std::shared_ptr<Statement>> prefix(kept.begin(), kept.begin() + static_cast<std::ptrdiff_t>(from));
             Env env;
@@ -1104,7 +1150,7 @@ class DeadArmPruner {
     std::optional<Constant> Bounded(const BinaryExpressionNode &binary) const {
         static constexpr std::array<std::pair<std::string_view, std::string_view>, 4> mirrored{{{"<", ">"}, {"<=", ">="}, {">", "<"}, {">=", "<="}}};
         const auto flip = std::ranges::find(mirrored, std::string_view{binary.op}, &std::pair<std::string_view, std::string_view>::first);
-        if (flip == mirrored.end())
+        if (!m_deep || flip == mirrored.end())
             return std::nullopt;
         const auto range = [&](const std::shared_ptr<Expression> &side) -> const Binding * {
             const auto *name = NameOf(side);
@@ -1970,7 +2016,7 @@ class DeadArmPruner {
                     if (!chosen || chosen->body.empty())
                         continue;
                     // an arm that declares nothing and runs to its end goes on as this block, where what ran before it is in view
-                    if (const auto &last = chosen->body.back(); !NeedsScope(chosen->body) && last && last->nodeKind != ASTNodeKind::ReturnExpression &&
+                    if (const auto &last = chosen->body.back(); m_deep && !NeedsScope(chosen->body) && last && last->nodeKind != ASTNodeKind::ReturnExpression &&
                                                                 last->nodeKind != ASTNodeKind::BreakStatement && last->nodeKind != ASTNodeKind::ContinueStatement) {
                         const auto arm = std::move(chosen->body);
                         body.insert(body.begin() + static_cast<std::ptrdiff_t>(index) + 1, arm.begin(), arm.end());
@@ -2006,7 +2052,7 @@ class DeadArmPruner {
                 Simplify(loop->condition);
                 std::shared_ptr<Expression> residue;
                 BindEntryValues(kept);
-                m_straight = &kept;
+                m_straight = m_deep ? &kept : nullptr;
                 Decides(&kept);
                 const auto entered = Decide(loop->condition, residue);
                 m_straight = nullptr;
@@ -2069,7 +2115,7 @@ class DeadArmPruner {
                 Simplify(loop->startVariable);
                 Simplify(loop->maxIncreased);
                 Simplify(loop->increaseBy);
-                m_straight = &kept;
+                m_straight = m_deep ? &kept : nullptr;
                 Decides(&kept);
                 const bool empty = EmptyRange(*loop);
                 const auto start = Evaluate(loop->startVariable), limit = Evaluate(loop->maxIncreased);

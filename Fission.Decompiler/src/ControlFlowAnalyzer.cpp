@@ -3362,6 +3362,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             jump->operands[0].value.imm.n = static_cast<int32_t>(blocks[at].lpHead - jump);
             Explain(from, "optimize: the state this JUMP carries decides the dispatch ahead; threaded to B{}", at);
             changed = true;
+            m_flattened = true;
             m_dispatchStates[func.lpLiftedFunction] |= stateRegisters;
         }
         // the reverse, for a dispatcher that stays: a JUMP that skips into one state's body (pre-threaded bytecode) goes back
@@ -3539,6 +3540,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             jump->operands[0].value.imm.n = static_cast<int32_t>(blocks[*via].lpHead - jump);
             Explain(from, "optimize: this JUMP skips the dispatch into the body its state selects; routed back through B{}", *via);
             changed = true;
+            m_flattened = true;
         }
     }
     threaded = changed;
@@ -3635,6 +3637,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             }
         }
     }
+    m_flattened = m_flattened || !splits.empty();
     if (!changed && !splits.empty() && SplitStateBodies(func, splits)) {
         threaded = true;
         return true;
