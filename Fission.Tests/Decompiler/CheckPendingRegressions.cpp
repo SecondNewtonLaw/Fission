@@ -5244,3 +5244,136 @@ return make
     INFO(output);
     CHECK(output.find("(data) + (value - amount)") != std::string::npos);
 }
+
+static constexpr const char *kTracedGlobals = R"LUA(
+local function traced(name, value)
+    return setmetatable({}, {
+        __index = function(_, key) print("index", name, key) return value end,
+        __unm = function() print("unm", name) return value end,
+        __concat = function() print("concat", name) return setmetatable({}, { __index = function(_, key) print("index", key) return value end }) end,
+    })
+end
+a, b, x, n = traced("a", 1), traced("b", 2), traced("x", 3), traced("n", false)
+g = function(...) print("call", ...) end
+)LUA";
+
+TEST_CASE("A local read in a later argument stays after an earlier argument's metamethod", "[Decompiler][CheckPending][EffectOrder]") {
+    const auto source = std::string(kTracedGlobals) + R"LUA(
+local f = g
+local v = (x .. 1).z
+f(-b, v)
+)LUA";
+    for (int optimization : {1, 2}) {
+        CheckTraceWith(source, optimization, 2);
+        CheckTraceWith(source, optimization, 0);
+    }
+}
+
+TEST_CASE("A mirrored comparison value keeps its operands' source order", "[Decompiler][CheckPending][EffectOrder]") {
+    const auto source = std::string(kTracedGlobals) + R"LUA(
+local h = { [true] = "yes", [false] = "no" }
+print(h[a[1] >= b.c], a.k > b.k)
+)LUA";
+    for (int optimization : {1, 2}) {
+        CheckTraceWith(source, optimization, 2);
+        CheckTraceWith(source, optimization, 0);
+    }
+    const auto output = DecompileWith(source, 1, 2, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find("a[1] >= b.c") != std::string::npos);
+    CHECK(output.find("a.k > b.k") != std::string::npos);
+}
+
+TEST_CASE("A folded-away closure is hosted ahead of a trailing value-if return", "[Decompiler][CheckPending][Orphan]") {
+    const auto source = R"LUA(pairs2 = (if nil then function() return 1 end else 5)
+return (if pairs2 then function() return 2 end else 7)
+)LUA";
+    for (int optimization : {1, 2}) {
+        const auto output = DecompileWith(source, optimization, 2, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        const Luau::CompileOptions options{optimization, 2};
+        const auto recompiled = Luau::compile(output, options);
+        REQUIRE_FALSE(recompiled.empty());
+        CHECK(recompiled.front() != '\0');
+        CHECK(output.rfind("return ") > output.rfind("if false then"));
+    }
+}
+
+TEST_CASE("A call stays out of the arm of a value-if that reads it", "[Decompiler][CheckPending][EffectOrder]") {
+    const auto source = std::string(kTracedGlobals) + R"LUA(
+local f = g
+local v = f("ran")
+local w = if n[1] then v else 5
+print(w)
+)LUA";
+    for (int optimization : {1, 2}) {
+        CheckTraceWith(source, optimization, 2);
+        CheckTraceWith(source, optimization, 0);
+    }
+}
+
+TEST_CASE("Three repeats opening on one block each keep their own until", "[Decompiler][CheckPending][Loop]") {
+    const auto source = R"LUA(local n = 0
+local function step(tag)
+    n += 1
+    print(tag, n)
+    return n
+end
+repeat
+    repeat
+        repeat
+            step("f")
+        until step("a") % 3 == 0
+        if step("b") % 7 == 0 then
+            if step("c") % 2 == 0 then
+                continue
+            end
+        else
+            step("h")
+        end
+        if step("e") % 11 == 0 then
+            break
+        end
+    until step("k") % 3 == 0 or n % 5 == 0
+    step("g")
+until step("d") > 60
+)LUA";
+    for (int optimization : {0, 1, 2}) {
+        CheckTraceWith(source, optimization, 2);
+        CheckTraceWith(source, optimization, 0);
+    }
+    const auto output = DecompileWith(source, 1, 2, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(lifting_semantics_test::CountOccurrences(output, "repeat") == 3);
+}
+
+TEST_CASE("A closure updated in place keeps its name into the loop that reassigns it", "[Decompiler][CheckPending][Naming]") {
+    const auto source = R"LUA(print((if ipairs then t else nil))
+local function f1(p2)
+end
+f1 *= v0.field
+tonumber = #function(p2, p3)
+end
+obj = function(p2, p3, p4, ...)
+    for i5 = nil, 795 do
+    end
+end
+while (if v0(false) then obj[nil] else v0.field) do
+    f1 = { 183.5, k = true, data = math }
+end
+return next(f1)
+)LUA";
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    for (int optimization : {1, 2}) {
+        const Luau::CompileOptions options{optimization, 2};
+        const auto output = DecompileWith(source, optimization, 2, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("f1_0") == std::string::npos);
+        std::vector<std::string> preludes;
+        for (size_t i = 0; i < fuzz::kSemPreludeCount; ++i)
+            preludes.push_back(Luau::compile(fuzz::kSemPreludes[i], options));
+        const auto verdict = fuzz::CompareSemantics(Luau::compile(source, options), Luau::compile(output, options), preludes);
+        INFO("original:\n" << verdict.original.trace << "decompiled:\n" << verdict.decompiled.trace);
+        CHECK(verdict.kind != fuzz::SemVerdict::Kind::Diverge);
+    }
+}

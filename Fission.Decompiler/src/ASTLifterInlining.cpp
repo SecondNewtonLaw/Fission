@@ -2405,6 +2405,14 @@ bool ASTLifter::ChangedOnPath(const LiftedInstruction *def, const LiftedInstruct
     return path->loopsAroundUse && scan(use + 1, useBlock.lpTail + 1);
 }
 
+// a CONDVALUE's compared operands sit ahead of its opcode and two arms; they evaluate before either arm, in either order
+static bool ComparedByCondValue(const LiftedInstruction &use, const SSARef &value) {
+    for (size_t i = 1; i + 3 < use.operands.size(); ++i)
+        if (use.operands[i].type == LiftedOperandType::Register && use.operands[i].value.reg == value.regIndex && use.operands[i].ssaVersion == value.version)
+            return true;
+    return false;
+}
+
 // Evaluation rank of `value` among the inputs of `use`; unknown where rendering may reorder operands.
 static std::optional<int> InputRank(const LiftedInstruction &use, const SSARef &value) {
     switch (use.operation) {
@@ -2421,6 +2429,10 @@ static std::optional<int> InputRank(const LiftedInstruction &use, const SSARef &
     case LiftedOperation::JUMPIFLE:
     case LiftedOperation::JUMPIFNOTLE:
         return std::nullopt;
+    case LiftedOperation::CONDVALUE:
+        if (ComparedByCondValue(use, value))
+            return 0;
+        break;
     default:
         break;
     }
@@ -2523,6 +2535,10 @@ bool ASTLifter::RendersAfter(const LiftedInstruction &inst, const SSARef &value,
         return false;
     // a comparison of two inlined operands renders them in definition order
     switch (use->operation) {
+    case LiftedOperation::CONDVALUE:
+        if (!ComparedByCondValue(*use, value) || !ComparedByCondValue(*use, *entry))
+            break;
+        [[fallthrough]];
     case LiftedOperation::JUMPIFEQ:
     case LiftedOperation::JUMPIFNOTEQ:
     case LiftedOperation::JUMPIFLT:
@@ -2599,11 +2615,14 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
     if (!def || !use)
         return false;
     const LiftedInstruction *directUse = use;
+    // the value of `def` as `use` reads it, once copied along
+    std::optional<SSARef> reaching;
     while (use->operation == LiftedOperation::MOVE && ShouldInline(use)) {
         const SSARef moved{static_cast<uint8_t>(use->operands[0].value.reg), use->operands[0].ssaVersion};
         const auto users = m_currentFunction->users.find(moved);
         if (users == m_currentFunction->users.end() || users->second.size() != 1 || users->second.front()->instructionIndex <= use->instructionIndex)
             break;
+        reaching = moved;
         use = users->second.front();
     }
     const int32_t defIdx = def->instructionIndex;
@@ -2860,7 +2879,7 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
         const auto sameUseEntry =
             ShouldInline(&insts[k]) && &insts[k] != calleeOfUse() ? InlinedChainInto(insts[k], use, 256) : std::optional<SSARef>{};
         // an operand ahead of `def` in the use (`a * 31 + f()` built after the call) evaluates before it once rendered
-        const auto defRank = sameUseEntry && defValue && use == directUse ? InputRank(*use, *defValue) : std::nullopt;
+        const auto defRank = sameUseEntry && defValue ? InputRank(*use, use == directUse ? *defValue : reaching.value_or(*defValue)) : std::nullopt;
         const auto entryRank = defRank ? InputRank(*use, *sameUseEntry) : std::nullopt;
         const bool rendersAtSameUse = sameUseEntry && !(defRank && entryRank && *entryRank < *defRank);
         if (!rendersAtSameUse && (CanOperationRaise(insts[k].operation) || KeyMayRaise(insts[k])) && !elementAfterDef(insts[k])) {

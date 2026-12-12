@@ -276,7 +276,27 @@ static std::string DisambiguateClosureName(
     // (a reused register, not a fresh local). Only an upper-scope name needs this write to open a
     // binding: otherwise the emitted name still refers to that scope's variable, not a new local.
     const bool shadowsGlobal = globalNames.contains(name);
-    if (parent.IsConsumedByPhi(destination) || !occupied(name) || (!shadowsGlobal && !createsBinding))
+    // in-place updates of the register (`f *= x`) carry the same local on into a merge
+    const auto reachesPhi = [&] {
+        LiftedOperand current = destination;
+        for (int depth = 0; depth < 64; ++depth) {
+            if (parent.IsConsumedByPhi(current))
+                return true;
+            const auto users = parent.users.find({static_cast<uint8_t>(current.value.reg), current.ssaVersion});
+            if (users == parent.users.end())
+                return false;
+            const auto rewrite = std::ranges::find_if(users->second, [&](const LiftedInstruction *user) {
+                return user->operation != LiftedOperation::PHI && !user->operands.empty() && user->operands[0].type == LiftedOperandType::Register &&
+                       user->operands[0].value.reg == current.value.reg && user->operands[0].ssaVersion != current.ssaVersion &&
+                       SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write;
+            });
+            if (rewrite == users->second.end())
+                return false;
+            current = (*rewrite)->operands[0];
+        }
+        return false;
+    };
+    if (!occupied(name) || (!shadowsGlobal && !createsBinding) || reachesPhi())
         return name;
 
     const std::string base = std::format("{}_{}", name, bytecodeId);
@@ -965,9 +985,18 @@ void ASTLifter::HostOrphanProtos(std::vector<std::shared_ptr<Statement>> &statem
     }
     if (hosted.empty())
         return;
-    // `return` must stay last in its block
+    // `return` must stay last in its block, and an `if` whose arms all return may later fold into one
+    const std::function<bool(const std::shared_ptr<Statement> &)> exits = [&](const std::shared_ptr<Statement> &statement) -> bool {
+        if (!statement)
+            return false;
+        if (statement->nodeKind == ASTNodeKind::ReturnExpression)
+            return true;
+        const auto branch = NodeCast<IfStatementNode>(statement);
+        return branch && branch->thenBranch && branch->elseBranch && !branch->thenBranch->body.empty() && !branch->elseBranch->body.empty() &&
+               exits(branch->thenBranch->body.back()) && exits(branch->elseBranch->body.back());
+    };
     auto at = statements.end();
-    if (!statements.empty() && statements.back() && statements.back()->nodeKind == ASTNodeKind::ReturnExpression)
+    if (!statements.empty() && exits(statements.back()))
         at = std::prev(at);
     statements.insert(at, hosted.begin(), hosted.end());
 }
@@ -4373,10 +4402,13 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
             break;
         }
         case BlockType::LoopHeader: {
-            std::optional<uint32_t> sharedOuterRepeatCondition;
-            std::optional<uint32_t> sharedOuterRepeatLatch;
-            std::optional<uint32_t> sharedOuterRepeatExit;
+            struct SharedRepeat {
+                uint32_t condition, latch, exit;
+            };
+            // enclosing repeats whose bodies open with this one share its header, innermost first
+            std::vector<SharedRepeat> sharedOuterRepeats;
             if (isRepeatHeader && block.loopLatch && block.loopExit) {
+                std::vector<SharedRepeat> candidates;
                 for (uint32_t predId : block.predecessors) {
                     if (predId == *block.loopLatch || predId >= m_currentFunction->basicBlocks.size())
                         continue;
@@ -4392,30 +4424,39 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     const auto &conditionBlock = m_currentFunction->basicBlocks[conditionId];
                     if (conditionBlock.bTerminator != BlockTerminator::Conditional || conditionBlock.successors.size() != 2)
                         continue;
-                    const auto bridgeSuccessor = std::find(conditionBlock.successors.begin(), conditionBlock.successors.end(), predId);
-                    if (bridgeSuccessor == conditionBlock.successors.end() || !CanReach(*block.loopExit, conditionId, currentBlockId, {currentBlockId}))
+                    if (std::find(conditionBlock.successors.begin(), conditionBlock.successors.end(), predId) == conditionBlock.successors.end())
                         continue;
                     const uint32_t exit = conditionBlock.successors.front() == predId ? conditionBlock.successors.back() : conditionBlock.successors.front();
                     if (exit == currentBlockId || exit == *block.loopLatch)
                         continue;
-                    // an exit that runs back into the header through another latch is not one
+                    candidates.push_back({conditionId, predId, exit});
+                }
+                std::ranges::sort(candidates, {}, &SharedRepeat::condition);
+                uint32_t from = *block.loopExit;
+                for (size_t i = 0; i < candidates.size(); ++i) {
+                    const auto &candidate = candidates[i];
+                    if (!CanReach(from, candidate.condition, currentBlockId, {currentBlockId}))
+                        continue;
+                    // an exit that runs back into the header through a latch other than an enclosing repeat's is not one
                     if (std::ranges::any_of(block.predecessors, [&](uint32_t latch) {
-                            return latch != predId && BlockDominates(static_cast<int32_t>(currentBlockId), static_cast<int32_t>(latch)) &&
-                                   CanReach(exit, latch, currentBlockId, {currentBlockId});
+                            return latch != candidate.latch &&
+                                   std::ranges::none_of(candidates.begin() + static_cast<std::ptrdiff_t>(i) + 1, candidates.end(),
+                                                        [&](const SharedRepeat &outer) { return outer.latch == latch; }) &&
+                                   BlockDominates(static_cast<int32_t>(currentBlockId), static_cast<int32_t>(latch)) &&
+                                   CanReach(candidate.exit, latch, currentBlockId, {currentBlockId});
                         }))
                         continue;
-                    sharedOuterRepeatCondition = conditionId;
-                    sharedOuterRepeatLatch = predId;
-                    sharedOuterRepeatExit = exit;
-                    Explain(block, "reconstruct outer repeat: B{} tests exit B{} and reaches this shared header through latch B{}", conditionId, exit, predId);
-                    break;
+                    sharedOuterRepeats.push_back(candidate);
+                    from = candidate.exit;
+                    Explain(block, "reconstruct outer repeat: B{} tests exit B{} and reaches this shared header through latch B{}", candidate.condition,
+                            candidate.exit, candidate.latch);
                 }
             }
 
             // `while <const> do <inner loop> end`: the testless outer shares this header with the inner
             // loop (only a back-edge). detect it so the inner loop wraps in `while true`, else it's dropped.
             std::optional<uint32_t> infiniteWhileLatch;
-            if (block.loopLatch.has_value() && !sharedOuterRepeatLatch)
+            if (block.loopLatch.has_value() && sharedOuterRepeats.empty())
                 infiniteWhileLatch = DetectInfiniteWhileLatch(currentBlockId, *block.loopLatch);
             // around a repeat, only a back-edge the code after `until` flows into is an enclosing loop; others are inner loops
             if (infiniteWhileLatch && isRepeatHeader && (!block.loopExit || !CanReach(*block.loopExit, *infiniteWhileLatch, currentBlockId, {currentBlockId})))
@@ -6007,23 +6048,25 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 nextBlockId = exitInBody ? InvalidBlockId : exitIdx;
             }
 
-            if (sharedOuterRepeatCondition && sharedOuterRepeatLatch && sharedOuterRepeatExit && nodes.size() > loopNodesStart) {
+            for (const auto &outer : sharedOuterRepeats) {
+                if (nodes.size() <= loopNodesStart)
+                    break;
                 std::vector<std::shared_ptr<Statement>> loopBody(nodes.begin() + static_cast<std::ptrdiff_t>(loopNodesStart), nodes.end());
-                if (nextBlockId != InvalidBlockId && nextBlockId != *sharedOuterRepeatCondition) {
+                if (nextBlockId != InvalidBlockId && nextBlockId != outer.condition) {
                     auto tailVisited = visited;
-                    tailVisited.insert(*sharedOuterRepeatLatch);
-                    tailVisited.insert(*sharedOuterRepeatExit);
-                    m_loopExitStack.push_back(*sharedOuterRepeatExit);
-                    auto tail = co_await LiftControlFlow(nextBlockId, *sharedOuterRepeatCondition, tailVisited);
+                    tailVisited.insert(outer.latch);
+                    tailVisited.insert(outer.exit);
+                    m_loopExitStack.push_back(outer.exit);
+                    auto tail = co_await LiftControlFlow(nextBlockId, outer.condition, tailVisited);
                     m_loopExitStack.pop_back();
                     loopBody.insert(loopBody.end(), tail.begin(), tail.end());
                 }
 
-                auto &conditionBlock = m_currentFunction->basicBlocks[*sharedOuterRepeatCondition];
+                auto &conditionBlock = m_currentFunction->basicBlocks[outer.condition];
                 auto conditionStatements = LiftBlockInstructions(conditionBlock);
                 loopBody.insert(loopBody.end(), conditionStatements.begin(), conditionStatements.end());
                 auto condition = LiftCondition(conditionBlock.lpTail);
-                if (!conditionBlock.ifStatementTrue || *conditionBlock.ifStatementTrue != *sharedOuterRepeatExit)
+                if (!conditionBlock.ifStatementTrue || *conditionBlock.ifStatementTrue != outer.exit)
                     condition = InvertCondition(condition);
 
                 nodes.erase(nodes.begin() + static_cast<std::ptrdiff_t>(loopNodesStart), nodes.end());
@@ -6031,9 +6074,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 repeatNode->body = CreateBlock(loopBody);
                 repeatNode->condition = condition;
                 nodes.push_back(repeatNode);
-                visited.insert(*sharedOuterRepeatCondition);
-                visited.insert(*sharedOuterRepeatLatch);
-                nextBlockId = *sharedOuterRepeatExit;
+                visited.insert(outer.condition);
+                visited.insert(outer.latch);
+                nextBlockId = outer.exit;
             }
 
             if (infiniteWhileLatch.has_value() && nodes.size() > loopNodesStart) {
