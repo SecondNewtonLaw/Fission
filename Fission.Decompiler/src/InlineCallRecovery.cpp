@@ -2251,7 +2251,7 @@ static void Splice(LiftedFunction &function, const std::vector<Recovery> &recove
     const auto size = static_cast<int32_t>(instructions.size());
     std::vector<int32_t> moved(size + 1, 0);
     std::vector<LiftedInstruction> rebuilt;
-    std::vector<int32_t> origins, callAt, lines;
+    std::vector<int32_t> origins, callAt, lines, sourcePcs;
     rebuilt.reserve(instructions.size());
     auto next = recoveries.begin();
     // the padding a recovered range left behind belongs to whatever encloses the rebuilt call
@@ -2268,6 +2268,7 @@ static void Splice(LiftedFunction &function, const std::vector<Recovery> &recove
                 origins.push_back(next->enclosing);
                 callAt.push_back(call);
                 lines.push_back(-1);
+                sourcePcs.push_back(next->lo > 0 ? next->lo - 1 : next->hi + 1);
             }
             pc = next->hi + 1;
             padding = next->enclosing;
@@ -2281,6 +2282,7 @@ static void Splice(LiftedFunction &function, const std::vector<Recovery> &recove
         origins.push_back(padding ? *padding : pc < static_cast<int32_t>(function.inlineOrigin.size()) ? function.inlineOrigin[pc] : -1);
         callAt.push_back(pc < static_cast<int32_t>(function.recoveredCallAt.size()) ? function.recoveredCallAt[pc] : -1);
         lines.push_back(pc < static_cast<int32_t>(function.inlineLine.size()) ? function.inlineLine[pc] : -1);
+        sourcePcs.push_back(pc);
         ++pc;
     }
     moved[size] = static_cast<int32_t>(rebuilt.size());
@@ -2348,6 +2350,18 @@ static void Splice(LiftedFunction &function, const std::vector<Recovery> &recove
                                               (std::max)(instruction.operands[1].value.imm.n, instruction.operands[2].value.imm.n - 1));
     function.lpDeserialized->maxstacksize = static_cast<uint8_t>((std::min)(frame, 255));
 
+    // line info is per pc: re-encode it for the new stream, a rebuilt call on its call site's line
+    if (auto &deserialized = *function.lpDeserialized; !deserialized.lineinfo.empty()) {
+        std::vector<int> absolute(sourcePcs.size());
+        for (size_t at = 0; at < sourcePcs.size(); ++at)
+            absolute[at] = SourceLine(deserialized, sourcePcs[at]).value_or(0);
+        const size_t absOffset = (absolute.size() + 3) & ~static_cast<size_t>(3);
+        std::vector<uint8_t> encoded(absOffset + absolute.size() * sizeof(int), 0);
+        std::memcpy(encoded.data() + absOffset, absolute.data(), absolute.size() * sizeof(int));
+        deserialized.lineinfo = std::move(encoded);
+        deserialized.abslineinfoOffset = absOffset;
+        deserialized.linegaplog2 = 0;
+    }
     instructions = std::move(rebuilt);
     function.inlineOrigin = std::move(origins);
     function.inlineLine = std::move(lines);

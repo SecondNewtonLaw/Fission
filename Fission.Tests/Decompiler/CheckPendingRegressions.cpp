@@ -5500,3 +5500,37 @@ return unary
         CHECK(output.find("kind ~=") == std::string::npos);
     }
 }
+
+TEST_CASE("Code after a recovered inline call reads its own source lines", "[Decompiler][CheckPending][Inline]") {
+    const auto source = R"LUA(local function ramp(stop, step)
+    local cur = 0
+    return function()
+        cur = cur + step
+        if cur <= stop then
+            return cur, cur * 2
+        end
+    end
+end
+local function run()
+    local sum = 0
+    for v, dbl in ramp(1, 0.25) do
+        sum += v + dbl
+    end
+    local acc = {}
+    for i = 10, 1, -3 do
+        i = i * 10
+        acc[#acc + 1] = i
+    end
+    return sum, table.concat(acc, "/")
+end
+print(run())
+return run
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments |
+                       DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 2, 1, flags);
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(output.find("ramp(1, 0.25)") != std::string::npos);
+    CHECK(output.find("*= 10") != std::string::npos);
+}

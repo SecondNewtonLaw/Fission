@@ -207,7 +207,10 @@ bool ASTLifter::RegisterHeldAfterUse(int32_t reg, const LiftedInstruction *user,
                                                  step.operation == LiftedOperation::RETURN;
                                       }
                                   )) ||
-                                 inlined(&instruction);
+                                 inlined(&instruction) ||
+                                 // a rebuilt call's frame sits wherever recovery put it
+                                 (at < m_currentFunction->lpLiftedFunction->recoveredCallAt.size() &&
+                                  m_currentFunction->lpLiftedFunction->recoveredCallAt[at] >= 0);
                 blocked = blocked || structural;
                 if (const auto defs = m_defsByInstruction.find(&instruction); defs != m_defsByInstruction.end())
                     for (const auto &ref : defs->second) {
