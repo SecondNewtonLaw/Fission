@@ -15,10 +15,12 @@
 #include <algorithm>
 #include <bitset>
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <boost/unordered/unordered_node_map.hpp>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
+#include <array>
 #include <optional>
 #include <queue>
 #include <set>
@@ -39,10 +41,15 @@ class ControlFlowTask;
 // Everything ASTLifter knows about the function it is lifting; Lift starts each function from a fresh one.
 // Blocks reachable from a start through id-increasing edges, expanded only up to the ids queried so far.
 struct ForwardReach {
-    boost::unordered_flat_set<uint32_t> reached;
+    // bit i marks block `base + i`; the walk only climbs, so nothing below the start is ever reached
+    uint32_t base = 0;
+    std::vector<uint64_t> reached;
     std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<>> frontier;
 
-    explicit ForwardReach(uint32_t start) : reached{start} { frontier.push(start); }
+    explicit ForwardReach(uint32_t start) : base(start) {
+        Mark(start);
+        frontier.push(start);
+    }
     ForwardReach() = default;
 
     // `expand(id, add)` calls `add` for each successor above `id` the walk may take.
@@ -51,11 +58,26 @@ struct ForwardReach {
             const uint32_t id = frontier.top();
             frontier.pop();
             expand(id, [&](uint32_t successor) {
-                if (reached.insert(successor).second)
+                if (Mark(successor))
                     frontier.push(successor);
             });
         }
-        return reached.contains(target);
+        if (target < base)
+            return false;
+        const size_t offset = target - base;
+        return offset / 64 < reached.size() && (reached[offset / 64] >> (offset % 64) & 1) != 0;
+    }
+
+  private:
+    bool Mark(uint32_t id) {
+        const size_t offset = id - base;
+        if (offset / 64 >= reached.size())
+            reached.resize(offset / 64 + 1);
+        const uint64_t bit = uint64_t{1} << (offset % 64);
+        if (reached[offset / 64] & bit)
+            return false;
+        reached[offset / 64] |= bit;
+        return true;
     }
 };
 
@@ -70,6 +92,8 @@ struct ASTLifterFunctionState {
     boost::unordered_flat_set<int32_t> m_capturedRegisters;
     // SSA values of locals a closure captures by reference; any call may write them.
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_referenceCapturedValues;
+    // per register, the first by-reference capture: no closure can write the cell before it
+    boost::unordered_flat_map<uint8_t, int32_t> m_firstReferenceCapture;
     // The versions that define a by-reference captured cell (the capture and the phi inputs feeding it).
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_referenceCaptureStarts;
     // SSA values a closure captures by copy; Luau copies only a local never written after its declaration.
@@ -108,8 +132,69 @@ struct ASTLifterFunctionState {
         }
         return span;
     }
+    // per register: its user-map versions ascending, what the versions up to each one hold between them, and the
+    // position at which each defining block (-1 for none) and each loop around one first appears
+    struct OlderValues {
+        struct Prefix {
+            int32_t lastIndex = std::numeric_limits<int32_t>::min();
+            bool phi = false, captured = false, referenceCaptured = false, forPrep = false;
+        };
+        std::vector<int32_t> versions;
+        std::vector<Prefix> prefix;
+        std::vector<std::pair<size_t, int32_t>> blocks;
+        std::vector<std::pair<size_t, uint32_t>> loops;
+    };
+    boost::unordered_flat_map<uint8_t, OlderValues> m_olderValues;
     // Registers declared ahead of a loop whose break arms first write them; their first version assigns.
     boost::unordered_flat_set<int32_t> m_hoistedRegisters;
+    // per register, the older versions OlderLocalEncloses found carrying a local and how far that scan is settled
+    struct OlderLocals {
+        std::vector<std::pair<int32_t, int32_t>> carriers; // version, defining block
+        int32_t settled = 1;
+    };
+    boost::unordered_flat_map<uint8_t, OlderLocals> m_olderLocals;
+    const void *m_olderLocalsOf = nullptr;
+    // per table, its one variadic SETLIST (nullptr when several)
+    boost::unordered_flat_map<SSARef, const LiftedInstruction *, std::hash<SSARef>> m_variadicSetLists;
+    const void *m_variadicSetListsOf = nullptr;
+    // per hash-free NEWTABLE, whether its length window can hold an interior hole
+    boost::unordered_flat_map<const LiftedInstruction *, bool> m_tableHoles;
+    const void *m_tableHolesOf = nullptr;
+    // ClosesBeforeReturn's flood, per (return block, capture block)
+    mutable boost::unordered_flat_map<std::pair<int32_t, int32_t>, bool> m_closesBeforeReturn;
+    mutable const void *m_closesBeforeReturnOf = nullptr;
+    // per loop: first and last instruction index and the earliest exit head
+    mutable std::vector<std::optional<std::tuple<int32_t, int32_t, int32_t>>> m_loopSpans;
+    mutable const void *m_loopSpansOf = nullptr;
+    // per register, the last generic-for prep over it (-1: none)
+    std::array<int32_t, 256> m_lastGenericPrep{};
+    const void *m_lastGenericPrepOf = nullptr;
+    // debug locals per register, in declaration order
+    mutable std::array<std::vector<const LuauLocalVar *>, 256> m_localsByReg;
+    mutable const void *m_localsByRegOf = nullptr;
+    // per SSA value, the blocks whose phis merge it, ascending
+    boost::unordered_flat_map<SSARef, std::vector<int32_t>, std::hash<SSARef>> m_phiMergeBlocks;
+    const void *m_phiMergeBlocksOf = nullptr;
+    // every phi of the function, in block then phi order
+    struct PhiIndex {
+        boost::unordered_flat_map<uint8_t, std::vector<std::pair<uint32_t, const LiftedInstruction *>>> byOutput; // with its block
+        boost::unordered_flat_map<SSARef, std::vector<const LiftedInstruction *>, std::hash<SSARef>> byInput;     // each phi once per input
+        boost::unordered_flat_map<const LiftedInstruction *, uint32_t> blockOf;
+    };
+    PhiIndex m_phiIndex;
+    const void *m_phiIndexOf = nullptr;
+    // ValueReader per SSA value; `users` lists are settled once lifting starts
+    mutable boost::unordered_flat_map<SSARef, const LiftedInstruction *, std::hash<SSARef>> m_valueReaders;
+    mutable const void *m_valueReadersOf = nullptr;
+    // RegisterHeldAfterUse over the suffix a query scans, per instruction: a blocking step, the transfer that ends the
+    // walk, and the highest register defined through it; and the instructions defining each register
+    mutable std::vector<uint8_t> m_emHeldBlocker;
+    mutable std::vector<int32_t> m_emHeldEnd;
+    mutable std::vector<int32_t> m_emHeldMaxDef;
+    mutable std::array<std::vector<int32_t>, 256> m_emDefInstructions;
+    mutable const void *m_emHeldOf = nullptr;
+    // ReachingDefinition: the registers each block defines, so a chain step past a block defining none skips its lookup
+    std::vector<std::bitset<256>> m_emBlockDefines;
     // Writes to a by-reference captured local after its capture; without debug locals they reassign that local.
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_capturedVariableWrites;
     // `target op= rhs`: a store writing back, through the load's own register, an arithmetic op on that load.
@@ -164,6 +249,8 @@ struct ASTLifterFunctionState {
     boost::unordered_flat_set<const LiftedInstruction *> m_forcedMaterialization;
     // defs whose register the bytecode kept allocated past their only read
     boost::unordered_flat_set<const LiftedInstruction *> m_heldRegisterDefs;
+    // values nothing reads: the compiler only leaves those for a source `local`, which must survive dead-local passes
+    boost::unordered_flat_set<const LiftedInstruction *> m_unreadValueDefs;
     boost::unordered_flat_set<const LiftedInstruction *> m_loopBoundInlined;
     const void *m_prefixMaxLineOwner = nullptr;
     std::vector<int32_t> m_prefixMaxLine;
@@ -203,6 +290,98 @@ struct ASTLifterFunctionState {
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, bool>, int32_t> m_mergeCache;
     // FindMergeBlock: whether a return block is entered by a JUMP, with the predecessor count it was read at
     boost::unordered_flat_map<uint32_t, std::pair<size_t, bool>> m_returnEnteredByJump;
+    // Control-flow queries below read `bType`, the loop links and the block layout; the loop paths and
+    // foreign-latch scopes edit them in place, so every such edit bumps this epoch and retires the caches.
+    uint32_t m_cfGraphEpoch = 0;
+    // FindMergeBlock: the blocks that reach a loop's exit without entering its body, for the last loop asked about
+    struct CfBypass {
+        const void *blocks = nullptr;
+        uint32_t header = 0, exit = 0, loopExit = 0, epoch = 0;
+        bool loopJumpsExit = false;
+        std::vector<uint8_t> reaches;
+    } m_cfBypass;
+    // every block's predecessors as its successors list them
+    std::vector<std::vector<uint32_t>> m_cfEnteredFrom;
+    const void *m_cfEnteredFromBlocks = nullptr;
+    // FindMergeBlock's postDominates, keyed (m << 32 | x) and valid only for the recorded loop context
+    struct CfPostDominates {
+        uint32_t loopExit = 0;
+        uint32_t epoch = 0;
+        bool loopJumpsExit = false;
+        bool value = false;
+    };
+    boost::unordered_flat_map<uint64_t, CfPostDominates> m_cfPostDominates;
+    // per x: a path from x to an exit or a back-edge above x, which fails postDominates(m, x) for every m off it
+    struct CfPostDominatesWitness {
+        uint32_t loopExit = 0;
+        uint32_t epoch = 0;
+        bool loopJumpsExit = false;
+        boost::unordered_flat_set<uint32_t> path;
+    };
+    boost::unordered_flat_map<uint32_t, CfPostDominatesWitness> m_cfPostDominatesWitness;
+    // postDominates' walk for one m, folded bottom-up per block; a block's entry is current when its stamp is the generation's
+    struct CfMergeWalk {
+        struct Summary {
+            uint32_t lowestBack = std::numeric_limits<uint32_t>::max();
+            bool joins = false;      // some block reaches m's own continuation
+            bool belowJoins = false; // ... other than the block itself
+            bool deadEnd = false;
+            bool endJoins = false;
+            bool reached = false;
+            bool leaves = false;
+        };
+        const void *blocks = nullptr;
+        uint32_t m = 0;
+        uint32_t loopExit = 0;
+        uint32_t epoch = 0;
+        bool loopJumpsExit = false;
+        uint32_t generation = 0;
+        size_t walked = 0;
+        std::vector<uint32_t> stamps;
+        std::vector<Summary> summaries;
+        std::vector<std::pair<uint32_t, size_t>> stack;
+    } m_cfMergeWalk;
+    // what a walk from a block meets with no merge to stop at: its lowest back-edge target, a dead end, a region exit
+    struct CfRegionExits {
+        uint32_t loopExit = 0;
+        uint32_t epoch = 0;
+        bool loopJumpsExit = false;
+        uint32_t lowestBack = 0;
+        bool deadEnd = false;
+        bool leaves = false;
+    };
+    boost::unordered_flat_map<uint32_t, CfRegionExits> m_cfRegionExits;
+    // flood block -> the block it was entered from
+    boost::unordered_flat_map<uint32_t, uint32_t> m_cfFloodScratch;
+    // CanReach's visited blocks: a block is visited when its mark equals the query's stamp
+    std::vector<uint32_t> m_cfReachMarks;
+    uint32_t m_cfReachStamp = 0;
+    // per block, how many edges jump from above it to it or below; none means nothing above can reach it
+    std::vector<uint32_t> m_cfBackCover;
+    const void *m_cfBackCoverBlocks = nullptr;
+    std::vector<std::pair<uint32_t, uint32_t>> m_cfFloodStack;
+    // FindMergeBlock: shared `return` blocks, `sharedReturn` is a scan over the block's instructions
+    boost::unordered_flat_map<uint32_t, std::pair<uint32_t, bool>> m_cfSharedReturns;
+    // conditional blocks, ascending by (tail instruction index, block id)
+    std::vector<std::pair<int32_t, uint32_t>> m_cfConditionalBlocks;
+    bool m_cfConditionalBlocksBuilt = false;
+    // LiftControlFlow's blockHasEffect, with the epoch and definitionMap size it was read at
+    struct CfBlockEffect {
+        size_t definitions = 0;
+        uint32_t epoch = 0;
+        bool effect = false;
+    };
+    boost::unordered_flat_map<uint32_t, CfBlockEffect> m_cfBlockEffects;
+    // DetectOrChain's structure from a `build == false` probe, consumed by the matching `build` call
+    struct CfChainShape {
+        bool pending = false;
+        uint32_t headerId = 0;
+        uint32_t body = 0;
+        uint32_t elseIdx = 0;
+        std::vector<std::pair<uint32_t, bool>> links; // block, inverted
+        std::vector<uint32_t> chainBlocks;
+    };
+    CfChainShape m_cfChainShape;
     // MustMaterialize: whether a value has a by-value or by-reference capture among its users, with the user count it was read at
     boost::unordered_flat_map<SSARef, std::pair<size_t, bool>, std::hash<SSARef>> m_capturedByUser;
     // DetectOrChain's last rejected run, so a walk starting at a later link of it is answered without re-walking
@@ -223,7 +402,7 @@ struct ASTLifterFunctionState {
     std::map<std::pair<int32_t, int32_t>, EffectPath> m_effectPaths;
 
     // Reverse definition map keeps ShouldInline lookup constant-time.
-    std::unordered_map<const LiftedInstruction *, std::vector<SSARef>> m_defsByInstruction;
+    boost::unordered_flat_map<const LiftedInstruction *, std::vector<SSARef>> m_defsByInstruction;
     std::vector<int32_t> m_nextDefinitionInstruction;
 
 
@@ -250,7 +429,7 @@ struct ASTLifterFunctionState {
         bool incomplete = false;
         boost::unordered_flat_set<int32_t> globals, upvalues;
     };
-    std::unordered_map<const LiftedInstruction *, ValueReads> m_valueReads;
+    boost::unordered_node_map<const LiftedInstruction *, ValueReads> m_valueReads;
     // CollectReads never re-enters these traversal buffers.
     std::vector<const LiftedInstruction *> m_valueReadPending;
     std::vector<LiftedOperand> m_valueReadInputs;
@@ -352,10 +531,14 @@ class ASTLifter : private ASTLifterFunctionState {
     ASTFunction LiftBody(AnalyzedFunction &analyzedFunction);
     void DeferChildLift(AnalyzedFunction &function, const std::shared_ptr<BlockStatementNode> &body);
     void DeferChildParam(int32_t index, const std::shared_ptr<Identifier> &name);
+    // child protos no closure instruction creates: the compiler kept a function defined in dead code
+    void HostOrphanProtos(std::vector<std::shared_ptr<Statement>> &statements);
     void FlushChildLifts(AnalyzedFunction &target);
     std::shared_ptr<Expression> LiftCondition(const LiftedInstruction *inst);
     void SetDebugNotes(FissionDebugNotes *debugNotes) { m_debugNotes = debugNotes; }
     void SetInlineSources(std::shared_ptr<const InlineSourceMap> sources) { m_inlineSources = std::move(sources); }
+    // off once the graph was rewritten: a store whose reader was folded away is no source `local`
+    void SetKeepUnreadLocals(bool keep) { m_keepUnreadLocals = keep; }
     void ReleaseRetainedState();
 
     struct PinnedRegisterScope {
@@ -383,6 +566,7 @@ class ASTLifter : private ASTLifterFunctionState {
 
   private:
     FissionDebugNotes *m_debugNotes = nullptr;
+    bool m_keepUnreadLocals = true;
     std::shared_ptr<const InlineSourceMap> m_inlineSources;
     // GETIMPORT resolves at load time, so an import of a global the program reassigns reads a prologue local
     std::unordered_set<std::string> m_reassignedGlobals;
@@ -509,6 +693,8 @@ class ASTLifter : private ASTLifterFunctionState {
     bool ReadLocationChanged(const LiftedInstruction *def);
     // True if `inst` inlines into an operand of `use` that is evaluated after the operand holding `value`, so rendering keeps their order.
     bool RendersAfter(const LiftedInstruction &inst, const SSARef &value, const LiftedInstruction *use);
+    // a rebuilt call's frame copy places `value` in its argument slot, or (`landing`) its landing copy holds its result: that slot and its reader
+    std::pair<SSARef, const LiftedInstruction *> RebuiltCallSlot(const SSARef &value, const LiftedInstruction *user, bool landing = false) const;
     // What a value reads once inlined: its own register inputs first, then those of single-use inputs inlined into it.
     const ValueReads &CollectReads(const LiftedInstruction *def);
     // A LOADB-diamond boolean load: its value is the comparison collapsed later, not the literal.
@@ -547,6 +733,7 @@ class ASTLifter : private ASTLifterFunctionState {
     bool DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const;
     // a CLOSEUPVALS that only precedes a return out of a loop ends no cell for the paths that continue
     bool ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) const;
+    const PhiIndex &Phis();
     void CollectCompoundAssignments();
     // Drops compounds whose right-hand side does not fully inline: a part left as a statement would run before the load.
     void KeepOrderedCompoundAssignments();
@@ -568,6 +755,8 @@ class ASTLifter : private ASTLifterFunctionState {
         std::shared_ptr<const AnalyzedFunction::VariableNameIndex> flattenedVersions;
         uint64_t flattenedLimit = 0;
         std::bitset<256> flattenedDefined;
+        std::shared_ptr<const AnalyzedFunction::VariableNameIndex> flattenedOverrides;
+        uint64_t flattenedOverridesLimit = 0;
         std::shared_ptr<const boost::unordered_flat_set<std::string>> flattened;
         std::vector<std::string> added;
         std::shared_ptr<const boost::unordered_flat_set<std::string>> names;
@@ -590,6 +779,11 @@ class ASTLifter : private ASTLifterFunctionState {
     // block layout (the hard tier shuffles blocks). InvalidBlockId when the arms never rejoin.
     int32_t NearestCommonPostDominator(uint32_t branchA, uint32_t branchB);
     const std::vector<SSARef> &UserRefsOfRegister(uint8_t reg);
+    const OlderValues &OlderValuesOf(uint8_t reg);
+    struct RegisterWrite {
+        bool defined, fresh, fills;
+    };
+    RegisterWrite ClassifyRegisterWrite(const LiftedInstruction &inst);
     void BuildPostDominators();
     std::map<int32_t, int32_t> m_postDominators;
     // m_postDominators as a tree indexed by block: parent (-1 at a root) and depth below its root
@@ -634,6 +828,8 @@ class ASTLifter : private ASTLifterFunctionState {
     // Lifting the condition marks its definitions processed; without `build` only the structure is returned.
     std::optional<OrChainInfo> DetectOrChain(uint32_t headerId, bool build = true);
     std::optional<OrChainInfo> DetectGuardRegion(uint32_t headerId, bool build = true);
+    // an empty arm ahead of an `elseif` left through a jump the graph threaded into this test
+    bool LeavesEmptyArm(const BasicBlock &test) const;
 
     // Recover an outer infinite loop when it shares an inner loop's header.
     std::optional<uint32_t> DetectInfiniteWhileLatch(uint32_t headerId, uint32_t innerLatchId);

@@ -55,42 +55,44 @@ class LocalDeclarationSplitter : public ASTRewriter {
             into->insert(from->begin(), from->end());
     }
 
-    static void CollectClosureNames(const std::shared_ptr<Expression> &expression, NameSet &out) {
+    void CollectClosureNames(const std::shared_ptr<Expression> &expression, NameSet &out) {
         if (!expression || !out)
             return;
         if (const auto function = NodeCast<FunctionDeclarationNode>(expression)) {
             // `capturedNames` is a broad metadata set; only a real textual read pins the binding.
             if (function->lpFunctionBody)
                 for (const auto &statement : function->lpFunctionBody->body)
-                    Merge(out, DeclarationHoister::MentionedNames(statement));
+                    if (statement)
+                        Merge(out, statement->nodeKind == ASTNodeKind::ClassDeclaration ? DeclarationHoister::MentionedNames(statement) : m_mentions.Of(statement));
             return;
         }
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectClosureNames(child, out); });
     }
 
-    static void CollectStatementClosureNames(const std::shared_ptr<Statement> &statement, NameSet &out) {
-        if (!statement || !out)
-            return;
-        if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
-            CollectClosureNames(function, out);
-            return;
+    // a statement's set is its own expressions' closures plus its child statements' sets, each built once
+    const NameSet &ClosureNames(const std::shared_ptr<Statement> &statement) {
+        if (const auto cached = m_closureNames.find(statement.get()); cached != m_closureNames.end())
+            return cached->second;
+        NameSet names;
+        names.emplace();
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement))
+            CollectClosureNames(function, names);
+        else {
+            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CollectClosureNames(expression, names); });
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+                for (const auto &inner : body)
+                    if (inner && names)
+                        Merge(names, ClosureNames(inner));
+            });
         }
-        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CollectClosureNames(expression, out); });
-        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
-            for (const auto &inner : body)
-                CollectStatementClosureNames(inner, out);
-        });
+        return m_closureNames.insert_or_assign(statement.get(), std::move(names)).first->second;
     }
 
     bool StatementHasClosure(const std::shared_ptr<Statement> &statement, const std::string &name) {
         if (!statement)
             return false;
-        auto [entry, fresh] = m_closureNames.try_emplace(statement.get());
-        if (fresh) {
-            entry->second.emplace();
-            CollectStatementClosureNames(statement, entry->second);
-        }
-        return !entry->second || entry->second->contains(name);
+        const auto &names = ClosureNames(statement);
+        return !names || names->contains(name);
     }
     // Validates a statement list (from `start`) and records replacements. Returns false when any path
     // can read the name before a write, or a use is reachable outside the branch that declares it.

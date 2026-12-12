@@ -48,7 +48,7 @@ class DeadLocalEliminator : public ASTRewriter {
             std::string name;
             const bool namedLocal = decl && SimpleLocalName(decl, name);
             const uint32_t nameId = namedLocal ? Intern(name) : 0;
-            if (namedLocal && !decl->bRetain && (m_noteKept || IsPure(decl->value))) {
+            if (namedLocal && (m_noteKept || (!decl->bRetain && IsPure(decl->value)))) {
                 const auto next = later.find(nameId);
                 if (next == later.end() ? !tail.contains(nameId) : !next->second) {
                     if (!m_noteKept) {
@@ -157,6 +157,12 @@ class DeadLocalEliminator : public ASTRewriter {
             return Ty::Function;
         if (auto un = NodeCast<UnaryExpressionNode>(e); un && un->op == "not ") // emitters use the trailing-space form
             return Ty::Bool;
+        if (auto bin = NodeCast<BinaryExpressionNode>(e); bin && (bin->op == ".." || IsArithmetic(bin->op))) {
+            // each operand typed once: retyping the left side per level is exponential in a long chain
+            const Ty lt = TypeOf(bin->left);
+            if (OpIsThrowFree(bin->op, lt, TypeOf(bin->right)))
+                return bin->op == ".." ? Ty::String : lt;
+        }
         return Ty::Unknown;
     }
 
@@ -234,10 +240,19 @@ class DeadLocalEliminator : public ASTRewriter {
         return {};
     }
 
+    static bool IsArithmetic(const std::string &op) {
+        return op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%" || op == "^";
+    }
+
     static bool OpIsThrowFree(const std::string &op, const std::shared_ptr<Expression> &l, const std::shared_ptr<Expression> &r) {
         if (op == "and" || op == "or")
             return true;
-        const Ty lt = TypeOf(l), rt = TypeOf(r);
+        return OpIsThrowFree(op, TypeOf(l), TypeOf(r));
+    }
+
+    static bool OpIsThrowFree(const std::string &op, const Ty lt, const Ty rt) {
+        if (op == "and" || op == "or")
+            return true;
         if (op == "==" || op == "~=") {
             // __eq only fires (and can only raise) when both operands are tables/userdata; a fresh
             // table literal has no metatable, so any known-type side makes the comparison safe.
@@ -247,7 +262,7 @@ class DeadLocalEliminator : public ASTRewriter {
             return (lt == Ty::Number && rt == Ty::Number) || (lt == Ty::String && rt == Ty::String);
         if (op == "..")
             return (lt == Ty::Number || lt == Ty::String) && (rt == Ty::Number || rt == Ty::String);
-        if (op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%" || op == "^")
+        if (IsArithmetic(op))
             return (lt == Ty::Number && rt == Ty::Number) || (lt == Ty::Vector && rt == Ty::Vector && op != "%" && op != "^");
         return false;
     }

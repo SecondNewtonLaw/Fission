@@ -17,28 +17,71 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 class BoolStoreFolder : public ASTRewriter {
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        m_rendered.clear();
         for (size_t index = 0; index < stmts.size(); ++index) {
             const auto branch = NodeCast<IfStatementNode>(stmts[index]);
             if (!branch || !branch->condition || !branch->thenBranch)
                 continue;
-            if (Fold(stmts[index], *branch))
+            if (Fold(stmts[index], *branch)) {
+                m_rendered.clear(); // the fold replaced the statement
                 continue;
-            JoinGuard(stmts, index, branch) || JoinArms(stmts, index, branch);
+            }
+            if (JoinGuard(stmts, index, branch) || JoinArms(stmts, index, branch))
+                m_rendered.clear(); // the join rebuilt and dropped statements
         }
     }
 
   private:
-    static std::string Render(const std::span<const std::shared_ptr<Statement>> body) {
+    // rendered text is only an equality key; the pinned key keeps a dropped node's address from answering for a new
+    // one, and a successful join or fold drops the entries it rewrote
+    std::unordered_map<const Statement *, std::pair<std::shared_ptr<Statement>, std::string>> m_rendered;
+    DeclarationHoister::MentionCache m_mentions;
+
+    static const std::string &EmptyText() {
+        static const std::string empty;
+        return empty;
+    }
+
+    template <typename Node> const std::string &Rendered(const std::shared_ptr<Node> &node) {
+        if (!node)
+            return EmptyText();
+        const auto key = static_cast<const Statement *>(node.get());
+        if (const auto cached = m_rendered.find(key); cached != m_rendered.end())
+            return cached->second.second;
         SourceGenerator generator;
-        for (const auto &statement : body)
-            if (statement)
-                statement->Accept(&generator);
-        return generator.buffer.str();
+        node->Accept(&generator);
+        return m_rendered.emplace(key, std::pair<std::shared_ptr<Statement>, std::string>{node, generator.buffer.str()}).first->second.second;
+    }
+
+    // a statement list renders as the concatenation of its statements, so compare that text without rebuilding it
+    bool SameStatements(const std::span<const std::shared_ptr<Statement>> a, const std::span<const std::shared_ptr<Statement>> b) {
+        size_t i = 0, j = 0, offsetA = 0, offsetB = 0;
+        while (true) {
+            while (i < a.size() && offsetA == Rendered(a[i]).size()) {
+                ++i;
+                offsetA = 0;
+            }
+            while (j < b.size() && offsetB == Rendered(b[j]).size()) {
+                ++j;
+                offsetB = 0;
+            }
+            if (i == a.size() || j == b.size())
+                return i == a.size() && j == b.size();
+            const std::string_view textA(Rendered(a[i])), textB(Rendered(b[j]));
+            const size_t length = std::min(textA.size() - offsetA, textB.size() - offsetB);
+            if (textA.substr(offsetA, length) != textB.substr(offsetB, length))
+                return false;
+            offsetA += length;
+            offsetB += length;
+        }
     }
 
     static const std::string *NameOf(const std::shared_ptr<Expression> &expression) {
@@ -52,17 +95,17 @@ class BoolStoreFolder : public ASTRewriter {
     }
 
     // how many trailing statements `a` and `b` share, ending in an exit
-    static size_t SharedTail(const std::span<const std::shared_ptr<Statement>> a, const std::span<const std::shared_ptr<Statement>> b) {
+    size_t SharedTail(const std::span<const std::shared_ptr<Statement>> a, const std::span<const std::shared_ptr<Statement>> b) {
         if (a.empty() || b.empty() || !Exits(a.back()) || !Exits(b.back()))
             return 0;
         size_t shared = 0;
-        while (shared < a.size() && shared < b.size() && Render(a.subspan(a.size() - shared - 1, 1)) == Render(b.subspan(b.size() - shared - 1, 1)))
+        while (shared < a.size() && shared < b.size() && Rendered(a[a.size() - shared - 1]) == Rendered(b[b.size() - shared - 1]))
             ++shared;
         return shared;
     }
 
     // the tail may only read what both arms leave behind, not a local one of them declared
-    static bool Declares(const std::span<const std::shared_ptr<Statement>> body, const std::span<const std::shared_ptr<Statement>> tail) {
+    bool Declares(const std::span<const std::shared_ptr<Statement>> body, const std::span<const std::shared_ptr<Statement>> tail) {
         return std::ranges::any_of(body, [&](const std::shared_ptr<Statement> &statement) {
             const auto declaration = NodeCast<VariableDeclarationNode>(statement);
             const auto *name = declaration ? NameOf(declaration->identifier) : nullptr;
@@ -70,8 +113,8 @@ class BoolStoreFolder : public ASTRewriter {
             return (statement && statement->nodeKind == ASTNodeKind::CallExpression && std::static_pointer_cast<CallExpressionNode>(statement)->bIsLocalDeclaration) ||
                    (declaration && !name) ||
                    std::ranges::any_of(tail, [&](const std::shared_ptr<Statement> &later) {
-                       return (name && DeclarationHoister::Mentions(later, *name)) ||
-                              (function && function->bIsLocalDeclaration && DeclarationHoister::Mentions(later, function->functionName));
+                       return (name && m_mentions.Mentions(later, *name)) ||
+                              (function && function->bIsLocalDeclaration && m_mentions.Mentions(later, function->functionName));
                    });
         });
     }
@@ -131,8 +174,8 @@ class BoolStoreFolder : public ASTRewriter {
     }
 
     // both arms do the same, which leaves only the test to run
-    static bool Identical(const IfStatementNode &branch) {
-        return !branch.thenBranch->body.empty() && Render(branch.thenBranch->body) == Render(branch.elseBranch->body);
+    bool Identical(const IfStatementNode &branch) {
+        return !branch.thenBranch->body.empty() && SameStatements(branch.thenBranch->body, branch.elseBranch->body);
     }
 
     // a value that is always true or false
@@ -198,12 +241,12 @@ class BoolStoreFolder : public ASTRewriter {
     }
 
     // a diamond whose two arms store into one place, one of them a boolean literal
-    static bool Fold(std::shared_ptr<Statement> &slot, const IfStatementNode &branch) {
-        if (!branch.elseBranch || branch.thenBranch->body.size() != 1 || branch.elseBranch->body.size() != 1 ||
-            Render(branch.thenBranch->body) == Render(branch.elseBranch->body))
+    bool Fold(std::shared_ptr<Statement> &slot, const IfStatementNode &branch) {
+        if (!branch.elseBranch || branch.thenBranch->body.size() != 1 || branch.elseBranch->body.size() != 1)
             return false;
         const auto yes = Store(branch.thenBranch), no = Store(branch.elseBranch);
-        if (!yes || !no || Render({Fission::MakeShared<ExpressionStatementNode>(yes->left)}) != Render({Fission::MakeShared<ExpressionStatementNode>(no->left)}))
+        if (!yes || !no || Rendered(branch.thenBranch->body.front()) == Rendered(branch.elseBranch->body.front()) ||
+            Rendered(yes->left) != Rendered(no->left))
             return false;
         auto value = Choose(branch.condition, yes->right, no->right);
         if (!value)
@@ -211,6 +254,4 @@ class BoolStoreFolder : public ASTRewriter {
         slot = Fission::MakeShared<AssignmentStatementNode>(yes->left, std::move(value));
         return true;
     }
-
-    static std::string Render(const std::vector<std::shared_ptr<Statement>> &body) { return Render(std::span<const std::shared_ptr<Statement>>(body)); }
 };

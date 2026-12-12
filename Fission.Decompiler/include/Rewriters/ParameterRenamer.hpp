@@ -4,6 +4,7 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <cctype>
 #include <memory>
@@ -75,80 +76,97 @@ class ParameterRenamer {
         return identifier && identifier->identifier && identifier->identifier->name == name;
     }
 
-    static void ScanExpression(const std::shared_ptr<Expression> &expression, const std::string &name, UsageKind &kind, bool condition = false) {
+    using Usages = boost::unordered_flat_map<std::string, UsageKind>;
+
+    static UsageKind *UsageOf(const std::shared_ptr<Expression> &expression, Usages &usages) {
+        const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
+        if (!identifier || !identifier->identifier)
+            return nullptr;
+        const auto found = usages.find(identifier->identifier->name);
+        return found == usages.end() ? nullptr : &found->second;
+    }
+
+    static void ScanExpression(const std::shared_ptr<Expression> &expression, Usages &usages, bool condition = false) {
         if (!expression)
             return;
-        if (IsNamed(expression, name)) {
-            kind.boolean = kind.boolean || condition;
+        if (auto *kind = UsageOf(expression, usages)) {
+            kind->boolean = kind->boolean || condition;
             return;
         }
+        const auto mark = [&](const std::shared_ptr<Expression> &operand, bool UsageKind::*field) {
+            if (auto *kind = UsageOf(operand, usages))
+                kind->*field = true;
+        };
         switch (expression->nodeKind) {
         case ASTNodeKind::MemberExpression: {
             const auto member = std::static_pointer_cast<MemberExpressionNode>(expression);
-            kind.table = kind.table || IsNamed(member->table, name);
-            ScanExpression(member->table, name, kind);
-            ScanExpression(member->key, name, kind);
+            mark(member->table, &UsageKind::table);
+            ScanExpression(member->table, usages);
+            ScanExpression(member->key, usages);
             return;
         }
         case ASTNodeKind::IndexExpression: {
             const auto index = std::static_pointer_cast<IndexExpressionNode>(expression);
-            kind.table = kind.table || IsNamed(index->left, name);
-            ScanExpression(index->left, name, kind);
-            ScanExpression(index->right, name, kind);
+            mark(index->left, &UsageKind::table);
+            ScanExpression(index->left, usages);
+            ScanExpression(index->right, usages);
             return;
         }
         case ASTNodeKind::MethodCallExpression: {
             const auto call = std::static_pointer_cast<NameCallExpressionNode>(expression);
-            kind.table = kind.table || IsNamed(call->calledOn, name);
-            ScanExpression(call->calledOn, name, kind);
+            mark(call->calledOn, &UsageKind::table);
+            ScanExpression(call->calledOn, usages);
             for (const auto &argument : call->arguments)
-                ScanExpression(argument, name, kind);
+                ScanExpression(argument, usages);
             return;
         }
         case ASTNodeKind::CallExpression: {
             const auto call = std::static_pointer_cast<CallExpressionNode>(expression);
             const bool isIterator = IsNamed(call->callee, "pairs") || IsNamed(call->callee, "ipairs") || IsNamed(call->callee, "next");
-            ScanExpression(call->callee, name, kind);
+            ScanExpression(call->callee, usages);
             for (const auto &argument : call->arguments) {
-                kind.table = kind.table || (isIterator && IsNamed(argument, name));
-                ScanExpression(argument, name, kind);
+                if (isIterator)
+                    mark(argument, &UsageKind::table);
+                ScanExpression(argument, usages);
             }
             return;
         }
         case ASTNodeKind::UnaryExpression: {
             const auto unary = std::static_pointer_cast<UnaryExpressionNode>(expression);
             if (unary->op == "#")
-                kind.table = kind.table || IsNamed(unary->operand, name);
-            ScanExpression(unary->operand, name, kind, unary->op == "not " ? true : condition);
+                mark(unary->operand, &UsageKind::table);
+            ScanExpression(unary->operand, usages, unary->op == "not " ? true : condition);
             return;
         }
         case ASTNodeKind::BinaryExpression: {
             const auto binary = std::static_pointer_cast<BinaryExpressionNode>(expression);
             if (binary->op == "and" || binary->op == "or") {
-                ScanExpression(binary->left, name, kind, condition);
-                ScanExpression(binary->right, name, kind, condition);
+                ScanExpression(binary->left, usages, condition);
+                ScanExpression(binary->right, usages, condition);
                 return;
             }
             if (binary->op == "..") {
-                kind.string = kind.string || IsNamed(binary->left, name) || IsNamed(binary->right, name);
+                mark(binary->left, &UsageKind::string);
+                mark(binary->right, &UsageKind::string);
             } else if (binary->op == "+" || binary->op == "-" || binary->op == "*" || binary->op == "/" || binary->op == "%" || binary->op == "^") {
-                kind.number = kind.number || IsNamed(binary->left, name) || IsNamed(binary->right, name);
+                mark(binary->left, &UsageKind::number);
+                mark(binary->right, &UsageKind::number);
             }
-            ScanExpression(binary->left, name, kind);
-            ScanExpression(binary->right, name, kind);
+            ScanExpression(binary->left, usages);
+            ScanExpression(binary->right, usages);
             return;
         }
         case ASTNodeKind::IfExpression: {
             const auto conditional = std::static_pointer_cast<IfExpressionNode>(expression);
-            ScanExpression(conditional->condition, name, kind, true);
-            ScanExpression(conditional->thenExpr, name, kind);
-            ScanExpression(conditional->elseExpr, name, kind);
+            ScanExpression(conditional->condition, usages, true);
+            ScanExpression(conditional->thenExpr, usages);
+            ScanExpression(conditional->elseExpr, usages);
             return;
         }
         case ASTNodeKind::LiteralValue: {
             if (const auto table = AsLiteral<TableLiteralNode>(expression))
                 for (const auto &entry : table->expressions)
-                    ScanExpression(entry, name, kind);
+                    ScanExpression(entry, usages);
             return;
         }
         default:
@@ -156,34 +174,33 @@ class ParameterRenamer {
         }
     }
 
-    static void ScanStatement(const std::shared_ptr<Statement> &statement, const std::string &name, UsageKind &kind) {
+    static void ScanStatement(const std::shared_ptr<Statement> &statement, Usages &usages) {
         if (!statement)
             return;
         if (statement->nodeKind == ASTNodeKind::IfStatement) {
             const auto branch = std::static_pointer_cast<IfStatementNode>(statement);
-            ScanExpression(branch->condition, name, kind, true);
+            ScanExpression(branch->condition, usages, true);
         } else if (statement->nodeKind == ASTNodeKind::WhileStatement) {
-            ScanExpression(std::static_pointer_cast<WhileStatementNode>(statement)->condition, name, kind, true);
+            ScanExpression(std::static_pointer_cast<WhileStatementNode>(statement)->condition, usages, true);
         } else if (statement->nodeKind == ASTNodeKind::RepeatStatement) {
-            ScanExpression(std::static_pointer_cast<RepeatStatementNode>(statement)->condition, name, kind, true);
+            ScanExpression(std::static_pointer_cast<RepeatStatementNode>(statement)->condition, usages, true);
         } else if (statement->nodeKind == ASTNodeKind::ForGeneral) {
-            const auto loop = std::static_pointer_cast<ForGeneralNode>(statement);
-            kind.table = kind.table || IsNamed(loop->generator, name);
+            if (auto *kind = UsageOf(std::static_pointer_cast<ForGeneralNode>(statement)->generator, usages))
+                kind->table = true;
         } else if (statement->nodeKind == ASTNodeKind::ForNumeric) {
             const auto loop = std::static_pointer_cast<ForNumericNode>(statement);
-            kind.number = kind.number || IsNamed(loop->startVariable, name) || IsNamed(loop->increaseBy, name) || IsNamed(loop->maxIncreased, name);
+            for (const auto *bound : {&loop->startVariable, &loop->increaseBy, &loop->maxIncreased})
+                if (auto *kind = UsageOf(*bound, usages))
+                    kind->number = true;
         }
-        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { ScanExpression(expression, name, kind); });
+        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { ScanExpression(expression, usages); });
         ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
             for (const auto &child : body)
-                ScanStatement(child, name, kind);
+                ScanStatement(child, usages);
         });
     }
 
-    static std::string InferredType(const std::shared_ptr<FunctionDeclarationNode> &function, const std::string &name) {
-        UsageKind kind;
-        for (const auto &statement : function->lpFunctionBody->body)
-            ScanStatement(statement, name, kind);
+    static std::string TypeOfUsage(const UsageKind &kind) {
         if (kind.table)
             return "table";
         if (kind.boolean)
@@ -195,6 +212,7 @@ class ParameterRenamer {
         return "any";
     }
 
+
     void RenameFunction(const std::shared_ptr<FunctionDeclarationNode> &function) {
         if (!function || !function->lpFunctionBody || function->argumentsNames.empty())
             return;
@@ -203,6 +221,16 @@ class ParameterRenamer {
         for (const auto &statement : function->lpFunctionBody->body)
             ScopeAwareRenamer::CollectIdentifierNames(statement, occupiedNames);
         std::vector<std::pair<std::string, std::string>> candidates;
+        Usages usages;
+        if (m_inferUntyped) {
+            for (const auto &[index, argument] : function->argumentsNames)
+                if (const auto identifier = argument ? NodeCast<IdentifierExpressionNode>(argument->argumentName) : nullptr;
+                    identifier && identifier->identifier && IsGeneratedArgument(identifier->identifier->name))
+                    usages.try_emplace(identifier->identifier->name);
+            if (!usages.empty())
+                for (const auto &statement : function->lpFunctionBody->body)
+                    ScanStatement(statement, usages);
+        }
         for (const auto &[index, argument] : function->argumentsNames) {
             if (!argument)
                 continue;
@@ -211,7 +239,7 @@ class ParameterRenamer {
                 continue;
             std::string type = argument->type ? TypeName(*argument->type) : std::string{};
             if (type.empty() && m_inferUntyped)
-                type = InferredType(function, identifier->identifier->name);
+                type = TypeOfUsage(usages[identifier->identifier->name]);
             const std::vector<std::string> leaves =
                 index == 0 && m_finallyCallbacks.contains(function.get()) ? std::vector<std::string>{"status"} : PreferredNames(type);
             bool chosen = false;

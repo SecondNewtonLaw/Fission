@@ -1,4 +1,4 @@
-// Rewrites value-shaped if-expressions whose then arm is provably truthy into `C and A or B`.
+// Rewrites value-shaped if-expressions whose then arm is a truthy constant into `C and A or B`.
 // Flattened state machines are left alone: their reference source spells the branches out and the
 // and/or form loses measurable similarity there.
 #pragma once
@@ -72,50 +72,25 @@ class IfExpressionToLogical : public ASTRewriter {
         return false;
     }
 
-    // A value that is guaranteed non-nil/non-false, so `C and A or B` can never fall through A.
-    static bool IsTruthyValue(const std::shared_ptr<Expression> &expression) {
-        if (!expression)
-            return false;
-        switch (expression->nodeKind) {
-        case ASTNodeKind::LiteralValue:
-            if (const auto boolean = AsLiteral<BooleanLiteralNode>(expression))
-                return boolean->value;
-            return !AsLiteral<NilLiteralNode>(expression);
-        case ASTNodeKind::UnaryExpression: {
-            const auto unary = std::static_pointer_cast<UnaryExpressionNode>(expression);
-            return unary->op != "not ";
-        }
-        case ASTNodeKind::BinaryExpression: {
-            const auto binary = std::static_pointer_cast<BinaryExpressionNode>(expression);
-            return binary->op == ".." || binary->op == "+" || binary->op == "-" || binary->op == "*" || binary->op == "/" || binary->op == "%" ||
-                   binary->op == "^" || binary->op == "//";
-        }
-        case ASTNodeKind::MemberExpression: {
-            const auto member = std::static_pointer_cast<MemberExpressionNode>(expression);
-            return IdentifierName(member->table) == "Enum";
-        }
-        case ASTNodeKind::CallExpression: {
-            const auto call = std::static_pointer_cast<CallExpressionNode>(expression);
-            if (const std::string name = IdentifierName(call->callee);
-                name == "tostring" || name == "type" || name == "typeof" || name == "rawlen" || name == "newproxy")
-                return true;
-            const auto member = NodeCast<MemberExpressionNode>(call->callee);
-            if (!member)
-                return false;
-            const std::string library = IdentifierName(member->table);
-            return library == "Vector3" || library == "Vector2" || library == "CFrame" || library == "Color3" || library == "UDim" || library == "UDim2" ||
-                   library == "Instance" || library == "Random" || library == "TweenInfo";
-        }
-        default:
-            return false;
-        }
+    // A truthy compile-time constant: only then does `C and A or B` compile to the if-expression's own jumps; any other
+    // middle value gets a truthiness test of its own
+    static bool IsTruthyConstant(const std::shared_ptr<Expression> &expression) {
+        if (const auto boolean = AsLiteral<BooleanLiteralNode>(expression))
+            return boolean->value;
+        const auto kind = FoldedConstant(expression);
+        return kind == ConstantKind::Number || kind == ConstantKind::String;
     }
 
     // Exact negation: `==`/`~=` swap, every other test keeps its expression under `not` so NaN and
-    // comparison errors behave the same.
+    // comparison errors behave the same; `not x` sheds its `not` only over a value that is already a boolean.
     static std::shared_ptr<Expression> Negate(const std::shared_ptr<Expression> &condition) {
-        if (const auto unary = NodeCast<UnaryExpressionNode>(condition); unary && unary->op == "not ")
-            return unary->operand;
+        if (const auto unary = NodeCast<UnaryExpressionNode>(condition); unary && unary->op == "not ") {
+            const auto inner = NodeCast<UnaryExpressionNode>(unary->operand);
+            const auto compare = NodeCast<BinaryExpressionNode>(unary->operand);
+            if ((inner && inner->op == "not ") ||
+                (compare && (compare->op == "==" || compare->op == "~=" || compare->op == "<" || compare->op == "<=" || compare->op == ">" || compare->op == ">=")))
+                return unary->operand;
+        }
         if (const auto binary = NodeCast<BinaryExpressionNode>(condition); binary && (binary->op == "==" || binary->op == "~="))
             return Fission::MakeShared<BinaryExpressionNode>(binary->op == "==" ? "~=" : "==", binary->left, binary->right);
         return Fission::MakeShared<UnaryExpressionNode>("not ", condition);
@@ -177,7 +152,7 @@ class IfExpressionToLogical : public ASTRewriter {
         std::vector<std::pair<std::shared_ptr<Expression>, std::shared_ptr<Expression>>> arms;
         auto cursor = conditional;
         while (cursor) {
-            if (!IsTruthyValue(cursor->thenExpr))
+            if (!IsTruthyConstant(cursor->thenExpr))
                 return;
             arms.emplace_back(cursor->condition, cursor->thenExpr);
             cursor = NodeCast<IfExpressionNode>(cursor->elseExpr);

@@ -646,15 +646,14 @@ until nil
     CHECK(result.decompilationOutput.find("table(nil)") != std::string::npos);
 }
 
-// A pure diamond `local v; if c then v = a else v = b end` (both arms exactly one assignment to the
-// same target) must fold into the idiomatic Luau if-expression `local v = if c then a else b`, not the
+// `local v = if c then a else b` compiles to a pure diamond (both arms exactly one assignment to the
+// same target) with no nil load ahead of it; it must fold back into the if-expression, not the
 // archaic C89 declare-then-assign-in-branches shape. The following `while` keeps the diamond arms as
 // single assignments (a trailing statement would otherwise merge into each branch).
 TEST_CASE("Fold pure diamond assignment into an if-expression declaration", "[Decompiler][Roundtrip][IfExpr]") {
     EnableLuauFFlagsOnce();
     const std::string source = R"LUA(
-local flag
-if cond then flag = 1 else flag = 2 end
+local flag = if cond then 1 else 2
 while running do
     step(flag)
 end

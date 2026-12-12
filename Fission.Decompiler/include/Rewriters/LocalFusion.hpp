@@ -4,6 +4,7 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
+#include "Rewriters/DeepChainSplitter.hpp"
 
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 class LocalFusion : public ASTRewriter {
@@ -22,8 +24,7 @@ class LocalFusion : public ASTRewriter {
         m_root = &statements;
         m_settled.clear();
         m_nameIds.clear();
-        boost::unordered_flat_set<const ASTNode *> seen;
-        m_reuseSettled = !SharesNode(statements, seen);
+        m_reuseSettled = !SharesNode(statements, NextVisitStamp());
         ASTRewriter::Run(statements);
         m_settled.clear();
     }
@@ -87,13 +88,13 @@ class LocalFusion : public ASTRewriter {
     uint32_t Intern(const std::string &name) { return m_nameIds.try_emplace(name, static_cast<uint32_t>(m_nameIds.size())).first->second; }
     bool m_reuseSettled = false;
 
-    static bool SharesNode(const std::shared_ptr<Expression> &expression, boost::unordered_flat_set<const ASTNode *> &seen) {
+    static bool SharesNode(const std::shared_ptr<Expression> &expression, uint32_t seen) {
         if (!expression || expression->nodeKind == ASTNodeKind::IdentifierExpression)
             return false;
-        if (!seen.insert(expression.get()).second)
+        if (!MarkVisited(expression.get(), seen))
             return true;
         if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
+            auto *const function = static_cast<FunctionDeclarationNode *>(expression.get());
             return function->lpFunctionBody && SharesNode(function->lpFunctionBody->body, seen);
         }
         bool shared = false;
@@ -101,14 +102,14 @@ class LocalFusion : public ASTRewriter {
         return shared;
     }
 
-    static bool SharesNode(const std::vector<std::shared_ptr<Statement>> &statements, boost::unordered_flat_set<const ASTNode *> &seen) {
+    static bool SharesNode(const std::vector<std::shared_ptr<Statement>> &statements, uint32_t seen) {
         for (const auto &statement : statements) {
             if (!statement)
                 continue;
-            if (!seen.insert(statement.get()).second)
+            if (!MarkVisited(statement.get(), seen))
                 return true;
             if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
+                auto *const function = static_cast<FunctionDeclarationNode *>(statement.get());
                 if (function->lpFunctionBody && SharesNode(function->lpFunctionBody->body, seen))
                     return true;
                 continue;
@@ -125,17 +126,17 @@ class LocalFusion : public ASTRewriter {
     void CollectNames(const std::shared_ptr<Expression> &expression, NameIds &names) {
         if (!expression)
             return;
-        if (const auto identifier = NodeCast<IdentifierExpressionNode>(expression)) {
+        if (auto *const identifier = NodeAs<IdentifierExpressionNode>(expression)) {
             if (identifier->identifier)
                 names.insert(Intern(identifier->identifier->name));
             return;
         }
-        if (const auto function = NodeCast<FunctionDeclarationNode>(expression)) {
+        if (auto *const function = NodeAs<FunctionDeclarationNode>(expression)) {
             for (const auto &captured : function->capturedNames)
                 names.insert(Intern(captured));
             return;
         }
-        if (const auto call = NodeCast<CallExpressionNode>(expression)) {
+        if (auto *const call = NodeAs<CallExpressionNode>(expression)) {
             CollectNames(call->callee, names);
             for (const auto &argument : call->arguments)
                 CollectNames(argument, names);
@@ -143,7 +144,7 @@ class LocalFusion : public ASTRewriter {
                 CollectNames(result, names);
             return;
         }
-        if (const auto call = NodeCast<NameCallExpressionNode>(expression)) {
+        if (auto *const call = NodeAs<NameCallExpressionNode>(expression)) {
             CollectNames(call->calledOn, names);
             for (const auto &argument : call->arguments)
                 CollectNames(argument, names);
@@ -157,29 +158,29 @@ class LocalFusion : public ASTRewriter {
     void CollectNames(const std::shared_ptr<Statement> &statement, NameIds &names) {
         if (!statement)
             return;
-        if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
+        if (auto *const function = NodeAs<FunctionDeclarationNode>(statement)) {
             for (const auto &captured : function->capturedNames)
                 names.insert(Intern(captured));
             return;
         }
-        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
+        if (auto *const declaration = NodeAs<VariableDeclarationNode>(statement)) {
             CollectNames(declaration->identifier, names);
             CollectNames(declaration->value, names);
             return;
         }
-        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
+        if (auto *const assignment = NodeAs<AssignmentStatementNode>(statement)) {
             CollectNames(assignment->left, names);
             CollectNames(assignment->right, names);
             return;
         }
-        if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(statement)) {
+        if (auto *const compound = NodeAs<CompoundBinaryExpressionNode>(statement)) {
             CollectNames(compound->left, names);
             CollectNames(compound->right, names);
             return;
         }
-        if (const auto loop = NodeCast<ForNumericNode>(statement))
+        if (auto *const loop = NodeAs<ForNumericNode>(statement))
             CollectNames(loop->loopVariable, names);
-        else if (const auto loop = NodeCast<ForGeneralNode>(statement))
+        else if (auto *const loop = NodeAs<ForGeneralNode>(statement))
             for (const auto &binding : loop->loopVariables)
                 CollectNames(binding, names);
         ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CollectNames(expression, names); });
@@ -240,7 +241,8 @@ class LocalFusion : public ASTRewriter {
     }
     // fusion moves closures within a body but never drops one, so a body's capture answer stays valid
     std::map<std::pair<const void *, std::string>, bool> m_capturedMemo;
-    std::map<std::pair<const void *, std::string>, size_t> m_readsMemo;
+    // by name first, so a fusion drops one name's entries without walking the rest
+    boost::unordered_flat_map<std::string, boost::unordered_flat_map<const void *, size_t>> m_readsMemo;
 
     // a closure sees every store to a binding it captures, wherever that closure sits in the function
     bool CapturedInFunction(const std::shared_ptr<Expression> &target, const std::string &name) {
@@ -250,12 +252,8 @@ class LocalFusion : public ASTRewriter {
         if (!body)
             return true;
         const auto [entry, inserted] = m_capturedMemo.try_emplace({body, name}, false);
-        if (inserted) {
-            Usage usage;
-            for (const auto &statement : *body)
-                CountStatement(statement, name, usage);
-            entry->second = usage.captured;
-        }
+        if (inserted)
+            entry->second = BodyUsage(*body, name).captured;
         return entry->second;
     }
 
@@ -264,13 +262,9 @@ class LocalFusion : public ASTRewriter {
         const auto *body = m_functionStack.empty() ? m_root : &m_functionStack.back()->lpFunctionBody->body;
         if (!body)
             return true;
-        const auto [entry, inserted] = m_readsMemo.try_emplace({body, name}, 0);
-        if (inserted) {
-            Usage usage;
-            for (const auto &statement : *body)
-                CountStatement(statement, name, usage);
-            entry->second = usage.reads;
-        }
+        const auto [entry, inserted] = m_readsMemo[name].try_emplace(body, 0);
+        if (inserted)
+            entry->second = BodyUsage(*body, name).reads;
         Usage local;
         ForEachMention(name, 0, stmts.size(), false, [&](size_t index) {
             CountStatement(stmts[index], name, local);
@@ -335,17 +329,17 @@ class LocalFusion : public ASTRewriter {
         case ASTNodeKind::LiteralValue:
             return IsSimpleTableValue(expression);
         case ASTNodeKind::MemberExpression: {
-            const auto member = std::static_pointer_cast<MemberExpressionNode>(expression);
+            auto *const member = static_cast<MemberExpressionNode *>(expression.get());
             return IsMovableValue(member->table) && IsMovableValue(member->key);
         }
         case ASTNodeKind::IndexExpression: {
-            const auto index = std::static_pointer_cast<IndexExpressionNode>(expression);
+            auto *const index = static_cast<IndexExpressionNode *>(expression.get());
             return IsMovableValue(index->left) && IsMovableValue(index->right);
         }
         case ASTNodeKind::UnaryExpression:
-            return IsMovableValue(std::static_pointer_cast<UnaryExpressionNode>(expression)->operand);
+            return IsMovableValue(static_cast<UnaryExpressionNode *>(expression.get())->operand);
         case ASTNodeKind::BinaryExpression: {
-            const auto binary = std::static_pointer_cast<BinaryExpressionNode>(expression);
+            auto *const binary = static_cast<BinaryExpressionNode *>(expression.get());
             // and/or keep short-circuit evaluation; substituting the whole expression preserves it,
             // and the ordering gate in TryFuseAt refuses placement after an observable evaluation.
             return IsMovableValue(binary->left) && IsMovableValue(binary->right);
@@ -355,121 +349,178 @@ class LocalFusion : public ASTRewriter {
         }
     }
 
-    static void CountExpression(const std::shared_ptr<Expression> &expression, const std::string &name, Usage &usage, bool read) {
-        if (!expression)
-            return;
-        if (expression->nodeKind == ASTNodeKind::IdentifierExpression) {
-            const auto &identifier = std::static_pointer_cast<IdentifierExpressionNode>(expression)->identifier;
-            if (identifier && identifier->name == name) {
-                if (read)
-                    ++usage.reads;
-                else
-                    ++usage.writes;
-            }
-            return;
+    // one name's usage, or every name's at once
+    struct OneName {
+        const std::string &name;
+        Usage &usage;
+        void Access(const std::string &seen, const bool read) const {
+            if (seen == name)
+                ++(read ? usage.reads : usage.writes);
         }
-        if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
-            if (function->capturedNames.contains(name)) {
+        void Update(const std::string &seen) const {
+            if (seen == name) {
+                ++usage.reads;
+                ++usage.writes;
+            }
+        }
+        void Capture(const std::unordered_set<std::string> &captured) const {
+            if (captured.contains(name)) {
                 ++usage.reads;
                 usage.captured = true;
             }
+        }
+    };
+    struct EveryName {
+        boost::unordered_flat_map<std::string, Usage> &usages;
+        void Access(const std::string &seen, const bool read) const {
+            if (!seen.empty())
+                ++(read ? usages[seen].reads : usages[seen].writes);
+        }
+        void Update(const std::string &seen) const {
+            if (!seen.empty()) {
+                ++usages[seen].reads;
+                ++usages[seen].writes;
+            }
+        }
+        void Capture(const std::unordered_set<std::string> &captured) const {
+            for (const auto &seen : captured) {
+                ++usages[seen].reads;
+                usages[seen].captured = true;
+            }
+        }
+    };
+
+    static void CountExpression(const std::shared_ptr<Expression> &expression, const std::string &name, Usage &usage, bool read) {
+        CountExpressionInto(expression, OneName{name, usage}, read);
+    }
+
+    template <class Sink> static void CountExpressionInto(const std::shared_ptr<Expression> &expression, const Sink &sink, bool read) {
+        if (!expression)
+            return;
+        if (expression->nodeKind == ASTNodeKind::IdentifierExpression) {
+            if (const auto &identifier = static_cast<IdentifierExpressionNode *>(expression.get())->identifier)
+                sink.Access(identifier->name, read);
+            return;
+        }
+        if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+            sink.Capture(static_cast<FunctionDeclarationNode *>(expression.get())->capturedNames);
             return;
         }
         if (expression->nodeKind == ASTNodeKind::CallExpression) {
-            const auto call = std::static_pointer_cast<CallExpressionNode>(expression);
-            CountExpression(call->callee, name, usage, true);
+            auto *const call = static_cast<CallExpressionNode *>(expression.get());
+            CountExpressionInto(call->callee, sink, true);
             for (const auto &argument : call->arguments)
-                CountExpression(argument, name, usage, true);
+                CountExpressionInto(argument, sink, true);
             for (const auto &result : call->rets)
-                CountExpression(result, name, usage, false);
+                CountExpressionInto(result, sink, false);
             return;
         }
         if (expression->nodeKind == ASTNodeKind::MethodCallExpression) {
-            const auto call = std::static_pointer_cast<NameCallExpressionNode>(expression);
-            CountExpression(call->calledOn, name, usage, true);
+            auto *const call = static_cast<NameCallExpressionNode *>(expression.get());
+            CountExpressionInto(call->calledOn, sink, true);
             for (const auto &argument : call->arguments)
-                CountExpression(argument, name, usage, true);
+                CountExpressionInto(argument, sink, true);
             for (const auto &result : call->rets)
-                CountExpression(result, name, usage, false);
+                CountExpressionInto(result, sink, false);
             return;
         }
         if (const auto field = FieldValue(expression)) {
-            CountExpression(*field, name, usage, read);
+            CountExpressionInto(*field, sink, read);
             return;
         }
-        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CountExpression(child, name, usage, read); });
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CountExpressionInto(child, sink, read); });
     }
 
     // `{name = value}`: the key is a field name, not a read of a binding called `name`
     static std::shared_ptr<Expression> *FieldValue(const std::shared_ptr<Expression> &expression) {
         if (expression->nodeKind != ASTNodeKind::BinaryExpression)
             return nullptr;
-        const auto binary = std::static_pointer_cast<BinaryExpressionNode>(expression);
+        auto *const binary = static_cast<BinaryExpressionNode *>(expression.get());
         return binary->op == "=" ? &binary->right : nullptr;
     }
 
     static void CountStatement(const std::shared_ptr<Statement> &statement, const std::string &name, Usage &usage) {
+        CountStatementInto(statement, OneName{name, usage});
+    }
+
+    template <class Sink> static void CountStatementInto(const std::shared_ptr<Statement> &statement, const Sink &sink) {
         if (!statement)
             return;
-        if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
-            if (function->capturedNames.contains(name)) {
-                ++usage.reads;
-                usage.captured = true;
+        // a bare target is the binding itself; anything else is an expression whose parts are read
+        const auto target = [&](const std::shared_ptr<Expression> &expression, const bool update) {
+            if (const auto identifier = NodeCast<IdentifierExpressionNode>(expression); identifier && identifier->identifier) {
+                if (update)
+                    sink.Update(identifier->identifier->name);
+                else
+                    sink.Access(identifier->identifier->name, false);
+            } else {
+                CountExpressionInto(expression, sink, true);
             }
+        };
+        if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+            sink.Capture(static_cast<FunctionDeclarationNode *>(statement.get())->capturedNames);
             return;
         }
         if (statement->nodeKind == ASTNodeKind::VariableDeclaration) {
-            const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(statement);
-            if (IdentifierName(declaration->identifier) == name)
-                ++usage.writes;
-            CountExpression(declaration->value, name, usage, true);
+            auto *const declaration = static_cast<VariableDeclarationNode *>(statement.get());
+            sink.Access(IdentifierName(declaration->identifier), false);
+            CountExpressionInto(declaration->value, sink, true);
             return;
         }
         if (statement->nodeKind == ASTNodeKind::AssignmentStatement) {
-            const auto assignment = std::static_pointer_cast<AssignmentStatementNode>(statement);
-            if (IdentifierName(assignment->left) == name)
-                ++usage.writes;
-            else
-                CountExpression(assignment->left, name, usage, true);
-            CountExpression(assignment->right, name, usage, true);
+            auto *const assignment = static_cast<AssignmentStatementNode *>(statement.get());
+            target(assignment->left, false);
+            CountExpressionInto(assignment->right, sink, true);
             return;
         }
         if (statement->nodeKind == ASTNodeKind::CompoundAssignment) {
-            const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(statement);
-            if (IdentifierName(compound->left) == name) {
-                ++usage.reads;
-                ++usage.writes;
-            } else {
-                CountExpression(compound->left, name, usage, true);
-            }
-            CountExpression(compound->right, name, usage, true);
+            auto *const compound = static_cast<CompoundBinaryExpressionNode *>(statement.get());
+            target(compound->left, true);
+            CountExpressionInto(compound->right, sink, true);
             return;
         }
         if (statement->nodeKind == ASTNodeKind::ForNumeric) {
-            const auto loop = std::static_pointer_cast<ForNumericNode>(statement);
-            if (IdentifierName(loop->loopVariable) == name)
-                ++usage.writes;
-            CountExpression(loop->startVariable, name, usage, true);
-            CountExpression(loop->increaseBy, name, usage, true);
-            CountExpression(loop->maxIncreased, name, usage, true);
+            auto *const loop = static_cast<ForNumericNode *>(statement.get());
+            sink.Access(IdentifierName(loop->loopVariable), false);
+            CountExpressionInto(loop->startVariable, sink, true);
+            CountExpressionInto(loop->increaseBy, sink, true);
+            CountExpressionInto(loop->maxIncreased, sink, true);
         } else if (statement->nodeKind == ASTNodeKind::ForGeneral) {
-            const auto loop = std::static_pointer_cast<ForGeneralNode>(statement);
+            auto *const loop = static_cast<ForGeneralNode *>(statement.get());
             for (const auto &binding : loop->loopVariables)
-                if (IdentifierName(binding) == name)
-                    ++usage.writes;
-            CountExpression(loop->generator, name, usage, true);
-            CountExpression(loop->state, name, usage, true);
-            CountExpression(loop->index, name, usage, true);
+                sink.Access(IdentifierName(binding), false);
+            CountExpressionInto(loop->generator, sink, true);
+            CountExpressionInto(loop->state, sink, true);
+            CountExpressionInto(loop->index, sink, true);
         }
         // the loop header expressions were counted above; counting them again would hide single-use reads
         if (statement->nodeKind != ASTNodeKind::ForNumeric && statement->nodeKind != ASTNodeKind::ForGeneral)
-            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CountExpression(expression, name, usage, true); });
+            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CountExpressionInto(expression, sink, true); });
         ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
             for (const auto &child : body)
-                CountStatement(child, name, usage);
+                CountStatementInto(child, sink);
         });
+    }
+
+    // every name's usage in a body, counted once: fusion moves a value into the next statement unchanged, so only the fused
+    // name's counts move afterwards, and that name is counted again on its own
+    std::map<const void *, boost::unordered_flat_map<std::string, Usage>> m_bodyUsages;
+    boost::unordered_flat_set<std::string> m_fusedNames;
+
+    Usage BodyUsage(const std::vector<std::shared_ptr<Statement>> &body, const std::string &name) {
+        Usage usage;
+        if (m_fusedNames.contains(name)) {
+            for (const auto &statement : body)
+                CountStatement(statement, name, usage);
+            return usage;
+        }
+        auto [usages, fresh] = m_bodyUsages.try_emplace(&body);
+        if (fresh)
+            for (const auto &statement : body)
+                CountStatementInto(statement, EveryName{usages->second});
+        if (const auto found = usages->second.find(name); found != usages->second.end())
+            usage = found->second;
+        return usage;
     }
 
     // a value bound by `local x = f()` kept one result; in a slot that would spread every result it needs `(f())`
@@ -521,7 +572,7 @@ class LocalFusion : public ASTRewriter {
             return ReplaceReadInExpression(binary->right, name, value);
         }
         case ASTNodeKind::UnaryExpression:
-            return ReplaceReadInExpression(std::static_pointer_cast<UnaryExpressionNode>(slot)->operand, name, value);
+            return ReplaceReadInExpression(static_cast<UnaryExpressionNode *>(slot.get())->operand, name, value);
         case ASTNodeKind::IndexExpression: {
             auto index = std::static_pointer_cast<IndexExpressionNode>(slot);
             if (ReplaceReadInExpression(index->left, name, value))
@@ -604,6 +655,15 @@ class LocalFusion : public ASTRewriter {
         return (call && declares(call->rets, call->bIsLocalDeclaration)) || (method && declares(method->rets, method->bIsLocalDeclaration));
     }
 
+    // a later `local name` that does not read the old binding ends it: every mention past it is the new local
+    static bool ShadowsName(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        if (!RedeclaresName(statement, name))
+            return false;
+        Usage usage;
+        CountStatement(statement, name, usage);
+        return usage.reads == 0 && !usage.captured;
+    }
+
     static bool IsDirectOverwrite(const std::shared_ptr<Statement> &statement, const std::string &name) {
         const auto readsName = [&](const std::shared_ptr<Expression> &expression) {
             Usage usage;
@@ -675,17 +735,23 @@ class LocalFusion : public ASTRewriter {
 
     // Literals and reads of this frame's locals cannot invoke a metamethod or be observed by one, so
     // moving them later in a statement is invisible. Upvalues/globals and everything else can.
-    bool IsEffectFreeValue(const std::shared_ptr<Expression> &expression) const {
-        return IsLiteralExpression(expression) || (IsIdentifierExpression(expression) && !IsObservableIdentifier(expression));
+    bool IsEffectFreeValue(const std::shared_ptr<Expression> &expression) {
+        return IsLiteralExpression(expression) || (IsIdentifierExpression(expression) && !ObservableName(expression));
     }
 
-    bool IsPureForOrdering(const std::shared_ptr<Expression> &expression) const {
+    // a sibling closure that captures the local can write it from any call, wherever that closure sits
+    bool ObservableName(const std::shared_ptr<Expression> &expression) {
+        const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
+        return identifier && identifier->identifier && CapturedInFunction(expression, identifier->identifier->name);
+    }
+
+    bool IsPureForOrdering(const std::shared_ptr<Expression> &expression) {
         if (!expression)
             return true;
         if (IsLiteralExpression(expression))
             return true;
         if (IsIdentifierExpression(expression))
-            return !IsObservableIdentifier(expression);
+            return !ObservableName(expression);
         // a global-rooted member read (`math.sqrt`) is stdlib access, not user code
         if (const auto member = NodeCast<MemberExpressionNode>(expression)) {
             const auto root = NodeCast<IdentifierExpressionNode>(member->table);
@@ -744,13 +810,13 @@ class LocalFusion : public ASTRewriter {
     }
 
     // True when evaluating this expression performs an observable step before reaching `name`.
-    bool PrecededInExpression(const std::shared_ptr<Expression> &expression, const std::string &name) const {
+    bool PrecededInExpression(const std::shared_ptr<Expression> &expression, const std::string &name) {
         NameMentions mentions;
         return PrecededInExpression(expression, name, mentions);
     }
 
     // `mentions` caches ContainsName for `name` over this query; each level otherwise rescans its subtree
-    bool PrecededInExpression(const std::shared_ptr<Expression> &expression, const std::string &name, NameMentions &mentions) const {
+    bool PrecededInExpression(const std::shared_ptr<Expression> &expression, const std::string &name, NameMentions &mentions) {
         if (!expression || !ContainsName(expression, name, mentions))
             return false;
         if (expression->nodeKind == ASTNodeKind::IdentifierExpression)
@@ -820,7 +886,7 @@ class LocalFusion : public ASTRewriter {
         return false;
     }
 
-    bool PrecededByObservable(const std::shared_ptr<Statement> &statement, const std::string &name) const {
+    bool PrecededByObservable(const std::shared_ptr<Statement> &statement, const std::string &name) {
         if (!statement)
             return false;
         if (const auto ret = NodeCast<ReturnStatementNode>(statement)) {
@@ -893,15 +959,19 @@ class LocalFusion : public ASTRewriter {
 
     // True when the expression reaches `name` before evaluating anything with an observable effect.
     // Identifier reads and literals are order-neutral; callees of a plain name are lookups.
-    bool ExprFirstEvaluatesName(const std::shared_ptr<Expression> &expression, const std::string &name) const {
+    bool ExprFirstEvaluatesName(const std::shared_ptr<Expression> &expression, const std::string &name) {
         if (!expression)
             return false;
         if (expression->nodeKind == ASTNodeKind::IdentifierExpression)
             return IdentifierName(expression) == name;
         if (const auto unary = NodeCast<UnaryExpressionNode>(expression))
             return ExprFirstEvaluatesName(unary->operand, name);
-        if (const auto binary = NodeCast<BinaryExpressionNode>(expression))
-            return ContainsName(binary->left, name) && ExprFirstEvaluatesName(binary->left, name);
+        if (const auto binary = NodeCast<BinaryExpressionNode>(expression)) {
+            if (ContainsName(binary->left, name))
+                return ExprFirstEvaluatesName(binary->left, name);
+            // the right operand of and/or may not run at all
+            return binary->op != "and" && binary->op != "or" && IsEffectFreeValue(binary->left) && ExprFirstEvaluatesName(binary->right, name);
+        }
         if (const auto member = NodeCast<MemberExpressionNode>(expression))
             return ExprFirstEvaluatesName(member->table, name);
         if (const auto index = NodeCast<IndexExpressionNode>(expression))
@@ -909,7 +979,7 @@ class LocalFusion : public ASTRewriter {
         if (const auto call = NodeCast<CallExpressionNode>(expression)) {
             if (ContainsName(call->callee, name))
                 return ExprFirstEvaluatesName(call->callee, name);
-            if (IdentifierName(call->callee).empty())
+            if (IdentifierName(call->callee).empty() && !IsPureForOrdering(call->callee))
                 return false;
             // literals, this frame's locals and closure creation before it observe nothing
             for (const auto &argument : call->arguments) {
@@ -926,7 +996,7 @@ class LocalFusion : public ASTRewriter {
     }
 
     // True when the statement evaluates the named binding before anything that can have an effect.
-    bool IsFirstEvaluatedRead(const std::shared_ptr<Statement> &statement, const std::string &name) const {
+    bool IsFirstEvaluatedRead(const std::shared_ptr<Statement> &statement, const std::string &name) {
         if (!statement)
             return false;
         if (const auto expression = NodeCast<ExpressionStatementNode>(statement))
@@ -957,6 +1027,33 @@ class LocalFusion : public ASTRewriter {
                 if (bound && bound->nodeKind != ASTNodeKind::IdentifierExpression && bound->nodeKind != ASTNodeKind::LiteralValue)
                     return false;
             }
+        return false;
+    }
+
+    // true once the operands evaluated first nest `limit` deep, counted the way DeepChainSplitter counts them
+    static bool SpineReaches(const Expression *expression, size_t limit) {
+        for (size_t depth = 0; expression; ++depth) {
+            if (depth >= limit)
+                return true;
+            switch (expression->nodeKind) {
+            case ASTNodeKind::BinaryExpression: {
+                const auto *binary = static_cast<const BinaryExpressionNode *>(expression);
+                expression = binary->op == ".." || binary->op == "^" ? nullptr : binary->left.get();
+                break;
+            }
+            case ASTNodeKind::UnaryExpression:
+                expression = static_cast<const UnaryExpressionNode *>(expression)->operand.get();
+                break;
+            case ASTNodeKind::MemberExpression:
+                expression = static_cast<const MemberExpressionNode *>(expression)->table.get();
+                break;
+            case ASTNodeKind::IndexExpression:
+                expression = static_cast<const IndexExpressionNode *>(expression)->left.get();
+                break;
+            default:
+                expression = nullptr;
+            }
+        }
         return false;
     }
 
@@ -1009,6 +1106,9 @@ class LocalFusion : public ASTRewriter {
         // a for header takes a call bound, or the copy of a local it stages anyway; other computed bounds read better as their own local
         if (stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric && sourceValue->nodeKind != ASTNodeKind::CallExpression &&
             sourceValue->nodeKind != ASTNodeKind::MethodCallExpression && sourceValue->nodeKind != ASTNodeKind::IdentifierExpression)
+            return false;
+        // a chain the compiler cannot recurse through stays split at its temporaries; fusing it on would also rescan it each time
+        if (SpineReaches(sourceValue.get(), DeepChainSplitter::kChunk * 2))
             return false;
         // `local x = ...` truncates the varargs; inlining it into an expression changes the bytecode
         // shape of the spread even where the value is the same.
@@ -1077,6 +1177,8 @@ class LocalFusion : public ASTRewriter {
                     rebind = other;
                     return false;
                 }
+                if (ShadowsName(stmts[other], name))
+                    return false;
                 Usage usage;
                 CountStatement(stmts[other], name, usage);
                 clean = usage.reads == 0 && usage.writes == 0 && !usage.captured;
@@ -1101,6 +1203,8 @@ class LocalFusion : public ASTRewriter {
                     rebind = other;
                     return false;
                 }
+                if (other > index + 1 && ShadowsName(stmts[other], name))
+                    return false;
                 Usage usage;
                 CountStatement(stmts[other], name, usage);
                 clean = usage.reads == 0 && usage.writes == 0 && !usage.captured;
@@ -1130,7 +1234,8 @@ class LocalFusion : public ASTRewriter {
         }
         Fused(stmts, index);
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));
-        std::erase_if(m_readsMemo, [&](const auto &entry) { return entry.first.second == name; });
+        m_fusedNames.insert(name);
+        m_readsMemo.erase(name);
         return true;
     }
 };

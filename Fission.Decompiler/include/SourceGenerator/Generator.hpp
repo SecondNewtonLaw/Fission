@@ -34,6 +34,7 @@ class SourceGenerator : public Visitor {
 
     // Wrap children below this precedence; zero denotes statement context.
     int m_minPrecedence = 0;
+    int m_optionalParens = 0;
 
     // Luau rejects a disambiguating semicolon before a block's first statement.
     bool m_firstStmtInBlock = false;
@@ -60,6 +61,7 @@ class SourceGenerator : public Visitor {
         dwIndentationLevel = 0;
         dwDeepestIndentation = 0;
         m_minPrecedence = 0;
+        m_optionalParens = 0;
         m_firstStmtInBlock = false;
         m_measuring = 0;
         m_measureMultiline = false;
@@ -87,9 +89,20 @@ class SourceGenerator : public Visitor {
     static bool IsRightAssociative(const std::string &op) { return op == ".." || op == "^"; }
 
     static constexpr int kUnaryPrec = 7;
+    static constexpr int kOptionalParenDepth = 32;
 
     // Treat concatenation chains as associative for rendering.
     static bool IsAssociative(const std::string &op) { return op == "or" || op == "and" || op == ".."; }
+
+    // `a and (b and false)` still tests b; `a and b and false` is a constant the compiler evaluates `a and b` for
+    static bool EndsInConstant(const std::shared_ptr<Expression> &expr, const std::string &op) {
+        auto at = expr;
+        for (auto binary = NodeCast<BinaryExpressionNode>(at); binary && binary->op == op; binary = NodeCast<BinaryExpressionNode>(at))
+            at = binary->right;
+        if (const auto unary = NodeCast<UnaryExpressionNode>(at))
+            at = unary->operand;
+        return at && at->nodeKind == ASTNodeKind::LiteralValue;
+    }
 
     // Emit a child under a temporary minimum precedence.
     template <typename Node> void EmitWithPrecedence(int minPrec, Node *child) {
@@ -400,6 +413,8 @@ class SourceGenerator : public Visitor {
                 m_measureMultiline = true; // a body always spans lines
                 return;
             }
+            if (lpNode->bNative)
+                buffer << "@native ";
             buffer << "function(";
             EmitFunctionArguments(lpNode);
             buffer << ")";
@@ -413,11 +428,25 @@ class SourceGenerator : public Visitor {
         }
 
         buffer << this->GetIndentation();
-        if (lpNode->bExported)
-            buffer << "export ";
-        else if (lpNode->bIsLocalDeclaration)
-            buffer << "local ";
-        buffer << std::format("function {}(", RestoreReservedNames(lpNode->functionName));
+        if (lpNode->bAnonymousInSource && !lpNode->bExported) {
+            const auto name = RestoreReservedNames(lpNode->functionName);
+            // the body reads the local it is stored into, so the name must be in scope before it
+            if (lpNode->bIsLocalDeclaration && lpNode->bCapturesSelf)
+                buffer << "local " << name << "\n" << this->GetIndentation() << name << " = ";
+            else
+                buffer << (lpNode->bIsLocalDeclaration ? "local " : "") << name << " = ";
+            if (lpNode->bNative)
+                buffer << "@native ";
+            buffer << "function(";
+        } else {
+            if (lpNode->bNative)
+                buffer << "@native ";
+            if (lpNode->bExported)
+                buffer << "export ";
+            else if (lpNode->bIsLocalDeclaration)
+                buffer << "local ";
+            buffer << std::format("function {}(", RestoreReservedNames(lpNode->functionName));
+        }
 
         EmitFunctionArguments(lpNode);
 
@@ -808,6 +837,9 @@ class SourceGenerator : public Visitor {
                 this->IncreaseIndentation();
                 cur->elseBranch->Accept(this);
                 this->DecreaseIndentation();
+            } else if (cur->bEmptyElse) {
+                buffer << this->GetIndentation() << "else";
+                this->NextLine();
             }
             break;
         }
@@ -818,13 +850,40 @@ class SourceGenerator : public Visitor {
 
     void Visit(AssignmentStatementNode *lpNode) override {
         (void)lpNode;
+        // `function f()` names its prototype `f`; `f = function()` leaves it nameless
+        const auto target = NodeCast<IdentifierExpressionNode>(lpNode->left);
+        if (const auto function = NodeCast<FunctionDeclarationNode>(lpNode->right);
+            target && target->identifier && function && lpNode->extraLeft.empty() && lpNode->extraRight.empty() && !function->bAnonymousInSource &&
+            function->functionName == target->identifier->name) {
+            buffer << this->GetIndentation();
+            if (function->bNative)
+                buffer << "@native ";
+            buffer << std::format("function {}(", RestoreReservedNames(function->functionName));
+            EmitFunctionArguments(function.get());
+            buffer << ")";
+            this->NextLine();
+            this->IncreaseIndentation();
+            function->lpFunctionBody->Accept(this);
+            this->DecreaseIndentation();
+            buffer << this->GetIndentation() << "end";
+            this->NextLine();
+            return;
+        }
         buffer << this->GetIndentation();
         if (!m_firstStmtInBlock && StartsWithOpenParen(lpNode->left))
             buffer << ";"; // `(expr).f = v` as a statement would merge with the previous line
         // Assignment targets never wrap; values use statement precedence.
         EmitWithPrecedence(0, lpNode->left.get());
+        for (const auto &target : lpNode->extraLeft) {
+            buffer << ", ";
+            EmitWithPrecedence(0, target.get());
+        }
         buffer << " = ";
         EmitWithPrecedence(0, lpNode->right.get());
+        for (const auto &value : lpNode->extraRight) {
+            buffer << ", ";
+            EmitWithPrecedence(0, value.get());
+        }
         this->NextLine();
     }
 
@@ -837,6 +896,7 @@ class SourceGenerator : public Visitor {
             int leftMin;
             int rightMin;
             bool wrap;
+            bool optional;
         };
         std::vector<SpineEntry> spine;
         BinaryExpressionNode *cur = lpNode;
@@ -846,14 +906,19 @@ class SourceGenerator : public Visitor {
             const bool wrap = prec < m_minPrecedence;
             int leftMin = rightAssoc ? prec + 1 : prec;
             int rightMin = rightAssoc ? prec : prec + 1;
+            bool optional = false;
             if (IsAssociative(cur->op)) {
-                if (auto rb = NodeCast<BinaryExpressionNode>(cur->right); rb && rb->op == cur->op)
-                    rightMin = prec;
+                if (auto rb = NodeCast<BinaryExpressionNode>(cur->right); rb && rb->op == cur->op) {
+                    // the kept parentheses only shape bytecode; past the cap they would outnest the Luau parser
+                    optional = cur->op != ".." && EndsInConstant(cur->right, cur->op) && m_optionalParens < kOptionalParenDepth;
+                    if (!optional)
+                        rightMin = prec;
+                }
                 // `(a .. b) .. c` concatenates `a .. b` first; without parentheses it would reparse as `a .. (b .. c)`
                 if (auto lb = NodeCast<BinaryExpressionNode>(cur->left); lb && lb->op == cur->op && !rightAssoc)
                     leftMin = prec;
             }
-            spine.push_back({cur, leftMin, rightMin, wrap});
+            spine.push_back({cur, leftMin, rightMin, wrap, optional});
             auto lb = NodeCast<BinaryExpressionNode>(cur->left);
             if (!lb)
                 break;
@@ -871,7 +936,9 @@ class SourceGenerator : public Visitor {
         innermost.node->left->Accept(this);
         for (auto it = spine.rbegin(); it != spine.rend(); ++it) {
             buffer << " " << it->node->op << " ";
+            m_optionalParens += it->optional;
             EmitWithPrecedence(it->rightMin, it->node->right.get());
+            m_optionalParens -= it->optional;
             if (it->wrap)
                 buffer << ")";
         }
@@ -928,16 +995,29 @@ class SourceGenerator : public Visitor {
         // Floating-point predicates can fold to false under fast-math.
         const uint64_t bits = std::bit_cast<uint64_t>(lpNode->value);
         const uint64_t magnitude = bits & 0x7fffffffffffffffULL;
-        // a leading minus lexes as unary, which binds looser than `^`
-        const bool wrap = lpNode->bUseParenthesis || ((bits >> 63) && magnitude < 0x7ff0000000000000ULL && kUnaryPrec < m_minPrecedence);
+        // a leading minus lexes as unary, which binds looser than `^`; `0 / 0` folds to the NaN with the sign bit set
+        const bool nan = magnitude > 0x7ff0000000000000ULL;
+        const bool leadingMinus = nan ? !(bits >> 63) : (bits >> 63) && magnitude < 0x7ff0000000000000ULL;
+        const bool wrap = lpNode->bUseParenthesis || (leadingMinus && kUnaryPrec < m_minPrecedence);
         if (wrap)
             buffer << "(";
-        if (magnitude > 0x7ff0000000000000ULL)
-            buffer << "(0 / 0)";
+        if (nan)
+            buffer << ((bits >> 63) ? "(0 / 0)" : "-(0 / 0)");
         else if (magnitude == 0x7ff0000000000000ULL)
             buffer << ((bits >> 63) ? "(-1 / 0)" : "(1 / 0)");
-        else
-            buffer << std::format("{}", lpNode->value);
+        else {
+            // `3e6`, not `3e+06`
+            auto text = std::format("{}", lpNode->value);
+            if (auto at = text.find('e'); at != std::string::npos) {
+                if (text[++at] == '+')
+                    text.erase(at, 1);
+                else if (text[at] == '-')
+                    ++at;
+                while (at + 1 < text.size() && text[at] == '0')
+                    text.erase(at, 1);
+            }
+            buffer << text;
+        }
         if (wrap)
             buffer << ")";
     }
@@ -982,9 +1062,17 @@ class SourceGenerator : public Visitor {
             buffer << ": ";
             lpNode->type.value()->Accept(this);
         }
+        for (const auto &identifier : lpNode->extraIdentifiers) {
+            buffer << ", ";
+            identifier->Accept(this);
+        }
         if (lpNode->value != nullptr) {
             buffer << " = ";
             lpNode->value->Accept(this);
+            for (const auto &value : lpNode->extraValues) {
+                buffer << ", ";
+                value->Accept(this);
+            }
         }
         this->NextLine();
     }
@@ -1183,14 +1271,12 @@ class SourceGenerator : public Visitor {
             lpNode->loopVariables[i]->Accept(this);
         }
         buffer << " in ";
-        if (lpNode->index != nullptr) {
-            lpNode->generator->Accept(this);
+        lpNode->generator->Accept(this);
+        for (const auto &value : {lpNode->state, lpNode->index}) {
+            if (!value)
+                break;
             buffer << ", ";
-            lpNode->state->Accept(this);
-            buffer << ", ";
-            lpNode->index->Accept(this);
-        } else {
-            lpNode->generator->Accept(this);
+            value->Accept(this);
         }
         buffer << " do";
         this->NextLine();

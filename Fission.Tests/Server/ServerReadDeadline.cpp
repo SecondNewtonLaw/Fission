@@ -38,7 +38,7 @@ namespace {
         std::chrono::milliseconds elapsed{0};
     };
 
-    // Send `initial` immediately, then one byte every 100 ms. With `dribbleBytes == 0`, keep the
+    // Send `initial` immediately, then one byte every 25 ms. With `dribbleBytes == 0`, keep the
     // connection open without sending anything so the read must expire on its deadline. The client
     // stops after five seconds, or as soon as the server completes, so a regression cannot hang the
     // test process.
@@ -86,13 +86,13 @@ namespace {
         while (!serverDone.load(std::memory_order_acquire) && std::chrono::steady_clock::now() - started < std::chrono::seconds(5)) {
             if (sent >= dribbleBytes) {
                 if (dribbleBytes == 0) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
                     continue;
                 }
                 break;
             }
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
             const char byte = 'x';
             net::write(client, net::buffer(&byte, 1), ec);
             if (ec && ec != net::error::would_block && ec != net::error::try_again)
@@ -110,28 +110,28 @@ namespace {
 
     void CheckStoppedAtDeadline(const DribbleOutcome &outcome) {
         CHECK(outcome.error);
-        CHECK(outcome.elapsed >= std::chrono::milliseconds(600));
-        CHECK(outcome.elapsed < std::chrono::seconds(2));
+        CHECK(outcome.elapsed >= std::chrono::milliseconds(200));
+        CHECK(outcome.elapsed < std::chrono::seconds(1));
     }
 } // namespace
 
 TEST_CASE("Server: a dribbling body is cut off at the total read deadline", "[Server][Transport]") {
     // A complete header that promises 50 body bytes, then dribble those bytes slowly.
-    const auto outcome = ReadDribbledRequest("POST /decompile HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n", 50, std::chrono::milliseconds(800));
+    const auto outcome = ReadDribbledRequest("POST /decompile HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n", 50, std::chrono::milliseconds(250));
     CheckStoppedAtDeadline(outcome);
 }
 
 TEST_CASE("Server: an incomplete dribbled header is cut off at the total read deadline", "[Server][Transport]") {
     // A header that never finishes must still be closed at the absolute deadline, not extended by
     // each arriving byte.
-    const auto outcome = ReadDribbledRequest("POST /decompile HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Drip: ", 50, std::chrono::milliseconds(800));
+    const auto outcome = ReadDribbledRequest("POST /decompile HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Drip: ", 50, std::chrono::milliseconds(250));
     CheckStoppedAtDeadline(outcome);
 }
 
 TEST_CASE("Server: a silent partial request is cut off at the total read deadline", "[Server][Transport]") {
     // On POSIX, a blocking receive can hide inside Asio's EAGAIN retry loop. Keep the connection
     // open and send nothing after the partial header; the read must return on the deadline.
-    const auto outcome = ReadDribbledRequest("POST /decompile HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Silent: ", 0, std::chrono::milliseconds(800));
+    const auto outcome = ReadDribbledRequest("POST /decompile HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Silent: ", 0, std::chrono::milliseconds(250));
     CheckStoppedAtDeadline(outcome);
 }
 

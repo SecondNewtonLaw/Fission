@@ -162,12 +162,20 @@ inline std::shared_ptr<Statement> CloneStatement(const std::shared_ptr<Statement
         copy->value = CloneExpression(copy->value);
         if (copy->type)
             copy->type = CloneExpression(*copy->type);
+        for (auto &identifier : copy->extraIdentifiers)
+            identifier = CloneExpression(identifier);
+        for (auto &value : copy->extraValues)
+            value = CloneExpression(value);
         return copy;
     }
     if (const auto node = NodeCast<AssignmentStatementNode>(statement)) {
         auto copy = Fission::MakeShared<AssignmentStatementNode>(*node);
         copy->left = CloneExpression(copy->left);
         copy->right = CloneExpression(copy->right);
+        for (auto &target : copy->extraLeft)
+            target = CloneExpression(target);
+        for (auto &value : copy->extraRight)
+            value = CloneExpression(value);
         return copy;
     }
     if (const auto node = NodeCast<ExpressionStatementNode>(statement)) {

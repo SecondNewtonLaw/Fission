@@ -9,9 +9,11 @@
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
 #include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
+#include "Rewriters/DeclarationHoister.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 #include "SafetyGuard.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -21,6 +23,9 @@
 
 class ShortCircuitChainFolder : public ASTRewriter {
   public:
+    // `constantOperands`: the chunk was compiled at O1+, where `x or K` takes ORK
+    explicit ShortCircuitChainFolder(bool constantOperands = true) : m_constantOperands(constantOperands) {}
+
     // fold `X = expr; X = X <op> expr2` into `X = expr <op> expr2`, in place until fixpoint.
     // also drops trivially-dead empty `if` residue from earlier passes.
     static void FoldShortCircuitChain(std::vector<std::shared_ptr<Statement>> &stmts) {
@@ -79,6 +84,35 @@ class ShortCircuitChainFolder : public ASTRewriter {
         }
     }
 
+    // a local register or a constant: what Luau's AND/OR and ANDK/ORK take as their right operand
+    bool m_constantOperands;
+
+    bool IsOperandValue(const std::shared_ptr<Expression> &expr) const { return IsRegisterLocal(expr) || (m_constantOperands && IsConstantValue(expr)); }
+
+    // a lone `x = x or y` over a plain x and a register or constant y is Luau's OR/ORK, never the test-and-copy at `at`;
+    // inside a chain the left side is itself a condition and keeps the jumps
+    bool CompilesToOperandSelect(const std::vector<std::shared_ptr<Statement>> &stmts, size_t at, const std::shared_ptr<AssignmentStatementNode> &folded) {
+        const auto binary = NodeCast<BinaryExpressionNode>(folded->right);
+        const auto name = ExtractIdentifierName(folded->left);
+        if (!binary || !name || !IsOperandValue(binary->right))
+            return false;
+        if (at + 1 < stmts.size())
+            if (const auto next = TryRewriteShortCircuitAssignment(NodeCast<IfStatementNode>(stmts[at + 1])))
+                if (ExtractIdentifierName(std::static_pointer_cast<AssignmentStatementNode>(next)->left) == name)
+                    return false;
+        if (at > 0)
+            if (const auto previous = AsAssignmentForm(stmts[at - 1]); previous && previous->lhsName == *name) {
+                if (const auto value = NodeCast<BinaryExpressionNode>(previous->rhs);
+                    (value && (value->op == "and" || value->op == "or" || value->op == "==" || value->op == "~=" || value->op == "<" ||
+                               value->op == "<=" || value->op == ">" || value->op == ">=")) ||
+                    IsConstantValue(previous->rhs))
+                    return false;
+            }
+        return true;
+    }
+
+    static bool IsConstantValue(const std::shared_ptr<Expression> &expr) { return FoldedConstant(expr) != ConstantKind::None; }
+
     // rewrite Luau's short-circuit lowering back into one assignment:
     //   if not target then target = expr end   ==>   target = target or expr
     //   if target     then target = expr end   ==>   target = target and expr
@@ -130,6 +164,9 @@ class ShortCircuitChainFolder : public ASTRewriter {
         for (size_t i = 0; i < stmts.size(); ++i)
             if (auto ifStmt = NodeCast<IfStatementNode>(stmts[i]))
                 if (auto rewritten = TryRewriteShortCircuitAssignment(ifStmt)) {
+                    if (CompilesToOperandSelect(stmts, i, std::static_pointer_cast<AssignmentStatementNode>(rewritten)) &&
+                        !ContinuesShortCircuitChain(stmts, *ExtractIdentifierName(std::static_pointer_cast<AssignmentStatementNode>(rewritten)->left)))
+                        continue;
                     // `local v = X; if not v then v = f() end` cannot fold into the declaration; keep the source's if
                     const auto previous = i ? AsAssignmentForm(stmts[i - 1]) : std::nullopt;
                     if (std::static_pointer_cast<AssignmentStatementNode>(rewritten)->bFromCallTemp && previous && previous->isDeclaration &&

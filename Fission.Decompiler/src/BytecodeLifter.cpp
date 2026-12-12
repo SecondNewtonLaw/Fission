@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <libassert/assert.hpp>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 std::string GetLuauBuiltinName(LuauBuiltinFunction id) {
@@ -255,6 +256,8 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
     bool preparedVarargs = false;
     const DeserializedFunction *capturingChild = nullptr;
     uint32_t captureIndex = 0;
+    // SETUPVAL B operands per child proto; protos and their instruction streams are immutable during the lift
+    std::unordered_map<const DeserializedFunction *, std::unordered_set<uint32_t>> byValueSetUpvals;
     for (size_t pc = 0; pc < function->instructions.size();) {
         const LuauInstruction raw{lpDecoder->DecodeInstruction(function->instructions[pc].instruction)};
         const size_t size = raw.GetOpCodeSize();
@@ -297,13 +300,21 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                      std::holds_alternative<LuauProto>(function->constants[d].constantData))
                 capturingChild = std::get<LuauProto>(function->constants[d].constantData);
         } else if (op == LOP_CAPTURE && capturingChild) {
-            if (raw.GetABCOperand(LuauInstruction::LuauOperand::A) == LCT_VAL)
-                for (size_t childPc = 0; childPc < capturingChild->instructions.size();) {
-                    const LuauInstruction child{lpDecoder->DecodeInstruction(capturingChild->instructions[childPc].instruction)};
-                    if (child.GetOpCode() == LOP_SETUPVAL && child.GetABCOperand(LuauInstruction::LuauOperand::B) == captureIndex)
-                        throw Fission::DecompilerError(std::format("malformed bytecode: SETUPVAL writes upvalue {} captured by value", captureIndex));
-                    childPc += std::max<size_t>(child.GetOpCodeSize(), 1);
+            if (raw.GetABCOperand(LuauInstruction::LuauOperand::A) == LCT_VAL) {
+                auto at = byValueSetUpvals.find(capturingChild);
+                if (at == byValueSetUpvals.end()) {
+                    std::unordered_set<uint32_t> setUpvals;
+                    for (size_t childPc = 0; childPc < capturingChild->instructions.size();) {
+                        const LuauInstruction child{lpDecoder->DecodeInstruction(capturingChild->instructions[childPc].instruction)};
+                        if (child.GetOpCode() == LOP_SETUPVAL)
+                            setUpvals.insert(child.GetABCOperand(LuauInstruction::LuauOperand::B));
+                        childPc += std::max<size_t>(child.GetOpCodeSize(), 1);
+                    }
+                    at = byValueSetUpvals.emplace(capturingChild, std::move(setUpvals)).first;
                 }
+                if (at->second.contains(captureIndex))
+                    throw Fission::DecompilerError(std::format("malformed bytecode: SETUPVAL writes upvalue {} captured by value", captureIndex));
+            }
             ++captureIndex;
         } else {
             capturingChild = nullptr;
@@ -843,6 +854,9 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             if ((opCode != LOP_JUMPX && instruction.GetD() == 0) || instruction.GetE() == 0) {
                 auto &ins = liftedFunction.instructions.emplace_back(LiftedOperation::NOP);
                 ins.instructionRemarks = "WARNING: Op Code simplified, ignored by interpreter (JUMPX/JUMPBACK/JUMP)";
+                // kept as the witness of an empty `else` closing a test whose arm is empty too
+                ins.operands.resize(1);
+                ins.operands[0].type = LiftedOperandType::ImmediateInteger;
                 break;
             }
 

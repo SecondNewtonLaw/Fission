@@ -3,6 +3,7 @@
 //
 
 #pragma once
+#include <array>
 #include <set>
 
 #include "AbstractSyntaxTree/ASTNode.hpp"
@@ -129,26 +130,48 @@ struct AnalyzedFunction {
     std::vector<AnalyzedFunction> innerFunctions;
 
     boost::unordered_flat_map<SSARef, int32_t, std::hash<SSARef>> useCounts;
+    // definitionMap laid out per register by version, for GetDefinition
+    mutable std::vector<LiftedInstruction *> m_definitionIndex;
+    mutable std::array<uint32_t, 257> m_definitionOffsets{};
+    mutable size_t m_definitionIndexed = 0;
 
     [[nodiscard]] LiftedInstruction *GetDefinition(const LiftedOperand &operand) const {
-        const auto ssaRef = SSARef{operand.value.reg, operand.ssaVersion};
-        const auto definition = definitionMap.find(ssaRef);
-        return definition != definitionMap.end() ? definition->second : nullptr;
+        // only SSA construction writes the map, and each write adds a key, so its size tells a stale index
+        if (m_definitionIndexed != definitionMap.size())
+            IndexDefinitions();
+        const uint8_t reg = static_cast<uint8_t>(operand.value.reg);
+        const int32_t version = operand.ssaVersion;
+        if (version < 0 || static_cast<uint32_t>(version) >= m_definitionOffsets[reg + 1] - m_definitionOffsets[reg])
+            return nullptr;
+        return m_definitionIndex[m_definitionOffsets[reg] + static_cast<uint32_t>(version)];
+    }
+
+    void IndexDefinitions() const {
+        std::array<uint32_t, 256> counts{};
+        for (const auto &[ref, definition] : definitionMap)
+            if (ref.version >= 0)
+                counts[ref.regIndex] = (std::max)(counts[ref.regIndex], static_cast<uint32_t>(ref.version) + 1);
+        m_definitionOffsets[0] = 0;
+        for (size_t reg = 0; reg < 256; ++reg)
+            m_definitionOffsets[reg + 1] = m_definitionOffsets[reg] + counts[reg];
+        m_definitionIndex.assign(m_definitionOffsets[256], nullptr);
+        for (const auto &[ref, definition] : definitionMap)
+            if (ref.version >= 0)
+                m_definitionIndex[m_definitionOffsets[ref.regIndex] + static_cast<uint32_t>(ref.version)] = definition;
+        m_definitionIndexed = definitionMap.size();
     }
 
     [[nodiscard]] bool IsConsumedByPhi(const LiftedOperand &op) const {
         if (op.type != LiftedOperandType::Register)
             return false;
 
-        const auto &userList = users.find({op.value.reg, op.ssaVersion});
-        if (userList == users.end())
-            return false;
-
-        for (const auto *inst : userList->second) {
-            if (inst->operation == LiftedOperation::PHI)
-                return true;
+        if (!phiConsumed) {
+            phiConsumed.emplace();
+            for (const auto &[ref, list] : users)
+                if (std::ranges::any_of(list, [](const LiftedInstruction *inst) { return inst->operation == LiftedOperation::PHI; }))
+                    phiConsumed->insert(ref);
         }
-        return false;
+        return phiConsumed->contains({op.value.reg, op.ssaVersion});
     }
 
     [[nodiscard]] int32_t GetUseCount(const LiftedOperand &op) const {
@@ -156,6 +179,11 @@ struct AnalyzedFunction {
             return 0;
         const auto it = useCounts.find({op.value.reg, op.ssaVersion});
         return (it != useCounts.end()) ? it->second : 0;
+    }
+
+    [[nodiscard]] int32_t UseCount(const SSARef &ref) const {
+        const auto it = useCounts.find(ref);
+        return it != useCounts.end() ? it->second : 0;
     }
 
     [[nodiscard]] bool IsSingleUse(const LiftedOperand &op) const { return GetUseCount(op) == 1; }
@@ -196,6 +224,9 @@ struct AnalyzedFunction {
             uint8_t reg;
             uint32_t refs;
             uint64_t stamp;
+            // a holder dropped while snapshots share the index stays for them, hidden from snapshots taken from then on
+            uint64_t removed;
+            bool Alive() const { return removed == UINT64_MAX; }
         };
         boost::unordered_flat_map<std::string, std::vector<Holder>> holders;
         uint64_t stamp = 0;
@@ -206,9 +237,34 @@ struct AnalyzedFunction {
             if (it == holders.end())
                 return false;
             for (const auto &holder : it->second)
-                if (holder.stamp <= limit && defined.test(holder.reg))
+                if (holder.stamp <= limit && holder.removed > limit && defined.test(holder.reg))
                     return true;
             return false;
+        }
+        bool Holds(const std::string &name) const {
+            const auto it = holders.find(name);
+            return it != holders.end() && std::ranges::any_of(it->second, &Holder::Alive);
+        }
+        void Add(const std::string &name, uint8_t reg) {
+            auto &list = holders[name];
+            if (const auto holder = std::ranges::find_if(list, [&](const Holder &h) { return h.reg == reg && h.Alive(); }); holder != list.end())
+                ++holder->refs;
+            else
+                list.push_back({reg, 1, ++stamp, UINT64_MAX});
+        }
+        // a shared index keeps the dropped holder for the snapshots reading it
+        void Drop(const std::string &name, uint8_t reg, bool shared) {
+            const auto list = holders.find(name);
+            const auto holder = std::ranges::find_if(list->second, [&](const Holder &h) { return h.reg == reg && h.Alive(); });
+            if (holder->refs > 1)
+                --holder->refs;
+            else if (shared)
+                holder->removed = ++stamp;
+            else {
+                list->second.erase(holder);
+                if (list->second.empty())
+                    holders.erase(list);
+            }
         }
     };
     std::shared_ptr<VariableNameIndex> variableNameIndex;
@@ -217,7 +273,65 @@ struct AnalyzedFunction {
     std::unordered_map<int32_t, std::string> upvalueNameOverrides;
 
     std::unordered_map<int, std::string> globalRegNames;
-    std::unordered_map<SSARef, std::string> ssaOverrides;
+    // ssaOverrides with its names indexed the way variableNames are, so seeds share the index instead of copying the names
+    class NameOverrides {
+    public:
+        NameOverrides() = default;
+        NameOverrides(const NameOverrides &other) : m_map(other.m_map), m_index(other.m_index ? std::make_shared<VariableNameIndex>(*other.m_index) : nullptr) {}
+        NameOverrides(NameOverrides &&) = default;
+        NameOverrides &operator=(const NameOverrides &other) {
+            if (this != &other)
+                *this = NameOverrides(other);
+            return *this;
+        }
+        NameOverrides &operator=(NameOverrides &&) = default;
+
+        auto begin() const { return m_map.begin(); }
+        auto end() const { return m_map.end(); }
+        auto find(const SSARef &ref) const { return m_map.find(ref); }
+        bool contains(const SSARef &ref) const { return m_map.contains(ref); }
+        const std::string &at(const SSARef &ref) const { return m_map.at(ref); }
+        bool Holds(const std::string &name) const { return m_index && m_index->Holds(name); }
+        const std::shared_ptr<VariableNameIndex> &Index() const { return m_index; }
+
+        void Set(const SSARef &ref, const std::string &name) {
+            const auto [it, inserted] = m_map.try_emplace(ref, name);
+            if (!inserted) {
+                if (it->second == name)
+                    return;
+                Own().Drop(it->second, ref.regIndex, m_index.use_count() > 1);
+                it->second = name;
+            }
+            Own().Add(name, ref.regIndex);
+        }
+        bool Emplace(const SSARef &ref, const std::string &name) {
+            const bool inserted = m_map.try_emplace(ref, name).second;
+            if (inserted)
+                Own().Add(name, ref.regIndex);
+            return inserted;
+        }
+        void Erase(const SSARef &ref) {
+            const auto it = m_map.find(ref);
+            if (it == m_map.end())
+                return;
+            Own().Drop(it->second, ref.regIndex, m_index.use_count() > 1);
+            m_map.erase(it);
+        }
+        void Clear() {
+            m_map.clear();
+            m_index.reset();
+        }
+
+    private:
+        VariableNameIndex &Own() {
+            if (!m_index)
+                m_index = std::make_shared<VariableNameIndex>();
+            return *m_index;
+        }
+        std::unordered_map<SSARef, std::string> m_map;
+        std::shared_ptr<VariableNameIndex> m_index;
+    };
+    NameOverrides ssaOverrides;
 
     // Suffix own names that collide with lexically visible outer bindings.
     std::string nameSuffix;
@@ -228,8 +342,12 @@ struct AnalyzedFunction {
         std::shared_ptr<const VariableNameIndex> versions;
         std::bitset<256> defined;
         uint64_t limit = 0;
+        // the parent's ssaOverrides, read the same way
+        std::shared_ptr<const VariableNameIndex> overrides;
+        uint64_t overridesLimit = 0;
         bool contains(const std::string &name) const {
-            return (names && names->contains(name)) || (versions && versions->Visible(name, defined, limit));
+            return (names && names->contains(name)) || (versions && versions->Visible(name, defined, limit)) ||
+                   (overrides && overrides->Visible(name, defined, overridesLimit));
         }
     } enclosingNames;
     // Maps suffixed names to their original spelling for diagnostics.
@@ -303,27 +421,10 @@ struct AnalyzedFunction {
             variableNameIndex->owner = this;
         }
         if (!inserted) {
-            auto holders = variableNameIndex->holders.find(it->second);
-            const auto holder = std::ranges::find(holders->second, key, &VariableNameIndex::Holder::reg);
-            if (holder->refs > 1)
-                --holder->refs;
-            else {
-                // snapshots taken earlier still see this holder
-                if (variableNameIndex.use_count() > 1) {
-                    variableNameIndex = std::make_shared<VariableNameIndex>(*variableNameIndex);
-                    holders = variableNameIndex->holders.find(it->second);
-                }
-                std::erase_if(holders->second, [&](const VariableNameIndex::Holder &h) { return h.reg == key; });
-                if (holders->second.empty())
-                    variableNameIndex->holders.erase(holders);
-            }
+            variableNameIndex->Drop(it->second, key, variableNameIndex.use_count() > 1);
             it->second = name;
         }
-        auto &holders = variableNameIndex->holders[name];
-        if (const auto holder = std::ranges::find(holders, key, &VariableNameIndex::Holder::reg); holder != holders.end())
-            ++holder->refs;
-        else
-            holders.push_back({key, 1, ++variableNameIndex->stamp});
+        variableNameIndex->Add(name, key);
     }
 
     // Explicit names bypass outer-scope collision suffixing.
@@ -393,12 +494,12 @@ struct AnalyzedFunction {
         return std::format("uv_{}", index);
     }
 
-    void ClearVersionName(int32_t reg, int32_t ver) { ssaOverrides.erase({static_cast<uint8_t>(reg), ver}); }
+    void ClearVersionName(int32_t reg, int32_t ver) { ssaOverrides.Erase({static_cast<uint8_t>(reg), ver}); }
 
     void PopulateNames() {
         auto lpDeserialized = this->lpLiftedFunction->lpDeserialized;
         this->upvalueNames.clear();
-        this->ssaOverrides.clear();
+        this->ssaOverrides.Clear();
         this->variableNames.clear();
         this->variableNameIndex.reset();
         this->globalRegNames.clear();
@@ -499,6 +600,8 @@ struct AnalyzedFunction {
     std::unordered_map<std::string, std::string> prefixedLocalRenames{};
     bool globalCollisionsComputed{false}; // globalAutoNameCollisions is built once (immutable per function)
     std::unordered_map<std::string, std::string> disambiguatedByOriginal{};
+    // built on first query, once SSA construction has settled `users`
+    mutable std::optional<boost::unordered_flat_set<SSARef, std::hash<SSARef>>> phiConsumed{};
 };
 
 inline std::string BlockTypeToString(BlockType type) {
@@ -605,6 +708,9 @@ class ControlFlowAnalyzer {
 
     void IdentifyStructuresInternal(AnalyzedFunction &func);
 
+    bool ClearDeadJumpsIntoStraightCode(AnalyzedFunction &func);
+    // `c and false and x`: the constant term compiles to a jump past the rest, which stays emitted; restores it as a test
+    bool ReviveConstantTerms(AnalyzedFunction &func);
     void PruneUnreachableBlocks(std::vector<BasicBlock> &blocks);
 
     void DetermineBasicBlocksInternalAdvanced(AnalyzedFunction &func);

@@ -12,6 +12,14 @@
 
 inline constexpr uint32_t InvalidBlockId = static_cast<uint32_t>(-1);
 
+// Luau jumps to a condition's else side when a term fails and to its then side when an `or` term holds
+inline bool NegatedJump(const LiftedInstruction &test) {
+    const auto operation = test.operation;
+    return operation == LiftedOperation::JUMPIFNOT || operation == LiftedOperation::JUMPIFNOTEQ || operation == LiftedOperation::JUMPIFNOTLE ||
+           operation == LiftedOperation::JUMPIFNOTLT ||
+           (operation == LiftedOperation::JUMPXEQK && test.operands.size() > 3 && test.operands[3].value.imm.b);
+}
+
 inline std::shared_ptr<Identifier> GlobalIdentifier(std::string name) {
     auto identifier = Fission::MakeShared<Identifier>(std::move(name));
     identifier->bIsGlobal = true;

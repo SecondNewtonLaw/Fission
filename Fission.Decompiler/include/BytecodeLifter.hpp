@@ -136,6 +136,8 @@ struct LiftedFunction {
     std::vector<std::pair<int32_t, uint8_t>> upvalueCloses{};
     // per instruction: the InlineSourceMap source whose body the compiler inlined there, or -1
     std::vector<int32_t> inlineOrigin{};
+    // per instruction: its source line, or -1 for code rebuilt from an inlined body
+    std::vector<int32_t> inlineLine{};
     // per instruction: index into recoveredCalls of the call rebuilt from an inlined body, or -1
     std::vector<int32_t> recoveredCallAt{};
     // InlineSourceMap source of each rebuilt call

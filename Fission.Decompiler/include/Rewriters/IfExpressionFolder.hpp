@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -81,22 +83,6 @@ class IfExpressionFolder {
                 body.pop_back();
         DropTailReturns(body);
         MergeTailGuards(body);
-        for (size_t i = body.size(); i > 0; --i) {
-            auto guard = NodeCast<IfStatementNode>(body[i - 1]);
-            if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 || i + 1 != body.size() ||
-                !NodeCast<ExpressionStatementNode>(body.back()))
-                continue;
-            auto ret = NodeCast<ReturnStatementNode>(guard->thenBranch->body.front());
-            if (!ret || !ret->returnValues.empty())
-                continue;
-            if (auto inverse = NodeCast<UnaryExpressionNode>(guard->condition); inverse && inverse->op == "not ")
-                guard->condition = inverse->operand;
-            else
-                guard->condition = Fission::MakeShared<UnaryExpressionNode>("not ", guard->condition);
-            guard->thenBranch->body.assign(body.begin() + static_cast<std::ptrdiff_t>(i), body.end());
-            body.erase(body.begin() + static_cast<std::ptrdiff_t>(i), body.end());
-            break;
-        }
     }
 
     // `<ident> = <expr>` -> capture name + value.
@@ -179,6 +165,23 @@ class IfExpressionFolder {
         std::shared_ptr<Expression> tv;
         std::shared_ptr<Expression> thenTarget;
         auto thenOnly = OnlyStmt(ifStmt->thenBranch);
+        if (!thenOnly && ifStmt->thenBranch && ifStmt->thenBranch->body.size() == 2) {
+            // `v = x; v = v or y` beside an arm storing that same `y` is the value arm of `c and x or y` the two paths share
+            std::string en;
+            std::shared_ptr<Expression> ev;
+            const auto fallback = NodeCast<AssignmentStatementNode>(ifStmt->thenBranch->body[1]);
+            const auto either = fallback ? AsLogical(fallback->right, "or") : nullptr;
+            const auto stored = fallback ? NodeCast<IdentifierExpressionNode>(fallback->left) : nullptr;
+            const auto read = either ? NodeCast<IdentifierExpressionNode>(either->left) : nullptr;
+            if (!either || !stored || !read || !stored->identifier || !read->identifier || !AsSimpleAssign(ifStmt->thenBranch->body[0], tn, tv, &thenTarget) ||
+                stored->identifier->name != tn || read->identifier->name != tn || !AsSimpleAssign(OnlyStmt(ifStmt->elseBranch), en, ev) || en != tn ||
+                !SameOperand(either->right, ev))
+                return nullptr;
+            name = tn;
+            if (target)
+                *target = thenTarget;
+            return Fission::MakeShared<IfExpressionNode>(ifStmt->condition, Fission::MakeShared<BinaryExpressionNode>("or", tv, either->right), ev);
+        }
         if (!thenOnly || !AsSimpleAssign(thenOnly, tn, tv, &thenTarget))
             return nullptr;
 
@@ -237,9 +240,45 @@ class IfExpressionFolder {
         return false;
     }
 
+    // each path evaluates one copy of a shared arm, so copies the lifter duplicated count as one value
+    static bool SameArm(const std::shared_ptr<Expression> &a, const std::shared_ptr<Expression> &b) {
+        return SameOperand(a, b) || (a && b && a->nodeKind == b->nodeKind && RenderExpression(a) == RenderExpression(b));
+    }
+
     static std::shared_ptr<BinaryExpressionNode> AsLogical(const std::shared_ptr<Expression> &expr, const char *op) {
         const auto binary = NodeCast<BinaryExpressionNode>(expr);
         return binary && binary->op == op ? binary : nullptr;
+    }
+
+    static void OrTerms(const std::shared_ptr<Expression> &expr, std::vector<std::shared_ptr<Expression>> &terms) {
+        if (const auto either = AsLogical(expr, "or")) {
+            OrTerms(either->left, terms);
+            OrTerms(either->right, terms);
+        } else {
+            terms.push_back(expr);
+        }
+    }
+
+    static std::shared_ptr<Expression> OrChain(const std::vector<std::shared_ptr<Expression>> &terms) {
+        auto chain = terms.front();
+        for (size_t i = 1; i < terms.size(); ++i)
+            chain = Fission::MakeShared<BinaryExpressionNode>("or", chain, terms[i]);
+        return chain;
+    }
+
+    // the `or` terms of `expr` ahead of a trailing run spelling `tail`'s terms, however either is nested
+    static std::optional<std::vector<std::shared_ptr<Expression>>> TermsBeforeTail(const std::shared_ptr<Expression> &expr,
+                                                                                  const std::vector<std::shared_ptr<Expression>> &tail) {
+        std::vector<std::shared_ptr<Expression>> terms;
+        OrTerms(expr, terms);
+        if (terms.size() <= tail.size())
+            return std::nullopt;
+        const size_t lead = terms.size() - tail.size();
+        for (size_t i = 0; i < tail.size(); ++i)
+            if (!SameArm(terms[lead + i], tail[i]))
+                return std::nullopt;
+        terms.resize(lead);
+        return terms;
     }
 
     // Exact rewrites; each operand is still read at most once per path:
@@ -250,9 +289,13 @@ class IfExpressionFolder {
             return expr;
         const auto thenExpr = Simplify(iff->thenExpr);
         const auto elseExpr = Simplify(iff->elseExpr);
-        if (const auto either = AsLogical(thenExpr, "or"); either && SameOperand(either->right, elseExpr))
-            return Fission::MakeShared<BinaryExpressionNode>("or", Fission::MakeShared<BinaryExpressionNode>("and", iff->condition, either->left), elseExpr);
-        if (const auto both = AsLogical(elseExpr, "and"); both && SameOperand(both->right, thenExpr))
+        std::vector<std::shared_ptr<Expression>> tail;
+        OrTerms(elseExpr, tail);
+        if (const auto rest = TermsBeforeTail(thenExpr, tail)) {
+            tail.insert(tail.begin(), Fission::MakeShared<BinaryExpressionNode>("and", iff->condition, OrChain(*rest)));
+            return OrChain(tail);
+        }
+        if (const auto both = AsLogical(elseExpr, "and"); both && SameArm(both->right, thenExpr))
             return Fission::MakeShared<BinaryExpressionNode>("and", Fission::MakeShared<BinaryExpressionNode>("or", iff->condition, both->left), thenExpr);
         return Fission::MakeShared<IfExpressionNode>(iff->condition, thenExpr, elseExpr);
     }
@@ -305,6 +348,9 @@ class IfExpressionFolder {
     }
 
     static void FoldBooleanOrValue(std::vector<std::shared_ptr<Statement>> &stmts) {
+        // each fold erases two statements before every later tail, so tail index i was i + 2 * folded
+        std::optional<std::unordered_map<std::string, size_t>> lastMention;
+        size_t folded = 0;
         for (size_t i = 0; i + 2 < stmts.size(); ++i) {
             const auto decl = NodeCast<VariableDeclarationNode>(stmts[i]);
             const auto temp = decl ? NodeCast<IdentifierExpressionNode>(decl->identifier) : nullptr;
@@ -329,16 +375,25 @@ class IfExpressionFolder {
             const auto second = choice ? NodeCast<BinaryExpressionNode>(choice->condition) : nullptr;
             if (!yes || !no || yes->value == no->value || !second || (second->op != "==" && second->op != "~="))
                 continue;
+            if (!lastMention) {
+                lastMention.emplace();
+                for (size_t j = 0; j < stmts.size(); ++j) {
+                    std::unordered_set<std::string> names;
+                    ScopeAwareRenamer::CollectIdentifierNames(stmts[j], names);
+                    for (const auto &name : names)
+                        (*lastMention)[name] = j;
+                }
+            }
             std::unordered_set<std::string> names;
             ScopeAwareRenamer::CollectIdentifierNames(Fission::MakeShared<ExpressionStatementNode>(first), names);
             ScopeAwareRenamer::CollectIdentifierNames(Fission::MakeShared<ExpressionStatementNode>(second), names);
-            for (size_t j = i + 3; j < stmts.size(); ++j)
-                ScopeAwareRenamer::CollectIdentifierNames(stmts[j], names);
-            if (names.contains(branchName))
+            const auto mention = lastMention->find(branchName);
+            if (names.contains(branchName) || (mention != lastMention->end() && mention->second >= i + 3 + 2 * folded))
                 continue;
             auto destination = std::static_pointer_cast<AssignmentStatementNode>(stmts[i + 2]);
             destination->right = Fission::MakeShared<BinaryExpressionNode>("or", first, yes->value ? second : Negate(second));
             stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i), stmts.begin() + static_cast<std::ptrdiff_t>(i + 2));
+            ++folded;
         }
     }
 
@@ -396,8 +451,8 @@ class IfExpressionFolder {
                 }
             }
             // Standalone diamond -> `<name> = <ifexpr>` (a reassignment expressed as an if-expression); arms that call
-            // stay statements, as a chain assigning an existing local reads.
-            if (Calls(ifExpr))
+            // stay statements, as a chain assigning an existing local reads; a duplicated arm collapsing into and/or was one expression
+            if (NodeCast<IfExpressionNode>(ifExpr) && Calls(ifExpr))
                 continue;
             if (const auto decl = i > 0 ? NodeCast<VariableDeclarationNode>(stmts[i - 1]) : nullptr; decl && !decl->value)
                 if (const auto did = NodeCast<IdentifierExpressionNode>(decl->identifier);

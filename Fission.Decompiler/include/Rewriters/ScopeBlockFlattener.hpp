@@ -5,7 +5,10 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 
+#include <boost/unordered/unordered_flat_map.hpp>
+
 #include <algorithm>
+#include <limits>
 #include <functional>
 #include <optional>
 #include <unordered_set>
@@ -21,9 +24,11 @@ class ScopeBlockFlattener {
     }
 
   private:
+    // Luau gives every local of a scope its own register and stops at 200; nesting and temporaries need the rest
+    static constexpr size_t kMaxFlatLocals = 150;
     bool m_preserveInlinedRegions = true;
-    // per statement of the list being flattened: the names it mentions (inner nullopt: any name)
-    std::vector<std::optional<std::optional<DeclarationHoister::NameSet>>> m_mentioned;
+    // what each statement mentions (nullopt: any name); flattening only moves statements, so entries stay true
+    DeclarationHoister::MentionCache m_mentions;
     static std::string DeclaredName(const std::shared_ptr<Statement> &statement) {
         if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
             if (const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier); identifier && identifier->identifier)
@@ -45,6 +50,16 @@ class ScopeBlockFlattener {
             collect(call->rets);
         else if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
             collect(call->rets);
+    }
+
+    static size_t LocalsOpened(const std::shared_ptr<Statement> &statement) {
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement))
+            return function->bIsLocalDeclaration ? 1 : 0;
+        if (!DeclaredName(statement).empty())
+            return 1;
+        std::vector<std::string> calls;
+        CollectCallDeclarations(statement, calls);
+        return calls.size();
     }
 
     static bool OpensSingleLocal(const std::shared_ptr<Statement> &statement) {
@@ -76,9 +91,56 @@ class ScopeBlockFlattener {
         return declaration && DeclaredName(statement) == name && !(declaration->value && DeclarationHoister::ExpressionMentions(declaration->value, name));
     }
 
+    // one pass's scans, answered from what earlier scans of the pass already read: a statement's mentions are read in the
+    // same order a plain scan reads them, since a block that is read only after it is flattened reads as empty
+    struct PassIndex {
+        using Names = DeclarationHoister::MentionCache::Names;
+        explicit PassIndex(const size_t size) : read(size, nullptr) {}
+        // statements still ahead are untouched, so the moved-out ones before do not matter
+        const boost::unordered_flat_map<std::string, std::vector<size_t>> &Redeclared(const std::vector<std::shared_ptr<Statement>> &statements) {
+            if (!redeclaredBuilt)
+                for (size_t at = 0; at < statements.size(); ++at)
+                    if (const auto &statement = statements[at]) {
+                        const auto function = NodeCast<FunctionDeclarationNode>(statement);
+                        const std::string name = function ? function->functionName : DeclaredName(statement);
+                        if (!name.empty() && Redeclares(statement, name))
+                            redeclaredAt[name].push_back(at);
+                    }
+            redeclaredBuilt = true;
+            return redeclaredAt;
+        }
+        boost::unordered_flat_map<std::string, std::vector<size_t>> redeclaredAt, mentionsAt;
+        bool redeclaredBuilt = false;
+        std::vector<size_t> unknownAt;
+        std::vector<const Names *> read;
+        // statements past the block being checked are read up to here
+        size_t frontier = 0;
+        // flattened blocks, which stay in the list as husks: the first one mentioning each name, and those not read yet
+        boost::unordered_flat_map<std::string, size_t> huskFirst;
+        size_t huskUnknown = std::numeric_limits<size_t>::max();
+        std::vector<size_t> unreadHusks;
+        size_t unreadFront = 0;
+
+        void AddHusk(const size_t at, const Names &names) {
+            if (!names) {
+                huskUnknown = std::min(huskUnknown, at);
+                return;
+            }
+            for (const auto &name : *names)
+                if (const auto [it, inserted] = huskFirst.try_emplace(name, at); !inserted)
+                    it->second = std::min(it->second, at);
+        }
+        void Flattened(const size_t at) {
+            if (read[at])
+                AddHusk(at, *read[at]);
+            else
+                unreadHusks.push_back(at);
+        }
+    };
+
     bool CanFlatten(
         const std::shared_ptr<BlockStatementNode> &block, const std::vector<std::shared_ptr<Statement>> &parent, size_t index,
-        const std::shared_ptr<Expression> &tailExpr
+        const std::shared_ptr<Expression> &tailExpr, PassIndex &pass
     ) {
         if (!block || !block->bEmitAsDoBlock)
             return false;
@@ -111,22 +173,58 @@ class ScopeBlockFlattener {
             ++next;
         const bool reusedNext = declared.size() == 1 && next < parent.size() && OpensSingleLocal(parent[next]);
         std::vector<size_t> rebound(declared.size(), parent.size());
-        if (reusedNext)
+        if (reusedNext) {
+            const auto &redeclared = pass.Redeclared(parent);
             for (size_t k = 0; k < declared.size(); ++k)
-                for (size_t other = index + 1; other < parent.size(); ++other)
-                    if (Redeclares(parent[other], declared[k])) {
-                        rebound[k] = other;
-                        break;
-                    }
-        for (size_t other = reusedNext ? index + 1 : 0; other < parent.size(); ++other) {
-            if (other == index || !parent[other])
-                continue;
-            auto &mentioned = m_mentioned[other];
-            if (!mentioned)
-                mentioned = DeclarationHoister::MentionedNames(parent[other]);
+                if (const auto found = redeclared.find(declared[k]); found != redeclared.end())
+                    if (const auto it = std::ranges::upper_bound(found->second, index); it != found->second.end())
+                        rebound[k] = *it;
+        }
+        const size_t reach = std::ranges::max(rebound);
+        const auto hits = [&](const size_t at, const PassIndex::Names &mentioned) {
             for (size_t k = 0; k < declared.size(); ++k)
-                if (other < rebound[k] && (!*mentioned || (*mentioned)->contains(declared[k])))
+                if (at < rebound[k] && (!mentioned || mentioned->contains(declared[k])))
+                    return true;
+            return false;
+        };
+        constexpr size_t none = std::numeric_limits<size_t>::max();
+        // before the block only flattened husks are left; nothing bounds a name there
+        if (!reusedNext) {
+            size_t first = pass.huskUnknown;
+            for (const auto &name : declared)
+                if (const auto found = pass.huskFirst.find(name); found != pass.huskFirst.end())
+                    first = std::min(first, found->second);
+            while (pass.unreadFront < pass.unreadHusks.size() && pass.unreadHusks[pass.unreadFront] < first) {
+                const size_t at = pass.unreadHusks[pass.unreadFront++];
+                const auto &mentioned = m_mentions.Of(parent[at]);
+                pass.AddHusk(at, mentioned);
+                if (hits(at, mentioned)) {
+                    first = at;
+                    break;
+                }
+            }
+            if (first != none)
+                return false;
+        }
+        for (size_t k = 0; k < declared.size(); ++k)
+            if (const auto found = pass.mentionsAt.find(declared[k]); found != pass.mentionsAt.end())
+                if (const auto it = std::ranges::upper_bound(found->second, index); it != found->second.end() && *it < rebound[k])
                     return false;
+        if (const auto it = std::ranges::upper_bound(pass.unknownAt, index); it != pass.unknownAt.end() && *it < reach)
+            return false;
+        for (size_t other = std::max(pass.frontier, index + 1); other < parent.size(); ++other) {
+            pass.frontier = other + 1;
+            if (!parent[other])
+                continue;
+            const auto &mentioned = m_mentions.Of(parent[other]);
+            pass.read[other] = &mentioned;
+            if (!mentioned)
+                pass.unknownAt.push_back(other);
+            else
+                for (const auto &name : *mentioned)
+                    pass.mentionsAt[name].push_back(other);
+            if (hits(other, mentioned))
+                return false;
         }
         if (tailExpr)
             for (const std::string &name : declared)
@@ -175,14 +273,25 @@ class ScopeBlockFlattener {
             changed = false;
             std::vector<std::shared_ptr<Statement>> flattened;
             flattened.reserve(statements.size());
-            m_mentioned.assign(statements.size(), std::nullopt);
+            PassIndex scans(statements.size());
+            size_t locals = 0;
+            for (const auto &statement : statements)
+                if (!NodeCast<BlockStatementNode>(statement))
+                    locals += LocalsOpened(statement);
             for (size_t index = 0; index < statements.size(); ++index) {
                 const auto block = NodeCast<BlockStatementNode>(statements[index]);
-                if (block && CanFlatten(block, statements, index, tailExpr)) {
-                    for (auto &child : block->body)
-                        flattened.push_back(std::move(child));
-                    changed = true;
-                    continue;
+                if (block && CanFlatten(block, statements, index, tailExpr, scans)) {
+                    size_t opened = 0;
+                    for (const auto &child : block->body)
+                        opened += LocalsOpened(child);
+                    if (locals + opened <= kMaxFlatLocals) {
+                        locals += opened;
+                        for (auto &child : block->body)
+                            flattened.push_back(std::move(child));
+                        scans.Flattened(index);
+                        changed = true;
+                        continue;
+                    }
                 }
                 flattened.push_back(std::move(statements[index]));
             }

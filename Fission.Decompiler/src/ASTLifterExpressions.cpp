@@ -21,16 +21,6 @@
 #endif
 #endif
 
-// Luau's builtin metadata (Compiler/src/Builtins.h is internal); the layout mirrors Luau's and resolves against Luau.Compiler.
-namespace Luau::Compile {
-    struct BuiltinInfo {
-        int params;
-        int results;
-        unsigned int flags;
-    };
-    BuiltinInfo getBuiltinInfo(int bfid);
-} // namespace Luau::Compile
-
 // Length-boundary fidelity helper (defined below): construction history is observable via `#`
 // on holey tables, so the lifter must preserve it there.
 struct TableLengthWindow {
@@ -238,7 +228,7 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
                 const auto &key = ConstantAt(current->operands[2].value.imm.k);
                 // `t.k` into a temporary evaluates `t` in that same register; `t["k"]` takes a fresh one for it
                 const auto *object = current->operands[1].type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(current->operands[1]) : nullptr;
-                if ((object && object != current && current->operands[1].value.reg != current->operands[0].value.reg && ShouldInline(object) && ShouldInline(current)) ||
+                if ((object && object != current && current->operands[1].value.reg > current->operands[0].value.reg && ShouldInline(object) && ShouldInline(current)) ||
                     UnresolvedBuiltinMember(object, std::get<std::string>(key.constantData)))
                     value = Fission::MakeShared<IndexExpressionNode>(value, ConstantLiteral(current->operands[2].value.imm.k));
                 else
@@ -530,7 +520,8 @@ bool ASTLifter::IsMultretCall(const LiftedInstruction &callDef, int32_t callDefI
     const auto &lifted = *m_currentFunction->lpLiftedFunction;
     const auto *guard = FastcallGuard(lifted.instructions, callDefIndex);
     // a builtin spreads unless it declares exactly one result (math.modf returns 2, select is variadic)
-    return !guard || Luau::Compile::getBuiltinInfo(guard->operands[0].value.imm.n).results != 1;
+    return !guard || Luau::Compile::getBuiltinInfo(guard->operands[0].value.imm.n).results != 1 ||
+           (m_inlineSources && m_inlineSources->singleResultBuiltinsSpread);
 }
 
 std::shared_ptr<Expression>
@@ -648,8 +639,12 @@ ASTLifter::LiftCall(const LiftedInstruction &inst, int32_t instructionIndex, boo
                 continue;
             }
             args.push_back(LiftExpression(op, false));
+            // a recovered call lands in its own frame and is copied into the argument slot
+            for (int hops = 0; def && def->operation == LiftedOperation::MOVE && def->operands.size() > 1 && def->operands[1].type == LiftedOperandType::Register && hops < 8;
+                 ++hops)
+                def = m_currentFunction->GetDefinition(def->operands[1]);
             if (def && (def->operation == LiftedOperation::CALL || def->operation == LiftedOperation::CALLFB || def->operation == LiftedOperation::NAMECALL)) {
-                adjustArgCallDef = RecoveredCallReturnsOne(def->instructionIndex) ? nullptr : def;
+                adjustArgCallDef = IsMultretCall(*def, def->instructionIndex) ? def : nullptr;
             } else {
                 adjustArgCallDef = nullptr;
             }
@@ -865,8 +860,14 @@ std::shared_ptr<Expression> ASTLifter::LiftStoreTarget(const LiftedInstruction &
         bool bracketKey = false;
         if (tableDef && tableDef->operation == LiftedOperation::NEWTABLE && tableDef->operands.size() > 1 &&
             tableDef->operands[1].type == LiftedOperandType::ImmediateInteger && tableDef->operands[1].value.imm.n == 0) {
-            const auto window = AnalyzeTableLengthWindow(m_currentFunction, *tableDef, tableOperand.value.reg, tableOperand.ssaVersion);
-            bracketKey = window.possibleHole;
+            if (m_tableHolesOf != m_currentFunction) {
+                m_tableHoles.clear();
+                m_tableHolesOf = m_currentFunction;
+            }
+            const auto [hole, fresh] = m_tableHoles.try_emplace(tableDef, false);
+            if (fresh)
+                hole->second = AnalyzeTableLengthWindow(m_currentFunction, *tableDef, tableOperand.value.reg, tableOperand.ssaVersion).possibleHole;
+            bracketKey = hole->second;
         }
         if (bracketKey)
             return Fission::MakeShared<IndexExpressionNode>(table, Fission::MakeShared<StringLiteralNode>(key));
@@ -1086,6 +1087,14 @@ static std::optional<int32_t> TableArrayStoreIndex(const AnalyzedFunction *funct
     return std::nullopt;
 }
 
+// NEWTABLE's B operand for `hashSize` keyed fields, as Luau's compiler encodes it.
+static int32_t EncodeHashSize(size_t hashSize) {
+    int32_t log2 = 0;
+    while ((size_t{1} << log2) < hashSize)
+        ++log2;
+    return hashSize == 0 ? 0 : log2 + 1;
+}
+
 // A key a constructor writes as `name = value`, which Luau counts as a record.
 static bool IsRecordKey(const std::string &key) {
     static const std::unordered_set<std::string_view> keywords = {"and",   "break", "do",  "else", "elseif", "end",    "false", "for",  "function", "if",   "in",
@@ -1204,16 +1213,14 @@ static TableLengthWindow AnalyzeTableLengthWindow(const AnalyzedFunction *functi
             window.sequentialArrayPred = write.arrayIndex;
         holeByIndex[write.arrayIndex] = {write.isNil, write.couldBeNil};
     }
-    for (const auto &[index, hole] : holeByIndex) {
-        if (!hole.second)
-            continue;
-        for (const auto &[other, later] : holeByIndex) {
-            if (other > index && !later.first) {
-                window.possibleHole = true;
-                break;
-            }
-        }
-    }
+    // a nil-able index makes a hole only when some later index holds a non-nil value
+    int32_t lastNonNil = -1;
+    for (const auto &[index, hole] : holeByIndex)
+        if (!hole.first)
+            lastNonNil = (std::max)(lastNonNil, index);
+    for (const auto &[index, hole] : holeByIndex)
+        if (hole.second && index < lastNonNil)
+            window.possibleHole = true;
     return window;
 }
 
@@ -1603,6 +1610,16 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
 
     // an effect skipped because a later store carries it into the constructor: (its index, that store's index)
     std::vector<std::pair<size_t, int32_t>> carried;
+    // the answer only depends on the table and the instruction, so the fixpoint's rescans reuse it
+    std::unordered_map<const LiftedInstruction *, const LiftedInstruction *> feedsCarried;
+    const auto carriedBy = [&](const LiftedInstruction &value) -> const LiftedInstruction * {
+        const auto found = feedsCarried.find(&value);
+        if (found != feedsCarried.end())
+            return found->second;
+        const LiftedInstruction *store = feedsThisTable(value);
+        feedsCarried.emplace(&value, store);
+        return store;
+    };
     const auto scan = [&] {
         int32_t plannedListIndex = 1;
         for (size_t i = inst.instructionIndex + 1; i < scanEnd; ++i) {
@@ -1763,7 +1780,7 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
                     ++keyedFields;
                 }
             } else if (CanOperationRaise(candidate.operation) || StaysAsStatement(&candidate)) {
-                const auto *store = feedsThisTable(candidate);
+                const auto *store = carriedBy(candidate);
                 if (!store)
                     break;
                 carried.emplace_back(i, store->instructionIndex);
@@ -1777,10 +1794,31 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
         keyedFields = 0;
         carried.clear();
         scan();
-        const auto stranded = std::ranges::find_if(carried, [&](const auto &effect) {
-            return std::ranges::none_of(plan.stores, [&](const auto &store) { return store.index == effect.second; });
-        });
+        boost::unordered_flat_set<int64_t> planned;
+        for (const auto &store : plan.stores)
+            planned.insert(static_cast<int64_t>(store.index));
+        const auto stranded = std::ranges::find_if(carried, [&](const auto &effect) { return !planned.contains(static_cast<int64_t>(effect.second)); });
         if (stranded == carried.end()) {
+            // a constructor reserves its keyed fields in NEWTABLE's hash size, so stores past the longest prefix that
+            // size counts came after the constructor
+            if (inst.operation == LiftedOperation::NEWTABLE && !bFoundSetList && !lengthRescue && !plan.stores.empty() && inst.operands.size() > 1) {
+                size_t keep = 0, records = 0;
+                int32_t indices = 0;
+                for (size_t count = 1; count <= plan.stores.size(); ++count) {
+                    const auto &stored = m_currentFunction->lpLiftedFunction->instructions[plan.stores[count - 1].index];
+                    if (stored.operation == LiftedOperation::SETTABLEKS)
+                        if (const auto *key = std::get_if<std::string>(&ConstantAt(stored.operands[2].value.imm.k).constantData); key && IsRecordKey(*key))
+                            ++records;
+                    if (TableArrayStoreIndex(m_currentFunction, stored) == indices + 1)
+                        ++indices;
+                    if (EncodeHashSize(count == records + static_cast<size_t>(indices) ? records : count) == inst.operands[1].value.imm.n)
+                        keep = count;
+                }
+                if (keep < plan.stores.size()) {
+                    scanEnd = static_cast<size_t>(plan.stores[keep].index);
+                    continue;
+                }
+            }
             // Merging incremental stores into a bulk constructor changes the length boundary Luau
             // observes for a table with an interior hole (`#t` depends on construction history, not
             // just content). A plan without any bulk SETLIST folds pure stores, so decline it when
@@ -1793,7 +1831,7 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
                  (lengthWindow.hintArray == lengthWindow.sequentialArrayPred
                       ? (std::ranges::any_of(
                              lengthWindow.storeIndices,
-                             [&](int32_t index) { return std::ranges::none_of(plan.stores, [&](const auto &store) { return store.index == index; }); }
+                             [&](int32_t index) { return !planned.contains(static_cast<int64_t>(index)); }
                          ) ||
                          !DotKeyCountMatchesHint(lengthWindow.distinctDotKeys, lengthWindow.hintHashRaw))
                       : (lengthWindow.hintHashRaw == 0)))) {

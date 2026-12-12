@@ -12,6 +12,7 @@
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -237,14 +238,10 @@ class ScopeBlockIntroducer {
     // of them; otherwise an inner declaration used later silently turns into a global write.
     static size_t
     EncloseDeclaredNames(const std::vector<std::vector<std::string>> &declNames, const std::vector<size_t> &lifeLastUse, size_t start, size_t end) {
-        for (bool grew = true; grew;) {
-            grew = false;
-            for (size_t i = start; i <= end && i < declNames.size(); ++i)
-                if (!declNames[i].empty() && lifeLastUse[i] > end) {
-                    end = lifeLastUse[i];
-                    grew = true;
-                }
-        }
+        // `end` only grows, so one forward sweep reaches the same fixed point as rescanning
+        for (size_t i = start; i <= end && i < declNames.size(); ++i)
+            if (!declNames[i].empty() && lifeLastUse[i] > end)
+                end = lifeLastUse[i];
         return end;
     }
 
@@ -523,6 +520,8 @@ class ScopeBlockIntroducer {
     // the new binding. Leaving them apart lets a later scope wrap the declaration away from its
     // assignment; the RHS then reads the fresh nil instead of the value it was lifted from.
     static void MergeSplitDeclarations(std::vector<std::shared_ptr<Statement>> &body) {
+        DeclarationHoister::EffectCache effects;
+        std::optional<DeclarationHoister::ReferenceCaptureScan> scan;
         for (size_t i = 0; i + 1 < body.size();) {
             auto declaration = NodeCast<VariableDeclarationNode>(body[i]);
             auto assignment = NodeCast<AssignmentStatementNode>(body[i + 1]);
@@ -537,13 +536,18 @@ class ScopeBlockIntroducer {
                 ++i;
                 continue;
             }
-            if (!DeclarationHoister::ExpressionMentions(assignment->right, declared->identifier->name) &&
-                DeclarationHoister::KeepsReferenceCapture(body, i + 2, declared->identifier->name)) {
-                ++i;
-                continue;
+            if (!DeclarationHoister::ExpressionMentions(assignment->right, declared->identifier->name)) {
+                if (!scan)
+                    scan.emplace(body, effects);
+                if (scan->Keeps(i + 2, declared->identifier->name)) {
+                    ++i;
+                    continue;
+                }
             }
             declaration->value = assignment->right;
             body.erase(body.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+            if (scan)
+                scan->Erased();
         }
     }
 

@@ -18,8 +18,10 @@
 #include "Rewriters/DeadArmPruner.hpp"
 #include "Rewriters/WriteOnlyLocalEliminator.hpp"
 #include "Rewriters/DeadLocalEliminator.hpp"
+#include "Rewriters/MultipleAssignmentFolder.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 #include "Rewriters/DeepChainSplitter.hpp"
+#include "Rewriters/LongIfChainSplitter.hpp"
 #include "Rewriters/ExportDeclarationRewriter.hpp"
 #include "Rewriters/GetterRenamer.hpp"
 #include "Rewriters/GlobalAssignmentRenamer.hpp"
@@ -792,6 +794,8 @@ static void OptimizeAST(ASTFunction &ast) { OptimizeStatements(ast.statements); 
 
 DecompilationResult
 Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::InstructionDecoder *decoder, DecompilerFlags flags, uint32_t targetBytecodeId) {
+    // outlives the stage release below, which frees most of what the decompile allocated
+    Fission::NodeArenaScope arena;
     Fission::ScopedThrowingAssertHandler assertGuard;
     Fission::ScopedDecompileBudget budget(m_decompileBudget);
     const bool debugEnabled = (flags & DecompilerFlags::FissionDebugNotes) == DecompilerFlags::FissionDebugNotes;
@@ -823,6 +827,21 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
         result.debugNotes = m_debugNotes.Render();
         return result;
     } catch (const std::exception &error) {
+        if (m_orphansAttached) {
+            astLifter.ReleaseRetainedState();
+            m_debugNotes.Reset(debugEnabled);
+            m_hostOrphans = false;
+            struct RestoreHosting {
+                bool &flag;
+                ~RestoreHosting() { flag = true; }
+            } restoreHosting{m_hostOrphans};
+            try {
+                auto retried = CommonDecompilerEntryImpl(bytecode, decoder, flags, targetBytecodeId);
+                retried.debugNotes = m_debugNotes.Render();
+                return retried;
+            } catch (const std::exception &) {
+            }
+        }
         // A legitimately deep closure chain is refused by the nesting guard; retry once with closure
         // body sharing, which collapses the DAG unfolding instead of refusing valid compiler output.
         if (std::strstr(error.what(), "closure nesting is too deep") != nullptr) {
@@ -910,6 +929,27 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         }
         deserializedBytecode->lpMainFunction = target;
     }
+    m_orphansAttached = false;
+    if (m_hostOrphans && targetBytecodeId == UINT32_MAX && deserializedBytecode->lpMainFunction) {
+        // a child list naming itself is malformed: leave the module as it came (unrolled loops list a child more than once)
+        boost::unordered_flat_set<const DeserializedFunction *> listed;
+        bool wellFormed = true;
+        for (const auto &function : deserializedBytecode->functions)
+            for (const auto *child : function.subfunctions) {
+                wellFormed = wellFormed && child != &function;
+                listed.insert(child);
+            }
+        for (const auto &function : deserializedBytecode->functions)
+            for (const auto &constant : function.constants)
+                if (const auto *proto = std::get_if<LuauProto>(&constant.constantData))
+                    listed.insert(*proto);
+        for (auto &function : deserializedBytecode->functions)
+            if (wellFormed && &function != deserializedBytecode->lpMainFunction && !listed.contains(&function)) {
+                function.bOrphan = true;
+                deserializedBytecode->lpMainFunction->subfunctions.push_back(&function);
+                m_orphansAttached = true;
+            }
+    }
 
     auto bytecodeLifter = BytecodeLifter{decoder};
     const auto bytecodeLiftStart = std::chrono::steady_clock::now();
@@ -979,11 +1019,21 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
 
     const auto astStart = std::chrono::steady_clock::now();
     astLifter.SetInlineSources(inlineSources);
+    astLifter.SetKeepUnreadLocals(!controlFlowAnalyzer.Flattened() && (flags & DecompilerFlags::OptimizeIR) != DecompilerFlags::OptimizeIR);
     auto liftedAST = astLifter.Lift(controlFlowAnalyzedFunction);
     if (auto impls = TakeHoistedClosureImpls(); !impls.empty())
         liftedAST.statements.insert(liftedAST.statements.begin(), impls.begin(), impls.end());
     AddDecompilerOptionsToHeader(liftedAST, flags);
     const size_t statementsBeforeRewrite = liftedAST.statements.size();
+    const bool vanillaEnvironment = (flags & DecompilerFlags::VanillaEnvironment) == DecompilerFlags::VanillaEnvironment;
+    const bool robloxProgram = !vanillaEnvironment || ProgramUsesRobloxGlobals(liftedBytecode);
+    // the rewriters read only the AST, so the IR and SSA go now unless an output below renders them
+    const auto wants = [&](DecompilerFlags flag) { return (flags & flag) == flag; };
+    if (wants(DecompilerFlags::OmitIR) && !wants(DecompilerFlags::PrintIR) && !wants(DecompilerFlags::WriteIRToFile) &&
+        !wants(DecompilerFlags::GenerateIRGraph) && !wants(DecompilerFlags::GenerateSSAIRGraph) && !wants(DecompilerFlags::CaptureCFGGraph)) {
+        controlFlowAnalyzedFunction = {};
+        liftedBytecode = {};
+    }
 
     const auto astRewriteStart = std::chrono::steady_clock::now();
     struct RewriteStage {
@@ -997,6 +1047,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto timeRewriter = [&](const char *name, auto &&run) {
         (void)name;
         const auto start = std::chrono::steady_clock::now();
+#ifdef FISSION_VERIFY_MENTION_CACHE
+        g_verifyPass = name;
+#endif
         run();
         if (rewriteStages.empty() || rewriteStages.back().name != rewriteStage)
             rewriteStages.push_back({rewriteStage});
@@ -1004,14 +1057,14 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         ++rewriteStages.back().passes;
     };
     timeRewriter("Inline Region Marker", [&] { InlineRegionMarker{inlineSources}.Run(liftedAST.statements); });
-    timeRewriter("Short-Circuit Chain Folder", [&] { ShortCircuitChainFolder{}.Run(liftedAST.statements); });
+    timeRewriter("Short-Circuit Chain Folder", [&] { ShortCircuitChainFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
     // Hoisting must run while names still identify registers and before later passes reshape scopes.
     timeRewriter("Pcall Result Renamer", [&] { PcallResultRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 1", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
     // Fuse single-use generated temporaries before the short-circuit passes look for value diamonds.
     timeRewriter("Local Fusion", [&] { LocalFusion{}.Run(liftedAST.statements); });
 
-    timeRewriter("Short-Circuit Folder", [&] { ShortCircuitFolder{}.Run(liftedAST.statements); });
+    timeRewriter("Short-Circuit Folder", [&] { ShortCircuitFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
     // Conditions feed the loop and branch shape decisions below, so normalize them first.
     timeRewriter("Condition Folder", [&] { ConditionFolder{}.Run(liftedAST.statements); });
     timeRewriter("While-True Repeat Rewriter", [&] { WhileTrueRepeatRewriter{}.Run(liftedAST.statements); });
@@ -1032,8 +1085,6 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // programs asks for that with VanillaEnvironment; otherwise these renamers still apply (a vanilla
     // encoder can carry a Roblox program, and embedded hosts may rely on the names). A Roblox program
     // in plain bytecode still has Roblox globals, so it keeps the source-derived names.
-    const bool vanillaEnvironment = (flags & DecompilerFlags::VanillaEnvironment) == DecompilerFlags::VanillaEnvironment;
-    const bool robloxProgram = !vanillaEnvironment || ProgramUsesRobloxGlobals(liftedBytecode);
     rewriteStage = "Naming";
     timeRewriter("Loop Variable Renamer", [&] { LoopVariableRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Name Inference", [&] {
@@ -1068,11 +1119,14 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("If-Expression Folder", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
     // Value diamonds only become plain assignments after the if-expression fold, so the and-chain
     // terminal shape is complete here; dead-local elimination below then drops the emptied bindings.
-    timeRewriter("Guarded Value Folder", [&] { GuardedValueFolder{}.Run(liftedAST.statements); });
+    timeRewriter("Guarded Value Folder", [&] { GuardedValueFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
     timeRewriter("And-Chain Folder", [&] { AndChainFolder{}.Run(liftedAST.statements); });
+    timeRewriter("If-Expression Folder 2", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
     timeRewriter("Write-Only Local Eliminator", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("Bool Store Folder", [&] { BoolStoreFolder{}.Run(liftedAST.statements); });
-    timeRewriter("Dead Arm Pruner", [&] { DeadArmPruner{controlFlowAnalyzer.Flattened()}.Run(liftedAST.statements); });
+    // the compiler keeps only arms it could not decide, so outside flattened code they are the source's own
+    const bool decideArms = controlFlowAnalyzer.Flattened() || (flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR;
+    timeRewriter("Dead Arm Pruner", [&] { DeadArmPruner{decideArms, decideArms}.Run(liftedAST.statements); });
     timeRewriter("Write-Only Local Eliminator 2", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("Dead Local Eliminator 2", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
 
@@ -1092,7 +1146,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
             liftedAST.statements, (flags & DecompilerFlags::OmitFissionComments) == static_cast<DecompilerFlags>(0) || !vanillaEnvironment
         );
     });
-    timeRewriter("If-Expression To Logical", [&] { IfExpressionToLogical{}.Run(liftedAST.statements, vanillaEnvironment); });
+    timeRewriter("If-Expression To Logical", [&] { IfExpressionToLogical{}.Run(liftedAST.statements, vanillaEnvironment && inlineSources->constantOperands); });
     timeRewriter("Leading Declaration Sink", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
     // Rebuild constructors the lifter split into an empty table plus field stores; consecutive
     // stores into a fresh table preserve evaluation order and enable the compiler's table template.
@@ -1116,6 +1170,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Leading Declaration Sink (late)", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
     timeRewriter("Loop Variable Write Folder", [&] { LoopVariableWriteFolder{}.Run(liftedAST.statements); });
     timeRewriter("Deep Chain Splitter", [&] { DeepChainSplitter{}.Run(liftedAST.statements); });
+    timeRewriter("Long If-Chain Splitter", [&] { LongIfChainSplitter{}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "AST rewrites changed root statement count from {} to {}", statementsBeforeRewrite, liftedAST.statements.size()
@@ -1151,6 +1206,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Shadow Renamer (late)", [&] { ShadowRenamer{}.Run(liftedAST.statements); });
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
     ConstLocalMarker{}.Run(liftedAST.statements);
+    timeRewriter("Multiple Assignment Folder", [&] { MultipleAssignmentFolder{}.Run(liftedAST.statements); });
     // ConstantConditionFolder{}.Run(liftedAST.statements);
     const auto robloxPropagationEnd = std::chrono::steady_clock::now();
 
@@ -1251,6 +1307,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
 
     res.irOutput = std::move(formattedIR);
     RequireParsableNesting(generator, sourceGenerator.dwDeepestIndentation);
+    // a hot comment only counts ahead of the first token
+    if (deserializedBytecode->lpMainFunction->flags & LPF_NATIVE_MODULE)
+        generator.insert(0, "--!native\n");
     res.resultCode = DecompileResult::Success;
     res.decompilationOutput = std::move(generator);
     return res;

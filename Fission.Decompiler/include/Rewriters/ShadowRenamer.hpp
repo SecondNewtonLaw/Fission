@@ -6,20 +6,55 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
+#include <boost/unordered/unordered_flat_set.hpp>
+#include <boost/unordered/unordered_node_map.hpp>
 #include <format>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 class ShadowRenamer {
   public:
-    static void Run(std::vector<std::shared_ptr<Statement>> &root) {
+    void Run(std::vector<std::shared_ptr<Statement>> &root) {
         std::unordered_set<std::string> visible;
         WalkBlock(root, visible);
     }
 
   private:
+    using Names = boost::unordered_flat_set<std::string>;
+    struct Renamable {
+        std::shared_ptr<Statement> pinned;
+        Names names;
+        size_t synced = 0;
+    };
+    // every rename applied so far, in order; a cached set replays the ones after it so it never misses a name
+    std::vector<std::pair<std::string, std::string>> m_renames;
+    boost::unordered_node_map<const Statement *, Renamable> m_renamable;
+
+    // what RenameInStatement could rewrite in `statement`: a superset, so a statement without the name is left alone
+    const Names &RenamableOf(const std::shared_ptr<Statement> &statement) {
+        static const Names none;
+        if (!statement)
+            return none;
+        auto found = m_renamable.find(statement.get());
+        if (found == m_renamable.end()) {
+            Names names;
+            ScopeAwareRenamer::CollectRenamableNames(statement, names, [&](const std::shared_ptr<Statement> &child) {
+                const auto &inner = RenamableOf(child);
+                names.insert(inner.begin(), inner.end());
+            });
+            found = m_renamable.emplace(statement.get(), Renamable{statement, std::move(names), m_renames.size()}).first;
+        }
+        auto &entry = found->second;
+        for (; entry.synced < m_renames.size(); ++entry.synced)
+            if (entry.names.contains(m_renames[entry.synced].first))
+                entry.names.insert(m_renames[entry.synced].second);
+        return entry.names;
+    }
+
     static void CollectDeclNames(const std::shared_ptr<Statement> &statement, std::unordered_set<std::string> &out) {
         if (!statement)
             return;
@@ -57,15 +92,51 @@ class ShadowRenamer {
                     out.insert(identifier->identifier->name);
     }
 
-    static std::string FreeName(const std::string &name, const std::unordered_set<std::string> &taken) {
+    // below the suffix each name last got, every one was taken then and still is while no scope has closed since
+    boost::unordered_flat_map<std::string, std::pair<uint64_t, int>> m_lastSuffix;
+    uint64_t m_closedScopes = 0;
+
+    // `region` and `trailing` are what the renamed binding will cover: a name read there resolves elsewhere and must not be captured
+    std::string FreeName(
+        const std::string &name, const std::unordered_set<std::string> &taken, std::span<const std::shared_ptr<Statement>> region,
+        const std::shared_ptr<Expression> &trailing = nullptr
+    ) {
         if (!taken.contains(name))
             return name;
+        Names trailingNames;
+        auto nested = [&](const std::shared_ptr<Statement> &child) {
+            const auto &inner = RenamableOf(child);
+            trailingNames.insert(inner.begin(), inner.end());
+        };
+        ScopeAwareRenamer::CollectRenamableNamesExpr(trailing, trailingNames, nested);
+        const auto read = [&](const std::string &candidate) {
+            if (trailingNames.contains(candidate))
+                return true;
+            for (const auto &statement : region)
+                if (RenamableOf(statement).contains(candidate))
+                    return true;
+            return false;
+        };
+        auto &[closed, last] = m_lastSuffix[name];
+        int suffix = closed == m_closedScopes ? std::max(last + 1, 2) : 2;
         std::string candidate;
-        for (int suffix = 2;; ++suffix) {
+        for (;; ++suffix) {
             candidate = std::format("{}_{}", name, suffix);
-            if (!taken.contains(candidate))
-                return candidate;
+            if (!taken.contains(candidate) && !read(candidate))
+                break;
         }
+        closed = m_closedScopes;
+        last = suffix - 1;
+        return candidate;
+    }
+
+    // a later `local name` or `local function name` in the same block binds a new local: from there on `name` is that one
+    static bool Rebinds(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement))
+            return function->bIsLocalDeclaration && function->functionName == name;
+        const auto declaration = NodeCast<VariableDeclarationNode>(statement);
+        const auto identifier = declaration ? NodeCast<IdentifierExpressionNode>(declaration->identifier) : nullptr;
+        return identifier && identifier->identifier && identifier->identifier->name == name;
     }
 
     static bool RenameBinding(const std::shared_ptr<Expression> &binding, const std::string &from, const std::string &to) {
@@ -134,7 +205,8 @@ class ShadowRenamer {
     struct Scope {
         std::unordered_set<std::string> &visible;
         std::vector<std::string> added;
-        explicit Scope(std::unordered_set<std::string> &names) : visible(names) {}
+        uint64_t *closed = nullptr;
+        Scope(std::unordered_set<std::string> &names, uint64_t &closedScopes) : visible(names), closed(&closedScopes) {}
         Scope(const Scope &) = delete;
         Scope &operator=(const Scope &) = delete;
         void Add(const std::string &name) {
@@ -144,13 +216,15 @@ class ShadowRenamer {
         ~Scope() {
             for (const auto &name : added)
                 visible.erase(name);
+            if (!added.empty())
+                ++*closed;
         }
     };
 
-    static void VisitFunction(const std::shared_ptr<FunctionDeclarationNode> &function, std::unordered_set<std::string> &visible) {
+    void VisitFunction(const std::shared_ptr<FunctionDeclarationNode> &function, std::unordered_set<std::string> &visible) {
         if (!function || !function->lpFunctionBody)
             return;
-        Scope scope{visible};
+        Scope scope{visible, m_closedScopes};
         for (const auto &[index, argument] : function->argumentsNames) {
             (void)index;
             if (!argument)
@@ -159,20 +233,22 @@ class ShadowRenamer {
             if (!identifier || !identifier->identifier)
                 continue;
             const std::string previous = identifier->identifier->name;
-            const std::string chosen = FreeName(previous, visible);
+            const std::string chosen = FreeName(previous, visible, function->lpFunctionBody->body);
             if (chosen != previous) {
                 identifier->identifier->name = chosen;
                 for (const auto &statement : function->lpFunctionBody->body)
-                    ScopeAwareRenamer::RenameInStatement(statement, previous, chosen);
+                    if (RenamableOf(statement).contains(previous))
+                        ScopeAwareRenamer::RenameInStatement(statement, previous, chosen);
                 function->capturedNames.erase(previous);
                 function->capturedNames.insert(chosen);
+                m_renames.emplace_back(previous, chosen);
             }
             scope.Add(chosen);
         }
         WalkBlock(function->lpFunctionBody->body, visible);
     }
 
-    static void VisitExpression(const std::shared_ptr<Expression> &expression, std::unordered_set<std::string> &visible) {
+    void VisitExpression(const std::shared_ptr<Expression> &expression, std::unordered_set<std::string> &visible) {
         if (!expression)
             return;
         if (const auto function = NodeCast<FunctionDeclarationNode>(expression)) {
@@ -182,7 +258,7 @@ class ShadowRenamer {
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { VisitExpression(child, visible); });
     }
 
-    static void VisitStatement(const std::shared_ptr<Statement> &statement, std::unordered_set<std::string> &visible) {
+    void VisitStatement(const std::shared_ptr<Statement> &statement, std::unordered_set<std::string> &visible) {
         if (!statement)
             return;
         if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
@@ -190,7 +266,7 @@ class ShadowRenamer {
             return;
         }
         ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { VisitExpression(expression, visible); });
-        Scope scope{visible};
+        Scope scope{visible, m_closedScopes};
         std::unordered_set<std::string> loopBindings;
         CollectLoopBindings(statement, loopBindings);
         for (const auto &name : loopBindings)
@@ -203,10 +279,10 @@ class ShadowRenamer {
         ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { WalkBlock(body, visible); });
     }
 
-    static void WalkBlock(
+    void WalkBlock(
         const std::vector<std::shared_ptr<Statement>> &body, std::unordered_set<std::string> &visible, const std::shared_ptr<Expression> &trailing = nullptr
     ) {
-        Scope scope{visible};
+        Scope scope{visible, m_closedScopes};
         for (size_t index = 0; index < body.size(); ++index) {
             const auto &statement = body[index];
             std::unordered_set<std::string> declared;
@@ -216,12 +292,20 @@ class ShadowRenamer {
                     scope.Add(name);
                     continue;
                 }
-                const std::string chosen = FreeName(name, visible);
+                const std::string chosen = FreeName(name, visible, std::span(body).subspan(index), trailing);
                 RenameDeclaration(statement, name, chosen);
-                for (size_t later = index + 1; later < body.size(); ++later)
-                    ScopeAwareRenamer::RenameInStatement(body[later], name, chosen);
-                if (trailing)
+                bool rebound = false;
+                for (size_t later = index + 1; later < body.size() && !rebound; ++later) {
+                    // only the value of a rebinding `local` still reads this one
+                    if ((rebound = Rebinds(body[later], name))) {
+                        if (const auto declaration = NodeCast<VariableDeclarationNode>(body[later]))
+                            ScopeAwareRenamer::RenameInExpression(declaration->value, name, chosen);
+                    } else if (RenamableOf(body[later]).contains(name))
+                        ScopeAwareRenamer::RenameInStatement(body[later], name, chosen);
+                }
+                if (trailing && !rebound)
                     ScopeAwareRenamer::RenameInStatement(trailing, name, chosen);
+                m_renames.emplace_back(name, chosen);
                 scope.Add(chosen);
             }
             // A loop variable is scoped to its body, so a sibling loop may reuse it; only rename it
@@ -231,7 +315,9 @@ class ShadowRenamer {
             for (const auto &name : loopBindings) {
                 if (!visible.contains(name))
                     continue;
-                RenameDeclaration(statement, name, FreeName(name, visible));
+                const std::string chosen = FreeName(name, visible, std::span(&statement, 1));
+                RenameDeclaration(statement, name, chosen);
+                m_renames.emplace_back(name, chosen);
             }
             VisitStatement(statement, visible);
         }

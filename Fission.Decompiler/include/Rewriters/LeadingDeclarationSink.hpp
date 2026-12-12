@@ -28,6 +28,20 @@ class LeadingDeclarationSink : public ASTRewriter {
   private:
     DeclarationHoister::MentionCache m_mentions;
 
+    DeclarationHoister::EffectCache m_effects;
+    const DeclarationHoister::EffectCache::Effects &EffectsOf(const std::shared_ptr<Statement> &statement) { return m_effects.Of(statement); }
+
+    bool KeepsReferenceCapture(const std::vector<std::shared_ptr<Statement>> &body, const size_t from, const std::string &name) {
+        bool captured = false;
+        for (size_t i = from; i < body.size(); ++i) {
+            const auto &effects = EffectsOf(body[i]);
+            if (effects.written.contains(name))
+                return false;
+            captured = captured || effects.captured.contains(name);
+        }
+        return captured;
+    }
+
     static bool IsBareName(const std::shared_ptr<Expression> &expression, const std::string &name) {
         const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
         return identifier && identifier->identifier && identifier->identifier->name == name;
@@ -74,12 +88,14 @@ class LeadingDeclarationSink : public ASTRewriter {
         for (size_t next = index + 1; next < stmts.size(); ++next) {
             if (!m_mentions.Mentions(stmts[next], name))
                 continue;
-            if (DeclarationHoister::WritesName(stmts[next], name) && DeclarationHoister::KeepsReferenceCapture(stmts, next + 1, name))
+            if (EffectsOf(stmts[next]).written.contains(name) && KeepsReferenceCapture(stmts, next + 1, name))
                 return false;
             if (const auto assignment = NodeCast<AssignmentStatementNode>(stmts[next]);
                 assignment && IsBareName(assignment->left, name) && assignment->right && !DeclarationHoister::ExpressionMentions(assignment->right, name)) {
                 m_mentions.Forget(stmts[next].get());
                 m_mentions.Forget(stmts[index].get());
+                m_effects.Forget(stmts[next].get());
+                m_effects.Forget(stmts[index].get());
                 stmts[next] = Fission::MakeShared<VariableDeclarationNode>(assignment->left, assignment->right);
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));
                 return true;
@@ -87,6 +103,8 @@ class LeadingDeclarationSink : public ASTRewriter {
             std::shared_ptr<Expression> call;
             if (IsCallWrite(stmts[next], name, call)) {
                 m_mentions.Forget(stmts[index].get());
+                m_effects.Forget(stmts[next].get());
+                m_effects.Forget(stmts[index].get());
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));
                 return true;
             }

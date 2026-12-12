@@ -609,6 +609,10 @@ void RobloxTypeInferer::Visit(AssignmentStatementNode *lpNode) {
                 m_env[*name] = *type;
     VisitNode(lpNode->left);
     VisitNode(lpNode->right);
+    for (const auto &target : lpNode->extraLeft)
+        VisitNode(target);
+    for (const auto &value : lpNode->extraRight)
+        VisitNode(value);
 }
 
 void RobloxTypeInferer::Visit(TableBinaryExpressionNode *lpNode) { Visit(static_cast<BinaryExpressionNode *>(lpNode)); }

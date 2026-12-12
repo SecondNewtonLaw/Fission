@@ -12,6 +12,16 @@
 #include <unordered_map>
 #include <vector>
 
+// Luau's builtin metadata (Compiler/src/Builtins.h is internal); the layout mirrors Luau's and resolves against Luau.Compiler.
+namespace Luau::Compile {
+    struct BuiltinInfo {
+        int params;
+        int results;
+        unsigned int flags;
+    };
+    BuiltinInfo getBuiltinInfo(int bfid);
+} // namespace Luau::Compile
+
 // Source line spans of every function in a chunk; an instruction whose line falls in another function's span is that function's body inlined
 // by the compiler at O2. Needs line info (debug level 1+).
 struct InlineSourceMap {
@@ -20,11 +30,18 @@ struct InlineSourceMap {
         int32_t parent;
         int32_t firstLine;
         int32_t lastLine;
+        // the body sits on its header's line, which the parent spends creating it at these pcs
+        bool oneLine = false;
+        int32_t headerFirst = -1, headerLast = -1;
     };
     std::vector<Source> sources;
     // per source line: the innermost inlinable function whose body spans it, or -1
     std::vector<int32_t> innermostByLine;
     bool hasLineInfo = false;
+    // a single-result builtin call left multret: only below O2, where every call in a spreading slot spreads
+    bool singleResultBuiltinsSpread = false;
+    // an import or a constant-operand opcode: compiled at O1+, where `x or K` is ORK rather than a test and a load
+    bool constantOperands = false;
     std::unordered_map<const DeserializedFunction *, const LiftedFunction *> lifted;
 };
 

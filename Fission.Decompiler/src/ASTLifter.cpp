@@ -204,6 +204,11 @@ static bool IsSingleUseCallArgument(AnalyzedFunction *func, int32_t reg, int32_t
     auto *user = it->second.front();
     if (!user || user->operands.empty() || func->GetBlockId(user) < 0)
         return false;
+    // a call rebuilt from an inlined body copies its arguments into place
+    const auto &rebuilt = func->lpLiftedFunction->recoveredCallAt;
+    if (const auto at = static_cast<size_t>(user->instructionIndex);
+        user->operation == LiftedOperation::MOVE && at < rebuilt.size() && rebuilt[at] >= 0)
+        return IsSingleUseCallArgument(func, user->operands[0].value.reg, user->operands[0].ssaVersion);
     switch (user->operation) {
     case LiftedOperation::CALL:
     case LiftedOperation::CALLFB:
@@ -251,6 +256,16 @@ static int32_t SoleEntryVersion(const BasicBlock &header, const LiftedInstructio
 // spaces; reject those.
 static bool IsValidLuauIdent(const std::string &s) { return Fission::IsValidLuauIdentifier(s); }
 
+static bool NamesStringConstant(const DeserializedFunction &proto, const std::string &name) {
+    for (const auto &constant : proto.constants)
+        if (const auto *text = std::get_if<LuauString>(&constant.constantData); text && *text == name)
+            return true;
+    for (const auto *child : proto.subfunctions)
+        if (child && NamesStringConstant(*child, name))
+            return true;
+    return false;
+}
+
 static std::string DisambiguateClosureName(
     AnalyzedFunction &parent, const AnalyzedFunction &child, const std::unordered_set<std::string> &globalNames, const LiftedOperand &destination,
     int32_t bytecodeId, bool createsBinding, std::string name
@@ -268,7 +283,7 @@ static std::string DisambiguateClosureName(
     std::string unique = base;
     for (size_t index = 2; occupied(unique); ++index)
         unique = std::format("{}_{}", base, index);
-    parent.ssaOverrides[{static_cast<uint8_t>(destination.value.reg), destination.ssaVersion}] = unique;
+    parent.ssaOverrides.Set({static_cast<uint8_t>(destination.value.reg), destination.ssaVersion}, unique);
     return unique;
 }
 
@@ -417,6 +432,7 @@ struct PendingChildLift {
     std::shared_ptr<const InlineSourceMap> inlineSources;
     std::vector<std::pair<int32_t, std::shared_ptr<Identifier>>> params;
     std::shared_ptr<Statement> prologue = nullptr;
+    bool keepUnreadLocals = true;
     bool done = false;
 };
 static thread_local std::vector<PendingChildLift> *t_pendingChildLifts = nullptr;
@@ -776,6 +792,7 @@ static void RunPendingChildLift(size_t index) {
     ASTLifter child;
     child.SetDebugNotes(item.debugNotes);
     child.SetInlineSources(item.inlineSources);
+    child.SetKeepUnreadLocals(item.keepUnreadLocals);
     const auto rewrite = t_lambdaBoxRewrite.find(item.body.get());
     struct BoxNameScope {
         std::vector<std::string> previous;
@@ -845,8 +862,13 @@ const std::vector<SSARef> &ASTLifter::UserRefsOfRegister(uint8_t reg) {
     if (m_userRefsFunction != m_currentFunction || m_userRefsIndexed != users.size()) {
         m_userRefsByRegister.clear();
         m_userSpans.clear();
+        m_olderValues.clear();
         for (const auto &[ref, _] : users)
             m_userRefsByRegister[ref.regIndex].push_back(ref);
+        // a value nothing reads still held a local, so a later write may be the next local in its register
+        for (const auto &[ref, definition] : m_currentFunction->definitionMap)
+            if (m_keepUnreadLocals && definition && definition->operation != LiftedOperation::PHI && ref.version > 0 && !users.contains(ref))
+                m_userRefsByRegister[ref.regIndex].push_back(ref);
         m_userRefsFunction = m_currentFunction;
         m_userRefsIndexed = users.size();
     }
@@ -855,13 +877,100 @@ const std::vector<SSARef> &ASTLifter::UserRefsOfRegister(uint8_t reg) {
     return found == m_userRefsByRegister.end() ? none : found->second;
 }
 
+const ASTLifterFunctionState::OlderValues &ASTLifter::OlderValuesOf(uint8_t reg) {
+    const auto &refs = UserRefsOfRegister(reg);
+    const auto [it, inserted] = m_olderValues.try_emplace(reg);
+    auto &older = it->second;
+    if (!inserted)
+        return older;
+    std::vector<SSARef> sorted(refs.begin(), refs.end());
+    std::ranges::sort(sorted, {}, &SSARef::version);
+    OlderValues::Prefix running;
+    boost::unordered_flat_set<int32_t> seenBlocks;
+    boost::unordered_flat_set<uint32_t> seenLoops;
+    older.versions.reserve(sorted.size());
+    older.prefix.reserve(sorted.size());
+    static const std::vector<LiftedInstruction *> unread;
+    for (const auto &ref : sorted) {
+        const auto found = m_currentFunction->users.find(ref);
+        const auto &users = found == m_currentFunction->users.end() ? unread : found->second;
+        const auto &span = UserSpanOf(ref, users);
+        running.lastIndex = (std::max)(running.lastIndex, span.lastIndex);
+        running.phi = running.phi || span.phi;
+        running.referenceCaptured = running.referenceCaptured || m_referenceCapturedValues.contains(ref);
+        for (const auto *user : users) {
+            running.captured = running.captured || user->operation == LiftedOperation::CAPTURE;
+            running.forPrep = running.forPrep || user->operation == LiftedOperation::FORGPREP || user->operation == LiftedOperation::FORGPREP_NEXT ||
+                              user->operation == LiftedOperation::FORGPREP_INEXT || user->operation == LiftedOperation::FORNPREP;
+        }
+        const size_t position = older.versions.size();
+        older.versions.push_back(ref.version);
+        older.prefix.push_back(running);
+        const auto *definition = m_currentFunction->GetDefinition({LiftedOperandType::Register, {ref.regIndex}, ref.version});
+        const int32_t there = definition ? BlockOf(definition) : -1;
+        if (seenBlocks.insert(there).second)
+            older.blocks.emplace_back(position, there);
+        if (there >= 0)
+            for (const uint32_t loop : m_loopsOfBlock[there])
+                if (seenLoops.insert(loop).second)
+                    older.loops.emplace_back(position, loop);
+    }
+    return older;
+}
+
 void ASTLifter::DeferChildLift(AnalyzedFunction &function, const std::shared_ptr<BlockStatementNode> &body) {
-    t_pendingChildLifts->push_back({&function, body, m_debugNotes, m_inlineSources, {}});
+    t_pendingChildLifts->push_back({&function, body, m_debugNotes, m_inlineSources, {}, nullptr, m_keepUnreadLocals});
     (*t_pendingChildLiftsByFunction)[&function].push_back(t_pendingChildLifts->size() - 1);
     g_pendingClones->unfilled.insert(body.get());
 }
 
 void ASTLifter::DeferChildParam(int32_t index, const std::shared_ptr<Identifier> &name) { t_pendingChildLifts->back().params.emplace_back(index, name); }
+
+static AnalyzedFunction *FindChildFunction(AnalyzedFunction &current, uint32_t bytecodeId);
+
+void ASTLifter::HostOrphanProtos(std::vector<std::shared_ptr<Statement>> &statements) {
+    const auto *deserialized = m_currentFunction->lpLiftedFunction->lpDeserialized;
+    std::vector<std::shared_ptr<Statement>> hosted;
+    for (const auto *proto : deserialized->subfunctions) {
+        if (!proto || !proto->bOrphan || proto == deserialized)
+            continue;
+        AnalyzedFunction *child = FindChildFunction(*m_currentFunction, proto->bytecodeId);
+        if (!child)
+            continue;
+        FlushChildLifts(*child);
+        child->PopulateNames();
+        SeedEnclosingNames(*child);
+        child->nameSuffix = std::format("_{}", proto->bytecodeId);
+        auto body = Fission::MakeShared<BlockStatementNode>();
+        DeferChildLift(*child, body);
+        std::unordered_map<int32_t, std::shared_ptr<FunctionArgumentExpression>> arguments;
+        for (int32_t j = 0; j < proto->numparams; ++j) {
+            auto identifier = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(std::format("a{}", j)));
+            DeferChildParam(j, identifier->identifier);
+            arguments[j] = Fission::MakeShared<FunctionArgumentExpression>(identifier, std::nullopt);
+        }
+        if (proto->isvararg)
+            arguments[proto->numparams] =
+                Fission::MakeShared<FunctionArgumentExpression>(Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>("...")), std::nullopt);
+        const std::string name = proto->debugName && IsValidLuauIdent(*proto->debugName) ? *proto->debugName : std::format("anon_{}", proto->bytecodeId);
+        auto function = Fission::MakeShared<FunctionDeclarationNode>(name, proto->numparams, arguments, proto->isvararg, body, true);
+        function->bNative = (proto->flags & LPF_NATIVE_FUNCTION) != 0;
+        function->bAnonymousInSource = !proto->debugName && !proto->lineinfo.empty();
+        auto host =Fission::MakeShared<IfStatementNode>();
+        host->condition = Fission::MakeShared<BooleanLiteralNode>(false);
+        host->thenBranch = Fission::MakeShared<BlockStatementNode>();
+        host->thenBranch->body.push_back(function);
+        host->bDeadHost = true;
+        hosted.push_back(host);
+    }
+    if (hosted.empty())
+        return;
+    // `return` must stay last in its block
+    auto at = statements.end();
+    if (!statements.empty() && statements.back() && statements.back()->nodeKind == ASTNodeKind::ReturnExpression)
+        at = std::prev(at);
+    statements.insert(at, hosted.begin(), hosted.end());
+}
 
 // A proto's lifted/analyzed function is shared by every closure site that names it, wherever that site
 // lives: BytecodeLifter attaches each proto once, under the first parent that reaches it, so a site in
@@ -1067,6 +1176,7 @@ bool ASTLifter::TryLambdaLiftClosure(
             );
         auto implDecl = Fission::MakeShared<FunctionDeclarationNode>(implName, proto.numparams + 1, args, proto.isvararg, body, true);
         implDecl->bIsHoistedImpl = true;
+        implDecl->bNative = (proto.flags & LPF_NATIVE_FUNCTION) != 0;
         t_lambdaImplDecls.push_back(implDecl);
         t_lambdaImpl.emplace(id, implName);
     }
@@ -1314,10 +1424,15 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
     // pre-pass: a loop condition re-evaluates every iteration. A side-effectful def (CALL family)
     // defined OUTSIDE the condition's block must not inline into it; that would move the call
     // into the loop. Marked before lifting so the def's own statement still emits at its site.
-    for (const auto &[definition, refs] : m_defsByInstruction) {
-        if (!definition || (definition->operation != LiftedOperation::CALL && definition->operation != LiftedOperation::CALLFB &&
-                            definition->operation != LiftedOperation::NAMECALL))
+    for (const auto &instruction : instructions) {
+        const auto *definition = &instruction;
+        if (definition->operation != LiftedOperation::CALL && definition->operation != LiftedOperation::CALLFB &&
+            definition->operation != LiftedOperation::NAMECALL)
             continue;
+        const auto defs = m_defsByInstruction.find(definition);
+        if (defs == m_defsByInstruction.end())
+            continue;
+        const auto &refs = defs->second;
         const int definitionBlock = BlockOf(definition);
         const LiftedInstruction *crossBlockUser = nullptr;
         for (const auto &ref : refs) {
@@ -1603,6 +1718,15 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         };
         // The CLOSEUPVALS that ends each register's current captured cell. Captures that share it
         // alias one variable; the first of them defines the binding.
+        const auto closureProto = [&](const LiftedInstruction &closure) -> LuauProto {
+            const int32_t index = closure.operands[1].value.imm.k;
+            if (closure.operation == LiftedOperation::DUPCLOSURE && index >= 0 && static_cast<size_t>(index) < constants.size() &&
+                std::holds_alternative<LuauProto>(constants[index].constantData))
+                return std::get<LuauProto>(constants[index].constantData);
+            if (closure.operation == LiftedOperation::NEWCLOSURE && index >= 0 && static_cast<size_t>(index) < subs.size())
+                return subs[index];
+            return nullptr;
+        };
         boost::unordered_flat_map<uint8_t, int32_t> referenceCellClose;
         for (size_t i = 0; i < instrs.size(); ++i) {
             Fission::CheckDecompileDeadline();
@@ -1612,18 +1736,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             const int32_t blockId = BlockOf(&inst);
             if (blockId < 0 || analyzedFunction.basicBlocks[static_cast<size_t>(blockId)].bType == BlockType::Dead)
                 continue;
-            LuauProto proto = nullptr;
-            if (inst.operation == LiftedOperation::DUPCLOSURE) {
-                const int32_t kIdx = inst.operands[1].value.imm.k;
-                if (kIdx >= 0 && static_cast<size_t>(kIdx) < constants.size() && std::holds_alternative<LuauProto>(constants[kIdx].constantData))
-                    proto = std::get<LuauProto>(constants[kIdx].constantData);
-            } else if (inst.operation == LiftedOperation::NEWCLOSURE) {
-                const int32_t protoIdx = inst.operands[1].value.imm.k;
-                if (protoIdx >= 0 && static_cast<size_t>(protoIdx) < subs.size())
-                    proto = subs[protoIdx];
-            } else {
-                continue;
-            }
+            const LuauProto proto = closureProto(inst);
             if (!proto)
                 continue;
             // a `local function` enters its debug range only after its captures
@@ -1640,6 +1753,8 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     boost::unordered_flat_set<int32_t> capturedVersions;
                     if (mode == 1) {
                         capturedVersions = referenceCapturedVersions(reg, cap.operands[1].ssaVersion, cap.instructionIndex, capturesEnd);
+                        if (const auto [first, fresh] = m_firstReferenceCapture.try_emplace(reg, cap.instructionIndex); !fresh)
+                            first->second = (std::min)(first->second, cap.instructionIndex);
                         for (const int32_t version : capturedVersions)
                             m_referenceCapturedValues.insert({reg, version});
                         // Versions whose value flows *into* an escaped cell: the first capture's version
@@ -1762,7 +1877,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             name = existing->second;
                         else {
                             const std::string base = name;
-                            for (int suffix = 2; captureNameOwners.contains(name) && !captureNameRoots[name].contains(VariableOf(ref)); ++suffix)
+                            for (int suffix = 2; (captureNameOwners.contains(name) && !captureNameRoots[name].contains(VariableOf(ref))) || (suffix > 2 && m_globalNames.contains(name)); ++suffix)
                                 name = std::format("{}_{}", base, suffix);
                         }
                         // Shadowing scopes reuse debug names. A capture name that collides with a
@@ -1777,7 +1892,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         };
                         if (collidesWithLiveLocal(name)) {
                             const std::string base = name;
-                            for (int suffix = 2; collidesWithLiveLocal(name) || captureNameOwners.contains(name); ++suffix)
+                            for (int suffix = 2; collidesWithLiveLocal(name) || captureNameOwners.contains(name) || (suffix > 2 && m_globalNames.contains(name)); ++suffix)
                                 name = std::format("{}_{}", base, suffix);
                         }
                         captureNameOwners.try_emplace(name, ref);
@@ -1785,7 +1900,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         if (mode == 1)
                             for (const int32_t version : capturedVersions)
                                 captureNameRoots[name].insert(VariableOf(SSARef{reg, version}));
-                        analyzedFunction.ssaOverrides[ref] = name;
+                        analyzedFunction.ssaOverrides.Set(ref, name);
                         if (mode == 1)
                             for (const int32_t version : capturedVersions)
                                 referenceCaptureNames.try_emplace(SSARef{reg, version}, name);
@@ -1799,7 +1914,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                     for (const auto &[ref, definition] : analyzedFunction.definitionMap)
                                         if (ref.regIndex == local.reg && definition && local.startpc <= definition->instructionIndex &&
                                             definition->instructionIndex < local.endpc)
-                                            analyzedFunction.ssaOverrides[ref] = name;
+                                            analyzedFunction.ssaOverrides.Set(ref, name);
                         // with no debug range covering it, a later write to the cell would otherwise open a new local
                         if (mode == 1)
                             for (const int32_t version : capturedVersions)
@@ -1807,14 +1922,28 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                     definition != analyzedFunction.definitionMap.end() && definition->second &&
                                     definition->second->operation != LiftedOperation::PHI && definition->second->instructionIndex > cap.instructionIndex) {
                                     m_capturedVariableWrites.insert(SSARef{reg, version});
-                                    analyzedFunction.ssaOverrides.try_emplace(SSARef{reg, version}, name);
+                                    analyzedFunction.ssaOverrides.Emplace(SSARef{reg, version}, name);
                                 }
                     } else if (mode == 1 && proto->upvalueNames.size() <= capIdx && reg >= analyzedFunction.lpLiftedFunction->numparams) {
                         // no debug locals: every value of the captured variable is one local
                         const auto className = m_hasClasses ? HoistedClassName(analyzedFunction, SSARef{reg, cap.operands[1].ssaVersion}) : std::nullopt;
+                        // `local f` declared ahead of `function f()`: the closure stored into it names it
+                        std::optional<std::string> closureName;
+                        for (const int32_t version : capturedVersions)
+                            if (const auto definition = analyzedFunction.definitionMap.find(SSARef{reg, version});
+                                definition != analyzedFunction.definitionMap.end() && definition->second &&
+                                (definition->second->operation == LiftedOperation::NEWCLOSURE || definition->second->operation == LiftedOperation::DUPCLOSURE))
+                                if (const auto stored = closureProto(*definition->second); stored && stored->debugName && IsValidLuauIdent(*stored->debugName)) {
+                                    if (closureName && *closureName != *stored->debugName) {
+                                        closureName.reset();
+                                        break;
+                                    }
+                                    closureName = *stored->debugName;
+                                }
                         const std::string name =
                             className                         ? *className
                             : selfCapture && proto->debugName ? localName(*proto->debugName, reg)
+                            : closureName                     ? localName(*closureName, reg)
                             : definitionCounts()[reg] > static_cast<int>(capturedVersions.size())
                                 ? localName(
                                       std::format(
@@ -1825,14 +1954,14 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                 : analyzedFunction.GetVarName(reg, cap.operands[1].ssaVersion);
                         for (const int32_t version : capturedVersions) {
                             const SSARef ref{reg, version};
-                            analyzedFunction.ssaOverrides.try_emplace(ref, name);
+                            analyzedFunction.ssaOverrides.Emplace(ref, name);
                             // `local t = {}` overwritten before any read is the same local's declaration
                             if (const SSARef previous{reg, version - 1};
                                 version > 1 && !std::ranges::contains(capturedVersions, version - 1) && analyzedFunction.definitionMap.contains(previous))
                                 if (const auto *initial = analyzedFunction.definitionMap.at(previous);
                                     initial && initial->operation != LiftedOperation::PHI &&
                                     (!analyzedFunction.users.contains(previous) || analyzedFunction.users.at(previous).empty()))
-                                    analyzedFunction.ssaOverrides.try_emplace(previous, name);
+                                    analyzedFunction.ssaOverrides.Emplace(previous, name);
                             const auto definition = analyzedFunction.definitionMap.find(ref);
                             if (definition != analyzedFunction.definitionMap.end() && definition->second &&
                                 definition->second->operation != LiftedOperation::PHI && definition->second->instructionIndex > cap.instructionIndex)
@@ -1849,7 +1978,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         const bool closure = def != analyzedFunction.definitionMap.end() && def->second &&
                                              (def->second->operation == LiftedOperation::NEWCLOSURE || def->second->operation == LiftedOperation::DUPCLOSURE);
                         if (!closure && definitionCounts()[ref.regIndex] > 1)
-                            analyzedFunction.ssaOverrides.try_emplace(
+                            analyzedFunction.ssaOverrides.Emplace(
                                 ref,
                                 localName(
                                     std::format("captured{}_{}_{}", ref.regIndex, ref.version, analyzedFunction.lpLiftedFunction->lpDeserialized->bytecodeId),
@@ -1918,6 +2047,16 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             std::unordered_map<int32_t, std::vector<size_t>> localsByReg;
             for (size_t i = 0; i < locals.size(); ++i)
                 localsByReg[locals[i].reg].push_back(i);
+            // the locals each name is held by: chosen debug names so far, and parameters' own names
+            boost::unordered_flat_map<std::string, std::vector<size_t>> holdersOfName;
+            for (size_t j = 0; j < locals.size(); ++j)
+                if (locals[j].reg < analyzedFunction.lpLiftedFunction->numparams)
+                    holdersOfName[analyzedFunction.DebugLocalName(locals[j].varname)].push_back(j);
+            boost::unordered_flat_set<std::string> upvalueNamesTaken;
+            for (const auto &[index, upName] : analyzedFunction.upvalueNameOverrides)
+                upvalueNamesTaken.insert(upName);
+            for (const auto &[index, upName] : analyzedFunction.upvalueNames)
+                upvalueNamesTaken.insert(upName);
             const auto lastWriteBefore = [&](const LuauLocalVar &local) {
                 const auto &writes = writesByRegister[static_cast<uint8_t>(local.reg)];
                 const auto position = std::ranges::lower_bound(writes, local.startpc);
@@ -1947,7 +2086,14 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     continue;
                 const std::string baseName = analyzedFunction.DebugLocalName(local.varname);
                 std::string name = localName(baseName, static_cast<uint8_t>(local.reg));
+                const auto shadowedBy = [&](size_t j) {
+                    return locals[j].reg != local.reg && liveFrom(locals[j]) < local.endpc && liveFrom(local) < locals[j].endpc;
+                };
                 const auto shadows = [&](const std::string &candidate) {
+                    if (!candidate.empty()) {
+                        const auto holders = holdersOfName.find(candidate);
+                        return holders != holdersOfName.end() && std::ranges::any_of(holders->second, shadowedBy);
+                    }
                     for (size_t j = 0; j < locals.size(); ++j) {
                         // parameters are named apart from this pass, yet a same-named local still hides one
                         const bool named = debugNames[j] == candidate || (locals[j].reg < analyzedFunction.lpLiftedFunction->numparams &&
@@ -1959,18 +2105,11 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 };
                 // A local that reuses an upvalue's name would capture the upvalue's reads; hostile debug
                 // names can make the two collide, so keep them distinct.
-                const auto upvalueNameTaken = [&](const std::string &candidate) {
-                    for (const auto &[index, upName] : analyzedFunction.upvalueNameOverrides)
-                        if (upName == candidate)
-                            return true;
-                    for (const auto &[index, upName] : analyzedFunction.upvalueNames)
-                        if (upName == candidate)
-                            return true;
-                    return false;
-                };
-                for (int suffix = 2; shadows(name) || upvalueNameTaken(name); ++suffix)
+                const auto upvalueNameTaken = [&](const std::string &candidate) { return upvalueNamesTaken.contains(candidate); };
+                for (int suffix = 2; shadows(name) || upvalueNameTaken(name) || (suffix > 2 && m_globalNames.contains(name)); ++suffix)
                     name = std::format("{}_{}", baseName, suffix);
                 debugNames[i] = name;
+                holdersOfName[name].push_back(i);
             }
             // `local a, b = f(), g()` opens both locals after the last initializer, so a write counts when it is the register's last before the open
             const auto initializes = [&](const LuauLocalVar &local, int32_t index) {
@@ -2081,7 +2220,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     continue;
                 if (const auto captured = analyzedFunction.ssaOverrides.find(ref); captured != analyzedFunction.ssaOverrides.end()) {
                     if (m_valueCapturedValues.contains(ref) || m_referenceCapturedValues.contains(ref))
-                        captured->second = debugNames[*owner->second];
+                        analyzedFunction.ssaOverrides.Set(ref, debugNames[*owner->second]);
                 } else {
                     analyzedFunction.SetVariableName(ref.regIndex, ref.version, debugNames[*owner->second]);
                 }
@@ -2102,7 +2241,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 if (user->operation == LiftedOperation::PHI && user->operands[0].value.reg == ref.regIndex) {
                     const auto &output = user->operands[0];
                     const SSARef outputRef{static_cast<uint8_t>(output.value.reg), output.ssaVersion};
-                    if (analyzedFunction.ssaOverrides.emplace(outputRef, name).second)
+                    if (analyzedFunction.ssaOverrides.Emplace(outputRef, name))
                         capturedNames.push_back(outputRef);
                 }
         const auto def = analyzedFunction.definitionMap.find(ref);
@@ -2113,7 +2252,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             if (input.type != LiftedOperandType::Register || input.value.reg != ref.regIndex)
                 continue;
             const SSARef inputRef{static_cast<uint8_t>(input.value.reg), input.ssaVersion};
-            if (analyzedFunction.ssaOverrides.emplace(inputRef, name).second)
+            if (analyzedFunction.ssaOverrides.Emplace(inputRef, name))
                 capturedNames.push_back(inputRef);
         }
     }
@@ -2152,7 +2291,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                user->operands[0].type == LiftedOperandType::Register && user->operands[0].value.reg == reg &&
                                user->operands[0].ssaVersion == ref.version;
                     }))
-                    analyzedFunction.ssaOverrides[ref] = temporaryName(reg, ref.version);
+                    analyzedFunction.ssaOverrides.Set(ref, temporaryName(reg, ref.version));
             }
             auto current = ref;
             int32_t lastUse = definition->instructionIndex;
@@ -2205,11 +2344,12 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     overlaps = true;
             }
             if (overlaps)
-                analyzedFunction.ssaOverrides[ref] = temporaryName(reg, ref.version);
+                analyzedFunction.ssaOverrides.Set(ref, temporaryName(reg, ref.version));
         }
     }
 
     if (!analyzedFunction.basicBlocks.empty()) {
+        std::vector<std::pair<const LiftedInstruction *, const BasicBlock *>> blockHeads;
         // pre-scan: mark CALLs consumed by generic FOR loops processed so they don't double-emit.
         for (auto &b : analyzedFunction.basicBlocks) {
             Fission::CheckDecompileDeadline();
@@ -2288,8 +2428,15 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             if (def->operands[i].type == LiftedOperandType::Register && def->operands[i].value.reg == p->operands[0].value.reg)
                                 return;
                     }
-                    for (const auto &other : analyzedFunction.basicBlocks)
-                        if (&other != &b && other.lpHead > def && other.lpHead <= tail)
+                    if (blockHeads.empty()) {
+                        for (const auto &other : analyzedFunction.basicBlocks)
+                            blockHeads.emplace_back(other.lpHead, &other);
+                        std::ranges::sort(blockHeads, std::less{}, [](const auto &entry) { return entry.first; });
+                    }
+                    for (auto head = std::ranges::upper_bound(blockHeads, static_cast<const LiftedInstruction *>(def), std::less{},
+                                                              [](const auto &entry) { return entry.first; });
+                         head != blockHeads.end() && head->first <= tail; ++head)
+                        if (head->second != &b)
                             return;
                     m_loopBoundInlined.insert(def);
                 };
@@ -2343,18 +2490,24 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         ast.statements = LiftControlFlow(0, InvalidBlockId, visited).Run();
         SpliceLatchCopies(ast.statements);
         StampInlineSources(ast.statements);
-        if (!m_heldRegisterDefs.empty()) {
-            std::unordered_map<int32_t, std::string> held;
+        if (!m_heldRegisterDefs.empty() || !m_unreadValueDefs.empty()) {
+            std::unordered_map<int32_t, std::string> held, unread;
             for (const auto *def : m_heldRegisterDefs)
                 held.emplace(def->instructionIndex, ResolveVariableName(def->operands[0]));
+            for (const auto *def : m_unreadValueDefs)
+                unread.emplace(def->instructionIndex, ResolveVariableName(def->operands[0]));
             // std::function: Linux clang crashes in codegen on a deducing-this lambda here
             std::function<void(std::vector<std::shared_ptr<Statement>> &)> mark = [&](std::vector<std::shared_ptr<Statement>> &body) -> void {
                 for (const auto &statement : body) {
-                    if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
+                    if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
                         if (const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier);
                             identifier && identifier->identifier && held.contains(declaration->originPc) &&
                             held.at(declaration->originPc) == identifier->identifier->name)
                             identifier->identifier->bHeldRegister = true;
+                        else if (identifier && identifier->identifier && unread.contains(declaration->originPc) &&
+                                 unread.at(declaration->originPc) == identifier->identifier->name)
+                            declaration->bRetain = true;
+                    }
                     if (const auto expression = NodeCast<ExpressionStatementNode>(statement); expression && held.contains(expression->originPc))
                         if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1)
                             if (const auto identifier = NodeCast<IdentifierExpressionNode>(call->rets.front());
@@ -2388,6 +2541,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             if (assigned && !declared)
                 ast.statements.insert(ast.statements.begin(), Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(renamed)));
         }
+        HostOrphanProtos(ast.statements);
         Explain("function {}: control-flow lift produced {} top-level statements", m_debugFunction, ast.statements.size());
 
         std::string ttinfo = "Unavailable";
@@ -2501,7 +2655,25 @@ std::shared_ptr<Expression> ASTLifter::LiftCondition(const LiftedInstruction *in
                 const int32_t merge = DefinitionBlock(definition);
                 return merge >= 0 && m_currentFunction->basicBlocks[merge].lpHead ? m_currentFunction->basicBlocks[merge].lpHead->instructionIndex : -1;
             };
-            if (da && db && evaluatedAt(da) > evaluatedAt(db) && ShouldInline(da) && ShouldInline(db)) {
+            // a loop's control variables are named locals, read wherever the compare stands
+            const auto loopVariable = [&](const LiftedInstruction *definition) {
+                switch (definition->operation) {
+                case LiftedOperation::PHI: {
+                    const int32_t header = DefinitionBlock(definition);
+                    return header >= 0 && m_currentFunction->basicBlocks[header].bType == BlockType::LoopHeader;
+                }
+                case LiftedOperation::FORNPREP:
+                case LiftedOperation::FORNLOOP:
+                case LiftedOperation::FORGPREP:
+                case LiftedOperation::FORGPREP_NEXT:
+                case LiftedOperation::FORGPREP_INEXT:
+                case LiftedOperation::FORGLOOP:
+                    return true;
+                default:
+                    return false;
+                }
+            };
+            if (da && db && evaluatedAt(da) > evaluatedAt(db) && ShouldInline(da) && ShouldInline(db) && !loopVariable(da) && !loopVariable(db)) {
                 auto left = LiftExpression(b);
                 auto right = LiftExpression(a);
                 return Fission::MakeShared<BinaryExpressionNode>(mirrored, left, right);
@@ -2702,12 +2874,20 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
     // blocks this walk has lifted; a visited block outside it was lifted by another arm
     boost::unordered_flat_set<uint32_t> walked;
     const auto blockHasEffect = [&](uint32_t id) {
+        const size_t definitions = m_currentFunction->definitionMap.size();
+        if (const auto cached = m_cfBlockEffects.find(id);
+            cached != m_cfBlockEffects.end() && cached->second.definitions == definitions && cached->second.epoch == m_cfGraphEpoch)
+            return cached->second.effect;
         const auto &candidate = m_currentFunction->basicBlocks[id];
+        bool effect = false;
         for (const LiftedInstruction *instruction = candidate.lpHead; instruction && instruction <= candidate.lpTail; ++instruction)
             if (CanOperationRaise(instruction->operation) || instruction->operation == LiftedOperation::CALL ||
-                instruction->operation == LiftedOperation::CALLFB || StaysAsStatement(instruction))
-                return true;
-        return false;
+                instruction->operation == LiftedOperation::CALLFB || StaysAsStatement(instruction)) {
+                effect = true;
+                break;
+            }
+        m_cfBlockEffects.insert_or_assign(id, CfBlockEffect{definitions, m_cfGraphEpoch, effect});
+        return effect;
     };
     const auto isReturnOnly = [&](uint32_t id) {
         const auto &candidate = m_currentFunction->basicBlocks[id];
@@ -2716,6 +2896,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                });
     };
     const auto reachesContinuationOrReturns = [&](uint32_t start, uint32_t continuation) {
+        // the walk only climbs block ids, so a continuation below the start is never reached
+        if (continuation < start)
+            return false;
         const auto &blocks = m_currentFunction->basicBlocks;
         boost::unordered_flat_set<uint32_t> seen;
         std::vector<uint32_t> pending{start};
@@ -2776,12 +2959,14 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
     };
 
     struct BlockTypeOverride {
+        ASTLifterFunctionState &state;
         BasicBlock *block;
         BlockType type;
         uint32_t flags;
         ~BlockTypeOverride() {
             block->bType = type;
             block->dwBlockFlags = flags;
+            ++state.m_cfGraphEpoch;
         }
     };
 
@@ -2944,8 +3129,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
         }
         if (foreignBodyLatch) {
             auto &overridden = m_currentFunction->basicBlocks[currentBlockId];
-            typeOverride.emplace(BlockTypeOverride{&overridden, overridden.bType, overridden.dwBlockFlags});
+            typeOverride.emplace(BlockTypeOverride{*this, &overridden, overridden.bType, overridden.dwBlockFlags});
             overridden.bType = BlockType::IfHeader;
+            ++m_cfGraphEpoch;
         }
 
         // Duplicate only return-only merges; every other merge may carry an effect. Arms jumping to a shared exit leave it
@@ -3912,6 +4098,12 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
 
                 auto ifStmt = Fission::MakeShared<IfStatementNode>();
                 ifStmt->conditionTemp = conditionTemp;
+                const bool threadedArm = !compoundTest && LeavesEmptyArm(block);
+                const auto jumpOnly = [&](uint32_t id) {
+                    const auto &arm = m_currentFunction->basicBlocks[id];
+                    return arm.lpHead && arm.lpHead == arm.lpTail && arm.lpTail->operation == LiftedOperation::JUMP;
+                };
+                ifStmt->bArmJumped = threadedArm || (!compoundTest && (jumpOnly(trueIdx) || jumpOnly(falseIdx)));
                 // Arms lift against the main visited set instead of a full copy per `if`
                 // (quadratic on long if-chains): arm-added blocks stay afterwards, exactly like
                 // the old copy-then-merge-back, while mergeIdx is only masked in and out so the
@@ -3931,8 +4123,16 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                        : InvalidBlockId;
 
                 if (mergeIdx == falseIdx) {
-                    ifStmt->condition = (trueCond);
-                    ifStmt->thenBranch = CreateBlock(co_await LiftControlFlow(trueIdx, mergeIdx, visited));
+                    // a lone test both of whose edges meet reads as the source test, not as the jump that fails it
+                    ifStmt->condition = trueIdx == falseIdx && !compoundTest ? InvertCondition(trueCond) : trueCond;
+                    ifStmt->bEmptyElse = trueIdx == falseIdx && !compoundTest && LeavesEmptyArm(block);
+                    auto arm = co_await LiftControlFlow(trueIdx, mergeIdx, visited);
+                    if (trueIdx != falseIdx && !compoundTest && arm.size() == 1 && NodeCast<IfStatementNode>(arm.front()) && LeavesEmptyArm(block)) {
+                        ifStmt->condition = InvertCondition(ifStmt->condition);
+                        ifStmt->elseBranch = CreateBlock(arm);
+                        arm.clear();
+                    }
+                    ifStmt->thenBranch = CreateBlock(arm);
                 } else if (mergeIdx == trueIdx) {
                     ifStmt->condition = InvertCondition(trueCond);
 
@@ -4021,7 +4221,22 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         }
                         parentIfRaw->thenBranch = CreateBlock(co_await LiftControlFlow(chainBlockId, chainStopId, chainVisited));
                     } else {
-                        ifStmt->thenBranch = CreateBlock(co_await LiftControlFlow(falseIdx, mergeIdx, visited));
+                        auto arm = co_await LiftControlFlow(falseIdx, mergeIdx, visited);
+                        if (!compoundTest && !arm.empty() && LeavesEmptyArm(block)) {
+                            ifStmt->condition = InvertCondition(ifStmt->condition);
+                            ifStmt->thenBranch = CreateBlock({});
+                            ifStmt->elseBranch = CreateBlock(arm);
+                            ifStmt->bEmptyThen = true;
+                        } else if (arm.size() == 1 && NodeCast<IfStatementNode>(arm.front()) &&
+                            std::ranges::any_of(m_currentFunction->basicBlocks[falseIdx].predecessors, [&](uint32_t test) {
+                                return m_currentFunction->basicBlocks[test].lpTail && LeavesEmptyArm(m_currentFunction->basicBlocks[test]);
+                            })) {
+                            ifStmt->condition = InvertCondition(ifStmt->condition);
+                            ifStmt->thenBranch = CreateBlock({});
+                            ifStmt->elseBranch = CreateBlock(arm);
+                        } else {
+                            ifStmt->thenBranch = CreateBlock(arm);
+                        }
                     }
                 } else {
                     const auto dispatchLink = [&](uint32_t id) {
@@ -4080,15 +4295,18 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         // the arm the test falls into is the source's `then`; an or-chain's body can be that fallthrough itself
                         const auto *trueHead = m_currentFunction->basicBlocks[trueIdx].lpHead;
                         const auto *falseHead = m_currentFunction->basicBlocks[falseIdx].lpHead;
-                        ifStmt->bFallthroughInElse = !compoundTest || !trueHead || !falseHead || falseHead->instructionIndex < trueHead->instructionIndex;
+                        // a threaded jump the test fell into was the source's `then`, now the jump target
+                        ifStmt->bFallthroughInElse = !threadedArm && (!compoundTest || !trueHead || !falseHead || falseHead->instructionIndex < trueHead->instructionIndex);
                     }
                     if (!elseStmts.empty()) {
                         ifStmt->elseBranch = CreateBlock(elseStmts);
                     }
 
                     // only swap when there's an else to swap in; else-less empty-then would
-                    // leave thenBranch null and feed a malformed node to the fold passes.
-                    if (ifStmt->thenBranch->body.empty() && ifStmt->elseBranch) {
+                    // leave thenBranch null and feed a malformed node to the fold passes. An empty arm ahead of an
+                    // `elseif` is the source's own.
+                    if (ifStmt->thenBranch->body.empty() && ifStmt->elseBranch &&
+                        !(ifStmt->elseBranch->body.size() == 1 && NodeCast<IfStatementNode>(ifStmt->elseBranch->body.front()))) {
                         std::swap(ifStmt->thenBranch, ifStmt->elseBranch);
                         ifStmt->condition = InvertCondition(trueCond);
                         ifStmt->bFallthroughInElse = false;
@@ -4266,7 +4484,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                 return std::ranges::any_of(names, [&](const auto &item) { return item.second == candidate; });
                             };
                             return m_currentFunction->enclosingNames.contains(candidate) || named(m_currentFunction->variableNames) ||
-                                   named(m_currentFunction->ssaOverrides) || named(m_currentFunction->globalRegNames) ||
+                                   m_currentFunction->ssaOverrides.Holds(candidate) || named(m_currentFunction->globalRegNames) ||
                                    named(m_currentFunction->upvalueNames) ||
                                    std::ranges::any_of(
                                        m_currentFunction->lpLiftedFunction->lpDeserialized->locvars,
@@ -4310,7 +4528,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     }
                 }
 
-                boost::unordered_flat_set<uint32_t> loopVisited = visited;
+                const auto &loopVisited = visited;
 
                 bool isRepeatUntil = (block.dwBlockFlags & LoopBlockFlags::RepeatUntilLoop) == LoopBlockFlags::RepeatUntilLoop;
 
@@ -4347,22 +4565,41 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                 continue;
 
                             uint32_t testId = InvalidBlockId;
-                            for (const auto &candidate : m_currentFunction->basicBlocks) {
-                                if (candidate.bTerminator != BlockTerminator::Conditional || candidate.successors.size() != 2 || !candidate.lpTail ||
-                                    candidate.lpTail->instructionIndex >= pred.lpTail->instructionIndex)
-                                    continue;
-                                const bool firstLoops = CanReach(candidate.successors[0], predId, currentBlockId, {currentBlockId});
-                                const bool secondLoops = CanReach(candidate.successors[1], predId, currentBlockId, {currentBlockId});
-                                if (firstLoops == secondLoops)
-                                    continue;
-                                const uint32_t other = firstLoops ? candidate.successors[1] : candidate.successors[0];
-                                if (other != latchIdx && !CanReach(other, latchIdx, currentBlockId, {currentBlockId, predId}))
-                                    continue;
-                                if (testId == InvalidBlockId ||
-                                    candidate.lpTail->instructionIndex > m_currentFunction->basicBlocks[testId].lpTail->instructionIndex) {
+                            // Index the conditional blocks once: the scan below only ever takes the entry with
+                            // the highest tail index that passes, so visiting the eligible prefix in descending
+                            // index (ascending block id within a tie) finds the same block with no per-pred scan.
+                            if (!m_cfConditionalBlocksBuilt) {
+                                m_cfConditionalBlocksBuilt = true;
+                                for (size_t index = 0; index < m_currentFunction->basicBlocks.size(); ++index) {
+                                    const auto &candidate = m_currentFunction->basicBlocks[index];
+                                    if (candidate.bTerminator != BlockTerminator::Conditional || candidate.successors.size() != 2 || !candidate.lpTail)
+                                        continue;
+                                    m_cfConditionalBlocks.emplace_back(candidate.lpTail->instructionIndex, static_cast<uint32_t>(index));
+                                }
+                                std::ranges::stable_sort(m_cfConditionalBlocks, [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
+                            }
+                            const auto eligible = std::lower_bound(
+                                m_cfConditionalBlocks.begin(), m_cfConditionalBlocks.end(), pred.lpTail->instructionIndex,
+                                [](const std::pair<int32_t, uint32_t> &entry, int32_t value) { return entry.first < value; }
+                            );
+                            for (size_t groupEnd = static_cast<size_t>(eligible - m_cfConditionalBlocks.begin()); groupEnd > 0 && testId == InvalidBlockId;) {
+                                const int32_t testIndex = m_cfConditionalBlocks[groupEnd - 1].first;
+                                size_t groupStart = groupEnd - 1;
+                                while (groupStart > 0 && m_cfConditionalBlocks[groupStart - 1].first == testIndex)
+                                    --groupStart;
+                                for (size_t at = groupStart; at < groupEnd && testId == InvalidBlockId; ++at) {
+                                    const auto &candidate = m_currentFunction->basicBlocks[m_cfConditionalBlocks[at].second];
+                                    const bool firstLoops = CanReach(candidate.successors[0], predId, currentBlockId, {currentBlockId});
+                                    const bool secondLoops = CanReach(candidate.successors[1], predId, currentBlockId, {currentBlockId});
+                                    if (firstLoops == secondLoops)
+                                        continue;
+                                    const uint32_t other = firstLoops ? candidate.successors[1] : candidate.successors[0];
+                                    if (other != latchIdx && !CanReach(other, latchIdx, currentBlockId, {currentBlockId, predId}))
+                                        continue;
                                     testId = candidate.dwBlockId;
                                     sharedWhileExit = other;
                                 }
+                                groupEnd = groupStart;
                             }
                             if (testId != InvalidBlockId) {
                                 sharedWhileLatch = predId;
@@ -4438,6 +4675,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             headerBlock.dwBlockFlags = static_cast<uint32_t>(LoopBlockFlags::WhileLoop);
                             headerBlock.loopLatch = *sharedWhileLatch;
                             headerBlock.loopExit = *sharedWhileExit;
+                            ++m_cfGraphEpoch;
 
                             boost::unordered_flat_set<uint32_t> bodyVisited = loopVisited;
                             bodyVisited.erase(currentBlockId);
@@ -4448,6 +4686,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             headerBlock.dwBlockFlags = savedFlags;
                             headerBlock.loopLatch = savedLatch;
                             headerBlock.loopExit = savedExit;
+                            ++m_cfGraphEpoch;
                             if (*sharedWhileExit != latchIdx) {
                                 boost::unordered_flat_set<uint32_t> tailVisited = loopVisited;
                                 tailVisited.insert(latchIdx);
@@ -4470,6 +4709,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             headerBlock.loopLatch.reset();
                             headerBlock.loopHeader.reset();
                             headerBlock.bType = BlockType::IfHeader;
+                            ++m_cfGraphEpoch;
 
                             boost::unordered_flat_set<uint32_t> bodyVisited = loopVisited;
                             bodyVisited.erase(currentBlockId);
@@ -4483,6 +4723,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             headerBlock.loopLatch = savedLatch;
                             headerBlock.loopHeader = savedHeader;
                             headerBlock.bType = savedType;
+                            ++m_cfGraphEpoch;
                         } else {
                             stmts = LiftBlockInstructions(block);
                             uint32_t bodyStart = InvalidBlockId;
@@ -4821,12 +5062,10 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             PinnedRegisterScope pin(this, {baseReg + 2, startVer});
 
                             this->m_currentFunction->SetVariableName(baseReg + 2, startVer, loopVarName);
-                            for (const auto &scopeBlock : m_currentFunction->basicBlocks)
-                                if (scopeBlock.dwBlockId > block.dwBlockId && scopeBlock.dwBlockId <= latchIdx)
-                                    for (const auto &phi : scopeBlock.phiNodes)
-                                        if (!phi.operands.empty() && phi.operands[0].type == LiftedOperandType::Register &&
-                                            phi.operands[0].value.reg == loopVariableReg)
-                                            m_currentFunction->SetVariableName(loopVariableReg, phi.operands[0].ssaVersion, loopVarName);
+                            if (const auto merges = Phis().byOutput.find(static_cast<uint8_t>(loopVariableReg)); merges != Phis().byOutput.end())
+                                for (const auto &[scopeId, phi] : merges->second)
+                                    if (scopeId > block.dwBlockId && scopeId <= latchIdx && phi->operands[0].type == LiftedOperandType::Register)
+                                        m_currentFunction->SetVariableName(loopVariableReg, phi->operands[0].ssaVersion, loopVarName);
                             // expose this loop's exit so body branches to it become `break` (real exit only).
                             const bool hasBreakTarget = (exitIdx != InvalidBlockId && exitIdx != latchIdx && exitIdx != bodyIdx);
                             if (hasBreakTarget)
@@ -5215,6 +5454,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         headerBlock.loopLatch.reset();
                         headerBlock.loopHeader.reset();
                         headerBlock.bType = BlockType::IfHeader;
+                        ++m_cfGraphEpoch;
 
                         boost::unordered_flat_set<uint32_t> bodyVisited = visited;
                         bodyVisited.erase(currentBlockId);
@@ -5281,6 +5521,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         headerBlock.loopLatch = savedLatch;
                         headerBlock.loopHeader = savedHeader;
                         headerBlock.bType = savedType;
+                        ++m_cfGraphEpoch;
                         whileNode->body = CreateBlock(bodyStmts);
                         nodes.push_back(whileNode);
                         compoundHandled = true;
@@ -5318,6 +5559,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                     hdr.loopHeader.reset();
                                     hdr.bType = BlockType::IfHeader;
                                     hdr.lpHead = hdr.lpTail;
+                                    ++m_cfGraphEpoch;
 
                                     boost::unordered_flat_set<uint32_t> cflow = visited;
                                     cflow.erase(currentBlockId);
@@ -5336,6 +5578,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                     hdr.loopHeader = savedHeader;
                                     hdr.bType = savedType;
                                     hdr.lpHead = savedHead;
+                                    ++m_cfGraphEpoch;
 
                                     whileNode->body = CreateBlock(bodyStmts);
                                     nodes.push_back(whileNode);
@@ -5543,12 +5786,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                         if (ref.regIndex == baseReg + 3 + i) {
                                             m_currentFunction->SetVariableName(ref.regIndex, ref.version, *name);
                                             // the body reads the loop header's merge of this value
-                                            for (const auto &candidate : m_currentFunction->basicBlocks)
-                                                for (const auto &phi : candidate.phiNodes)
-                                                    if (std::any_of(phi.operands.begin() + 1, phi.operands.end(), [&](const LiftedOperand &input) {
-                                                            return input.value.reg == ref.regIndex && input.ssaVersion == ref.version;
-                                                        }))
-                                                        m_currentFunction->SetVariableName(phi.operands[0].value.reg, phi.operands[0].ssaVersion, *name);
+                                            if (const auto merges = Phis().byInput.find(ref); merges != Phis().byInput.end())
+                                                for (const auto *phi : merges->second)
+                                                    m_currentFunction->SetVariableName(phi->operands[0].value.reg, phi->operands[0].ssaVersion, *name);
                                         }
                         }
                         if (lowerToWhile) {
@@ -5630,9 +5870,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                 for (const auto &entry : m_currentFunction->variableNames)
                                     if (entry.second == candidate)
                                         return true;
-                                for (const auto &entry : m_currentFunction->ssaOverrides)
-                                    if (entry.second == candidate)
-                                        return true;
+                                if (m_currentFunction->ssaOverrides.Holds(candidate))
+                                    return true;
                                 for (const auto &entry : m_currentFunction->globalRegNames)
                                     if (entry.second == candidate)
                                         return true;
@@ -5672,6 +5911,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             op.ssaVersion = genVer;
                             forNode->generator = LiftExpression(op, false);
                             hoistGeneratorTable(forNode->generator);
+                            const auto *generatorDef = m_currentFunction->GetDefinition(op);
+                            const bool globalGenerator =
+                                generatorDef && (generatorDef->operation == LiftedOperation::GETIMPORT || generatorDef->operation == LiftedOperation::GETGLOBAL);
 
                             // The prep's nil state/control loads were consumed above (skipped, not declared),
                             // so do not let LiftExpression resolve them as a recycled register's name.
@@ -5689,6 +5931,10 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                 forNode->state = nullptr;
                                 forNode->index = nullptr;
                             }
+                            // a padded nil control compiles the same as an omitted one, except that `next, t` selects FORGPREP_NEXT
+                            else if (forNode->state && AsLiteral<NilLiteralNode>(forNode->index) &&
+                                     (!globalGenerator || block.lpTail->operation == LiftedOperation::FORGPREP_NEXT))
+                                forNode->index = nullptr;
                         }
                     }
                     nodes.insert(nodes.end(), stmts.begin(), stmts.end());
@@ -6100,9 +6346,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             for (const auto &[_, value] : m_currentFunction->variableNames)
                 if (value == candidate)
                     return true;
-            for (const auto &[_, value] : m_currentFunction->ssaOverrides)
-                if (value == candidate)
-                    return true;
+            if (m_currentFunction->ssaOverrides.Holds(candidate))
+                return true;
             for (const auto &[_, value] : m_currentFunction->globalRegNames)
                 if (value == candidate)
                     return true;
@@ -6129,17 +6374,28 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
         if (table.operation != LiftedOperation::NEWTABLE || table.operands.empty() || ShouldInline(&table))
             return nullptr;
         const SSARef ref{table.operands[0].value.reg, table.operands[0].ssaVersion};
-        const auto found = m_currentFunction->users.find(ref);
-        if (found == m_currentFunction->users.end())
-            return nullptr;
-        const LiftedInstruction *setList = nullptr;
-        for (const auto *user : found->second)
-            if (user->operation == LiftedOperation::SETLIST && user->operands.size() > 2 && user->operands[0].value.reg == ref.regIndex &&
-                user->operands[0].ssaVersion == ref.version && user->operands[2].value.imm.n == 0) {
-                if (setList)
-                    return nullptr;
-                setList = user;
+        if (m_variadicSetListsOf != m_currentFunction) {
+            m_variadicSetLists.clear();
+            m_variadicSetListsOf = m_currentFunction;
+            for (const auto &[used, users] : m_currentFunction->users) {
+                const LiftedInstruction *only = nullptr;
+                for (const auto *user : users)
+                    if (user->operation == LiftedOperation::SETLIST && user->operands.size() > 2 && user->operands[0].value.reg == used.regIndex &&
+                        user->operands[0].ssaVersion == used.version && user->operands[2].value.imm.n == 0) {
+                        if (only) {
+                            only = nullptr;
+                            m_variadicSetLists[used] = nullptr;
+                            break;
+                        }
+                        only = m_variadicSetLists[used] = user;
+                    }
             }
+        }
+        const auto variadic = m_variadicSetLists.find(ref);
+        if (variadic == m_variadicSetLists.end())
+            return nullptr;
+        const LiftedInstruction *setList = variadic->second;
+        const auto found = m_currentFunction->users.find(ref);
         if (!setList || setList->instructionIndex <= table.instructionIndex)
             return nullptr;
         if (BlockOf(setList) < 0)
@@ -6313,7 +6569,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
         switch (inst.operation) {
         case LiftedOperation::GETVARARGS: {
-            auto defs = m_defsByInstruction[&inst];
+            const auto found = m_defsByInstruction.find(&inst);
+            auto defs = found != m_defsByInstruction.end() ? found->second : std::vector<SSARef>{};
             std::ranges::sort(defs, {}, &SSARef::regIndex);
             const int32_t baseReg = inst.operands[0].value.reg;
             // one value into one register is an ordinary definition, recycled-register locals included
@@ -6334,7 +6591,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // captured target updates the closure's upvalue even without an SSA reader.
             int32_t lastUsed = -1;
             for (const auto &ref : defs)
-                if (m_currentFunction->useCounts[ref] > 0 || BeginsDebugLocal(inst, ref.regIndex) || m_referenceCapturedValues.contains(ref))
+                if (m_currentFunction->UseCount(ref) > 0 || BeginsDebugLocal(inst, ref.regIndex) || m_referenceCapturedValues.contains(ref))
                     lastUsed = ref.regIndex;
             std::erase_if(defs, [&](const SSARef &ref) { return ref.regIndex > lastUsed; });
             const auto defined = std::ranges::count_if(defs, [&](const SSARef &ref) { return m_definedRegisters.contains(ref.regIndex); });
@@ -6552,6 +6809,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     LiftExpression(inst.operands[0]), Fission::MakeShared<NumberLiteralNode>(static_cast<double>(aux + static_cast<int32_t>(k)))
                 );
                 auto assignment = Fission::MakeShared<AssignmentStatementNode>(idxExpr, elem);
+                assignment->bListItem = true;
                 statements.push_back(assignment);
             }
             break;
@@ -6690,11 +6948,14 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // results bind by position, so unused ones before a used one still take a slot; an unread debug local still declares
             int32_t lastUsed = -1;
             for (const auto &ref : defs)
-                if (m_currentFunction->useCounts[ref] > 0 || BeginsDebugLocal(resultInst, ref.regIndex))
+                if (m_currentFunction->UseCount(ref) > 0 || BeginsDebugLocal(resultInst, ref.regIndex))
                     lastUsed = ref.regIndex;
             // a call statement keeps no results; results kept and never read were `local x = f()`
             const bool keptUnread = lastUsed < 0 && resultInst.operands.size() > 2 && resultInst.operands[2].value.imm.n > 1;
-            if (keptUnread)
+            // a fixed count of results is the count the source bound: trailing unread ones still take their slots
+            const int32_t lastRead = lastUsed;
+            const bool fixedResults = resultInst.operation != LiftedOperation::NAMECALL && resultInst.operands.size() > 2 && resultInst.operands[2].value.imm.n > 2;
+            if (keptUnread || (fixedResults && lastUsed >= 0))
                 for (const auto &ref : defs)
                     lastUsed = (std::max)(lastUsed, static_cast<int32_t>(ref.regIndex));
 
@@ -6706,7 +6967,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 for (const auto &ref : defs)
                     lhs.push_back(
                         Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(
-                            keptUnread ? std::format("unused{}_{}", ref.regIndex, ref.version)
+                            keptUnread || ref.regIndex > lastRead ? std::format("unused{}_{}", ref.regIndex, ref.version)
                                        : ResolveVariableName({LiftedOperandType::Register, {ref.regIndex}, ref.version})
                         ))
                     );
@@ -6844,7 +7105,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 if (!act.willPropagate)
                     continue;
                 const auto &srcOp = act.capInst->operands[1];
-                m_currentFunction->ssaOverrides[SSARef{static_cast<uint8_t>(srcOp.value.reg), srcOp.ssaVersion}] = act.upName;
+                m_currentFunction->ssaOverrides.Set(SSARef{static_cast<uint8_t>(srcOp.value.reg), srcOp.ssaVersion}, act.upName);
                 if (srcOp.value.reg < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams && IsValidLuauIdent(act.upName))
                     m_currentFunction->SetGlobalName(srcOp.value.reg, act.upName);
                 statements.push_back(
@@ -6910,7 +7171,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // anon name here makes the closure's own assignment resolve to `anon_N = function`; a bare
             // global that drops the merge target, leaving the local nil.
             const bool outlivesLoop = ReadAfterEnclosingLoop(*m_currentFunction, inst, inst.operands[0]);
-            if (!m_currentFunction->IsConsumedByPhi(inst.operands[0]) && !outlivesLoop)
+            const bool fillsDeclaration = m_definedRegisters.contains(inst.operands[0].value.reg) && ClassifyRegisterWrite(inst).fills;
+            if (!m_currentFunction->IsConsumedByPhi(inst.operands[0]) && !outlivesLoop && !fillsDeclaration)
                 m_currentFunction->SetVariableName(inst.operands[0].value.reg, inst.operands[0].ssaVersion, funcName);
 
             std::unordered_map<int32_t, std::shared_ptr<FunctionArgumentExpression>> argNames;
@@ -6939,6 +7201,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
             auto fnDecl =
                 Fission::MakeShared<FunctionDeclarationNode>(funcName, duplicatedFunction->numparams, argNames, duplicatedFunction->isvararg, bodyBlock, true);
+            fnDecl->bNative = (duplicatedFunction->flags & LPF_NATIVE_FUNCTION) != 0;
+            fnDecl->bAnonymousInSource = !duplicatedFunction->debugName && !duplicatedFunction->lineinfo.empty();
+            fnDecl->bCapturesSelf = capturesSelf;
             for (const auto &capture : captureActions)
                 fnDecl->capturedNames.insert(capture.upName);
             auto &shared = m_sharedClosures[constantIndex];
@@ -7011,7 +7276,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             const auto localName = activeLocalName(inst, saveWhere);
             // a later write into a by-reference capture assigns the captured local whether or not a debug range opened it
             const bool cellWrite = m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion});
-            if (m_currentFunction->IsConsumedByPhi(saveWhere) || outlivesLoop || cellWrite ||
+            if (m_currentFunction->IsConsumedByPhi(saveWhere) || outlivesLoop || cellWrite || fillsDeclaration ||
                 (m_definedRegisters.contains(saveWhere.value.reg) && (localName || IsParameterRegister(saveWhere.value.reg)))) {
                 if (localName) {
                     m_currentFunction->SetVariableName(saveWhere.value.reg, saveWhere.ssaVersion, *localName);
@@ -7024,16 +7289,14 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 fnDecl->bIsLocalDeclaration = false;
                 // a merged value defined ahead of its merges opens the variable nothing declared yet; inside an arm, the
                 // merge's hoist declares it. `local f = function` would hide a self-reference.
-                if (!cellWrite && (!m_definedRegisters.contains(saveWhere.value.reg) || RegisterHeldOtherVariable(inst, saveWhere)) &&
+                if (!cellWrite && !fillsDeclaration && (!m_definedRegisters.contains(saveWhere.value.reg) || RegisterHeldOtherVariable(inst, saveWhere)) &&
                     !m_hoistedRegisters.contains(saveWhere.value.reg) && DominatesMerges(inst, saveWhere)) {
                     statements.push_back(Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(ResolveVariableName(saveWhere))));
                     m_definedRegisters.insert(saveWhere.value.reg);
                 }
-                statements.push_back(
-                    Fission::MakeShared<AssignmentStatementNode>(
-                        Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(saveWhere))), fnDecl
-                    )
-                );
+                const auto assigned = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(saveWhere)));
+                assigned->identifier->bHeldRegister = fillsDeclaration;
+                statements.push_back(Fission::MakeShared<AssignmentStatementNode>(assigned, fnDecl));
                 break;
             }
 
@@ -7169,7 +7432,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 if (!act.willPropagate)
                     continue;
                 const auto &srcOp = act.capInst->operands[1];
-                m_currentFunction->ssaOverrides[SSARef{static_cast<uint8_t>(srcOp.value.reg), srcOp.ssaVersion}] = act.upName;
+                m_currentFunction->ssaOverrides.Set(SSARef{static_cast<uint8_t>(srcOp.value.reg), srcOp.ssaVersion}, act.upName);
                 if (srcOp.value.reg < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams && IsValidLuauIdent(act.upName))
                     m_currentFunction->SetGlobalName(srcOp.value.reg, act.upName);
                 statements.push_back(
@@ -7231,8 +7494,12 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 );
                 cell->bRetain = true;
                 statements.push_back(cell);
+                // the sink must not shadow a global the closure or its children read
+                std::string sink = "_";
+                while (NamesStringConstant(*proto, sink))
+                    sink += "_";
                 auto read = Fission::MakeShared<VariableDeclarationNode>(
-                    Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>("_")),
+                    Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(sink)),
                     Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(anchor))
                 );
                 read->bRetain = true;
@@ -7266,6 +7533,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 ); // insert vararg.
 
             auto fnDecl = Fission::MakeShared<FunctionDeclarationNode>(funcName, proto->numparams, argNames, proto->isvararg, bodyBlock, true);
+            fnDecl->bNative = (proto->flags & LPF_NATIVE_FUNCTION) != 0;
+            fnDecl->bAnonymousInSource = !proto->debugName && !proto->lineinfo.empty();
+            fnDecl->bCapturesSelf = capturesSelf;
             for (const auto &capture : captureActions)
                 fnDecl->capturedNames.insert(capture.upName);
             if (RenderClosureInPlace(inst, fnDecl, !proto->debugName.has_value(), capturesSelf))
@@ -7288,6 +7558,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // ...also a class method's closure (single use is a NEWCLASSMEMBER value): park it so the
             // class reconstruction can pull the literal into the class body as `function m(self) ... end`.
             const bool outlivesLoop = ReadAfterEnclosingLoop(*m_currentFunction, inst, saveWhere);
+            const bool fillsDeclaration = m_definedRegisters.contains(saveWhere.value.reg) && ClassifyRegisterWrite(inst).fills;
             if (!m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion}) &&
                 (IsSingleUseCallArgument(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion) ||
                  IsSingleUseClassMemberValue(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion))) {
@@ -7301,7 +7572,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             const auto localName = activeLocalName(inst, saveWhere);
             // a later write into a by-reference capture assigns the captured local whether or not a debug range opened it
             const bool cellWrite = m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion});
-            if (m_currentFunction->IsConsumedByPhi(saveWhere) || outlivesLoop || cellWrite ||
+            if (m_currentFunction->IsConsumedByPhi(saveWhere) || outlivesLoop || cellWrite || fillsDeclaration ||
                 (m_definedRegisters.contains(saveWhere.value.reg) && (localName || IsParameterRegister(saveWhere.value.reg)))) {
                 if (localName) {
                     m_currentFunction->SetVariableName(saveWhere.value.reg, saveWhere.ssaVersion, *localName);
@@ -7314,16 +7585,14 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 fnDecl->bIsLocalDeclaration = false;
                 // a merged value defined ahead of its merges opens the variable nothing declared yet; inside an arm, the
                 // merge's hoist declares it. `local f = function` would hide a self-reference.
-                if (!cellWrite && (!m_definedRegisters.contains(saveWhere.value.reg) || RegisterHeldOtherVariable(inst, saveWhere)) &&
+                if (!cellWrite && !fillsDeclaration && (!m_definedRegisters.contains(saveWhere.value.reg) || RegisterHeldOtherVariable(inst, saveWhere)) &&
                     !m_hoistedRegisters.contains(saveWhere.value.reg) && DominatesMerges(inst, saveWhere)) {
                     statements.push_back(Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(ResolveVariableName(saveWhere))));
                     m_definedRegisters.insert(saveWhere.value.reg);
                 }
-                statements.push_back(
-                    Fission::MakeShared<AssignmentStatementNode>(
-                        Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(saveWhere))), fnDecl
-                    )
-                );
+                const auto assigned = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(saveWhere)));
+                assigned->identifier->bHeldRegister = fillsDeclaration;
+                statements.push_back(Fission::MakeShared<AssignmentStatementNode>(assigned, fnDecl));
                 break;
             }
 
@@ -7384,9 +7653,16 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             if (isNewDef && val && val->nodeKind == ASTNodeKind::VarArgExpression)
                 std::static_pointer_cast<VarArgExpression>(val)->bAdjustToOne = false;
 
-            if (isNewDef)
-                statements.push_back(Fission::MakeShared<VariableDeclarationNode>(target, val));
-            else {
+            if (isNewDef) {
+                auto declaration = Fission::MakeShared<VariableDeclarationNode>(target, val);
+                declaration->declRegister = inst.operands[0].value.reg;
+                if (inst.operands[1].type == LiftedOperandType::Register && inst.operands[1].value.reg > inst.operands[0].value.reg)
+                    if (const auto *call = m_currentFunction->GetDefinition(inst.operands[1]);
+                        call && (call->operation == LiftedOperation::CALL || call->operation == LiftedOperation::CALLFB) && call->operands.size() > 2 &&
+                        call->operands[2].value.imm.n == 2)
+                        declaration->listTemp = inst.operands[1].value.reg;
+                statements.push_back(declaration);
+            } else {
                 auto assignment = Fission::MakeShared<AssignmentStatementNode>(target, val);
                 assignment->bFromCallTemp = NodeCast<CallExpressionNode>(val) || NodeCast<NameCallExpressionNode>(val);
                 statements.push_back(assignment);
@@ -7433,193 +7709,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
             const auto *def = m_currentFunction->GetDefinition(inst.operands[0]);
             if (def == &inst) {
-                auto isDefined = m_definedRegisters.contains(inst.operands[0].value.reg);
-                // Without debug locals a recycled register keeps its old name. When the previous
-                // value is dead and never captured, a fresh constructor is a new binding, not a
-                // write to the old local: declaring it keeps `local t = {}` from becoming `t = {}`
-                // and attaching the following method stores to the stale value. Any value is a new binding when
-                // the old one lived in a loop (or drove a `for`) that has ended: its scope freed the register.
-                const bool constructor = inst.operation == LiftedOperation::NEWTABLE || inst.operation == LiftedOperation::DUPTABLE;
-                bool freshLocal = false, fillsDeclaration = false;
-                if (isDefined) {
-                    const auto current = SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
-                    const int32_t here = BlockOf(&inst);
-                    const auto endedScope = [&](const SSARef &ref, const auto &users) {
-                        if (std::ranges::any_of(users, [](const LiftedInstruction *user) {
-                                return user->operation == LiftedOperation::FORGPREP || user->operation == LiftedOperation::FORGPREP_NEXT ||
-                                       user->operation == LiftedOperation::FORGPREP_INEXT || user->operation == LiftedOperation::FORNPREP;
-                            }))
-                            return true;
-                        const auto *definition = m_currentFunction->GetDefinition({LiftedOperandType::Register, {ref.regIndex}, ref.version});
-                        const int32_t there = definition ? BlockOf(definition) : -1;
-                        if (there < 0 || here < 0)
-                            return false;
-                        const auto &outer = m_loopsOfBlock[here];
-                        return std::ranges::any_of(m_loopsOfBlock[there], [&](uint32_t loop) { return std::ranges::find(outer, loop) == outer.end(); });
-                    };
-                    // reads the register's old value anywhere in this statement's expression; an inlined step of the same
-                    // expression parked in the register (`r = t[k]; r = r.f`) is the new value under construction
-                    const auto readsInExpression = [&](const auto &self, const LiftedInstruction *node, int depth) -> bool {
-                        for (size_t i = 1; i < node->operands.size(); ++i) {
-                            const auto &operand = node->operands[i];
-                            if (operand.type != LiftedOperandType::Register)
-                                continue;
-                            const auto *input = m_currentFunction->GetDefinition(operand);
-                            const bool inlined = depth < 32 && input && input != node && input->instructionIndex < node->instructionIndex && ShouldInline(input);
-                            if (operand.value.reg == current.regIndex && !inlined)
-                                return true;
-                            if (inlined && self(self, input, depth + 1))
-                                return true;
-                        }
-                        return false;
-                    };
-                    const bool readsOld = readsInExpression(readsInExpression, &inst, 0);
-                    bool startsNewBinding = constructor || (!readsOld && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() &&
-                                                            current.regIndex >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams);
-                    bool scopeEnded = constructor;
-                    // O1+ hands a dead, uncaptured local's register to the next single `local` of its block whose
-                    // statement starts after the last read; a write that post-dominates every older value is that local
-                    // `here` is on the old value's main line: a path that skips it only ever leaves (a guard's return), never rejoins
-                    const auto mainLine = [&](int32_t there) {
-                        if (there == here || NearestCommonPostDominator(there, here) == here)
-                            return true;
-                        const auto &blocks = m_currentFunction->basicBlocks;
-                        if (blocks.size() > 4096)
-                            return false;
-                        const auto reach = [&](int32_t from, int32_t avoid) {
-                            std::vector<bool> seen(blocks.size(), false);
-                            std::vector<int32_t> stack{from};
-                            seen[from] = true;
-                            while (!stack.empty()) {
-                                const int32_t at = stack.back();
-                                stack.pop_back();
-                                for (const uint32_t next : blocks[at].successors)
-                                    if (next < blocks.size() && static_cast<int32_t>(next) != avoid && !seen[next]) {
-                                        seen[next] = true;
-                                        stack.push_back(static_cast<int32_t>(next));
-                                    }
-                            }
-                            return seen;
-                        };
-                        const auto skipping = reach(there, here), after = reach(here, -1);
-                        for (size_t b = 0; b < blocks.size(); ++b)
-                            if (skipping[b] && after[b])
-                                return false;
-                        return true;
-                    };
-                    bool reusedDeadLocal = !constructor && here >= 0 && !readsOld;
-                    for (const auto &ref : UserRefsOfRegister(current.regIndex)) {
-                        if (!reusedDeadLocal)
-                            break;
-                        if (ref.version >= current.version)
-                            continue;
-                        const auto &users = m_currentFunction->users.find(ref)->second;
-                        const auto *definition = m_currentFunction->GetDefinition({LiftedOperandType::Register, {ref.regIndex}, ref.version});
-                        const int32_t there = definition ? BlockOf(definition) : -1;
-                        reusedDeadLocal = there >= 0 && m_loopsOfBlock[there] == m_loopsOfBlock[here] && mainLine(there) &&
-                                          std::ranges::none_of(users, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::CAPTURE; });
-                    }
-                    for (const auto &ref : UserRefsOfRegister(current.regIndex)) {
-                        if (!startsNewBinding)
-                            break;
-                        if (ref.version >= current.version)
-                            continue;
-                        const auto &users = m_currentFunction->users.find(ref)->second;
-                        if (m_referenceCapturedValues.contains(ref)) {
-                            startsNewBinding = false;
-                            break;
-                        }
-                        if (const auto &span = UserSpanOf(ref, users); span.lastIndex > inst.instructionIndex || (!constructor && span.phi))
-                            startsNewBinding = false;
-                        scopeEnded = scopeEnded || reusedDeadLocal || endedScope(ref, users);
-                    }
-                    if (startsNewBinding && scopeEnded && !constructor)
-                        if (const auto users = m_currentFunction->users.find(current); users != m_currentFunction->users.end())
-                            startsNewBinding = std::ranges::none_of(users->second, [&](const LiftedInstruction *user) {
-                                if (user->operation != LiftedOperation::PHI)
-                                    return false;
-                                // a loop the new local enters carries it; any other merge is a branchy expression temp
-                                if (!reusedDeadLocal)
-                                    return true;
-                                const auto &blocks = m_currentFunction->basicBlocks;
-                                const auto merge = std::ranges::find_if(blocks, [&](const BasicBlock &candidate) {
-                                    return !candidate.phiNodes.empty() && user >= candidate.phiNodes.data() &&
-                                           user < candidate.phiNodes.data() + candidate.phiNodes.size();
-                                });
-                                return merge == blocks.end() || m_loopsOfBlock[merge->dwBlockId] == m_loopsOfBlock[here] ||
-                                       std::ranges::any_of(user->operands.begin() + 1, user->operands.end(), [&](const LiftedOperand &input) {
-                                           return input.type == LiftedOperandType::Register && input.ssaVersion < current.version;
-                                       });
-                            });
-                    // a merge joining an older value with one written here or below spans this write: the constructor
-                    // assigns that variable (e.g. a loop accumulator) rather than declaring a new one
-                    if (startsNewBinding && constructor && here >= 0)
-                        for (const auto &candidate : m_currentFunction->basicBlocks) {
-                            for (const auto &phi : candidate.phiNodes) {
-                                if (phi.operands.empty() || phi.operands[0].value.reg != current.regIndex || !m_livePhis.contains(&phi))
-                                    continue;
-                                bool older = false, below = false;
-                                for (size_t k = 1; k < phi.operands.size(); ++k) {
-                                    const auto &input = phi.operands[k];
-                                    if (input.type != LiftedOperandType::Register || input.ssaVersion == 0)
-                                        continue;
-                                    if (input.ssaVersion < current.version)
-                                        older = true;
-                                    else if (const auto *definition = m_currentFunction->GetDefinition(input))
-                                        below = below || BlockDominates(here, DefinitionBlock(definition));
-                                }
-                                if (older && below) {
-                                    startsNewBinding = false;
-                                    break;
-                                }
-                            }
-                            if (!startsNewBinding)
-                                break;
-                        }
-                    if ((startsNewBinding && scopeEnded) ||
-                        (OnlyBoundsNumericFor(inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg)))
-                        isDefined = false;
-                    freshLocal = startsNewBinding && reusedDeadLocal;
-                    // a write assigns an enclosing local only when one of the register's older named values is defined
-                    // where control always passes first; older values in sibling arms belonged to locals whose scopes closed
-                    if (here >= 0 && !readsOld && current.regIndex >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams &&
-                        m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() && !OlderLocalEncloses(current, here)) {
-                        isDefined = false;
-                        freshLocal = true;
-                    }
-                    // a CLOSEUPVALS just ahead in this block ended the captured local's scope; the register holds a new local
-                    if (here >= 0 && !readsOld && m_capturedRegisters.contains(current.regIndex)) {
-                        const int32_t head = m_currentFunction->basicBlocks[here].lpHead->instructionIndex;
-                        for (const auto &[closeAt, lowest] : m_currentFunction->lpLiftedFunction->upvalueCloses) {
-                            if (closeAt >= inst.instructionIndex)
-                                break;
-                            if (closeAt < head || lowest > current.regIndex)
-                                continue;
-                            const bool liveAfter = std::ranges::any_of(m_currentFunction->users, [&](const auto &entry) {
-                                return entry.first.regIndex == current.regIndex && entry.first.version < current.version &&
-                                       std::ranges::any_of(entry.second, [&](const LiftedInstruction *user) {
-                                           if (user->operation != LiftedOperation::PHI)
-                                               return user->instructionIndex > closeAt;
-                                           const int32_t merge = DefinitionBlock(user);
-                                           return merge < 0 || !m_currentFunction->basicBlocks[merge].lpHead ||
-                                                  m_currentFunction->basicBlocks[merge].lpHead->instructionIndex > closeAt;
-                                       });
-                            });
-                            if (!liveAfter) {
-                                isDefined = false;
-                                freshLocal = true;
-                            }
-                            break;
-                        }
-                    }
-                    // the bare `local` an unread nil load declared is the variable this write fills
-                    if (UnreadNilDeclaration(here >= 0 ? ReachingDefinition(current, here)
-                                                       : m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, current.version - 1}))) {
-                        isDefined = true;
-                        freshLocal = false;
-                        fillsDeclaration = true;
-                    }
-                }
+                const auto write = ClassifyRegisterWrite(inst);
+                auto isDefined = write.defined;
+                const bool freshLocal = write.fresh, fillsDeclaration = write.fills;
                 // `x = x op y` over one register whose old value stands as its own statement updates that local
                 if (const char *symbol = BinaryOperatorSymbol(inst.operation);
                     symbol && std::string_view(symbol) != "and" && std::string_view(symbol) != "or" && isDefined && inst.operands.size() > 2 &&
@@ -7631,11 +7723,14 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         // the captured cell's other writes carry the name this update gives up
                         if (const auto cell = overrides.find(updated); cell != overrides.end() && m_referenceCapturedValues.contains(updated) && cell->second != name) {
                             const std::string replaced = cell->second;
-                            for (auto &[ref, other] : overrides)
+                            std::vector<SSARef> holding;
+                            for (const auto &[ref, other] : overrides)
                                 if (ref.regIndex == updated.regIndex && other == replaced)
-                                    other = name;
+                                    holding.push_back(ref);
+                            for (const auto &ref : holding)
+                                overrides.Set(ref, name);
                         }
-                        overrides[updated] = std::move(name);
+                        overrides.Set(updated, name);
                     }
                 auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(inst.operands[0])));
                 target->identifier->bHeldRegister = fillsDeclaration;
@@ -7651,12 +7746,14 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
                 const bool isParameterWrite = inst.operands[0].value.reg < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams;
                 if ((inst.operands[0].ssaVersion <= 1 && !isParameterWrite && !m_hoistedRegisters.contains(inst.operands[0].value.reg)) ||
-                    (!isDefined && (freshLocal || !AssignsCapturedOrphan(inst))) || DeclaresLocal(inst, inst.operands[0])) {
+                    (!isDefined && (freshLocal || !AssignsCapturedOrphan(inst) || UnreadNilDeclaration(&inst))) || DeclaresLocal(inst, inst.operands[0])) {
                     const auto users = m_currentFunction->users.find({inst.operands[0].value.reg, inst.operands[0].ssaVersion});
                     const bool unreadNil = inst.operation == LiftedOperation::LOAD && inst.operands.size() > 1 &&
                                            inst.operands[1].type == LiftedOperandType::ImmediateNil &&
-                                           (users == m_currentFunction->users.end() || users->second.empty());
+                                           (users == m_currentFunction->users.end() ||
+                                            std::ranges::all_of(users->second, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::CAPTURE; }));
                     auto declaration = Fission::MakeShared<VariableDeclarationNode>(target, unreadNil ? nullptr : val);
+                    declaration->declRegister = inst.operands[0].value.reg;
                     if (const auto typed = m_currentFunction->typedLocalInitializers.find({inst.instructionIndex, inst.operands[0].value.reg});
                         typed != m_currentFunction->typedLocalInitializers.end())
                         declaration->type = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(typed->second));
@@ -7693,6 +7790,203 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
     return statements;
 }
 
+// how a write to a register reads against the register's older values: `defined` while it assigns the local they hold, `fresh`
+// when it declares a new one in a dead local's register, `fills` when it fills a bare `local` declared ahead
+ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstruction &inst) {
+    auto isDefined = m_definedRegisters.contains(inst.operands[0].value.reg);
+    // Without debug locals a recycled register keeps its old name. When the previous
+    // value is dead and never captured, a fresh constructor is a new binding, not a
+    // write to the old local: declaring it keeps `local t = {}` from becoming `t = {}`
+    // and attaching the following method stores to the stale value. Any value is a new binding when
+    // the old one lived in a loop (or drove a `for`) that has ended: its scope freed the register.
+    const bool constructor = inst.operation == LiftedOperation::NEWTABLE || inst.operation == LiftedOperation::DUPTABLE;
+    bool freshLocal = false, fillsDeclaration = false;
+    if (isDefined) {
+        const auto current = SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
+        const int32_t here = BlockOf(&inst);
+        // reads the register's old value anywhere in this statement's expression; an inlined step of the same
+        // expression parked in the register (`r = t[k]; r = r.f`) is the new value under construction
+        const auto readsInExpression = [&](const auto &self, const LiftedInstruction *node, int depth) -> bool {
+            const auto reads = [&](const LiftedOperand &operand) {
+                const auto *input = m_currentFunction->GetDefinition(operand);
+                const bool inlined = depth < 32 && input && input != node && input->instructionIndex < node->instructionIndex && ShouldInline(input);
+                return (operand.value.reg == current.regIndex && !inlined) || (inlined && self(self, input, depth + 1));
+            };
+            for (size_t i = 1; i < node->operands.size(); ++i)
+                if (node->operands[i].type == LiftedOperandType::Register && reads(node->operands[i]))
+                    return true;
+            // call arguments are implicit uses of the registers above the callee
+            if ((node->operation == LiftedOperation::CALL || node->operation == LiftedOperation::CALLFB) && m_currentFunction->implicitUses.contains(node)) {
+                const auto &versions = m_currentFunction->implicitUses.at(node);
+                for (size_t k = 0; k < versions.size(); ++k) {
+                    LiftedOperand argument = node->operands[0];
+                    argument.value.reg = static_cast<uint8_t>(node->operands[0].value.reg + 1 + k);
+                    argument.ssaVersion = versions[k];
+                    if (reads(argument))
+                        return true;
+                }
+            }
+            return false;
+        };
+        const bool readsOld = readsInExpression(readsInExpression, &inst, 0);
+        bool startsNewBinding = constructor || (!readsOld && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() &&
+                                                current.regIndex >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams);
+        bool scopeEnded = constructor;
+        // O1+ hands a dead, uncaptured local's register to the next single `local` of its block whose
+        // statement starts after the last read; a write that post-dominates every older value is that local
+        // `here` is on the old value's main line: a path that skips it only ever leaves (a guard's return), never rejoins
+        std::optional<std::vector<bool>> afterHere;
+        const auto mainLine = [&](int32_t there) {
+            if (there == here || NearestCommonPostDominator(there, here) == here)
+                return true;
+            const auto &blocks = m_currentFunction->basicBlocks;
+            if (blocks.size() > 4096)
+                return false;
+            // floods from `from` avoiding `avoid`; stops early once `hit` accepts a reached block
+            const auto reach = [&](int32_t from, int32_t avoid, const auto &hit) {
+                std::vector<bool> seen(blocks.size(), false);
+                std::vector<int32_t> stack{from};
+                seen[from] = true;
+                if (hit(from))
+                    return std::pair{true, std::move(seen)};
+                while (!stack.empty()) {
+                    const int32_t at = stack.back();
+                    stack.pop_back();
+                    for (const uint32_t next : blocks[at].successors)
+                        if (next < blocks.size() && static_cast<int32_t>(next) != avoid && !seen[next]) {
+                            seen[next] = true;
+                            if (hit(static_cast<int32_t>(next)))
+                                return std::pair{true, std::move(seen)};
+                            stack.push_back(static_cast<int32_t>(next));
+                        }
+                }
+                return std::pair{false, std::move(seen)};
+            };
+            if (!afterHere)
+                afterHere = reach(here, -1, [](int32_t) { return false; }).second;
+            // a block reached both skipping `here` and after it rejoins the line
+            return !reach(there, here, [&](int32_t block) { return static_cast<bool>((*afterHere)[block]); }).first;
+        };
+        const auto &history = OlderValuesOf(current.regIndex);
+        const size_t olderCount = static_cast<size_t>(std::ranges::lower_bound(history.versions, current.version) - history.versions.begin());
+        bool reusedDeadLocal = !constructor && here >= 0 && !readsOld;
+        if (reusedDeadLocal && olderCount > 0) {
+            reusedDeadLocal = !history.prefix[olderCount - 1].captured;
+            for (const auto &[first, there] : history.blocks) {
+                if (first >= olderCount || !reusedDeadLocal)
+                    break;
+                reusedDeadLocal = there >= 0 && m_loopsOfBlock[there] == m_loopsOfBlock[here] && mainLine(there);
+            }
+        }
+        if (startsNewBinding && olderCount > 0) {
+            const auto &summary = history.prefix[olderCount - 1];
+            if (summary.referenceCaptured || summary.lastIndex > inst.instructionIndex || (!constructor && summary.phi))
+                startsNewBinding = false;
+            // an older value drove a `for`, or lived in a loop that does not hold this write
+            scopeEnded = scopeEnded || reusedDeadLocal || summary.forPrep;
+            if (!scopeEnded && here >= 0) {
+                const auto &outer = m_loopsOfBlock[here];
+                for (const auto &[first, loop] : history.loops) {
+                    if (first >= olderCount)
+                        break;
+                    if (std::ranges::find(outer, loop) == outer.end()) {
+                        scopeEnded = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (startsNewBinding && scopeEnded && !constructor)
+            if (const auto users = m_currentFunction->users.find(current); users != m_currentFunction->users.end())
+                startsNewBinding = std::ranges::none_of(users->second, [&](const LiftedInstruction *user) {
+                    if (user->operation != LiftedOperation::PHI)
+                        return false;
+                    // a loop the new local enters carries it; any other merge is a branchy expression temp
+                    if (!reusedDeadLocal)
+                        return true;
+                    const auto merge = Phis().blockOf.find(user);
+                    return merge == Phis().blockOf.end() || m_loopsOfBlock[merge->second] == m_loopsOfBlock[here] ||
+                           std::ranges::any_of(user->operands.begin() + 1, user->operands.end(), [&](const LiftedOperand &input) {
+                               return input.type == LiftedOperandType::Register && input.ssaVersion < current.version;
+                           });
+                });
+        // a merge joining an older value with one written here or below spans this write: the constructor
+        // assigns that variable (e.g. a loop accumulator) rather than declaring a new one
+        if (startsNewBinding && constructor && here >= 0)
+            if (const auto merges = Phis().byOutput.find(current.regIndex); merges != Phis().byOutput.end())
+                for (const auto &entry : merges->second) {
+                    const auto &phi = *entry.second;
+                    if (!m_livePhis.contains(&phi))
+                        continue;
+                    bool older = false, below = false;
+                    for (size_t k = 1; k < phi.operands.size(); ++k) {
+                        const auto &input = phi.operands[k];
+                        if (input.type != LiftedOperandType::Register || input.ssaVersion == 0)
+                            continue;
+                        if (input.ssaVersion < current.version)
+                            older = true;
+                        else if (const auto *definition = m_currentFunction->GetDefinition(input))
+                            below = below || BlockDominates(here, DefinitionBlock(definition));
+                    }
+                    if (older && below) {
+                        startsNewBinding = false;
+                        break;
+                    }
+                }
+        if ((startsNewBinding && scopeEnded) ||
+            (OnlyBoundsNumericFor(inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg)))
+            isDefined = false;
+        freshLocal = startsNewBinding && reusedDeadLocal;
+        // a write assigns an enclosing local only when one of the register's older named values is defined
+        // where control always passes first; older values in sibling arms belonged to locals whose scopes closed
+        if (here >= 0 && !readsOld && current.regIndex >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams &&
+            m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() && !OlderLocalEncloses(current, here)) {
+            isDefined = false;
+            freshLocal = true;
+        }
+        // a CLOSEUPVALS just ahead in this block ended the captured local's scope; the register holds a new local
+        if (here >= 0 && !readsOld && m_capturedRegisters.contains(current.regIndex)) {
+            const int32_t head = m_currentFunction->basicBlocks[here].lpHead->instructionIndex;
+            for (const auto &[closeAt, lowest] : m_currentFunction->lpLiftedFunction->upvalueCloses) {
+                if (closeAt >= inst.instructionIndex)
+                    break;
+                if (closeAt < head || lowest > current.regIndex)
+                    continue;
+                const bool liveAfter = std::ranges::any_of(m_currentFunction->users, [&](const auto &entry) {
+                    return entry.first.regIndex == current.regIndex && entry.first.version < current.version &&
+                           std::ranges::any_of(entry.second, [&](const LiftedInstruction *user) {
+                               if (user->operation != LiftedOperation::PHI)
+                                   return user->instructionIndex > closeAt;
+                               const int32_t merge = DefinitionBlock(user);
+                               return merge < 0 || !m_currentFunction->basicBlocks[merge].lpHead ||
+                                      m_currentFunction->basicBlocks[merge].lpHead->instructionIndex > closeAt;
+                           });
+                });
+                if (!liveAfter) {
+                    isDefined = false;
+                    freshLocal = true;
+                }
+                break;
+            }
+        }
+        const auto *reaching = here >= 0 ? ReachingDefinition(current, here)
+                                         : m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, current.version - 1});
+        // the bare `local` an unread nil load declared is the variable this write fills
+        if (UnreadNilDeclaration(reaching)) {
+            isDefined = true;
+            freshLocal = false;
+            fillsDeclaration = true;
+        } else if (reaching && reaching->operation == LiftedOperation::LOAD && reaching->operands.size() > 1 &&
+                   reaching->operands[1].type != LiftedOperandType::Register && reaching->operands[1].type != LiftedOperandType::ImmediateNil &&
+                   m_currentFunction->UseCount({reaching->operands[0].value.reg, reaching->operands[0].ssaVersion}) == 0 && !readsOld) {
+            // a constant local nothing reads or writes compiles to nothing: the store the bytecode kept is one this write reassigns
+            isDefined = true;
+            freshLocal = false;
+        }
+    }
+    return {isDefined, freshLocal, fillsDeclaration};
+}
+
 bool ASTLifter::CanReach(uint32_t start, uint32_t target, uint32_t stopBlock, const boost::unordered_flat_set<uint32_t> &visitedScopes) {
     if (start == target)
         return true;
@@ -7705,29 +7999,48 @@ bool ASTLifter::CanReach(uint32_t start, uint32_t target, uint32_t stopBlock, co
     if (start >= blocks.size() || target >= blocks.size())
         return false;
 
+    // a path down to the target takes some edge from above it to it or below
+    if (m_cfBackCoverBlocks != blocks.data() || m_cfBackCover.size() != blocks.size() + 1) {
+        m_cfBackCoverBlocks = blocks.data();
+        m_cfBackCover.assign(blocks.size() + 1, 0);
+        for (const auto &block : blocks)
+            for (const uint32_t succ : block.successors)
+                if (succ < block.dwBlockId && block.dwBlockId < blocks.size()) {
+                    ++m_cfBackCover[succ];
+                    --m_cfBackCover[block.dwBlockId];
+                }
+        for (size_t at = 1; at < m_cfBackCover.size(); ++at)
+            m_cfBackCover[at] += m_cfBackCover[at - 1];
+    }
+    if (start > target && m_cfBackCover[target] == 0)
+        return false;
+
     // When the stop dominates the target (a loop header above its latch, queried for every
     // while header), search backward from the target: the barrier cuts the region to the loop
     // body, while forward search scans downstream to the 5000-block cap per loop. Reversal
     // keeps the answer: the same edges are skipped (a latch's back-edge either way) and the
     // same barriers apply.
-    bool reverse = false;
-    if (stopBlock < blocks.size() && stopBlock != target) {
-        if (!m_dominators)
-            m_dominators = AnalyzeDenominators(*m_currentFunction);
-        for (int32_t cursor = static_cast<int32_t>(target); cursor >= 0;) {
-            if (cursor == static_cast<int32_t>(stopBlock)) {
-                reverse = true;
-                break;
-            }
-            const auto it = m_dominators->find(cursor);
-            if (it == m_dominators->end() || it->second.idom == cursor)
-                break;
-            cursor = it->second.idom;
-        }
+    const bool reverse = stopBlock < blocks.size() && stopBlock != target &&
+                         BlockDominates(static_cast<int32_t>(stopBlock), static_cast<int32_t>(target));
+
+    if (m_cfReachMarks.size() < blocks.size())
+        m_cfReachMarks.resize(blocks.size(), 0);
+    if (++m_cfReachStamp == 0) {
+        std::ranges::fill(m_cfReachMarks, 0);
+        m_cfReachStamp = 1;
     }
+    const uint32_t stamp = m_cfReachStamp;
+    size_t visitedCount = 0;
+    // marks `id` visited; false when it already was
+    const auto visit = [&](uint32_t id) {
+        if (m_cfReachMarks[id] == stamp)
+            return false;
+        m_cfReachMarks[id] = stamp;
+        ++visitedCount;
+        return true;
+    };
 
     if (reverse) {
-        boost::unordered_flat_set<uint32_t> visited;
         std::vector<uint32_t> pending{target};
         while (!pending.empty()) {
             const uint32_t curr = pending.back();
@@ -7736,9 +8049,9 @@ bool ASTLifter::CanReach(uint32_t start, uint32_t target, uint32_t stopBlock, co
                 return true;
             if (curr == stopBlock || curr >= blocks.size())
                 continue;
-            if (visited.size() > 5000)
+            if (visitedCount > 5000)
                 return false;
-            if (!visited.insert(curr).second)
+            if (!visit(curr))
                 continue;
             for (const uint32_t prev : blocks[curr].predecessors) {
                 if (prev >= blocks.size())
@@ -7754,10 +8067,9 @@ bool ASTLifter::CanReach(uint32_t start, uint32_t target, uint32_t stopBlock, co
     }
 
     std::queue<uint32_t> q;
-    boost::unordered_flat_set<uint32_t> visited;
 
     q.push(start);
-    visited.insert(start);
+    visit(start);
 
     while (!q.empty()) {
         uint32_t curr = q.front();
@@ -7768,7 +8080,7 @@ bool ASTLifter::CanReach(uint32_t start, uint32_t target, uint32_t stopBlock, co
         if (curr == stopBlock)
             continue;
 
-        if (visited.size() > 5000)
+        if (visitedCount > 5000)
             return false;
 
         const auto &block = m_currentFunction->basicBlocks[curr];
@@ -7780,10 +8092,8 @@ bool ASTLifter::CanReach(uint32_t start, uint32_t target, uint32_t stopBlock, co
             if (visitedScopes.contains(succ))
                 continue;
 
-            if (!visited.contains(succ)) {
-                visited.insert(succ);
+            if (visit(succ))
                 q.push(succ);
-            }
         }
     }
     return false;
@@ -7824,25 +8134,27 @@ void ASTLifter::SeedEnclosingNames(AnalyzedFunction &target) {
         else
             add(std::format("v{}", reg));
     }
-    for (const auto &[ref, name] : m_currentFunction->ssaOverrides)
-        if (m_definedRegisters.contains(ref.regIndex))
-            add(name);
     added.resize(count);
 
     auto &seed = m_enclosingSeed;
     const auto &enclosing = m_currentFunction->enclosingNames;
     if (seed.flattenedFrom != enclosing.names || seed.flattenedVersions != enclosing.versions || seed.flattenedLimit != enclosing.limit ||
-        seed.flattenedDefined != enclosing.defined) {
+        seed.flattenedDefined != enclosing.defined || seed.flattenedOverrides != enclosing.overrides ||
+        seed.flattenedOverridesLimit != enclosing.overridesLimit) {
         seed.flattenedFrom = enclosing.names;
         seed.flattenedVersions = enclosing.versions;
         seed.flattenedLimit = enclosing.limit;
         seed.flattenedDefined = enclosing.defined;
-        if (enclosing.versions) {
+        seed.flattenedOverrides = enclosing.overrides;
+        seed.flattenedOverridesLimit = enclosing.overridesLimit;
+        if (enclosing.versions || enclosing.overrides) {
             auto flattened = enclosing.names ? std::make_shared<boost::unordered_flat_set<std::string>>(*enclosing.names)
                                              : std::make_shared<boost::unordered_flat_set<std::string>>();
-            for (const auto &[name, _] : enclosing.versions->holders)
-                if (enclosing.versions->Visible(name, enclosing.defined, enclosing.limit))
-                    flattened->insert(name);
+            for (const auto &[index, limit] : {std::pair{enclosing.versions.get(), enclosing.limit}, std::pair{enclosing.overrides.get(), enclosing.overridesLimit}})
+                if (index)
+                    for (const auto &[name, _] : index->holders)
+                        if (index->Visible(name, enclosing.defined, limit))
+                            flattened->insert(name);
             seed.flattened = std::move(flattened);
         } else
             seed.flattened = enclosing.names;
@@ -7862,4 +8174,6 @@ void ASTLifter::SeedEnclosingNames(AnalyzedFunction &target) {
         if (reg >= 0 && reg < 256)
             target.enclosingNames.defined.set(reg);
     target.enclosingNames.limit = m_currentFunction->variableNameIndex ? m_currentFunction->variableNameIndex->stamp : 0;
+    target.enclosingNames.overrides = m_currentFunction->ssaOverrides.Index();
+    target.enclosingNames.overridesLimit = target.enclosingNames.overrides ? target.enclosingNames.overrides->stamp : 0;
 }

@@ -11,29 +11,93 @@
 #include "Rewriters/ScopeAwareRenamer.hpp"
 #include "SourceGenerator/Generator.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 class ShortCircuitFolder : public ASTRewriter {
+  public:
+    // `constantOperands`: the chunk was compiled at O1+, where `x or K` takes ORK
+    explicit ShortCircuitFolder(bool constantOperands = true) : m_constantOperands(constantOperands) {}
+
   protected:
+    bool m_constantOperands;
+
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        m_rendered.clear();
         for (size_t i = 0; i < stmts.size();) {
-            if (TryFoldSharedTailIf(stmts, i))
+            if (TryFoldSharedTailIf(stmts, i)) {
+                m_rendered.clear(); // the fold rewrote and dropped statements
+                continue;           // folded in place; re-check the same index
+            }
+            if (i + 1 < stmts.size() && TryFoldAt(stmts, i)) {
+                m_rendered.clear();
                 continue; // folded in place; re-check the same index
-            if (i + 1 < stmts.size() && TryFoldAt(stmts, i))
-                continue; // folded in place; re-check the same index
-            if (i + 1 < stmts.size() && TryFoldGuardedValue(stmts, i))
+            }
+            if (i + 1 < stmts.size() && TryFoldGuardedValue(stmts, i)) {
+                m_rendered.clear();
                 continue;
-            if (i + 1 < stmts.size() && TryFoldPresetBoolean(stmts, i))
+            }
+            if (i + 1 < stmts.size() && TryFoldPresetBoolean(stmts, i)) {
+                m_rendered.clear();
                 continue;
+            }
             ++i;
         }
     }
 
   private:
+    // rendered text is only an equality key; the pinned key keeps a folded-away node's address from answering for a
+    // new one, and a successful fold drops the entries it rewrote
+    std::unordered_map<const Statement *, std::pair<std::shared_ptr<Statement>, std::string>> m_rendered;
+
+    static const std::string &EmptyText() {
+        static const std::string empty;
+        return empty;
+    }
+
+    template <typename Node> const std::string &Rendered(const std::shared_ptr<Node> &node) {
+        if (!node)
+            return EmptyText();
+        const auto key = static_cast<const Statement *>(node.get());
+        if (const auto cached = m_rendered.find(key); cached != m_rendered.end())
+            return cached->second.second;
+        SourceGenerator generator;
+        node->Accept(&generator);
+        return m_rendered.emplace(key, std::pair<std::shared_ptr<Statement>, std::string>{node, generator.buffer.str()}).first->second.second;
+    }
+
+    // the statement list renders as the concatenation of its statements, so compare that text without rebuilding it;
+    // the common mismatch is the first byte of the first differing statement
+    bool StatementsEqual(const std::span<const std::shared_ptr<Statement>> a, const std::span<const std::shared_ptr<Statement>> b) {
+        size_t i = 0, j = 0, offsetA = 0, offsetB = 0;
+        while (true) {
+            while (i < a.size() && offsetA == Rendered(a[i]).size()) {
+                ++i;
+                offsetA = 0;
+            }
+            while (j < b.size() && offsetB == Rendered(b[j]).size()) {
+                ++j;
+                offsetB = 0;
+            }
+            if (i == a.size() || j == b.size())
+                return i == a.size() && j == b.size();
+            const std::string_view textA(Rendered(a[i])), textB(Rendered(b[j]));
+            const size_t length = std::min(textA.size() - offsetA, textB.size() - offsetB);
+            if (textA.substr(offsetA, length) != textB.substr(offsetB, length))
+                return false;
+            offsetA += length;
+            offsetB += length;
+        }
+    }
+
     // whether every path through `body` writes `name` before reading it. Folding a guard turns the
     // store before it into a conditional store, so the store must be unobservable on the path that
     // skips it; requiring it first on every path (and into a constant) proves that.
@@ -56,7 +120,7 @@ class ShortCircuitFolder : public ASTRewriter {
     // once per nesting level, so an and/or chain duplicates its tail exponentially. When A only
     // stores a constant that T always overwrites first, collapsing the two tests preserves the
     // store on every path that can observe it: `if C1 and C2 then A else T end`.
-    static bool TryFoldSharedTailIf(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
+    bool TryFoldSharedTailIf(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
         auto outer = NodeCast<IfStatementNode>(stmts[i]);
         if (!outer || !outer->thenBranch || !outer->elseBranch)
             return false;
@@ -65,7 +129,7 @@ class ShortCircuitFolder : public ASTRewriter {
         return TryFoldArm(*outer, true);
     }
 
-    static bool TryFoldArm(IfStatementNode &outer, bool negated) {
+    bool TryFoldArm(IfStatementNode &outer, bool negated) {
         auto actionArm = negated ? outer.elseBranch : outer.thenBranch;
         auto tailArm = negated ? outer.thenBranch : outer.elseBranch;
         if (!actionArm || !tailArm)
@@ -114,6 +178,19 @@ class ShortCircuitFolder : public ASTRewriter {
                AsLiteral<IntegerLiteralNode>(expr) || AsLiteral<StringLiteralNode>(expr);
     }
 
+    static bool ConditionFast(const std::shared_ptr<Expression> &expr) { return IsConditionFast(expr); }
+
+    // `if [not] name then name = ... end`: the chain goes on, so the fold's left side is a condition
+    static bool GuardsName(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        const auto guard = NodeCast<IfStatementNode>(statement);
+        if (!guard || !guard->thenBranch || guard->thenBranch->body.size() != 1)
+            return false;
+        auto tested = guard->condition;
+        if (const auto negated = NodeCast<UnaryExpressionNode>(tested); negated && negated->op == "not ")
+            tested = negated->operand;
+        return SimpleIdentName(tested).value_or("") == name && AsAssignToVar(guard->thenBranch->body.front(), name);
+    }
+
     static std::optional<std::string> SimpleIdentName(const std::shared_ptr<Expression> &expr) {
         if (auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier)
             return id->identifier->name;
@@ -147,17 +224,6 @@ class ShortCircuitFolder : public ASTRewriter {
         }
     }
 
-    static std::string RenderStatements(const std::vector<std::shared_ptr<Statement>> &body) {
-        SourceGenerator g;
-        for (const auto &s : body)
-            if (s)
-                s->Accept(&g);
-        return g.buffer.str();
-    }
-    static bool StatementsEqual(const std::vector<std::shared_ptr<Statement>> &a, const std::vector<std::shared_ptr<Statement>> &b) {
-        return RenderStatements(a) == RenderStatements(b);
-    }
-
     // a call's own result target is the assignment, not a read
     static bool ValueReads(const std::shared_ptr<Expression> &value, const std::string &name) {
         const auto any = [&](const std::shared_ptr<Expression> &callee, const std::vector<std::shared_ptr<Expression>> &arguments) {
@@ -173,7 +239,7 @@ class ShortCircuitFolder : public ASTRewriter {
 
   protected:
     // `v = X; if v then v = Y end` is `v = X and Y`; with `if not v` it is `v = X or Y`
-    static bool TryFoldGuardedValue(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
+    bool TryFoldGuardedValue(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
         auto guard = NodeCast<IfStatementNode>(stmts[i + 1]);
         if (!guard || !guard->thenBranch || guard->thenBranch->body.size() != 1 || (guard->elseBranch && !guard->elseBranch->body.empty()))
             return false;
@@ -194,6 +260,10 @@ class ShortCircuitFolder : public ASTRewriter {
             first = AsAssignToVar(stmts[i], *name);
         const auto second = AsAssignToVar(guard->thenBranch->body.front(), *name);
         if (!first || !second || ValueReads(second, *name))
+            return false;
+        // over a plain value Luau compiles `X or local` / `X or K` to OR/ORK, never this test-and-copy
+        if (!ConditionFast(first) && ((m_constantOperands && FoldedConstant(second) != ConstantKind::None) || IsRegisterLocal(second)) && !GuardsName(i + 2 < stmts.size() ? stmts[i + 2] : nullptr, *name) &&
+            !ContinuesShortCircuitChain(stmts, *name))
             return false;
         const bool declares = decl || [&] {
             const auto statement = NodeCast<ExpressionStatementNode>(stmts[i]);
@@ -232,7 +302,7 @@ class ShortCircuitFolder : public ASTRewriter {
     }
 
     static std::shared_ptr<Expression> NegateBoolean(const std::shared_ptr<Expression> &condition) {
-        if (const auto unary = NodeCast<UnaryExpressionNode>(condition); unary && unary->op == "not ")
+        if (const auto unary = NodeCast<UnaryExpressionNode>(condition); unary && unary->op == "not " && IsBoolean(unary->operand))
             return unary->operand;
         if (const auto compare = NodeCast<BinaryExpressionNode>(condition); compare && (compare->op == "==" || compare->op == "~="))
             return Fission::MakeShared<BinaryExpressionNode>(compare->op == "==" ? "~=" : "==", compare->left, compare->right);
@@ -241,7 +311,7 @@ class ShortCircuitFolder : public ASTRewriter {
 
     // `v = false; if K then v = E end` is `v = K and E`, and `v = true; if K then v = E end` is `v = not K or E`, when K
     // can only be true or false: the preset is exactly what the skipped test leaves behind
-    static bool TryFoldPresetBoolean(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
+    bool TryFoldPresetBoolean(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
         auto guard = NodeCast<IfStatementNode>(stmts[i + 1]);
         if (!guard || !guard->thenBranch || guard->thenBranch->body.size() != 1 || (guard->elseBranch && !guard->elseBranch->body.empty()) ||
             !IsBoolean(guard->condition))
@@ -265,8 +335,11 @@ class ShortCircuitFolder : public ASTRewriter {
                 both && both->op == "and" && AsLiteral<BooleanLiteralNode>(both->right) && AsLiteral<BooleanLiteralNode>(both->right)->value && IsBoolean(both->left))
                 value = both->left;
         InlineifyValue(value);
-        auto folded = preset->value ? Fission::MakeShared<BinaryExpressionNode>("or", NegateBoolean(guard->condition), value)
-                                    : Fission::MakeShared<BinaryExpressionNode>("and", guard->condition, value);
+        const auto tested = preset->value ? NegateBoolean(guard->condition) : guard->condition;
+        // a left side that is no condition over a local or constant compiles to an operand select, not the source's test
+        if (!ConditionFast(tested) && (IsRegisterLocal(value) || (m_constantOperands && FoldedConstant(value) != ConstantKind::None)))
+            return false;
+        auto folded = Fission::MakeShared<BinaryExpressionNode>(preset->value ? "or" : "and", tested, value);
         if (decl)
             decl->value = folded;
         else
@@ -275,7 +348,7 @@ class ShortCircuitFolder : public ASTRewriter {
         return true;
     }
   private:
-    static bool TryFoldAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
+    bool TryFoldAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
         auto decl = NodeCast<VariableDeclarationNode>(stmts[i]);
         std::string vname;
         if (decl && decl->value == nullptr)
@@ -302,7 +375,7 @@ class ShortCircuitFolder : public ASTRewriter {
             const bool plainFallback = (fallbackName && *fallbackName != vname) || AsLiteral<NilLiteralNode>(fallback) ||
                                        AsLiteral<BooleanLiteralNode>(fallback) || AsLiteral<NumberLiteralNode>(fallback) ||
                                        AsLiteral<IntegerLiteralNode>(fallback) || AsLiteral<StringLiteralNode>(fallback);
-            if (selected && selected->op == "or" && StatementsEqual({selected->right}, {fallback}) &&
+            if (selected && selected->op == "or" && Rendered(selected->right) == Rendered(fallback) &&
                 (elseB.size() == 1 || (plainFallback && SimpleIdentName(selected->left).value_or("") == vname))) {
                 if (elseB.size() == 1)
                     primary = selected->left;
@@ -321,9 +394,9 @@ class ShortCircuitFolder : public ASTRewriter {
         if (!fallback || !primary || !innerOk)
             return false;
 
-        std::vector<std::shared_ptr<Statement>> tailThen(thenB.begin() + 1, thenB.end());
-        std::vector<std::shared_ptr<Statement>> tailInner = innerIf->thenBranch->body;
-        std::vector<std::shared_ptr<Statement>> tailAfter(stmts.begin() + static_cast<std::ptrdiff_t>(i) + 2, stmts.end());
+        const std::span<const std::shared_ptr<Statement>> tailThen = std::span<const std::shared_ptr<Statement>>(thenB).subspan(1);
+        const std::span<const std::shared_ptr<Statement>> tailInner = innerIf->thenBranch->body;
+        const std::span<const std::shared_ptr<Statement>> tailAfter = std::span<const std::shared_ptr<Statement>>(stmts).subspan(i + 2);
         if (!StatementsEqual(tailThen, tailAfter) || !StatementsEqual(tailInner, tailAfter))
             return false;
 
@@ -339,6 +412,9 @@ class ShortCircuitFolder : public ASTRewriter {
 
 // Runs the guarded-value fold again once fusion has merged the split `local v` / `v = X` it needs.
 class GuardedValueFolder : public ShortCircuitFolder {
+  public:
+    using ShortCircuitFolder::ShortCircuitFolder;
+
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         for (size_t i = 0; i + 1 < stmts.size();)

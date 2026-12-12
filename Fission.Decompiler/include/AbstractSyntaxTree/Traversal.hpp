@@ -91,50 +91,58 @@ template <typename Visit> void ForEachStatementExpression(const std::shared_ptr<
     };
     switch (statement->nodeKind) {
     case ASTNodeKind::VariableDeclaration: {
-        const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(statement);
+        auto *const declaration = static_cast<VariableDeclarationNode *>(statement.get());
         visit(declaration->identifier);
+        for (const auto &identifier : declaration->extraIdentifiers)
+            visit(identifier);
         visit(declaration->value);
+        for (const auto &value : declaration->extraValues)
+            visit(value);
         break;
     }
     case ASTNodeKind::AssignmentStatement: {
-        const auto assignment = std::static_pointer_cast<AssignmentStatementNode>(statement);
+        auto *const assignment = static_cast<AssignmentStatementNode *>(statement.get());
         visit(assignment->left);
+        for (const auto &target : assignment->extraLeft)
+            visit(target);
         visit(assignment->right);
+        for (const auto &value : assignment->extraRight)
+            visit(value);
         break;
     }
     case ASTNodeKind::CompoundAssignment: {
-        const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(statement);
+        auto *const compound = static_cast<CompoundBinaryExpressionNode *>(statement.get());
         visit(compound->left);
         visit(compound->right);
         break;
     }
     case ASTNodeKind::ExpressionStatement:
-        visit(std::static_pointer_cast<ExpressionStatementNode>(statement)->expression);
+        visit(static_cast<ExpressionStatementNode *>(statement.get())->expression);
         break;
     case ASTNodeKind::ReturnExpression: {
-        const auto ret = std::static_pointer_cast<ReturnStatementNode>(statement);
+        auto *const ret = static_cast<ReturnStatementNode *>(statement.get());
         for (auto &value : ret->returnValues)
             visit(value);
         break;
     }
     case ASTNodeKind::IfStatement:
-        visit(std::static_pointer_cast<IfStatementNode>(statement)->condition);
+        visit(static_cast<IfStatementNode *>(statement.get())->condition);
         break;
     case ASTNodeKind::WhileStatement:
-        visit(std::static_pointer_cast<WhileStatementNode>(statement)->condition);
+        visit(static_cast<WhileStatementNode *>(statement.get())->condition);
         break;
     case ASTNodeKind::RepeatStatement:
-        visit(std::static_pointer_cast<RepeatStatementNode>(statement)->condition);
+        visit(static_cast<RepeatStatementNode *>(statement.get())->condition);
         break;
     case ASTNodeKind::ForNumeric: {
-        const auto numeric = std::static_pointer_cast<ForNumericNode>(statement);
+        auto *const numeric = static_cast<ForNumericNode *>(statement.get());
         visit(numeric->startVariable);
         visit(numeric->maxIncreased);
         visit(numeric->increaseBy);
         break;
     }
     case ASTNodeKind::ForGeneral: {
-        const auto generic = std::static_pointer_cast<ForGeneralNode>(statement);
+        auto *const generic = static_cast<ForGeneralNode *>(statement.get());
         visit(generic->generator);
         visit(generic->state);
         visit(generic->index);
@@ -163,50 +171,50 @@ template <typename Visit> void ForEachSubExpression(const std::shared_ptr<Expres
         return;
     switch (expression->nodeKind) {
     case ASTNodeKind::CallExpression: {
-        const auto call = std::static_pointer_cast<CallExpressionNode>(expression);
+        auto *const call = static_cast<CallExpressionNode *>(expression.get());
         visit(call->callee);
         ForEachCallArgumentAndResult(*call, visit);
         break;
     }
     case ASTNodeKind::MethodCallExpression: {
-        const auto nameCall = std::static_pointer_cast<NameCallExpressionNode>(expression);
+        auto *const nameCall = static_cast<NameCallExpressionNode *>(expression.get());
         visit(nameCall->calledOn);
         ForEachCallArgumentAndResult(*nameCall, visit);
         break;
     }
     case ASTNodeKind::BinaryExpression:
     case ASTNodeKind::TableBinaryExpression: {
-        const auto binary = std::static_pointer_cast<BinaryExpressionNode>(expression);
+        auto *const binary = static_cast<BinaryExpressionNode *>(expression.get());
         VisitExpressionPair(binary->left, binary->right, visit);
         break;
     }
     case ASTNodeKind::CompoundAssignment: {
-        const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(expression);
+        auto *const compound = static_cast<CompoundBinaryExpressionNode *>(expression.get());
         VisitExpressionPair(compound->left, compound->right, visit);
         break;
     }
     case ASTNodeKind::IndexExpression: {
-        const auto index = std::static_pointer_cast<IndexExpressionNode>(expression);
+        auto *const index = static_cast<IndexExpressionNode *>(expression.get());
         VisitExpressionPair(index->left, index->right, visit);
         break;
     }
     case ASTNodeKind::MemberExpression: {
-        const auto member = std::static_pointer_cast<MemberExpressionNode>(expression);
+        auto *const member = static_cast<MemberExpressionNode *>(expression.get());
         VisitExpressionPair(member->table, member->key, visit);
         break;
     }
     case ASTNodeKind::UnaryExpression:
-        visit(std::static_pointer_cast<UnaryExpressionNode>(expression)->operand);
+        visit(static_cast<UnaryExpressionNode *>(expression.get())->operand);
         break;
     case ASTNodeKind::LiteralValue:
-        if (std::static_pointer_cast<LiteralNode>(expression)->bIsTableLiteral) {
-            const auto table = std::static_pointer_cast<TableLiteralNode>(expression);
+        if (static_cast<LiteralNode *>(expression.get())->bIsTableLiteral) {
+            auto *const table = static_cast<TableLiteralNode *>(expression.get());
             for (auto &element : table->expressions)
                 visit(element);
         }
         break;
     case ASTNodeKind::IfExpression: {
-        const auto conditional = std::static_pointer_cast<IfExpressionNode>(expression);
+        auto *const conditional = static_cast<IfExpressionNode *>(expression.get());
         visit(conditional->condition);
         visit(conditional->thenExpr);
         visit(conditional->elseExpr);

@@ -4,6 +4,7 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/ASTRewriter.hpp"
+#include "Rewriters/ScopeAwareRenamer.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -25,9 +26,6 @@ class ClassMethodRewriter : public ASTRewriter {
             CollectModuleTableFromStatement(stmt, moduleTables);
         }
 
-        if (classes.empty() && moduleTables.empty())
-            return;
-
         // Single forward sweep. For each statement, optionally take the
         // closure from its RHS (literal) or from a prior statement in the
         // same block (named decl / register assignment) and rewrite the
@@ -35,6 +33,9 @@ class ClassMethodRewriter : public ASTRewriter {
         // are nulled out and filtered at the end.
         std::vector<bool> removed(stmts.size(), false);
         std::optional<std::vector<size_t>> bindingSites;
+        // name -> statements mentioning it: a superset of those that can stop a read scan
+        std::unordered_map<std::string, std::vector<size_t>> mentionIndex;
+        bool mentionIndexBuilt = false;
         for (size_t i = 0; i < stmts.size(); ++i) {
             if (removed[i])
                 continue;
@@ -50,16 +51,19 @@ class ClassMethodRewriter : public ASTRewriter {
                 continue;
             const bool isClass = classes.contains(tblId->identifier->name);
             const bool isModule = moduleTables.contains(tblId->identifier->name);
-            if (!isClass && !isModule)
-                continue;
             auto keyStr = AsLiteral<StringLiteralNode>(mem->key);
             if (!keyStr)
                 continue;
-            if (keyStr->value.size() >= 2 && keyStr->value[0] == '_' && keyStr->value[1] == '_')
+            // only `function T.key` names its prototype `key`
+            const auto named = NodeCast<FunctionDeclarationNode>(asn->right);
+            if (!isClass && !isModule && (!named || named->bAnonymousInSource || named->functionName != keyStr->value))
                 continue;
-            // dot form prints the key bare (`function T.key`), so it must be a
-            // legal identifier; the colon path keeps existing (looser) behavior.
-            if (!isClass && !IsValidIdentifierKey(keyStr->value))
+            // a metamethod keeps dot syntax, and only where its prototype carries the key's name
+            const bool metamethod = keyStr->value.size() >= 2 && keyStr->value[0] == '_' && keyStr->value[1] == '_';
+            if (metamethod && (!named || named->bAnonymousInSource || named->functionName != keyStr->value))
+                continue;
+            // both `function T.key` and `function T:key` print the key bare
+            if (!IsValidIdentifierKey(keyStr->value))
                 continue;
 
             std::shared_ptr<FunctionDeclarationNode> fn;
@@ -79,6 +83,11 @@ class ClassMethodRewriter : public ASTRewriter {
                                          stmts[j]->nodeKind == ASTNodeKind::AssignmentStatement || stmts[j]->nodeKind == ASTNodeKind::CompoundAssignment))
                             bindingSites->push_back(j);
                 }
+                if (!mentionIndexBuilt) {
+                    mentionIndexBuilt = true;
+                    for (size_t j = 0; j < stmts.size(); ++j)
+                        IndexStatementMentions(mentionIndex, j, stmts[j]);
+                }
                 auto found = FindClosureSource(stmts, removed, *bindingSites, i, sourceName);
                 if (!found.has_value())
                     continue;
@@ -90,18 +99,18 @@ class ClassMethodRewriter : public ASTRewriter {
                     continue;
                 // Bail out if the same identifier is read again after this
                 // assignment; we can't safely splice the only definition.
-                if (IsIdentifierReadAfter(stmts, removed, i, sourceName))
+                if (IsIdentifierReadAfter(stmts, removed, mentionIndex, i, sourceName))
                     continue;
                 // Also bail if anything between the closure declaration and this
                 // assignment reads the identifier (e.g. an earlier closure that
                 // captures it) -- splicing the decl away would leave it unbound.
-                if (IsIdentifierReadBetween(stmts, removed, *sourceIndex, i, sourceName))
+                if (IsIdentifierReadBetween(stmts, removed, mentionIndex, *sourceIndex, i, sourceName))
                     continue;
             } else {
                 continue;
             }
 
-            if (!fn || !fn->lpFunctionBody)
+            if (!fn || !fn->lpFunctionBody || fn->bAnonymousInSource)
                 continue;
 
             // A class-table field is always a method (`function T:m`). A module-table field is a method
@@ -110,13 +119,13 @@ class ClassMethodRewriter : public ASTRewriter {
             // dot syntax with its parameters intact. The `:`/`.` definition style is pure sugar, so the
             // conversion is semantically identical and recompilable regardless of call sites.
             bool useColon = false;
-            if ((isClass || isModule) && fn->argumentCount >= 1) {
+            if ((isClass || isModule) && !metamethod && fn->argumentCount >= 1) {
                 std::string firstArgName = ExtractArgName(fn->argumentsNames, 0);
                 // A shared/hoisted declaration can be built before the receiver register is named
                 // `self`, so the body reads `self` while the parameter keeps its generated name.
                 // When that parameter is unused in the body, it is the receiver: treat it as
                 // `self` so the colon conversion binds the body's reference.
-                if (!firstArgName.empty() && firstArgName != "self" && !NameBoundElsewhere(fn, "self", true) &&
+                if (!firstArgName.empty() && firstArgName != "self" && !NameBoundElsewhere(fn, "self", true) && !ReadsOuterSelf(fn) &&
                     BlockReadsIdentifier(fn->lpFunctionBody, "self") && !BlockReadsIdentifier(fn->lpFunctionBody, firstArgName))
                     firstArgName = "self";
                 // on a class table an unread first parameter is a receiver the method ignores
@@ -156,6 +165,8 @@ class ClassMethodRewriter : public ASTRewriter {
             fn->bAnonymousInline = false;
 
             stmts[i] = fn;
+            if (mentionIndexBuilt)
+                IndexStatementMentions(mentionIndex, i, fn);
             if (sourceIndex.has_value())
                 removed[*sourceIndex] = true;
         }
@@ -272,9 +283,34 @@ class ClassMethodRewriter : public ASTRewriter {
     // are about to consume, so they shouldn't block the rewrite. Reads on
     // the current statement's RHS don't count -- that's the use we're
     // consuming.
-    static bool
-    IsIdentifierReadAfter(const std::vector<std::shared_ptr<Statement>> &stmts, const std::vector<bool> &removed, size_t from, const std::string &name) {
-        for (size_t j = from + 1; j < stmts.size(); ++j) {
+    static bool IsIdentifierReadAfter(
+        const std::vector<std::shared_ptr<Statement>> &stmts, const std::vector<bool> &removed,
+        const std::unordered_map<std::string, std::vector<size_t>> &mentions, size_t from, const std::string &name
+    ) {
+        return ScanForRead(stmts, removed, mentions, from, stmts.size(), name);
+    }
+
+    // True if `name` is read in the statements strictly between `after` and `before`
+    // (exclusive on both ends) -- e.g. an earlier closure that captures the source we
+    // are about to splice away. A redefinition in that window rebinds the name, so
+    // reads past it no longer alias our source and stop blocking the rewrite.
+    static bool IsIdentifierReadBetween(
+        const std::vector<std::shared_ptr<Statement>> &stmts, const std::vector<bool> &removed,
+        const std::unordered_map<std::string, std::vector<size_t>> &mentions, size_t after, size_t before, const std::string &name
+    ) {
+        return ScanForRead(stmts, removed, mentions, after, std::min(before, stmts.size()), name);
+    }
+
+    static bool ScanForRead(
+        const std::vector<std::shared_ptr<Statement>> &stmts, const std::vector<bool> &removed,
+        const std::unordered_map<std::string, std::vector<size_t>> &mentions, size_t from, size_t limit, const std::string &name
+    ) {
+        const auto found = mentions.find(name);
+        if (found == mentions.end())
+            return false;
+        const auto &indices = found->second;
+        for (auto it = std::lower_bound(indices.begin(), indices.end(), from + 1); it != indices.end() && *it < limit; ++it) {
+            const size_t j = *it;
             if (removed[j])
                 continue;
             if (StatementReadsIdentifier(stmts[j], name))
@@ -285,22 +321,38 @@ class ClassMethodRewriter : public ASTRewriter {
         return false;
     }
 
-    // True if `name` is read in the statements strictly between `after` and `before`
-    // (exclusive on both ends) -- e.g. an earlier closure that captures the source we
-    // are about to splice away. A redefinition in that window rebinds the name, so
-    // reads past it no longer alias our source and stop blocking the rewrite.
-    static bool IsIdentifierReadBetween(
-        const std::vector<std::shared_ptr<Statement>> &stmts, const std::vector<bool> &removed, size_t after, size_t before, const std::string &name
-    ) {
-        for (size_t j = after + 1; j < before && j < stmts.size(); ++j) {
-            if (removed[j])
-                continue;
-            if (StatementReadsIdentifier(stmts[j], name))
-                return true;
-            if (StatementRedefinesIdentifier(stmts[j], name))
-                return false;
+    // The one name `StatementRedefinesIdentifier` can match for `stmt`.
+    static std::optional<std::string> RedefinedName(const std::shared_ptr<Statement> &stmt) {
+        if (!stmt)
+            return std::nullopt;
+        if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration)
+            return fn->functionName;
+        const auto target = [](const std::shared_ptr<Expression> &expr) -> std::optional<std::string> {
+            const auto id = NodeCast<IdentifierExpressionNode>(expr);
+            if (id && id->identifier)
+                return id->identifier->name;
+            return std::nullopt;
+        };
+        if (const auto decl = NodeCast<VariableDeclarationNode>(stmt))
+            return target(decl->identifier);
+        if (const auto asn = NodeCast<AssignmentStatementNode>(stmt))
+            return target(asn->left);
+        if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(stmt))
+            return target(compound->left);
+        return std::nullopt;
+    }
+
+    static void IndexStatementMentions(std::unordered_map<std::string, std::vector<size_t>> &mentions, size_t index, const std::shared_ptr<Statement> &stmt) {
+        std::unordered_set<std::string> names;
+        ScopeAwareRenamer::CollectIdentifierNames(stmt, names);
+        if (const auto redefined = RedefinedName(stmt))
+            names.insert(*redefined);
+        for (const auto &name : names) {
+            auto &indices = mentions[name];
+            const auto position = std::lower_bound(indices.begin(), indices.end(), index);
+            if (position == indices.end() || *position != index)
+                indices.insert(position, index);
         }
-        return false;
     }
 
     static bool StatementRedefinesIdentifier(const std::shared_ptr<Statement> &stmt, const std::string &name) {
@@ -326,151 +378,52 @@ class ClassMethodRewriter : public ASTRewriter {
     static bool StatementReadsIdentifier(const std::shared_ptr<Statement> &stmt, const std::string &name) {
         if (!stmt)
             return false;
-        switch (stmt->nodeKind) {
-        case ASTNodeKind::IfStatement: {
-            const auto ifS = std::static_pointer_cast<IfStatementNode>(stmt);
-            if (ExpressionReadsIdentifier(ifS->condition, name))
-                return true;
-            if (BlockReadsIdentifier(ifS->thenBranch, name))
-                return true;
-            if (BlockReadsIdentifier(ifS->elseBranch, name))
-                return true;
-            return false;
+        if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt))
+            return !HasArgNamed(fn->argumentsNames, name) && BlockReadsIdentifier(fn->lpFunctionBody, name);
+        bool found = false;
+        const auto reads = [&](const std::shared_ptr<Expression> &expression) { found = found || ExpressionReadsIdentifier(expression, name); };
+        // a bare name on the left is written, not read
+        const auto target = [&](const std::shared_ptr<Expression> &expression) {
+            if (expression && expression->nodeKind != ASTNodeKind::IdentifierExpression)
+                reads(expression);
+        };
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(stmt)) {
+            target(assignment->left);
+            for (const auto &left : assignment->extraLeft)
+                target(left);
+            reads(assignment->right);
+            for (const auto &right : assignment->extraRight)
+                reads(right);
+        } else if (const auto declaration = NodeCast<VariableDeclarationNode>(stmt)) {
+            reads(declaration->value);
+            for (const auto &value : declaration->extraValues)
+                reads(value);
+        } else if (const auto expression = AsExpression(stmt)) {
+            reads(expression);
+        } else {
+            ForEachStatementExpression(stmt, reads);
         }
-        case ASTNodeKind::FunctionDeclarationNode: {
-            const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(stmt);
-            if (HasArgNamed(fn->argumentsNames, name))
-                return false;
-            return BlockReadsIdentifier(fn->lpFunctionBody, name);
-        }
-        case ASTNodeKind::WhileStatement: {
-            const auto w = std::static_pointer_cast<WhileStatementNode>(stmt);
-            return ExpressionReadsIdentifier(w->condition, name) || BlockReadsIdentifier(w->body, name);
-        }
-        case ASTNodeKind::RepeatStatement: {
-            const auto r = std::static_pointer_cast<RepeatStatementNode>(stmt);
-            return ExpressionReadsIdentifier(r->condition, name) || BlockReadsIdentifier(r->body, name);
-        }
-        case ASTNodeKind::ForNumeric: {
-            const auto fnum = std::static_pointer_cast<ForNumericNode>(stmt);
-            return ExpressionReadsIdentifier(fnum->startVariable, name) || ExpressionReadsIdentifier(fnum->maxIncreased, name) ||
-                   ExpressionReadsIdentifier(fnum->increaseBy, name) || BlockReadsIdentifier(fnum->lpLoopBody, name);
-        }
-        case ASTNodeKind::ForGeneral: {
-            const auto fgen = std::static_pointer_cast<ForGeneralNode>(stmt);
-            return ExpressionReadsIdentifier(fgen->generator, name) || ExpressionReadsIdentifier(fgen->state, name) ||
-                   ExpressionReadsIdentifier(fgen->index, name) || BlockReadsIdentifier(fgen->body, name);
-        }
-        case ASTNodeKind::AssignmentStatement: {
-            const auto asn = std::static_pointer_cast<AssignmentStatementNode>(stmt);
-            // A bare-identifier LHS (`v42 = ...`) is a write, not a read, and
-            // doesn't extend `name`'s live range. Only descend when the LHS is
-            // a member/index expression -- then `name` may appear in the
-            // table/key position as a genuine read (`t[name] = ...`).
-            if (!asn->left || asn->left->nodeKind != ASTNodeKind::IdentifierExpression)
-                if (ExpressionReadsIdentifier(asn->left, name))
-                    return true;
-            return ExpressionReadsIdentifier(asn->right, name);
-        }
-        case ASTNodeKind::VariableDeclaration: {
-            const auto decl = std::static_pointer_cast<VariableDeclarationNode>(stmt);
-            return ExpressionReadsIdentifier(decl->value, name);
-        }
-        case ASTNodeKind::ExpressionStatement: {
-            const auto es = std::static_pointer_cast<ExpressionStatementNode>(stmt);
-            return ExpressionReadsIdentifier(es->expression, name);
-        }
-        case ASTNodeKind::ReturnExpression: {
-            const auto ret = std::static_pointer_cast<ReturnStatementNode>(stmt);
-            for (const auto &v : ret->returnValues)
-                if (ExpressionReadsIdentifier(v, name))
-                    return true;
-            return false;
-        }
-        default:
-            return ExpressionReadsIdentifier(AsExpression(stmt), name);
-        }
+        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                found = found || StatementReadsIdentifier(child, name);
+        });
+        return found;
     }
 
     static bool BlockReadsIdentifier(const std::shared_ptr<BlockStatementNode> &block, const std::string &name) {
-        if (!block)
-            return false;
-        for (const auto &s : block->body)
-            if (StatementReadsIdentifier(s, name))
-                return true;
-        return false;
+        return block && std::ranges::any_of(block->body, [&](const std::shared_ptr<Statement> &s) { return StatementReadsIdentifier(s, name); });
     }
 
     static bool ExpressionReadsIdentifier(const std::shared_ptr<Expression> &expr, const std::string &name) {
         if (!expr)
             return false;
-        switch (expr->nodeKind) {
-        case ASTNodeKind::IdentifierExpression: {
-            const auto id = std::static_pointer_cast<IdentifierExpressionNode>(expr);
+        if (const auto id = NodeCast<IdentifierExpressionNode>(expr))
             return id->identifier && id->identifier->name == name;
-        }
-        case ASTNodeKind::MemberExpression: {
-            const auto mem = std::static_pointer_cast<MemberExpressionNode>(expr);
-            return ExpressionReadsIdentifier(mem->table, name) || ExpressionReadsIdentifier(mem->key, name);
-        }
-        case ASTNodeKind::IndexExpression: {
-            const auto idx = std::static_pointer_cast<IndexExpressionNode>(expr);
-            return ExpressionReadsIdentifier(idx->left, name) || ExpressionReadsIdentifier(idx->right, name);
-        }
-        case ASTNodeKind::CallExpression: {
-            const auto call = std::static_pointer_cast<CallExpressionNode>(expr);
-            if (ExpressionReadsIdentifier(call->callee, name))
-                return true;
-            for (const auto &a : call->arguments)
-                if (ExpressionReadsIdentifier(a, name))
-                    return true;
-            return false;
-        }
-        case ASTNodeKind::MethodCallExpression: {
-            const auto nameCall = std::static_pointer_cast<NameCallExpressionNode>(expr);
-            if (ExpressionReadsIdentifier(nameCall->calledOn, name))
-                return true;
-            for (const auto &a : nameCall->arguments)
-                if (ExpressionReadsIdentifier(a, name))
-                    return true;
-            return false;
-        }
-        case ASTNodeKind::BinaryExpression:
-        case ASTNodeKind::TableBinaryExpression: {
-            const auto bin = std::static_pointer_cast<BinaryExpressionNode>(expr);
-            return ExpressionReadsIdentifier(bin->left, name) || ExpressionReadsIdentifier(bin->right, name);
-        }
-        case ASTNodeKind::CompoundAssignment: {
-            const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(expr);
-            return ExpressionReadsIdentifier(compound->left, name) || ExpressionReadsIdentifier(compound->right, name);
-        }
-        case ASTNodeKind::IfExpression: {
-            const auto ifExpr = std::static_pointer_cast<IfExpressionNode>(expr);
-            return ExpressionReadsIdentifier(ifExpr->condition, name) || ExpressionReadsIdentifier(ifExpr->thenExpr, name) ||
-                   ExpressionReadsIdentifier(ifExpr->elseExpr, name);
-        }
-        case ASTNodeKind::UnaryExpression: {
-            const auto un = std::static_pointer_cast<UnaryExpressionNode>(expr);
-            return ExpressionReadsIdentifier(un->operand, name);
-        }
-        case ASTNodeKind::LiteralValue: {
-            if (!std::static_pointer_cast<LiteralNode>(expr)->bIsTableLiteral)
-                return false;
-            const auto tbl = std::static_pointer_cast<TableLiteralNode>(expr);
-            for (const auto &e : tbl->expressions)
-                if (ExpressionReadsIdentifier(e, name))
-                    return true;
-            return false;
-        }
-        case ASTNodeKind::FunctionDeclarationNode: {
-            const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
-            if (HasArgNamed(fn->argumentsNames, name))
-                return false;
-            return BlockReadsIdentifier(fn->lpFunctionBody, name);
-        }
-        default:
-            return false;
-        }
+        if (const auto fn = NodeCast<FunctionDeclarationNode>(expr))
+            return !HasArgNamed(fn->argumentsNames, name) && BlockReadsIdentifier(fn->lpFunctionBody, name);
+        bool found = false;
+        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { found = found || ExpressionReadsIdentifier(child, name); });
+        return found;
     }
 
     static std::string ExtractArgName(const std::unordered_map<int32_t, std::shared_ptr<FunctionArgumentExpression>> &args, int32_t index) {
@@ -484,144 +437,9 @@ class ClassMethodRewriter : public ASTRewriter {
     }
 
     static void RenameIdentifiersInBlock(const std::shared_ptr<BlockStatementNode> &block, const std::string &from, const std::string &to) {
-        if (!block)
-            return;
-        for (auto &s : block->body)
-            RenameIdentifiersInStatement(s, from, to);
-    }
-
-    static void RenameIdentifiersInStatement(const std::shared_ptr<Statement> &stmt, const std::string &from, const std::string &to) {
-        if (!stmt)
-            return;
-        if (auto ifS = NodeCast<IfStatementNode>(stmt)) {
-            RenameIdentifiersInExpression(ifS->condition, from, to);
-            RenameIdentifiersInBlock(ifS->thenBranch, from, to);
-            RenameIdentifiersInBlock(ifS->elseBranch, from, to);
-            return;
-        }
-        if (auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
-            if (HasArgNamed(fn->argumentsNames, from))
-                return;
-            RenameIdentifiersInBlock(fn->lpFunctionBody, from, to);
-            return;
-        }
-        if (auto w = NodeCast<WhileStatementNode>(stmt)) {
-            RenameIdentifiersInExpression(w->condition, from, to);
-            RenameIdentifiersInBlock(w->body, from, to);
-            return;
-        }
-        if (auto r = NodeCast<RepeatStatementNode>(stmt)) {
-            RenameIdentifiersInExpression(r->condition, from, to);
-            RenameIdentifiersInBlock(r->body, from, to);
-            return;
-        }
-        if (auto fnum = NodeCast<ForNumericNode>(stmt)) {
-            RenameIdentifiersInExpression(fnum->startVariable, from, to);
-            RenameIdentifiersInExpression(fnum->maxIncreased, from, to);
-            RenameIdentifiersInExpression(fnum->increaseBy, from, to);
-            RenameIdentifiersInBlock(fnum->lpLoopBody, from, to);
-            return;
-        }
-        if (auto fgen = NodeCast<ForGeneralNode>(stmt)) {
-            RenameIdentifiersInExpression(fgen->generator, from, to);
-            RenameIdentifiersInExpression(fgen->state, from, to);
-            RenameIdentifiersInExpression(fgen->index, from, to);
-            RenameIdentifiersInBlock(fgen->body, from, to);
-            return;
-        }
-        if (auto blk = NodeCast<BlockStatementNode>(stmt)) {
-            RenameIdentifiersInBlock(blk, from, to);
-            return;
-        }
-        if (auto asn = NodeCast<AssignmentStatementNode>(stmt)) {
-            RenameIdentifiersInExpression(asn->left, from, to);
-            RenameIdentifiersInExpression(asn->right, from, to);
-            return;
-        }
-        if (auto compound = NodeCast<CompoundBinaryExpressionNode>(stmt)) {
-            RenameIdentifiersInExpression(compound->left, from, to);
-            RenameIdentifiersInExpression(compound->right, from, to);
-            return;
-        }
-        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
-            RenameIdentifiersInExpression(decl->value, from, to);
-            return;
-        }
-        if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
-            RenameIdentifiersInExpression(es->expression, from, to);
-            return;
-        }
-        if (auto ret = NodeCast<ReturnStatementNode>(stmt)) {
-            for (auto &v : ret->returnValues)
-                RenameIdentifiersInExpression(v, from, to);
-            return;
-        }
-        if (auto expr = NodeCast<Expression>(stmt))
-            RenameIdentifiersInExpression(expr, from, to);
-    }
-
-    static void RenameIdentifiersInExpression(const std::shared_ptr<Expression> &expr, const std::string &from, const std::string &to) {
-        if (!expr)
-            return;
-        if (auto id = NodeCast<IdentifierExpressionNode>(expr)) {
-            if (id->identifier && id->identifier->name == from)
-                id->identifier->name = to;
-            return;
-        }
-        if (auto mem = NodeCast<MemberExpressionNode>(expr)) {
-            RenameIdentifiersInExpression(mem->table, from, to);
-            RenameIdentifiersInExpression(mem->key, from, to);
-            return;
-        }
-        if (auto idx = NodeCast<IndexExpressionNode>(expr)) {
-            RenameIdentifiersInExpression(idx->left, from, to);
-            RenameIdentifiersInExpression(idx->right, from, to);
-            return;
-        }
-        if (auto call = NodeCast<CallExpressionNode>(expr)) {
-            RenameIdentifiersInExpression(call->callee, from, to);
-            for (auto &a : call->arguments)
-                RenameIdentifiersInExpression(a, from, to);
-            return;
-        }
-        if (auto nameCall = NodeCast<NameCallExpressionNode>(expr)) {
-            RenameIdentifiersInExpression(nameCall->calledOn, from, to);
-            for (auto &a : nameCall->arguments)
-                RenameIdentifiersInExpression(a, from, to);
-            return;
-        }
-        if (auto bin = NodeCast<BinaryExpressionNode>(expr)) {
-            if (bin->op != "=")
-                RenameIdentifiersInExpression(bin->left, from, to);
-            RenameIdentifiersInExpression(bin->right, from, to);
-            return;
-        }
-        if (auto compound = NodeCast<CompoundBinaryExpressionNode>(expr)) {
-            RenameIdentifiersInExpression(compound->left, from, to);
-            RenameIdentifiersInExpression(compound->right, from, to);
-            return;
-        }
-        if (auto ifExpr = NodeCast<IfExpressionNode>(expr)) {
-            RenameIdentifiersInExpression(ifExpr->condition, from, to);
-            RenameIdentifiersInExpression(ifExpr->thenExpr, from, to);
-            RenameIdentifiersInExpression(ifExpr->elseExpr, from, to);
-            return;
-        }
-        if (auto un = NodeCast<UnaryExpressionNode>(expr)) {
-            RenameIdentifiersInExpression(un->operand, from, to);
-            return;
-        }
-        if (auto tbl = AsLiteral<TableLiteralNode>(expr)) {
-            for (auto &e : tbl->expressions)
-                RenameIdentifiersInExpression(e, from, to);
-            return;
-        }
-        if (auto fn = NodeCast<FunctionDeclarationNode>(expr)) {
-            if (HasArgNamed(fn->argumentsNames, from))
-                return;
-            RenameIdentifiersInBlock(fn->lpFunctionBody, from, to);
-            return;
-        }
+        if (block)
+            for (const auto &s : block->body)
+                ScopeAwareRenamer::RenameInStatement(s, from, to);
     }
 
     // True if `name` is used as a receiver in the body: the base of a member access (`name.field`), an
@@ -645,8 +463,43 @@ class ClassMethodRewriter : public ASTRewriter {
         // The rename does not enter a closure that takes the renamed name itself, so only bindings the
         // rename can reach have to be counted; the target name `self` is counted everywhere.
         // a nested colon method binds its own `self`, which would capture the renamed reads
-        return !NameBoundElsewhere(fn, receiverName, false) && !NameBoundElsewhere(fn, "self", true) &&
+        return !NameBoundElsewhere(fn, receiverName, false) && !NameBoundElsewhere(fn, "self", true) && !ReadsOuterSelf(fn) &&
                !BlockHasColonMethodReading(fn->lpFunctionBody, receiverName);
+    }
+
+    // a `self` the body takes from outside (an upvalue or a global) would become the receiver
+    static bool ReadsOuterSelf(const std::shared_ptr<FunctionDeclarationNode> &fn) {
+        return fn->capturedNames.contains("self") || BlockMentionsGlobalSelf(fn->lpFunctionBody);
+    }
+
+    static bool BlockMentionsGlobalSelf(const std::shared_ptr<BlockStatementNode> &block) {
+        return block && std::ranges::any_of(block->body, [](const std::shared_ptr<Statement> &stmt) { return StatementMentionsGlobalSelf(stmt); });
+    }
+
+    static bool StatementMentionsGlobalSelf(const std::shared_ptr<Statement> &stmt) {
+        if (!stmt)
+            return false;
+        if (const auto nested = NodeCast<FunctionDeclarationNode>(stmt))
+            return BlockMentionsGlobalSelf(nested->lpFunctionBody);
+        bool found = false;
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expression) { found = found || ExpressionMentionsGlobalSelf(expression); });
+        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                found = found || StatementMentionsGlobalSelf(child);
+        });
+        return found;
+    }
+
+    static bool ExpressionMentionsGlobalSelf(const std::shared_ptr<Expression> &expression) {
+        if (!expression)
+            return false;
+        if (const auto id = NodeCast<IdentifierExpressionNode>(expression))
+            return id->identifier && id->identifier->bIsGlobal && id->identifier->name == "self";
+        if (const auto nested = NodeCast<FunctionDeclarationNode>(expression))
+            return BlockMentionsGlobalSelf(nested->lpFunctionBody);
+        bool found = false;
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { found = found || ExpressionMentionsGlobalSelf(child); });
+        return found;
     }
 
     static bool BlockHasColonMethodReading(const std::shared_ptr<BlockStatementNode> &block, const std::string &name) {

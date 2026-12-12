@@ -161,8 +161,23 @@ class ASTNode {
     virtual ~ASTNode() = default;
     ASTNodeKind nodeKind = ASTNodeKind::Unknown;
     LiteralNodeKind literalKind = LiteralNodeKind::Unknown;
+    // the stamp of the last marking walk that reached this node (see NextVisitStamp)
+    mutable uint32_t visitStamp = 0;
     virtual void Accept(Visitor *visitor) { (void)visitor; }
 };
+
+// A walk that marks nodes takes a fresh stamp; a node already carrying it was reached twice in that walk.
+inline uint32_t NextVisitStamp() {
+    thread_local uint32_t stamp = 0;
+    return ++stamp;
+}
+
+inline bool MarkVisited(const ASTNode *node, uint32_t stamp) {
+    if (node->visitStamp == stamp)
+        return false;
+    node->visitStamp = stamp;
+    return true;
+}
 
 class Statement : public ASTNode {
   public:
@@ -220,6 +235,10 @@ class AssignmentStatementNode : public Statement {
     std::shared_ptr<Expression> right;
     // a MOVE from a call's temporary: `v = f()` into a live local, never one arm of `v = X or f()`
     bool bFromCallTemp = false;
+    // one element of a list the compiler stored with SETLIST, written out because its constructor could not be folded
+    bool bListItem = false;
+    // the targets and values after the first of `a, b = x, y`
+    std::vector<std::shared_ptr<Expression>> extraLeft, extraRight;
     AssignmentStatementNode(const std::shared_ptr<Expression> &l, const std::shared_ptr<Expression> &r) : left(l), right(r) {
         this->nodeKind = ASTNodeKind::AssignmentStatement;
     }
@@ -236,6 +255,14 @@ class IfStatementNode : public Statement {
     bool bFallthroughInElse = false;
     // lowest register a temporary the test reads sits in; -1 when unknown
     int32_t conditionTemp = -1;
+    // `if false then` around a function the compiler kept although no code creates it; rewriters must not fold it
+    bool bDeadHost = false;
+    // the source closes with an empty `else`, which the compiler still jumps over
+    bool bEmptyElse = false;
+    // the source opens with an empty `then`, which the compiler still jumps over
+    bool bEmptyThen = false;
+    // the test fell into a jump the graph threaded away: the arm it led to compiled to its own jump
+    bool bArmJumped = false;
     IfStatementNode() { this->nodeKind = ASTNodeKind::IfStatement; }
 
     void Accept(Visitor *visitor) override { visitor->Visit(this); }
@@ -364,7 +391,11 @@ class VariableDeclarationNode : public Declaration {
     bool bConst = false;
     // unread on purpose (it pins a closure capture); dead-local elimination must keep it
     bool bRetain = false;
+    // the register the lifter declared it in, and the register its call ran in above the statement's other targets
+    int16_t declRegister = -1, listTemp = -1;
     std::optional<std::shared_ptr<Expression>> type = std::nullopt;
+    // the names and values after the first of `local a, b = x, y`
+    std::vector<std::shared_ptr<Expression>> extraIdentifiers, extraValues;
     VariableDeclarationNode(std::shared_ptr<Identifier> identifier) : identifier(Fission::MakeShared<IdentifierExpressionNode>(identifier)), value(nullptr) {
         this->nodeKind = ASTNodeKind::VariableDeclaration;
     }
@@ -523,6 +554,10 @@ class FunctionDeclarationNode : public Expression {
     bool bAnonymousInline = false;
     // A body hoisted by the closure-lifting pass: it must stay visible for the whole chunk.
     bool bIsHoistedImpl = false;
+    bool bNative = false; // `@native`
+    // the source closure had no name: a `function name()` declaration would give it a debug name
+    bool bAnonymousInSource = false;
+    bool bCapturesSelf = false;
     std::shared_ptr<BlockStatementNode> lpFunctionBody = nullptr;
     std::unordered_set<std::string> capturedNames{};
 
@@ -736,7 +771,15 @@ FISSION_NODE_KIND(ForGeneralNode, node.nodeKind == ASTNodeKind::ForGeneral)
 
 template <typename T, typename U> std::shared_ptr<T> NodeCast(const std::shared_ptr<U> &node) {
     if constexpr (requires(const ASTNode &n) { NodeKindMatch<T>::Matches(n); })
-        return node && NodeKindMatch<T>::Matches(*node) ? std::static_pointer_cast<T>(std::static_pointer_cast<ASTNode>(node)) : nullptr;
+        return node && NodeKindMatch<T>::Matches(*node) ? std::shared_ptr<T>(node, static_cast<T *>(static_cast<ASTNode *>(node.get()))) : nullptr;
     else
         return std::dynamic_pointer_cast<T>(node);
+}
+
+// NodeCast without the reference count; valid while `node` keeps the node alive
+template <typename T, typename U> T *NodeAs(const std::shared_ptr<U> &node) {
+    if constexpr (requires(const ASTNode &n) { NodeKindMatch<T>::Matches(n); })
+        return node && NodeKindMatch<T>::Matches(*node) ? static_cast<T *>(static_cast<ASTNode *>(node.get())) : nullptr;
+    else
+        return dynamic_cast<T *>(node.get());
 }

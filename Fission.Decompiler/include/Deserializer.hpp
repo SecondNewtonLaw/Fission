@@ -133,6 +133,8 @@ struct DeserializedFunction {
     std::uint8_t nups{};
     bool isvararg{};
     bool bIsMain{};
+    // no proto lists it as a child: the compiler kept a function written in dead code
+    bool bOrphan{};
     std::uint8_t flags{};
 
     std::vector<uint8_t> typeinfo{};

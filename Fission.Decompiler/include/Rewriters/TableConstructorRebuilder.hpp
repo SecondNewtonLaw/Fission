@@ -8,7 +8,9 @@
 #include "Rewriters/ASTRewriter.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -61,8 +63,13 @@ class TableConstructorRebuilder : public ASTRewriter {
     // Luau compiles 1..32 named records as a DUPTABLE template and any other keyed constructor as a NEWTABLE
     // sized by its item count, so a table lifted from a NEWTABLE keeps its stores unless the constructor
     // would compile back to that same NEWTABLE.
+    static bool IsKeyed(const std::shared_ptr<Expression> &entry) {
+        const auto field = NodeCast<BinaryExpressionNode>(entry);
+        return NodeCast<TableBinaryExpressionNode>(entry) || (field && field->op == "=");
+    }
+
     static bool ReproducesNewTable(const TableLiteralNode &table, int32_t hashSize) {
-        if (hashSize < 0)
+        if (hashSize < 0 || std::ranges::none_of(table.expressions, IsKeyed))
             return true;
         bool records = true;
         for (const auto &entry : table.expressions) {
@@ -123,6 +130,34 @@ class TableConstructorRebuilder : public ASTRewriter {
 
     static void RebuildBlock(std::vector<std::shared_ptr<Statement>> &stmts) {
         FillTemplateSlots(stmts);
+        // per name, the last statement mentioning it, by position at build time; only statements before a query are
+        // erased or changed afterwards, so a query position shifts by the erased count
+        struct LastMentions {
+            boost::unordered_flat_map<std::string, size_t> byName;
+            std::optional<size_t> anyName;
+            size_t erased = 0;
+        };
+        std::optional<LastMentions> last;
+        const auto mentionedFrom = [&](size_t from, const std::string &mentioned) {
+            if (!last) {
+                last.emplace();
+                DeclarationHoister::MentionCache mentions;
+                for (size_t at = 0; at < stmts.size(); ++at) {
+                    if (!stmts[at])
+                        continue;
+                    if (const auto &names = mentions.Of(stmts[at]); !names)
+                        last->anyName = at;
+                    else
+                        for (const auto &name : *names)
+                            last->byName.insert_or_assign(name, at);
+                }
+            }
+            from += last->erased;
+            if (last->anyName && *last->anyName >= from)
+                return true;
+            const auto found = last->byName.find(mentioned);
+            return found != last->byName.end() && found->second >= from;
+        };
         for (size_t index = 0; index < stmts.size(); ++index) {
             const auto declaration = NodeCast<VariableDeclarationNode>(stmts[index]);
             if (!declaration || !IsEmptyTable(declaration->value))
@@ -133,6 +168,7 @@ class TableConstructorRebuilder : public ASTRewriter {
             const std::string name = identifier->identifier->name;
 
             const auto table = std::make_shared<TableLiteralNode>();
+            size_t lastListItem = 0;
             std::vector<size_t> removed;
             size_t next = index + 1;
             while (next < stmts.size()) {
@@ -144,7 +180,14 @@ class TableConstructorRebuilder : public ASTRewriter {
                     // A self-reference would bind to the outer binding inside the constructor.
                     if (DeclarationHoister::ExpressionMentions(key, name) || DeclarationHoister::ExpressionMentions(assignment->right, name))
                         break;
-                    table->expressions.push_back(MakeEntry(key, assignment->right));
+                    // list items stored in order rebuild the list the compiler wrote with SETLIST
+                    const auto position = AsLiteral<NumberLiteralNode>(key);
+                    if (assignment->bListItem && position && position->value == static_cast<double>(table->expressions.size() + 1) &&
+                        std::ranges::none_of(table->expressions, IsKeyed)) {
+                        table->expressions.push_back(assignment->right);
+                        lastListItem = table->expressions.size();
+                    } else
+                        table->expressions.push_back(MakeEntry(key, assignment->right));
                     removed.push_back(next++);
                     continue;
                 }
@@ -165,10 +208,7 @@ class TableConstructorRebuilder : public ASTRewriter {
                     break;
                 // The temporary must be dead after this store; a later read would lose its binding.
                 const std::string temporaryName = temporaryIdentifier->identifier->name;
-                bool usedLater = false;
-                for (size_t later = next + 2; later < stmts.size() && !usedLater; ++later)
-                    usedLater = DeclarationHoister::Mentions(stmts[later], temporaryName);
-                if (usedLater)
+                if (mentionedFrom(next + 2, temporaryName))
                     break;
                 table->expressions.push_back(MakeEntry(key, temporary->value));
                 removed.push_back(next);
@@ -179,9 +219,20 @@ class TableConstructorRebuilder : public ASTRewriter {
                 continue;
             if (const auto original = AsLiteral<TableLiteralNode>(declaration->value); original && !ReproducesNewTable(*table, original->newTableHashSize))
                 continue;
+            // the SETLIST stored one value of a call it ended on; a constructor would spread it
+            if (lastListItem == table->expressions.size()) {
+                if (const auto call = NodeCast<CallExpressionNode>(table->expressions.back()))
+                    call->bAdjustToOne = true;
+                else if (const auto namecall = NodeCast<NameCallExpressionNode>(table->expressions.back()))
+                    namecall->bAdjustToOne = true;
+                else if (NodeCast<VarArgExpression>(table->expressions.back()))
+                    continue;
+            }
             declaration->value = table;
             for (auto it = removed.rbegin(); it != removed.rend(); ++it)
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(*it));
+            if (last)
+                last->erased += removed.size();
         }
     }
 };

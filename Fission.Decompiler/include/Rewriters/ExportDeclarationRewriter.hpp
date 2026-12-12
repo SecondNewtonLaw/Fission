@@ -110,6 +110,17 @@ class ExportDeclarationRewriter {
             if (i != tableIndex && !WalkStatement(statements[i], tableName, keys, false))
                 return;
 
+        // Built before any of the rewrites below mutate names.
+        std::unordered_map<std::string, size_t> mentionCount;
+        for (size_t j = 0; j + 1 < statements.size(); ++j) {
+            if (j == tableIndex)
+                continue;
+            std::unordered_set<std::string> names;
+            ScopeAwareRenamer::CollectIdentifierNames(statements[j], names);
+            for (const auto &name : names)
+                ++mentionCount[name];
+        }
+
         std::unordered_set<size_t> deadLocals;
         for (size_t i = 0; i < tableIndex; ++i) {
             const auto decl = NodeCast<VariableDeclarationNode>(statements[i]);
@@ -118,16 +129,32 @@ class ExportDeclarationRewriter {
                 !(AsLiteral<NumberLiteralNode>(decl->value) || AsLiteral<IntegerLiteralNode>(decl->value) || AsLiteral<StringLiteralNode>(decl->value) ||
                   AsLiteral<BooleanLiteralNode>(decl->value) || AsLiteral<NilLiteralNode>(decl->value)))
                 continue;
-            bool used = false;
-            for (size_t j = 0; j + 1 < statements.size() && !used; ++j) {
-                if (j == i || j == tableIndex)
-                    continue;
-                std::unordered_set<std::string> names;
-                ScopeAwareRenamer::CollectIdentifierNames(statements[j], names);
-                used = names.contains(id->identifier->name);
-            }
-            if (!used)
+            std::unordered_set<std::string> ownNames;
+            ScopeAwareRenamer::CollectIdentifierNames(statements[i], ownNames);
+            const auto mentions = mentionCount.find(id->identifier->name);
+            const size_t otherMentions = mentions == mentionCount.end() ? 0 : mentions->second;
+            const size_t ownMentions = ownNames.contains(id->identifier->name) ? 1U : 0U;
+            if (otherMentions <= ownMentions)
                 deadLocals.insert(i);
+        }
+        // a value computed before its export table reads as a local the entry names
+        for (const auto &key : entryOrder) {
+            const auto rhs = NodeCast<IdentifierExpressionNode>(entries.at(key));
+            if (!rhs || !rhs->identifier || functionSources.contains(key))
+                continue;
+            for (size_t i = 0; i < tableIndex; ++i) {
+                const auto decl = NodeCast<VariableDeclarationNode>(statements[i]);
+                if (!decl || !IsName(decl->identifier, rhs->identifier->name))
+                    continue;
+                const auto mentions = mentionCount.find(rhs->identifier->name);
+                if ((AsLiteral<NumberLiteralNode>(decl->value) || AsLiteral<IntegerLiteralNode>(decl->value) || AsLiteral<StringLiteralNode>(decl->value) ||
+                     AsLiteral<BooleanLiteralNode>(decl->value)) &&
+                    (mentions == mentionCount.end() || mentions->second <= 1)) {
+                    entries[key] = decl->value;
+                    deadLocals.insert(i);
+                }
+                break;
+            }
         }
 
         std::unordered_map<std::string, std::shared_ptr<Expression>> foldedInitializers;

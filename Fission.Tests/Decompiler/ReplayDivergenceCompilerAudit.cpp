@@ -7,6 +7,7 @@
 #include "../../Fission.Fuzzing/include/SemanticOracle.hpp"
 #include "ReplayDivergenceTestSupport.hpp"
 #include <catch2/catch_test_macros.hpp>
+#include <regex>
 #include <string>
 #include <utility>
 
@@ -571,7 +572,7 @@ TEST_CASE("Compiler audit: a recovered call stored by an unfolded constructor ru
     const CompileLevels levels(2, 1);
     const auto output = fuzz::FullDecompile(source).output;
     INFO(output);
-    CHECK(output.find("recovered from its inlined body") != std::string::npos);
+    CHECK(std::regex_search(output, std::regex(R"(\{ \{ 1 \}, (\w+)\(\), y = \1 == print \})")));
     CHECK(output.find("[2] = anon") == std::string::npos);
 }
 

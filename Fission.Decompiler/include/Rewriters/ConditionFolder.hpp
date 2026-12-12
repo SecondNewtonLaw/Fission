@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -132,7 +133,7 @@ class ConditionFolder : public ASTRewriter {
         return Fission::MakeShared<UnaryExpressionNode>("not ", condition);
     }
 
-    static void NormalizeChildren(std::shared_ptr<Expression> &expr, bool truthiness) {
+    void NormalizeChildren(std::shared_ptr<Expression> &expr, bool truthiness) {
         switch (expr->nodeKind) {
         case ASTNodeKind::CallExpression: {
             const auto call = std::static_pointer_cast<CallExpressionNode>(expr);
@@ -213,22 +214,33 @@ class ConditionFolder : public ASTRewriter {
         return std::static_pointer_cast<BooleanLiteralNode>(expr)->value;
     }
 
-    static std::string RenderExpression(const std::shared_ptr<Expression> &expr) {
+    // pinned, and cleared per FactorCommonRight call so no rewritten node keeps an older render
+    std::unordered_map<const Expression *, std::pair<std::shared_ptr<Expression>, std::string>> m_rendered;
+
+    static const std::string &EmptyText() {
+        static const std::string empty;
+        return empty;
+    }
+
+    const std::string &RenderedExpression(const std::shared_ptr<Expression> &expr) {
+        if (!expr)
+            return EmptyText();
+        if (const auto cached = m_rendered.find(expr.get()); cached != m_rendered.end())
+            return cached->second.second;
         SourceGenerator generator;
         generator.bOmitInformationalComments = true;
-        if (expr)
-            expr->Accept(&generator);
-        return generator.buffer.str();
+        expr->Accept(&generator);
+        return m_rendered.emplace(expr.get(), std::pair<std::shared_ptr<Expression>, std::string>{expr, generator.buffer.str()}).first->second.second;
     }
 
     // Structural equality for the factoring rewrites below. Rendering keeps this independent of node
     // identity (the lifter can build two equivalent copies of the same continuation).
-    static bool SameExpression(const std::shared_ptr<Expression> &a, const std::shared_ptr<Expression> &b) {
+    bool SameExpression(const std::shared_ptr<Expression> &a, const std::shared_ptr<Expression> &b) {
         if (a == b)
             return true;
         if (!a || !b)
             return false;
-        return RenderExpression(a) == RenderExpression(b);
+        return RenderedExpression(a) == RenderedExpression(b);
     }
 
     static std::shared_ptr<BinaryExpressionNode> AsLogical(const std::shared_ptr<Expression> &expr, const char *op) {
@@ -249,7 +261,8 @@ class ConditionFolder : public ASTRewriter {
     //   if C then (X and R) else (Y and R)    == (if C then X else Y) and R
     // and the same shape with `or`. Each factor pulls the repeated suffix out, so a 9-term `and` chain
     // with nested `or` groups renders as `and`/`or` instead of nested ternaries.
-    static std::shared_ptr<Expression> FactorCommonRight(const std::shared_ptr<IfExpressionNode> &iff) {
+    std::shared_ptr<Expression> FactorCommonRight(const std::shared_ptr<IfExpressionNode> &iff) {
+        m_rendered.clear();
         const auto thenAnd = AsLogical(iff->thenExpr, "and");
         const auto elseAnd = AsLogical(iff->elseExpr, "and");
         if (elseAnd && SameExpression(iff->thenExpr, elseAnd->right))
@@ -303,8 +316,8 @@ class ConditionFolder : public ASTRewriter {
                           : Fission::MakeShared<BinaryExpressionNode>("and", iff->condition, iff->thenExpr);
     }
 
-    // `true and X` / `false or X` evaluate to X; `false and X` / `true or X` never evaluate X, so the
-    // literal itself is the result. Both directions keep side effects and values identical.
+    // `true and X` / `false or X` evaluate to X and compile to it. `false and X` / `true or X` never evaluate X, but the
+    // compiler still emits X after the jump the literal became, so they stay.
     static std::shared_ptr<Expression> FoldBooleanLiteralOperand(const std::shared_ptr<Expression> &expr) {
         const auto binary = NodeCast<BinaryExpressionNode>(expr);
         if (!binary || (binary->op != "and" && binary->op != "or") || !binary->left)
@@ -320,10 +333,10 @@ class ConditionFolder : public ASTRewriter {
             return nullptr;
         }
         const bool shortCircuits = binary->op == "and" ? !truthy : truthy;
-        return shortCircuits ? binary->left : binary->right;
+        return shortCircuits ? nullptr : binary->right;
     }
 
-    static void NormalizeExpression(std::shared_ptr<Expression> &expr, bool truthiness) {
+    void NormalizeExpression(std::shared_ptr<Expression> &expr, bool truthiness) {
         if (!expr)
             return;
         NormalizeChildren(expr, truthiness);
@@ -348,7 +361,12 @@ class ConditionFolder : public ASTRewriter {
             }
         }
         const auto unary = AsNot(expr);
-        if (!unary)
+        if (const auto literal = unary ? BooleanValue(unary->operand) : std::nullopt) {
+            expr = Boolean(!*literal);
+            return;
+        }
+        // a value's `not` is an instruction of its own: `not (a ~= b)` keeps it, a test folds it into the jump
+        if (!unary || !truthiness)
             return;
         // Only push the negation in when it removes negations overall: `not (not a or not b)` -> `a and b`
         // in a condition, but `not (a and b)` stays, since `not a or not b` reads worse.
@@ -359,7 +377,7 @@ class ConditionFolder : public ASTRewriter {
         NormalizeExpression(expr, truthiness);
     }
 
-    static void NormalizeStatement(std::shared_ptr<Statement> &stmt) {
+    void NormalizeStatement(std::shared_ptr<Statement> &stmt) {
         switch (stmt->nodeKind) {
         case ASTNodeKind::VariableDeclaration: {
             const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(stmt);
@@ -465,7 +483,7 @@ class ConditionFolder : public ASTRewriter {
     // fold it back: `repeat if g then break end rest until true` -> `if not g then rest end`, and a guard
     // free body -> `do rest end`. A break/continue that targets the repeat would change meaning, so it
     // keeps the loop.
-    static void FoldOneShotRepeat(std::shared_ptr<Statement> &stmt) {
+    void FoldOneShotRepeat(std::shared_ptr<Statement> &stmt) {
         const auto loop = NodeCast<RepeatStatementNode>(stmt);
         if (!loop || !loop->body)
             return;
@@ -497,7 +515,7 @@ class ConditionFolder : public ASTRewriter {
 
     // `while a do if b then break end rest end` -> `while a and not b do rest end`
     // Only `while` is folded here: `repeat ... until true` is a one-shot block, handled above.
-    static void FoldLoopGuard(const std::shared_ptr<Statement> &stmt) {
+    void FoldLoopGuard(const std::shared_ptr<Statement> &stmt) {
         const auto loop = NodeCast<WhileStatementNode>(stmt);
         if (!loop)
             return;

@@ -160,25 +160,21 @@ void ASTLifter::HoistPhiLocals(
     const auto dominatesHeader = [&](int32_t block) {
         if (block < 0)
             return false;
-        if (!m_dominators)
-            m_dominators = AnalyzeDenominators(*m_currentFunction);
-        for (int32_t cursor = static_cast<int32_t>(headerBlockId); cursor >= 0;) {
-            if (cursor == block)
-                return true;
-            const auto idom = m_dominators->find(cursor);
-            if (idom == m_dominators->end() || idom->second.idom == cursor)
-                return false;
-            cursor = idom->second.idom;
-        }
-        return false;
+        return block == static_cast<int32_t>(headerBlockId) || BlockDominates(block, static_cast<int32_t>(headerBlockId));
     };
 
     // Names this block already declares: a second `local` of the same name would shadow the first.
-    std::unordered_set<std::string> declaredInBlock;
-    for (const auto &stmt : nodes)
-        if (const auto decl = NodeCast<VariableDeclarationNode>(stmt))
-            if (const auto ident = NodeCast<IdentifierExpressionNode>(decl->identifier); ident && ident->identifier)
-                declaredInBlock.insert(ident->identifier->name);
+    std::optional<std::unordered_set<std::string>> declared;
+    const auto declaredInBlock = [&]() -> std::unordered_set<std::string> & {
+        if (!declared) {
+            declared.emplace();
+            for (const auto &stmt : nodes)
+                if (const auto decl = NodeCast<VariableDeclarationNode>(stmt))
+                    if (const auto ident = NodeCast<IdentifierExpressionNode>(decl->identifier); ident && ident->identifier)
+                        declared->insert(ident->identifier->name);
+        }
+        return *declared;
+    };
 
     for (const auto &phi : mergeBlock.phiNodes) {
         if (phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register)
@@ -237,7 +233,8 @@ void ASTLifter::HoistPhiLocals(
         // Declare only new branch-local merges. Existing outer bindings and enclosing stop-block phis
         // must keep their owning scope or branch declarations will shadow the value seen after the merge.
         bool hoist = needsHoist && mergeIdx != static_cast<int32_t>(stopBlockId);
-        if (hoist && definedBeforeBranches.contains(reg)) {
+        const bool untracked = m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty();
+        if ((hoist || (untracked && mergeIdx != static_cast<int32_t>(stopBlockId))) && definedBeforeBranches.contains(reg)) {
             // The register slot already holds a value from an enclosing scope, but that alone does not
             // prove the merge targets the same binding: the allocator recycles dead slots, so the
             // enclosing value may be an unrelated temporary (`v28`) while the branch declarations open
@@ -266,7 +263,11 @@ void ASTLifter::HoistPhiLocals(
                 if (const auto *definition = m_currentFunction->GetDefinition(operand))
                     mergesPriorValue = dominatesHeader(BlockOf(definition));
             }
-            hoist = nameNamesAJoint && !nameOpenBeforeTest && !mergesPriorValue && !declaredInBlock.contains(name);
+            // without debug locals the slot's earlier values say whether a binding still holds it
+            if (untracked)
+                hoist = !mergesPriorValue && !OlderLocalEncloses({static_cast<uint8_t>(reg), phi.operands[0].ssaVersion}, static_cast<int32_t>(headerBlockId));
+            else
+                hoist = nameNamesAJoint && !nameOpenBeforeTest && !mergesPriorValue && !declaredInBlock().contains(name);
         }
         // A merge value that is tested again by an enclosing short-circuit (`local a = (if c then x else y) or
         // z`) belongs to that expression's binding, which the enclosing statement declares. Declaring it at
@@ -299,7 +300,7 @@ void ASTLifter::HoistPhiLocals(
                 users != m_currentFunction->users.end())
                 identifier->bCopiedMerge = std::ranges::any_of(users->second, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::MOVE; });
             nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(identifier));
-            declaredInBlock.insert(name);
+            declaredInBlock().insert(name);
             m_definedRegisters.insert(reg);
         }
     }
@@ -644,67 +645,179 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
         return IsInnermostLoopLatch(to);
     };
     const auto sharedReturn = [&](uint32_t id) {
+        if (const auto cached = m_cfSharedReturns.find(id); cached != m_cfSharedReturns.end() && cached->second.first == m_cfGraphEpoch)
+            return cached->second.second;
         const auto &block = blocks[id];
-        return block.bType == BlockType::Return && block.predecessors.size() > 1 && block.lpHead &&
-               std::all_of(block.lpHead, block.lpTail + 1, [](const LiftedInstruction &instruction) {
-                   return instruction.operation == LiftedOperation::RETURN || instruction.operation == LiftedOperation::NOP;
-               });
+        const bool answer = block.bType == BlockType::Return && block.predecessors.size() > 1 && block.lpHead &&
+                            std::all_of(block.lpHead, block.lpTail + 1, [](const LiftedInstruction &instruction) {
+                                return instruction.operation == LiftedOperation::RETURN || instruction.operation == LiftedOperation::NOP;
+                            });
+        m_cfSharedReturns.insert_or_assign(id, std::pair<uint32_t, bool>{m_cfGraphEpoch, answer});
+        return answer;
     };
     // with `loopJumpsExit`, a statement jump into a shared `return` (an unrolled loop's `break`) lifts as its own `return`
     const auto jumpsToSharedReturn = [&](const BasicBlock &from, uint32_t to) {
         return loopJumpsExit && sharedReturn(to) && from.lpTail && from.lpTail->operation == LiftedOperation::JUMP;
     };
 
+    const auto witnessFails = [&](uint32_t m, uint32_t x) {
+        if (m == x || x == loopExit)
+            return false;
+        const auto witness = m_cfPostDominatesWitness.find(x);
+        return witness != m_cfPostDominatesWitness.end() && witness->second.loopExit == loopExit && witness->second.loopJumpsExit == loopJumpsExit &&
+               witness->second.epoch == m_cfGraphEpoch && !witness->second.path.contains(m);
+    };
     // true iff every forward path from x hits M before an exit (back-edges skipped to stay acyclic). The
     // merge must post-dominate both branches; a non-post-dominator causes exponential shared-tail re-lift.
     const auto postDominates = [&](uint32_t m, uint32_t x) -> bool {
         // a `break` arm leaves the region without flowing into any merge
         if (m == x || x == loopExit)
             return true;
-        boost::unordered_flat_set<uint32_t> seen;
-        std::vector<uint32_t> stack{x};
+        // the walk reads only the CFG, the loop context and the loop links the epoch covers
+        const uint64_t key = (static_cast<uint64_t>(m) << 32) | x;
+        if (const auto cached = m_cfPostDominates.find(key); cached != m_cfPostDominates.end() && cached->second.loopExit == loopExit &&
+                                                             cached->second.loopJumpsExit == loopJumpsExit && cached->second.epoch == m_cfGraphEpoch)
+            return cached->second.value;
+        const auto finish = [&](bool value) {
+            m_cfPostDominates.insert_or_assign(key, CfPostDominates{loopExit, m_cfGraphEpoch, loopJumpsExit, value});
+            return value;
+        };
+        if (witnessFails(m, x))
+            return finish(false);
+        auto &from = m_cfFloodScratch;
+        from.clear();
+        auto &stack = m_cfFloodStack;
+        stack.clear();
+        stack.emplace_back(x, InvalidBlockId);
+        // the path to `end` avoids m and fails the walk whatever m is
+        const auto failWithWitness = [&](uint32_t end) {
+            auto &witness = m_cfPostDominatesWitness[x];
+            witness.loopExit = loopExit;
+            witness.epoch = m_cfGraphEpoch;
+            witness.loopJumpsExit = loopJumpsExit;
+            witness.path.clear();
+            for (uint32_t id = end; id != InvalidBlockId; id = from.at(id))
+                witness.path.insert(id);
+            return finish(false);
+        };
         bool reached = false;
         bool leftRegion = false;
+        ForwardReach *mergeReach = nullptr;
         const auto mergeReaches = [&](uint32_t target) {
-            return m_forwardReach.try_emplace(m, m).first->second.Contains(target, [&](uint32_t id, auto &&add) {
+            if (!mergeReach)
+                mergeReach = &m_forwardReach.try_emplace(m, m).first->second;
+            return mergeReach->Contains(target, [&](uint32_t id, auto &&add) {
                 for (const uint32_t succ : blocks[id].successors)
                     if (succ > id)
                         add(succ);
             });
         };
+        // the walk below folded bottom-up, shared by every x asked against this m once walks against it have covered the
+        // graph's size; walks that fail early stay cheaper, and a failing x still walks for its witness
+        auto &fold = m_cfMergeWalk;
+        bool folded = x < blocks.size();
+        if (fold.blocks != blocks.data() || fold.m != m || fold.loopExit != loopExit || fold.loopJumpsExit != loopJumpsExit ||
+            fold.epoch != m_cfGraphEpoch || fold.stamps.size() != blocks.size()) {
+            fold.blocks = blocks.data();
+            fold.m = m;
+            fold.loopExit = loopExit;
+            fold.loopJumpsExit = loopJumpsExit;
+            fold.epoch = m_cfGraphEpoch;
+            if (fold.stamps.size() != blocks.size()) {
+                fold.stamps.assign(blocks.size(), 0);
+                fold.summaries.resize(blocks.size());
+                fold.generation = 0;
+            }
+            ++fold.generation;
+            fold.walked = 0;
+        }
+        folded = folded && fold.walked >= blocks.size();
+        const auto walked = [&](const BasicBlock &block, uint32_t succ) {
+            return succ > block.dwBlockId && succ != m && !continuesLoop(block, succ) && succ != loopExit && !jumpsToSharedReturn(block, succ);
+        };
+        fold.stack.clear();
+        if (folded && fold.stamps[x] != fold.generation)
+            fold.stack.emplace_back(x, 0);
+        while (folded && !fold.stack.empty()) {
+            auto &[id, next] = fold.stack.back();
+            const auto &block = blocks[id];
+            if (next < block.successors.size()) {
+                const uint32_t succ = block.successors[next++];
+                if (walked(block, succ)) {
+                    if (succ >= blocks.size())
+                        folded = false;
+                    else if (fold.stamps[succ] != fold.generation)
+                        fold.stack.emplace_back(succ, 0);
+                }
+                continue;
+            }
+            CfMergeWalk::Summary summary;
+            summary.deadEnd = block.successors.empty() && block.bType != BlockType::Return;
+            summary.endJoins = block.successors.empty() && loopExit == InvalidBlockId && m < blocks.size() &&
+                               (blocks[m].bType == BlockType::Return || mergeReaches(id));
+            for (const uint32_t succ : block.successors) {
+                if (succ <= id)
+                    summary.lowestBack = (std::min)(summary.lowestBack, succ);
+                else if (succ == m)
+                    summary.reached = true;
+                else if (!walked(block, succ))
+                    summary.leaves = true;
+                else {
+                    const auto &below = fold.summaries[succ];
+                    summary.lowestBack = (std::min)(summary.lowestBack, below.lowestBack);
+                    summary.belowJoins = summary.belowJoins || below.joins;
+                    summary.deadEnd = summary.deadEnd || below.deadEnd;
+                    summary.endJoins = summary.endJoins || below.endJoins;
+                    summary.reached = summary.reached || below.reached;
+                    summary.leaves = summary.leaves || below.leaves;
+                }
+            }
+            summary.joins = summary.belowJoins || (m < blocks.size() && block.bType != BlockType::Return && mergeReaches(id));
+            fold.summaries[id] = summary;
+            fold.stamps[id] = fold.generation;
+            fold.stack.pop_back();
+        }
+        if (folded) {
+            const auto &summary = fold.summaries[x];
+            if (!summary.belowJoins && summary.lowestBack >= x && !summary.deadEnd && !summary.endJoins &&
+                (summary.reached || (loopJumpsExit && summary.leaves)))
+                return finish(true);
+        }
         while (!stack.empty()) {
-            const uint32_t cur = stack.back();
+            const auto [cur, parent] = stack.back();
             stack.pop_back();
             if (cur == m)
                 continue; // this path reached M
-            if (!seen.insert(cur).second)
+            if (!from.try_emplace(cur, parent).second)
                 continue;
+            ++fold.walked;
             const auto &block = blocks[cur];
             // flow that reaches M's own continuation without passing M joins past it, whatever exit it takes later
             if (cur != x && m < blocks.size() && block.bType != BlockType::Return && mergeReaches(cur))
-                return false;
+                return finish(false);
             for (const uint32_t succ : block.successors) {
                 // block ids follow instruction order, so a backward edge continues a loop (bridges and latches alike)
                 if (succ <= cur) {
                     if (succ < x)
-                        return false; // the enclosing loop's next iteration is reached without passing M
-                    continue;         // an inner loop's back-edge: ignore to keep the walk acyclic
+                        return failWithWitness(cur); // the enclosing loop's next iteration is reached without passing M
+                    continue;                 // an inner loop's back-edge: ignore to keep the walk acyclic
                 }
                 if (succ == m)
                     reached = true;
                 else if (continuesLoop(block, succ) || succ == loopExit || jumpsToSharedReturn(block, succ))
                     leftRegion = true; // `continue` and `break` leave the region without flowing into any merge
                 else
-                    stack.push_back(succ);
+                    stack.emplace_back(succ, cur);
             }
             // an exit is reachable from x without passing through M; an early `return` leaves the region like `break`.
             // Not when M returns too (arms ending in copies of one `return` are value arms) or M reaches that return (a join).
-            if (block.successors.empty() && (block.bType != BlockType::Return ||
-                                             (loopExit == InvalidBlockId && m < blocks.size() && (blocks[m].bType == BlockType::Return || mergeReaches(cur)))))
-                return false;
+            if (block.successors.empty() && block.bType != BlockType::Return)
+                return failWithWitness(cur);
+            if (block.successors.empty() && loopExit == InvalidBlockId && m < blocks.size() && (blocks[m].bType == BlockType::Return || mergeReaches(cur)))
+                return finish(false);
         }
         // an arm that only leaves the region imposes no merge of its own
-        return reached || (loopJumpsExit && leftRegion);
+        return finish(reached || (loopJumpsExit && leftRegion));
     };
 
     int32_t result = -1;
@@ -767,7 +880,6 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
                     const auto &latch = blocks[loop.latch];
                     if (latch.loopHeader != loop.header || std::ranges::find(latch.successors, loop.header) == latch.successors.end())
                         continue;
-                    const boost::unordered_flat_set<uint32_t> members(loop.members.begin(), loop.members.end());
                     std::vector<uint32_t> pending{loop.latch};
                     boost::unordered_flat_set<uint32_t> seen{loop.latch};
                     while (!pending.empty()) {
@@ -776,7 +888,7 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
                         if (cur == arm)
                             return true;
                         for (const uint32_t prev : blocks[cur].predecessors) {
-                            if (prev == loop.header || !members.contains(prev))
+                            if (prev == loop.header || prev >= m_loopsOfBlock.size() || !std::ranges::contains(m_loopsOfBlock[prev], index))
                                 continue;
                             // the merge walk traverses only follows-edges; anything else abandons
                             // the path, so the witness must use them too
@@ -878,12 +990,18 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
         std::queue<uint32_t> q;
         q.push(branchB);
         visited.insert(branchB);
+        // the walk below climbs from branchB, so it never meets a reach from A that dies out under branchB
+        if (!loopJumpsExit && branchA != loopExit && branchA < branchB) {
+            reachedFromA(branchB - 1);
+            if (fromA.frontier.empty())
+                q.pop();
+        }
         while (!q.empty()) {
             const uint32_t cur = q.front();
             q.pop();
             // the retry looks for a join before the region's shared exit, not the exit itself
             const bool sharedExit = loopJumpsExit && sharedReturn(cur);
-            if (!sharedExit && (branchA == loopExit || reachedFromA(cur)) && !insideLaterLoop(cur) && postDominates(cur, branchA) &&
+            if (!sharedExit && (branchA == loopExit || reachedFromA(cur)) && !insideLaterLoop(cur) && !witnessFails(cur, branchB) && postDominates(cur, branchA) &&
                 postDominates(cur, branchB)) {
                 result = static_cast<int32_t>(cur);
                 break;
@@ -894,14 +1012,59 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
                     q.push(succ);
         }
         // one arm may only leave the region; then the join is where the other arm's flow continues
-        const auto onlyLeavesRegion = [&](uint32_t x) { return postDominates(InvalidBlockId, x); };
+        // postDominates(InvalidBlockId, x), whose walk has no merge to stop at, folded bottom-up once per block
+        const auto regionExits = [&](uint32_t x) -> const CfRegionExits & {
+            const auto current = [&](uint32_t id) {
+                const auto found = m_cfRegionExits.find(id);
+                return found != m_cfRegionExits.end() && found->second.loopExit == loopExit && found->second.loopJumpsExit == loopJumpsExit &&
+                       found->second.epoch == m_cfGraphEpoch;
+            };
+            const auto walked = [&](const BasicBlock &block, uint32_t succ) {
+                return succ > block.dwBlockId && !continuesLoop(block, succ) && succ != loopExit && !jumpsToSharedReturn(block, succ);
+            };
+            std::vector<std::pair<uint32_t, size_t>> stack;
+            if (!current(x))
+                stack.emplace_back(x, 0);
+            while (!stack.empty()) {
+                auto &[id, next] = stack.back();
+                const auto &block = blocks[id];
+                if (next < block.successors.size()) {
+                    const uint32_t succ = block.successors[next++];
+                    if (walked(block, succ) && !current(succ))
+                        stack.emplace_back(succ, 0);
+                    continue;
+                }
+                CfRegionExits exits{loopExit, m_cfGraphEpoch, loopJumpsExit, std::numeric_limits<uint32_t>::max(), false, false};
+                exits.deadEnd = block.successors.empty() && block.bType != BlockType::Return;
+                for (const uint32_t succ : block.successors) {
+                    if (succ <= id)
+                        exits.lowestBack = (std::min)(exits.lowestBack, succ);
+                    else if (!walked(block, succ))
+                        exits.leaves = true;
+                    else {
+                        const auto &below = m_cfRegionExits.at(succ);
+                        exits.lowestBack = (std::min)(exits.lowestBack, below.lowestBack);
+                        exits.deadEnd = exits.deadEnd || below.deadEnd;
+                        exits.leaves = exits.leaves || below.leaves;
+                    }
+                }
+                m_cfRegionExits.insert_or_assign(id, exits);
+                stack.pop_back();
+            }
+            return m_cfRegionExits.at(x);
+        };
+        const auto onlyLeavesRegion = [&](uint32_t x) {
+            if (x == loopExit)
+                return true;
+            const auto &exits = regionExits(x);
+            return exits.lowestBack >= x && !exits.deadEnd && loopJumpsExit && exits.leaves;
+        };
         if (result < 0 && loopJumpsExit && onlyLeavesRegion(branchA) != onlyLeavesRegion(branchB)) {
-            reachedFromA(std::numeric_limits<uint32_t>::max());
-            std::set<uint32_t> candidates(fromA.reached.begin(), fromA.reached.end());
-            candidates.insert(visited.begin(), visited.end());
+            // ascending over everything either arm reaches; the forward reach from A grows in id order as it is asked
             // the fallthrough arm is the `then` body, never the join
-            for (const uint32_t cur : candidates)
-                if (cur != branchB && postDominates(cur, branchA) && postDominates(cur, branchB)) {
+            for (uint32_t cur = (std::min)(branchA, branchB); cur < blocks.size(); ++cur)
+                if ((visited.contains(cur) || reachedFromA(cur)) && cur != branchB && !witnessFails(cur, branchB) && postDominates(cur, branchA) &&
+                    postDominates(cur, branchB)) {
                     result = static_cast<int32_t>(cur);
                     break;
                 }
@@ -929,31 +1092,51 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
                 }
                 return false;
             };
+            // whether `arm` reaches `exit` without entering the loop: answered for every arm at once, from the exit backwards
             const auto bypassesBody = [&](uint32_t arm, uint32_t header, uint32_t exit) {
-                if (arm == header)
+                if (arm == header || header == exit)
                     return false;
-                boost::unordered_flat_set<uint32_t> seen;
-                std::vector<uint32_t> pending{arm};
-                while (!pending.empty()) {
-                    const uint32_t id = pending.back();
-                    pending.pop_back();
-                    if (id == header)
-                        continue; // this path enters the loop
-                    if (id == exit)
-                        return true; // reached the exit without entering the loop
-                    if (id >= blocks.size() || !seen.insert(id).second)
-                        continue;
-                    const auto &block = blocks[id];
-                    if (block.bType == BlockType::LoopHeader || block.bType == BlockType::LoopLatch)
-                        continue;
-                    for (const uint32_t succ : block.successors) {
+                if (arm == exit)
+                    return true;
+                if (arm >= blocks.size())
+                    return false;
+                if (m_cfEnteredFromBlocks != blocks.data() || m_cfEnteredFrom.size() != blocks.size()) {
+                    m_cfEnteredFromBlocks = blocks.data();
+                    m_cfEnteredFrom.assign(blocks.size(), {});
+                    for (uint32_t id = 0; id < blocks.size(); ++id)
+                        for (const uint32_t succ : blocks[id].successors)
+                            if (succ < blocks.size())
+                                m_cfEnteredFrom[succ].push_back(id);
+                }
+                auto &memo = m_cfBypass;
+                if (memo.blocks != blocks.data() || memo.reaches.size() != blocks.size() || memo.header != header || memo.exit != exit ||
+                    memo.loopExit != loopExit || memo.loopJumpsExit != loopJumpsExit || memo.epoch != m_cfGraphEpoch) {
+                    memo.blocks = blocks.data();
+                    memo.header = header;
+                    memo.exit = exit;
+                    memo.loopExit = loopExit;
+                    memo.loopJumpsExit = loopJumpsExit;
+                    memo.epoch = m_cfGraphEpoch;
+                    memo.reaches.assign(blocks.size(), 0);
+                    memo.reaches[exit] = 1;
+                    std::vector<uint32_t> pending{exit};
+                    while (!pending.empty()) {
+                        const uint32_t to = pending.back();
+                        pending.pop_back();
                         // a break/continue edge leaves the region; it is not a body bypass
-                        if (continuesLoop(block, succ) || (loopExit != InvalidBlockId && succ == loopExit))
+                        if (loopExit != InvalidBlockId && to == loopExit)
                             continue;
-                        pending.push_back(succ);
+                        for (const uint32_t from : m_cfEnteredFrom[to]) {
+                            const auto &block = blocks[from];
+                            if (memo.reaches[from] || from == header || block.bType == BlockType::LoopHeader || block.bType == BlockType::LoopLatch ||
+                                continuesLoop(block, to))
+                                continue;
+                            memo.reaches[from] = 1;
+                            pending.push_back(from);
+                        }
                     }
                 }
-                return false;
+                return memo.reaches[arm] != 0;
             };
             for (const uint32_t loop : m_loopsOfBlock[resultId]) {
                 if (loop >= m_loops.size())
@@ -978,9 +1161,15 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
 }
 
 std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId, bool build) {
-    if (auto guard = DetectGuardRegion(headerId, build)) {
-        return guard;
-    }
+    // A `build` call always follows its own `build == false` probe of the same header, so the probe's
+    // structure is still current: skip the guard region and the shape walk it would repeat.
+    const bool reuseProbe = build && m_cfChainShape.pending && m_cfChainShape.headerId == headerId;
+    if (!reuseProbe)
+        m_cfChainShape = CfChainShape{};
+    if (!reuseProbe)
+        if (auto guard = DetectGuardRegion(headerId, build)) {
+            return guard;
+        }
     const auto &blocks = m_currentFunction->basicBlocks;
     if (headerId >= blocks.size())
         return std::nullopt;
@@ -1105,6 +1294,37 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
             }
         return nullptr;
     };
+    // Structure confirmed. Lift each link's condition (the condition under which it reaches
+    // `body`) and OR-fold left to right.
+    const auto buildChainCondition = [&](const std::vector<std::pair<uint32_t, bool>> &links) -> std::shared_ptr<Expression> {
+        std::vector<std::shared_ptr<Expression>> conditions;
+        conditions.reserve(links.size());
+        for (const auto &[blockId, invert] : links) {
+            auto c = truthyClosure(blockId)
+                         ? std::shared_ptr<Expression>(Fission::MakeShared<BooleanLiteralNode>(blocks[blockId].lpTail->operation == LiftedOperation::JUMPIF))
+                         : LiftCondition(blocks[blockId].lpTail);
+            if (invert)
+                c = InvertCondition(c);
+            conditions.push_back(std::move(c));
+        }
+        while (conditions.size() > 1) {
+            std::vector<std::shared_ptr<Expression>> next;
+            next.reserve((conditions.size() + 1) / 2);
+            for (size_t i = 0; i < conditions.size(); i += 2) {
+                if (i + 1 == conditions.size())
+                    next.push_back(std::move(conditions[i]));
+                else
+                    next.push_back(Fission::MakeShared<BinaryExpressionNode>("or", std::move(conditions[i]), std::move(conditions[i + 1])));
+            }
+            conditions = std::move(next);
+        }
+        return std::move(conditions.front());
+    };
+    if (reuseProbe) {
+        CfChainShape shape = std::move(m_cfChainShape);
+        m_cfChainShape = CfChainShape{};
+        return OrChainInfo{buildChainCondition(shape.links), shape.body, shape.elseIdx, std::move(shape.chainBlocks)};
+    }
     const auto isLink = [&](uint32_t id) {
         if (id >= blocks.size())
             return false;
@@ -1321,35 +1541,32 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
     info.chainBlocks.reserve(links.size());
     for (const auto &lk : links)
         info.chainBlocks.push_back(lk.blockId);
-    if (!build)
+    if (!build) {
+        m_cfChainShape.pending = true;
+        m_cfChainShape.headerId = headerId;
+        m_cfChainShape.body = body;
+        m_cfChainShape.elseIdx = elseIdx;
+        m_cfChainShape.links.clear();
+        for (const auto &lk : links)
+            m_cfChainShape.links.emplace_back(lk.blockId, lk.invert);
+        m_cfChainShape.chainBlocks = info.chainBlocks;
         return info;
-
-    // Structure confirmed. Lift each link's condition (the condition under which it
-    // reaches `body`) and OR-fold left to right.
-    std::vector<std::shared_ptr<Expression>> conditions;
-    conditions.reserve(links.size());
-    for (const auto &lk : links) {
-        auto c = truthyClosure(lk.blockId)
-                     ? std::shared_ptr<Expression>(Fission::MakeShared<BooleanLiteralNode>(blocks[lk.blockId].lpTail->operation == LiftedOperation::JUMPIF))
-                     : LiftCondition(blocks[lk.blockId].lpTail);
-        if (lk.invert)
-            c = InvertCondition(c);
-        conditions.push_back(std::move(c));
-    }
-    while (conditions.size() > 1) {
-        std::vector<std::shared_ptr<Expression>> next;
-        next.reserve((conditions.size() + 1) / 2);
-        for (size_t i = 0; i < conditions.size(); i += 2) {
-            if (i + 1 == conditions.size())
-                next.push_back(std::move(conditions[i]));
-            else
-                next.push_back(Fission::MakeShared<BinaryExpressionNode>("or", std::move(conditions[i]), std::move(conditions[i + 1])));
-        }
-        conditions = std::move(next);
     }
 
-    info.condition = std::move(conditions.front());
+    std::vector<std::pair<uint32_t, bool>> walkLinks;
+    walkLinks.reserve(links.size());
+    for (const auto &lk : links)
+        walkLinks.emplace_back(lk.blockId, lk.invert);
+    info.condition = buildChainCondition(walkLinks);
     return info;
+}
+
+bool ASTLifter::LeavesEmptyArm(const BasicBlock &test) const {
+    const auto &code = m_currentFunction->lpLiftedFunction->instructions;
+    for (auto at = static_cast<size_t>(test.lpTail->instructionIndex) + 1; at < code.size() && code[at].operation == LiftedOperation::NOP; ++at)
+        if (!code[at].operands.empty())
+            return true;
+    return false;
 }
 
 std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t headerId, bool build) {
@@ -1613,7 +1830,9 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
     std::set<uint32_t> headers, leaves, termBlocks;
     std::map<uint32_t, ValueTerm> valueTerms; // by entry
     std::map<uint32_t, uint32_t> termEntryOf; // test -> entry
+    const auto detectTerm = [&](uint32_t entryId) { return detectValueTerm(entryId); };
     enum class Walk { Complete, TooManyExits, Rejected };
+    std::set<uint32_t> oneSided;
     // tests with ids above `lastTerm` are exits rather than terms
     const auto walk = [&](uint32_t lastTerm) {
         headers.clear();
@@ -1631,12 +1850,13 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                 return Walk::TooManyExits;
             if (headers.contains(id) || leaves.contains(id) || valueTerms.contains(id))
                 continue;
-            if (id > lastTerm) {
+            if (id > lastTerm || oneSided.contains(id)) {
                 leaves.insert(id);
                 continue;
             }
-            if (id != headerId && !termBlocks.contains(id))
-                if (auto term = detectValueTerm(id); term && term->test <= lastTerm) {
+            if (id != headerId && !termBlocks.contains(id)) {
+                const auto term = detectTerm(id);
+                if (term && term->test <= lastTerm) {
                     const uint32_t testId = term->test;
                     if (headers.contains(testId) || termBlocks.contains(testId))
                         return Walk::Rejected;
@@ -1649,12 +1869,13 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                             return Walk::Rejected;
                         pending.push_back(successor);
                     }
-                    valueTerms.emplace(id, std::move(*term));
+                    valueTerms.emplace(id, *term);
                     continue;
                 }
+            }
             const auto &block = blocks[id];
-            // the header's own merges join the code before the `if`, not a condition term
-            bool conditionOnly = block.bType == BlockType::IfHeader && block.ifStatementTrue && block.ifStatementFalse && (block.phiNodes.empty() || (id == headerId && std::ranges::all_of(block.predecessors, [&](uint32_t p) { return p < id; })));
+            // the header's own merges join the code before the `if` (a loop it heads included), not a condition term
+            bool conditionOnly = block.bType == BlockType::IfHeader && block.ifStatementTrue && block.ifStatementFalse && (block.phiNodes.empty() || (id == headerId && std::ranges::all_of(block.predecessors, [&](uint32_t p) { return p < id || BlockDominates(id, p); })));
             if (conditionOnly && id != headerId)
                 for (auto *inst = block.lpHead; inst < block.lpTail; ++inst)
                     if (inst->operation != LiftedOperation::NOP && !RendersInline(inst))
@@ -1677,13 +1898,53 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         const auto result = walk(lastTerm);
         if (result == Walk::Rejected)
             return std::nullopt;
-        if (result == Walk::Complete)
-            break;
+        if (result == Walk::Complete) {
+            // a test reaching only one exit decides nothing: it opens what follows the condition (an empty `elseif`)
+            std::vector<uint32_t> found;
+            for (const auto id : headers) {
+                if (id == headerId || leaves.size() != 2)
+                    continue;
+                std::set<uint32_t> reached, seen{id};
+                std::vector<uint32_t> stack{id};
+                while (!stack.empty() && reached.size() < 2) {
+                    const auto at = stack.back();
+                    stack.pop_back();
+                    for (const auto next : {*blocks[at].ifStatementTrue, *blocks[at].ifStatementFalse}) {
+                        const auto step = valueTerms.contains(next) ? valueTerms.at(next).test : next;
+                        if (leaves.contains(step))
+                            reached.insert(step);
+                        else if (headers.contains(step) && seen.insert(step).second)
+                            stack.push_back(step);
+                    }
+                }
+                if (reached.size() < 2)
+                    found.push_back(id);
+            }
+            // with no body, the test ahead of an empty `elseif` arm fails into the next condition
+            if (leaves.size() == 1) {
+                const uint32_t shared = *leaves.begin();
+                for (const auto id : headers) {
+                    const auto &test = blocks[id];
+                    const uint32_t next = *test.ifStatementTrue == shared ? *test.ifStatementFalse : *test.ifStatementFalse == shared ? *test.ifStatementTrue : InvalidBlockId;
+                    if (next != InvalidBlockId && next > id && headers.contains(next) && !oneSided.contains(next) && LeavesEmptyArm(test)) {
+                        found.push_back(next);
+                        break;
+                    }
+                }
+            }
+            const auto marked = oneSided.size();
+            oneSided.insert(found.begin(), found.end());
+            if (oneSided.size() == marked)
+                break;
+            continue;
+        }
         if (headers.size() < 2)
             return std::nullopt;
         lastTerm = *headers.rbegin() - 1;
     }
-    if (headers.size() < 2 || leaves.size() != 2)
+    // a condition with no body sends every test to one block; its jumps' polarity tells which read as the `then` side
+    const bool bodiless = leaves.size() == 1;
+    if (headers.size() < 2 || (leaves.size() != 2 && !bodiless))
         return std::nullopt;
     const auto bareReturn = [&](uint32_t id) {
         const auto &block = blocks[id];
@@ -1716,10 +1977,20 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
     const uint32_t loopExit = m_loopExitStack.empty() ? InvalidBlockId : m_loopExitStack.back();
     const bool exitLeavesIteration = exit == loopExit || (loopExit != InvalidBlockId && blocks[exit].bType == BlockType::LoopLatch &&
                                                           std::ranges::find(blocks[exit].successors, loopExit) != blocks[exit].successors.end());
-    if (bareReturn(body) || exitLeavesIteration)
+    // when the condition fails into a later test (the next `elseif`), the body is where the last test succeeds into
+    const auto opensTest = [&](uint32_t id) {
+        return oneSided.contains(id) || (blocks[id].bType == BlockType::IfHeader && blocks[id].bTerminator == BlockTerminator::Conditional);
+    };
+    const auto &lastTest = blocks[*headers.rbegin()];
+    const uint32_t succeedsInto =
+        !NegatedJump(*lastTest.lpTail) && leaves.contains(*lastTest.ifStatementTrue) ? *lastTest.ifStatementTrue : *lastTest.ifStatementFalse;
+    const bool elseContinues = !bodiless && LeavesEmptyArm(lastTest) && leaves.contains(succeedsInto) && opensTest(succeedsInto == body ? exit : body);
+    if (elseContinues && succeedsInto != body)
+        std::swap(body, exit);
+    if (!bodiless && !elseContinues && (bareReturn(body) || exitLeavesIteration))
         std::swap(body, exit);
     // pure value arms fold into one short-circuit value expression further up
-    if (const int32_t join = FindMergeBlock(body, exit); join >= 0) {
+    if (const int32_t join = bodiless || oneSided.contains(exit) ? -1 : FindMergeBlock(body, exit); join >= 0) {
         const auto pureArm = [&](uint32_t arm) {
             return arm == static_cast<uint32_t>(join) || IsDuplicableValueArm(arm, join) || IsDuplicablePureRegion(arm, join);
         };
@@ -1733,8 +2004,9 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         return OrChainInfo{nullptr, body, exit, std::move(chainBlocks)};
     const auto binary = [](const char *op, const Expr &lhs, const Expr &rhs) -> Expr { return Fission::MakeShared<BinaryExpressionNode>(op, lhs, rhs); };
     std::map<uint32_t, Expr> conditions;
-    conditions[body] = Fission::MakeShared<BooleanLiteralNode>(true);
-    conditions[exit] = Fission::MakeShared<BooleanLiteralNode>(false);
+    const uint32_t thenSide = bodiless ? InvalidBlockId - 1 : body, elseSide = bodiless ? InvalidBlockId - 2 : exit;
+    conditions[thenSide] = Fission::MakeShared<BooleanLiteralNode>(true);
+    conditions[elseSide] = Fission::MakeShared<BooleanLiteralNode>(false);
     const auto overridesBefore = m_valueTermOverrides;
     for (auto it = headers.rbegin(); it != headers.rend(); ++it) {
         const auto &block = blocks[*it];
@@ -1748,18 +2020,28 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                 *valueOf(valueTerms.at(termEntry->second), termEntry->second, *it, true);
         }
         auto condition = LiftCondition(block.lpTail);
-        auto yes = conditions.at(*block.ifStatementTrue), no = conditions.at(*block.ifStatementFalse);
-        const auto yesBool = AsLiteral<BooleanLiteralNode>(yes);
-        const auto noBool = AsLiteral<BooleanLiteralNode>(no);
+        // the last test always jumps to the else side
+        const auto side = [&](uint32_t target, bool jump) {
+            if (!bodiless || target != body)
+                return target;
+            return !jump ? thenSide : NegatedJump(*block.lpTail) || *block.ifStatementTrue == *block.ifStatementFalse ? elseSide : thenSide;
+        };
+        const uint32_t yesTarget = side(*block.ifStatementTrue, true), noTarget = side(*block.ifStatementFalse, false);
+        auto yes = conditions.at(yesTarget), no = conditions.at(noTarget);
+        // a header testing a literal (`c and false`) yields that literal too: only the leaves are decided
+        const auto leaf = [&](uint32_t target) -> std::optional<bool> {
+            return target == thenSide ? std::optional{true} : target == elseSide ? std::optional{false} : std::nullopt;
+        };
+        const auto yesBool = leaf(yesTarget), noBool = leaf(noTarget);
         Expr result;
-        if (yesBool && noBool && yesBool->value != noBool->value)
-            result = yesBool->value ? condition : InvertCondition(condition);
+        if (yesBool && noBool && *yesBool != *noBool)
+            result = *yesBool ? condition : InvertCondition(condition);
         else if (yesBool && noBool)
             result = Fission::MakeShared<IfExpressionNode>(condition, yes, no);
         else if (yesBool)
-            result = yesBool->value ? binary("or", condition, no) : binary("and", InvertCondition(condition), no);
+            result = *yesBool ? binary("or", condition, no) : binary("and", InvertCondition(condition), no);
         else if (noBool)
-            result = noBool->value ? binary("or", InvertCondition(condition), yes) : binary("and", condition, yes);
+            result = *noBool ? binary("or", InvertCondition(condition), yes) : binary("and", condition, yes);
         else if (auto either = NodeCast<BinaryExpressionNode>(no); either && either->op == "or" && either->right == yes)
             result = binary("or", binary("and", InvertCondition(condition), either->left), yes);
         else if (auto either = NodeCast<BinaryExpressionNode>(yes); either && either->op == "or" && either->right == no)

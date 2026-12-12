@@ -33,8 +33,7 @@ class WriteOnlyLocalEliminator {
     bool m_opaque = false;
 
     static const std::string *NameOf(const std::shared_ptr<Expression> &expression) {
-        const auto id =
-            expression && expression->nodeKind == ASTNodeKind::IdentifierExpression ? std::static_pointer_cast<IdentifierExpressionNode>(expression) : nullptr;
+        const auto *id = NodeAs<IdentifierExpressionNode>(expression);
         return id && id->identifier && !id->identifier->bIsGlobal ? &id->identifier->name : nullptr;
     }
 

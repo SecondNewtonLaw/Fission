@@ -1,14 +1,22 @@
 #include "DenominatorAnalysis.hpp"
 #include "SafetyGuard.hpp"
 
-std::map<int32_t, DominatorInfo> AnalyzeDenominators(const AnalyzedFunction &func) {
-    const auto &blocks = func.basicBlocks;
-    if (blocks.empty())
-        return {};
+struct DominatorTree {
+    std::vector<int> vertex; // dfs number -> block index
+    std::vector<int> idom;   // dfs number -> dfs number of the immediate dominator
+    int reached = 0;
+};
 
-    std::unordered_map<int32_t, int> idToIdx;
+static DominatorTree BuildDominatorTree(const AnalyzedFunction &func) {
+    const auto &blocks = func.basicBlocks;
+
+    uint32_t maxId = 0;
+    for (const auto &block : blocks)
+        maxId = std::max(maxId, block.dwBlockId);
+    std::vector<int> idToIdx(static_cast<size_t>(maxId) + 1, -1);
     for (int i = 0; i < (int)blocks.size(); i++)
         idToIdx[blocks[i].dwBlockId] = i;
+    const auto indexOf = [&](uint32_t id) { return id < idToIdx.size() ? idToIdx[id] : -1; };
 
     int32_t entryId = blocks[0].dwBlockId;
 
@@ -45,17 +53,15 @@ std::map<int32_t, DominatorInfo> AnalyzeDenominators(const AnalyzedFunction &fun
                 parent[idx] = parentIdx;
             stack.push_back({idx, 0});
         };
-        enter(idToIdx[entryId], -1);
+        enter(indexOf(entryId), -1);
         while (!stack.empty()) {
             auto &top = stack.back();
             const auto &succs = blocks[top.idx].successors;
             bool descended = false;
             while (top.succIdx < succs.size()) {
-                int32_t succ = succs[top.succIdx++];
-                auto it = idToIdx.find(succ);
-                if (it == idToIdx.end())
+                const int w = indexOf(succs[top.succIdx++]);
+                if (w == -1)
                     continue;
-                int w = it->second;
                 if (dfsNumber[w] == -1) {
                     int parentIdx = top.idx;
                     enter(w, parentIdx);
@@ -121,11 +127,7 @@ std::map<int32_t, DominatorInfo> AnalyzeDenominators(const AnalyzedFunction &fun
         int wIdx = w;
 
         for (int32_t predId : blocks[wIdx].predecessors) {
-            auto it = idToIdx.find(predId);
-            if (it == idToIdx.end())
-                continue;
-
-            int v = it->second;
+            const int v = indexOf(predId);
             if (!inRange(v) || dfsNumber[v] == -1)
                 continue; // unreachable / out of range
 
@@ -163,6 +165,56 @@ std::map<int32_t, DominatorInfo> AnalyzeDenominators(const AnalyzedFunction &fun
             idom[i] = idom[idom[i]];
     }
 
+    return {std::move(vertex), std::move(idom), N};
+}
+
+std::vector<int32_t> ImmediateDominators(const AnalyzedFunction &func) {
+    const auto &blocks = func.basicBlocks;
+    if (blocks.empty())
+        return {};
+    uint32_t maxId = 0;
+    for (const auto &block : blocks)
+        maxId = std::max(maxId, block.dwBlockId);
+    std::vector<int32_t> result(static_cast<size_t>(maxId) + 1, kUnreachedBlock);
+    const auto tree = BuildDominatorTree(func);
+    for (int i = 0; i < tree.reached; i++)
+        result[blocks[tree.vertex[i]].dwBlockId] = tree.idom[i] == -1 ? -1 : static_cast<int32_t>(blocks[tree.vertex[tree.idom[i]]].dwBlockId);
+    return result;
+}
+
+DominatorIntervals::DominatorIntervals(const std::vector<int32_t> &idom) : m_idom(idom), m_enter(idom.size(), 0), m_leave(idom.size(), 0) {
+    std::vector<std::vector<uint32_t>> children(idom.size());
+    std::vector<uint32_t> roots;
+    for (size_t id = 0; id < idom.size(); ++id)
+        if (idom[id] == -1)
+            roots.push_back(static_cast<uint32_t>(id));
+        else if (idom[id] >= 0 && static_cast<size_t>(idom[id]) < idom.size())
+            children[idom[id]].push_back(static_cast<uint32_t>(id));
+    uint32_t clock = 0;
+    std::vector<std::pair<uint32_t, size_t>> walk;
+    for (const uint32_t root : roots) {
+        m_enter[root] = clock++;
+        walk.emplace_back(root, 0);
+        while (!walk.empty()) {
+            auto &[id, next] = walk.back();
+            if (next < children[id].size()) {
+                const uint32_t child = children[id][next++];
+                m_enter[child] = clock++;
+                walk.emplace_back(child, 0);
+                continue;
+            }
+            m_leave[id] = clock++;
+            walk.pop_back();
+        }
+    }
+}
+
+std::map<int32_t, DominatorInfo> AnalyzeDenominators(const AnalyzedFunction &func) {
+    const auto &blocks = func.basicBlocks;
+    if (blocks.empty())
+        return {};
+    const auto [vertex, idom, N] = BuildDominatorTree(func);
+
     std::map<int32_t, DominatorInfo> info;
 
     for (int i = 0; i < N; i++) {
@@ -183,6 +235,14 @@ std::map<int32_t, DominatorInfo> AnalyzeDenominators(const AnalyzedFunction &fun
             info[di.idom].children.push_back(blk);
     }
 
+    uint32_t maxId = 0;
+    for (const auto &block : blocks)
+        maxId = std::max(maxId, block.dwBlockId);
+    std::vector<DominatorInfo *> infoOf(static_cast<size_t>(maxId) + 1, nullptr);
+    for (auto &[blk, di] : info)
+        infoOf[blk] = &di;
+    const auto find = [&](int32_t id) { return id >= 0 && static_cast<size_t>(id) < infoOf.size() ? infoOf[id] : nullptr; };
+
     for (int i = 0; i < N; i++) {
         if ((i & 0xFF) == 0)
             Fission::CheckDecompileDeadline();
@@ -194,17 +254,17 @@ std::map<int32_t, DominatorInfo> AnalyzeDenominators(const AnalyzedFunction &fun
         if (preds.size() + (i == 0 ? 1 : 0) < 2)
             continue;
 
+        const int32_t stop = infoOf[blkId]->idom;
         for (int32_t pId : preds) {
-            if (!info.contains(pId))
+            if (!find(pId))
                 continue;
 
             // a runner already holding blkId was reached by an earlier predecessor's walk, which went on to the same stop
-            const int32_t stop = info[blkId].idom;
             for (int32_t runner = pId; runner != -1 && runner != stop;) {
-                auto &runnerInfo = info[runner];
-                if (!runnerInfo.dominanceFrontier.insert(blkId).second)
+                auto *runnerInfo = find(runner);
+                if (!runnerInfo->dominanceFrontier.insert(blkId).second)
                     break;
-                runner = runnerInfo.idom;
+                runner = runnerInfo->idom;
             }
         }
     }

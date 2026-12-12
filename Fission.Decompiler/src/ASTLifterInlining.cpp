@@ -173,6 +173,70 @@ const LiftedInstruction *ASTLifter::SoleUser(const SSARef &ref) const {
 bool ASTLifter::RegisterHeldAfterUse(int32_t reg, const LiftedInstruction *user, const std::function<bool(const LiftedInstruction *)> &inlined) const {
     const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
     const auto &blocks = m_currentFunction->basicBlocks;
+    const auto isTransfer = [](LiftedOperation op) {
+        return op == LiftedOperation::JUMP || op == LiftedOperation::RETURN || op == LiftedOperation::BREAK || op == LiftedOperation::FORNLOOP ||
+               op == LiftedOperation::FORGLOOP;
+    };
+    // Every step the walk takes before the transfer is answered from per-instruction state, so a query is a few lookups
+    // instead of a scan over the rest of the block.
+    if (reg >= 0 && reg < 256) {
+        if (m_emHeldOf != m_currentFunction) {
+            const size_t count = instructions.size();
+            m_emHeldBlocker.assign(count, 0);
+            m_emHeldEnd.assign(count, static_cast<int32_t>(count) - 1);
+            m_emHeldMaxDef.assign(count, -1);
+            for (auto &defining : m_emDefInstructions)
+                defining.clear();
+            int32_t end = static_cast<int32_t>(count) - 1, highest = -1;
+            bool blocked = false;
+            for (size_t at = count; at-- > 0;) {
+                const auto &instruction = instructions[at];
+                if (isTransfer(instruction.operation)) {
+                    end = static_cast<int32_t>(at);
+                    highest = -1;
+                    blocked = false;
+                }
+                const int32_t block = BlockOf(&instruction);
+                bool structural = instruction.operation != LiftedOperation::NOP;
+                if (block >= 0)
+                    structural = (blocks[block].lpHead == &instruction && blocks[block].predecessors.size() != 1 && blocks[block].lpTail &&
+                                  !std::all_of(
+                                      &instruction, static_cast<const LiftedInstruction *>(blocks[block].lpTail) + 1,
+                                      [](const LiftedInstruction &step) {
+                                          return step.operation == LiftedOperation::NOP || step.operation == LiftedOperation::JUMP ||
+                                                 step.operation == LiftedOperation::RETURN;
+                                      }
+                                  )) ||
+                                 inlined(&instruction);
+                blocked = blocked || structural;
+                if (const auto defs = m_defsByInstruction.find(&instruction); defs != m_defsByInstruction.end())
+                    for (const auto &ref : defs->second) {
+                        highest = (std::max)(highest, static_cast<int32_t>(ref.regIndex));
+                        m_emDefInstructions[ref.regIndex].push_back(static_cast<int32_t>(at));
+                    }
+                m_emHeldBlocker[at] = blocked ? 1 : 0;
+                m_emHeldEnd[at] = end;
+                m_emHeldMaxDef[at] = highest;
+            }
+            for (auto &defining : m_emDefInstructions)
+                std::ranges::reverse(defining);
+            m_emHeldOf = m_currentFunction;
+        }
+        const int32_t index = user->instructionIndex;
+        if (index >= 0 && static_cast<size_t>(index) < instructions.size()) {
+            // a transfer ends the walk before it records anything; a later blocking step or a write of `reg` ends it false
+            if (isTransfer(user->operation))
+                return false;
+            const int32_t end = m_emHeldEnd[index];
+            if (index + 1 > end || m_emHeldBlocker[index + 1])
+                return false;
+            const auto &defining = m_emDefInstructions[reg];
+            const auto first = std::ranges::lower_bound(defining, index);
+            if (first != defining.end() && *first <= end)
+                return false;
+            return m_emHeldMaxDef[index + 1] > reg;
+        }
+    }
     bool above = false;
     for (auto k = static_cast<size_t>(user->instructionIndex); k < instructions.size(); ++k) {
         const auto *at = &instructions[k];
@@ -206,21 +270,53 @@ bool ASTLifter::RegisterHeldAfterUse(int32_t reg, const LiftedInstruction *user,
 }
 
 bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
-    if (m_hoistedRegisters.contains(current.regIndex))
+    // a parameter's register holds that parameter for the whole function
+    if (m_hoistedRegisters.contains(current.regIndex) || current.regIndex < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams)
         return true;
     // a value a read merge joins with others is one arm of a variable declared above the merge
     if (const auto read = m_currentFunction->users.find(current);
         read != m_currentFunction->users.end() && std::ranges::any_of(read->second, [&](const LiftedInstruction *user) { return m_livePhis.contains(user); }))
         return true;
-    for (int32_t version = 1; version < current.version; ++version) {
-        const auto *older = m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, version});
-        if (!older || (older->operation != LiftedOperation::PHI && ShouldInline(older)))
-            continue;
-        // a merge nothing reads carries no local
-        if (older->operation == LiftedOperation::PHI && !m_livePhis.contains(older))
-            continue;
-        const int32_t there = DefinitionBlock(older);
+    if (m_olderLocalsOf != m_currentFunction) {
+        m_olderLocals.clear();
+        m_olderLocalsOf = m_currentFunction;
+    }
+    // versions whose verdict is settled (a memoized inline decision, or a merge) are kept; the scan resumes past them
+    auto &known = m_olderLocals[current.regIndex];
+    for (const auto &[version, there] : known.carriers) {
+        if (version >= current.version)
+            return false;
         if (there < 0 || BlockDominates(there, here))
+            return true;
+    }
+    for (int32_t version = known.settled; version < current.version; ++version) {
+        const auto *older = m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, version});
+        bool carries = older != nullptr, settled = true;
+        if (older && older->operation != LiftedOperation::PHI) {
+            carries = !ShouldInline(older);
+            settled = m_shouldInlineMemo.contains(older);
+        }
+        // a merge nothing reads carries no local
+        if (older && older->operation == LiftedOperation::PHI && !m_livePhis.contains(older))
+            carries = false;
+        // a merge read once, in its own block, by an expression that writes below it was that expression's temporary
+        if (carries && older && older->operation == LiftedOperation::PHI && !older->operands.empty()) {
+            const auto readers = m_currentFunction->users.find({older->operands[0].value.reg, older->operands[0].ssaVersion});
+            if (readers != m_currentFunction->users.end() && readers->second.size() == 1) {
+                const auto *reader = *readers->second.begin();
+                if (reader->operation != LiftedOperation::PHI && !reader->operands.empty() && reader->operands[0].type == LiftedOperandType::Register &&
+                    SSABuilder::GetRegisterAccess(*reader, 0) == AccessType::Write && reader->operands[0].value.reg < current.regIndex &&
+                    BlockOf(reader) == DefinitionBlock(older))
+                    carries = false;
+            }
+        }
+        const int32_t there = carries ? DefinitionBlock(older) : 0;
+        if (settled && version == known.settled) {
+            known.settled = version + 1;
+            if (carries)
+                known.carriers.emplace_back(version, there);
+        }
+        if (carries && (there < 0 || BlockDominates(there, here)))
             return true;
     }
     return false;
@@ -281,13 +377,20 @@ const LiftedInstruction *ASTLifter::ReachingDefinition(const SSARef &current, in
             if (id >= 0 && static_cast<size_t>(id) < m_idoms.size() && info.idom != id)
                 m_idoms[id] = info.idom;
         m_versionsByRegBlock.clear();
+        m_emBlockDefines.assign(m_currentFunction->basicBlocks.size(), {});
         for (const auto &[ref, definition] : m_currentFunction->definitionMap)
-            if (const int32_t block = definition && ref.version >= 1 ? DefinitionBlock(definition) : -1; block >= 0)
+            if (const int32_t block = definition && ref.version >= 1 ? DefinitionBlock(definition) : -1; block >= 0) {
                 m_versionsByRegBlock[(static_cast<uint64_t>(ref.regIndex) << 32) | static_cast<uint32_t>(block)].push_back(ref.version);
+                if (static_cast<size_t>(block) < m_emBlockDefines.size())
+                    m_emBlockDefines[block].set(ref.regIndex);
+            }
         for (auto &[key, versions] : m_versionsByRegBlock)
             std::ranges::sort(versions);
     }
     for (int32_t block = here; block >= 0 && static_cast<size_t>(block) < m_idoms.size(); block = m_idoms[block]) {
+        // a block defining nothing for this register has no entry to look up
+        if (!m_emBlockDefines[block].test(current.regIndex))
+            continue;
         const auto found = m_versionsByRegBlock.find((static_cast<uint64_t>(current.regIndex) << 32) | static_cast<uint32_t>(block));
         if (found == m_versionsByRegBlock.end())
             continue;
@@ -305,12 +408,22 @@ bool ASTLifter::BeginsDebugLocal(const LiftedInstruction &inst, int32_t reg) con
     while (next < instructions.size() && instructions[next].operation == LiftedOperation::NOP)
         ++next;
     const auto &locals = m_currentFunction->lpLiftedFunction->lpDeserialized->locvars;
-    return std::ranges::any_of(locals, [&](const auto &local) {
-        if (local.reg != reg || local.startpc <= inst.instructionIndex || static_cast<size_t>(local.startpc) > next || local.varname.empty())
+    if (m_localsByRegOf != m_currentFunction) {
+        for (auto &list : m_localsByReg)
+            list.clear();
+        for (const auto &local : locals)
+            m_localsByReg[local.reg].push_back(&local);
+        m_localsByRegOf = m_currentFunction;
+    }
+    if (reg < 0 || reg >= 256)
+        return false;
+    const auto &sameReg = m_localsByReg[reg];
+    return std::ranges::any_of(sameReg, [&](const auto *local) {
+        if (local->startpc <= inst.instructionIndex || static_cast<size_t>(local->startpc) > next || local->varname.empty())
             return false;
         // a move-elided inline parameter aliases a local that stays live across it; the write assigns that local
-        return std::ranges::none_of(locals, [&](const auto &owner) {
-            return &owner != &local && owner.reg == reg && owner.startpc <= inst.instructionIndex && owner.endpc > local.startpc && !owner.varname.empty();
+        return std::ranges::none_of(sameReg, [&](const auto *owner) {
+            return owner != local && owner->startpc <= inst.instructionIndex && owner->endpc > local->startpc && !owner->varname.empty();
         });
     });
 }
@@ -341,6 +454,18 @@ bool ASTLifter::ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) con
     const auto *tail = blocks[block].lpTail;
     const int32_t after =
         tail && static_cast<size_t>(tail->instructionIndex) + 1 < stream.size() ? BlockOf(&stream[tail->instructionIndex + 1]) : -1;
+    // reaching `after` decides it; otherwise whether `block` is reached does
+    const bool watched = after >= 0 && after != block;
+    if (watched && after == from)
+        return true;
+    if (m_closesBeforeReturnOf != m_currentFunction) {
+        m_closesBeforeReturn.clear();
+        m_closesBeforeReturnOf = m_currentFunction;
+    }
+    const auto key = std::make_pair(block, from);
+    if (const auto known = m_closesBeforeReturn.find(key); known != m_closesBeforeReturn.end())
+        return known->second;
+    const auto remember = [&](bool answer) { return m_closesBeforeReturn.emplace(key, answer).first->second; };
     std::vector<bool> seen(blocks.size(), false);
     std::vector<uint32_t> pending{static_cast<uint32_t>(from)};
     seen[from] = true;
@@ -349,11 +474,13 @@ bool ASTLifter::ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) con
         pending.pop_back();
         for (const uint32_t next : blocks[current].successors)
             if (next < blocks.size() && !seen[next]) {
+                if (watched && static_cast<int32_t>(next) == after)
+                    return remember(true);
                 seen[next] = true;
                 pending.push_back(next);
             }
     }
-    return !seen[block] || (after >= 0 && after != block && seen[after]);
+    return remember(!seen[block]);
 }
 
 bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const {
@@ -373,16 +500,24 @@ bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOpe
     for (const uint32_t loopIndex : m_loopsOfBlock[block]) {
         if (loopIndex >= m_loops.size() || m_loops[loopIndex].members.size() >= innermost)
             continue;
-        const auto &members = m_loops[loopIndex].members;
-        int32_t first = std::numeric_limits<int32_t>::max(), last = -1, exitHead = std::numeric_limits<int32_t>::max();
-        for (const uint32_t member : members)
-            if (member < blocks.size() && blocks[member].lpHead && blocks[member].lpTail) {
-                first = std::min(first, blocks[member].lpHead->instructionIndex);
-                last = std::max(last, blocks[member].lpTail->instructionIndex);
-                for (const uint32_t successor : blocks[member].successors)
-                    if (successor < blocks.size() && blocks[successor].lpHead && !std::ranges::contains(members, successor))
-                        exitHead = std::min(exitHead, blocks[successor].lpHead->instructionIndex);
-            }
+        if (m_loopSpansOf != m_currentFunction || m_loopSpans.size() != m_loops.size()) {
+            m_loopSpans.assign(m_loops.size(), std::nullopt);
+            m_loopSpansOf = m_currentFunction;
+        }
+        auto &span = m_loopSpans[loopIndex];
+        if (!span) {
+            int32_t spanFirst = std::numeric_limits<int32_t>::max(), spanLast = -1, spanExit = std::numeric_limits<int32_t>::max();
+            for (const uint32_t member : m_loops[loopIndex].members)
+                if (member < blocks.size() && blocks[member].lpHead && blocks[member].lpTail) {
+                    spanFirst = std::min(spanFirst, blocks[member].lpHead->instructionIndex);
+                    spanLast = std::max(spanLast, blocks[member].lpTail->instructionIndex);
+                    for (const uint32_t successor : blocks[member].successors)
+                        if (successor < blocks.size() && blocks[successor].lpHead && !std::ranges::contains(m_loopsOfBlock[successor], loopIndex))
+                            spanExit = std::min(spanExit, blocks[successor].lpHead->instructionIndex);
+                }
+            span.emplace(spanFirst, spanLast, spanExit);
+        }
+        auto [first, last, exitHead] = *span;
         if (last < 0)
             continue;
         // a repeat's back edge follows its `until` test; the close before that jump sits in a block of NOPs
@@ -525,6 +660,7 @@ void ASTLifter::KeepOrderedCompoundAssignments() {
         dropped = false;
         m_shouldInlineMemo.clear();
         m_inlineBinaryDepth.clear();
+        m_olderLocals.clear();
         for (auto it = m_compoundAssignments.begin(); it != m_compoundAssignments.end(); ++it) {
             const auto *store = it->first, *op = it->second.operation, *load = it->second.inlined.front();
             const SSARef loaded{static_cast<uint8_t>(load->operands[0].value.reg), load->operands[0].ssaVersion};
@@ -549,6 +685,16 @@ void ASTLifter::KeepOrderedCompoundAssignments() {
                 m_compoundInlined.insert(&instructions[k]);
     m_shouldInlineMemo.clear();
     m_inlineBinaryDepth.clear();
+    m_olderLocals.clear();
+    m_variadicSetListsOf = nullptr;
+    m_tableHolesOf = nullptr;
+    m_closesBeforeReturnOf = nullptr;
+    m_loopSpansOf = nullptr;
+    m_lastGenericPrepOf = nullptr;
+    m_localsByRegOf = nullptr;
+    m_phiMergeBlocksOf = nullptr;
+    m_phiIndexOf = nullptr;
+    m_valueReadersOf = nullptr;
 }
 
 namespace {
@@ -682,14 +828,25 @@ bool ASTLifter::ShouldInlineImpl(const LiftedInstruction *inst) {
         return false;
     if (inst->operation == LiftedOperation::GETVARARGS && inst->operands.size() > 1 && inst->operands[1].value.imm.n > 2)
         return false;
+    // an expression adjusts a call to one result; keeping more means the source bound them all
+    if ((inst->operation == LiftedOperation::CALL || inst->operation == LiftedOperation::CALLFB) && inst->operands.size() > 2 && inst->operands[2].value.imm.n > 2)
+        return false;
     // the compiler copies a value out of a register only when that register is a local: `local x = ...; f(x)`.
     // Likewise a temporary sits at or above its consumer's target, so one read from below it is a local.
-    if (inst->operation == LiftedOperation::GETVARARGS && inst->operands[0].type == LiftedOperandType::Register)
+    // A constant is loaded straight where it is used, so a copied one was a local too (`local s = ""; s ..= x`).
+    const auto &rebuiltCalls = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+    const bool copiedConstant = inst->operation == LiftedOperation::LOAD && inst->operands.size() > 1 &&
+                                inst->operands[1].type != LiftedOperandType::Register && inst->operands[1].type != LiftedOperandType::ImmediateNil;
+    if ((inst->operation == LiftedOperation::GETVARARGS || copiedConstant) && inst->operands[0].type == LiftedOperandType::Register)
         if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
-            user && (user->operation == LiftedOperation::MOVE ||
+            user && (user->instructionIndex < 0 || static_cast<size_t>(user->instructionIndex) >= rebuiltCalls.size() || rebuiltCalls[user->instructionIndex] < 0) &&
+            (user->operation == LiftedOperation::MOVE ||
                      (!user->operands.empty() && user->operands[0].type == LiftedOperandType::Register &&
-                      SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg)))
+                      SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg))) {
+            if (copiedConstant)
+                m_heldRegisterDefs.insert(inst);
             return false;
+        }
     if (m_compoundInlined.contains(inst) || m_loopBoundInlined.contains(inst))
         return true;
     if (MustMaterialize(inst))
@@ -762,8 +919,10 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     if (inst->operation == LiftedOperation::LOAD && inst->operands.size() > 1 && inst->operands[0].type == LiftedOperandType::Register &&
         inst->operands[1].type == LiftedOperandType::ImmediateNil && BeginsDebugLocal(*inst, inst->operands[0].value.reg)) {
         const auto users = m_currentFunction->users.find({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
-        if (users == m_currentFunction->users.end() || users->second.empty())
+        if (users == m_currentFunction->users.end() || users->second.empty()) {
+            m_heldRegisterDefs.insert(inst);
             return true;
+        }
     }
 
     if (UnreadNilDeclaration(inst)) {
@@ -776,12 +935,14 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         inst->operation != LiftedOperation::NAMECALL && inst->operands[0].type == LiftedOperandType::Register && inst->operands[0].ssaVersion > 0 &&
         SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
         if (const auto defs = m_defsByInstruction.find(inst); defs != m_defsByInstruction.end() && defs->second.size() == 1 &&
-                                                              m_currentFunction->useCounts[defs->second.front()] == 0) {
+                                                              m_currentFunction->UseCount(defs->second.front()) == 0) {
             // an unread nil is a bare `local x`: its later stores are statements, not one expression's arms
             if (const auto users = m_currentFunction->users.find(defs->second.front());
                 inst->operation == LiftedOperation::LOAD && inst->operands.size() > 1 && inst->operands[1].type == LiftedOperandType::ImmediateNil &&
                 (users == m_currentFunction->users.end() || users->second.empty()))
                 m_heldRegisterDefs.insert(inst);
+            else if (m_keepUnreadLocals)
+                m_unreadValueDefs.insert(inst);
             return true;
         }
 
@@ -804,6 +965,10 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         const auto line = SourceLine(deserialized, instruction->instructionIndex);
         return !line || static_cast<size_t>(instruction->instructionIndex) >= m_prefixMaxLine.size() || m_prefixMaxLine[instruction->instructionIndex] > *line;
     };
+    // without line info nothing marks inlined code, so the register witnesses below still hold
+    const auto knownInlined = [&](const LiftedInstruction *instruction) {
+        return SourceLine(deserialized, instruction->instructionIndex) && inlinedCode(instruction);
+    };
 
     // a call's first operand reads the callee; the value it leaves there is a later version
     SSARef ownDef{static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion};
@@ -812,13 +977,13 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
 
     // a parameter's register holds only that parameter: writing it is `param = ...`, never a temporary
     if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && ownDef.regIndex < deserialized->numparams &&
-        (SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write || ownDef.version != inst->operands[0].ssaVersion) && !inlinedCode(inst)) {
+        (SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write || ownDef.version != inst->operands[0].ssaVersion) && !knownInlined(inst)) {
         ExplainKeep(inst, "it writes a parameter's register");
         return true;
     }
 
     // a write over an unread nil load fills the bare `local` that load declared
-    if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && ownDef.version > 1 && !inlinedCode(inst) &&
+    if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && ownDef.version > 1 && !knownInlined(inst) &&
         SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
         if (const auto *previous = ReachingDefinition(ownDef, BlockOf(inst))) {
             bool fills = UnreadNilDeclaration(previous);
@@ -834,11 +999,50 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         }
 
     // an operand's temporary sits at or above the register its consumer writes; a value kept below it was a local
+    const auto &rebuiltAt = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+    const auto rebuiltCopy = [&](const LiftedInstruction *user) {
+        return static_cast<size_t>(user->instructionIndex) < rebuiltAt.size() && rebuiltAt[user->instructionIndex] >= 0;
+    };
+    // a parameter the callee reassigns gets a fresh slot from the inliner, so the value placed there was no local of the caller
+    const auto bindsWrittenParameter = [&](const LiftedInstruction *copy) {
+        const auto &lifted = *m_currentFunction->lpLiftedFunction;
+        if (!m_inlineSources || copy->operation != LiftedOperation::MOVE || !rebuiltCopy(copy))
+            return false;
+        const auto source = lifted.recoveredCalls[rebuiltAt[copy->instructionIndex]];
+        if (source < 0 || static_cast<size_t>(source) >= m_inlineSources->sources.size())
+            return false;
+        const auto callee = m_inlineSources->lifted.find(m_inlineSources->sources[source].function);
+        const auto *call = SoleUser({static_cast<uint8_t>(copy->operands[0].value.reg), copy->operands[0].ssaVersion});
+        if (callee == m_inlineSources->lifted.end() || !call || (call->operation != LiftedOperation::CALL && call->operation != LiftedOperation::CALLFB))
+            return false;
+        const int32_t parameter = copy->operands[0].value.reg - call->operands[0].value.reg - 1;
+        if (parameter < 0 || parameter >= callee->second->numparams)
+            return false;
+        return std::ranges::any_of(callee->second->instructions, [&](const LiftedInstruction &instruction) {
+            for (size_t index = 0; index < instruction.operands.size(); ++index)
+                if (const auto access = SSABuilder::GetRegisterAccess(instruction, index);
+                    instruction.operands[index].type == LiftedOperandType::Register && instruction.operands[index].value.reg == parameter &&
+                    (access == AccessType::Write || access == AccessType::ReadWrite))
+                    return true;
+            return std::ranges::contains(SSABuilder::GetImplicitDefinitions(instruction), parameter);
+        });
+    };
+    // a call whose result goes unused has no target to judge its frame setup against
+    const auto landsResult = [&](const LiftedInstruction *copy) {
+        const auto *call = SoleUser({static_cast<uint8_t>(copy->operands[0].value.reg), copy->operands[0].ssaVersion});
+        const auto defs = call ? m_defsByInstruction.find(call) : m_defsByInstruction.end();
+        return defs != m_defsByInstruction.end() && std::ranges::any_of(defs->second, [&](const SSARef &result) {
+                   const auto users = m_currentFunction->users.find(result);
+                   return users != m_currentFunction->users.end() && !users->second.empty();
+               });
+    };
     if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && inst->operation != LiftedOperation::MOVE &&
-        inst->operands[0].value.reg >= deserialized->numparams && !inlinedCode(inst))
+        inst->operands[0].value.reg >= deserialized->numparams && !knownInlined(inst))
         if (const auto *user = SoleUser(ownDef);
             user && user->operation != LiftedOperation::PHI &&
-            (user->operation != LiftedOperation::MOVE || (deserialized->locvars.empty() && !inlinedCode(user))) && !user->operands.empty() &&
+            (user->operation != LiftedOperation::MOVE ||
+             (deserialized->locvars.empty() && ((rebuiltCopy(user) && landsResult(user) && !bindsWrittenParameter(user)) || (!rebuiltCopy(user) && !knownInlined(user))))) &&
+            !user->operands.empty() &&
             user->operands[0].type == LiftedOperandType::Register &&
             SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg &&
             !RebuiltResultFeedsLowerCall(inst, false)) {
@@ -849,9 +1053,12 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
 
     // `p = p * 2 + 9`: the expression read the register's old value into a temporary above it, so the register held a
     // local while the expression ran, and the write back into it assigns that local
-    if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && inst->operation != LiftedOperation::MOVE &&
-        ownDef.regIndex >= deserialized->numparams && SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write && !inlinedCode(inst)) {
-        std::vector<const LiftedInstruction *> chain{inst};
+    const auto readsOldValueBelowTemporary = [&](const LiftedInstruction *writer, const SSARef &written) -> const LiftedOperand * {
+        if (writer->operands.empty() || writer->operands[0].type != LiftedOperandType::Register || writer->operation == LiftedOperation::PHI ||
+            writer->operation == LiftedOperation::MOVE || written.regIndex < deserialized->numparams ||
+            SSABuilder::GetRegisterAccess(*writer, 0) != AccessType::Write || knownInlined(writer))
+            return nullptr;
+        std::vector<const LiftedInstruction *> chain{writer};
         for (size_t at = 0; at < chain.size() && chain.size() < 64; ++at) {
             const auto *reader = chain[at];
             for (size_t i = 0; i < reader->operands.size(); ++i) {
@@ -859,19 +1066,47 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
                 const auto access = SSABuilder::GetRegisterAccess(*reader, i);
                 if (input.type != LiftedOperandType::Register || (access != AccessType::Read && access != AccessType::ReadWrite))
                     continue;
-                if (reader != inst && input.value.reg == ownDef.regIndex && input.ssaVersion != ownDef.version && reader->operation != LiftedOperation::MOVE &&
+                if (reader != writer && input.value.reg == written.regIndex && input.ssaVersion != written.version &&
                     !reader->operands.empty() && reader->operands[0].type == LiftedOperandType::Register &&
-                    SSABuilder::GetRegisterAccess(*reader, 0) == AccessType::Write && reader->operands[0].value.reg > ownDef.regIndex) {
-                    ExplainKeep(inst, "its expression read its register's old value below a temporary", reader);
-                    return true;
+                    SSABuilder::GetRegisterAccess(*reader, 0) == AccessType::Write && reader->operands[0].value.reg > written.regIndex) {
+                    ExplainKeep(writer, "its expression read its register's old value below a temporary", reader);
+                    return &input;
                 }
                 const auto *inputDef = m_currentFunction->GetDefinition(input);
-                if (inputDef && inputDef != reader && inputDef->operation != LiftedOperation::PHI && inputDef->instructionIndex < inst->instructionIndex &&
-                    inputDef->instructionIndex > reader->instructionIndex - 64 && m_currentFunction->IsSingleUse(input) && BlockOf(inputDef) == BlockOf(inst) &&
+                if (inputDef && inputDef != reader && inputDef->operation != LiftedOperation::PHI && inputDef->instructionIndex < writer->instructionIndex &&
+                    inputDef->instructionIndex > reader->instructionIndex - 64 && m_currentFunction->IsSingleUse(input) && BlockOf(inputDef) == BlockOf(writer) &&
                     std::ranges::find(chain, inputDef) == chain.end())
                     chain.push_back(inputDef);
             }
         }
+        return nullptr;
+    };
+    if (readsOldValueBelowTemporary(inst, ownDef))
+        return true;
+    // the value that assignment read is the local's own: its initializer, not a temporary to fold into its readers
+    if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI &&
+        SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write && ownDef.regIndex >= deserialized->numparams && !knownInlined(inst)) {
+        // follow the value through the single-use temporaries that carry it to whatever writes its register back
+        const int32_t block = BlockOf(inst);
+        const auto users = m_currentFunction->users.find(ownDef);
+        if (users != m_currentFunction->users.end())
+            for (const auto *user : users->second) {
+                const auto *at = user;
+                for (int steps = 0; at && steps < 64 && BlockOf(at) == block; ++steps) {
+                    const auto defs = m_defsByInstruction.find(at);
+                    if (defs == m_defsByInstruction.end() || defs->second.size() != 1)
+                        break;
+                    const SSARef defined = defs->second.front();
+                    if (defined.regIndex == ownDef.regIndex) {
+                        if (const auto *old = readsOldValueBelowTemporary(at, defined); old && old->ssaVersion == ownDef.version) {
+                            ExplainKeep(inst, "a later assignment to its register read it as that local's value", at);
+                            return true;
+                        }
+                        break;
+                    }
+                    at = SoleUser(defined);
+                }
+            }
     }
 
     // a freed temporary's register is the next one allocated: when registers above it are written after its use while it
@@ -880,8 +1115,11 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
                              inst->operation != LiftedOperation::NAMECALL &&
                              !((inst->operation == LiftedOperation::CALL || inst->operation == LiftedOperation::CALLFB) &&
                                (inst->operands.size() < 3 || inst->operands[2].value.imm.n != 2));
+    // a rebuilt call's frame sits wherever recovery put it, so allocation order says nothing about its setup
+    const auto &rebuiltCalls = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+    const bool rebuilt = static_cast<size_t>(inst->instructionIndex) < rebuiltCalls.size() && rebuiltCalls[inst->instructionIndex] >= 0;
     if (singleValue && inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && deserialized->locvars.empty() &&
-        inst->operands[0].value.reg >= deserialized->numparams && !inlinedCode(inst) &&
+        inst->operands[0].value.reg >= deserialized->numparams && !inlinedCode(inst) && !rebuilt &&
         (SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write || ownDef.version != inst->operands[0].ssaVersion))
         if (const auto *user = SoleUser(ownDef);
             user && user->operation != LiftedOperation::PHI && user->operation != LiftedOperation::MOVE && user->operation != LiftedOperation::FORNPREP &&
@@ -890,6 +1128,47 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             ExplainKeep(inst, "the next allocation after its use lands above its register", user);
             m_heldRegisterDefs.insert(inst);
             return true;
+        }
+    // only its consumer's operands run between a temporary and that consumer: a value written above it there that lives past
+    // the consumer is a statement's, so the register below it held a local
+    if (singleValue && inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI &&
+        inst->operands[0].value.reg >= deserialized->numparams && !knownInlined(inst) && !rebuilt &&
+        (SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write || ownDef.version != inst->operands[0].ssaVersion))
+        if (const auto *user = SoleUser(ownDef); user && user->operation != LiftedOperation::PHI && user->operation != LiftedOperation::MOVE &&
+                                                 BlockOf(user) == BlockOf(inst) && user->instructionIndex > inst->instructionIndex &&
+                                                 user->instructionIndex - inst->instructionIndex < 64) {
+            const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+            // a method call's arguments load after its object and are read by the call, not the namecall
+            int32_t horizon = user->instructionIndex;
+            if (user->operation == LiftedOperation::NAMECALL)
+                for (int32_t at = horizon + 1; at < static_cast<int32_t>(instructions.size()) && at - horizon < 64; ++at)
+                    if ((instructions[at].operation == LiftedOperation::CALL || instructions[at].operation == LiftedOperation::CALLFB) &&
+                        instructions[at].operands[0].value.reg == user->operands[0].value.reg) {
+                        horizon = at;
+                        break;
+                    }
+            for (int32_t at = inst->instructionIndex + 1; at < user->instructionIndex; ++at) {
+                const auto *between = &instructions[at];
+                if (knownInlined(between))
+                    break;
+                const auto defs = m_defsByInstruction.find(between);
+                if (defs == m_defsByInstruction.end() || defs->second.size() != 1 || defs->second.front().regIndex <= inst->operands[0].value.reg)
+                    continue;
+                // a store's table is built before the value it stores, so a value stored into a table built after it was a local
+                const bool laterTable = (user->operation == LiftedOperation::SETTABLE || user->operation == LiftedOperation::SETTABLEKS ||
+                                         user->operation == LiftedOperation::SETTABLEN) &&
+                                        user->operands.size() > 1 && user->operands[0].type == LiftedOperandType::Register &&
+                                        user->operands[0].value.reg == inst->operands[0].value.reg && user->operands[1].type == LiftedOperandType::Register &&
+                                        user->operands[1].value.reg == defs->second.front().regIndex &&
+                                        user->operands[1].ssaVersion == defs->second.front().version;
+                const auto readers = m_currentFunction->users.find(defs->second.front());
+                if (!laterTable && (readers == m_currentFunction->users.end() || readers->second.empty() ||
+                    std::ranges::any_of(readers->second, [&](const LiftedInstruction *reader) { return reader->instructionIndex <= horizon; })))
+                    continue;
+                ExplainKeep(inst, "a statement's value was written above its register before its use", between);
+                m_heldRegisterDefs.insert(inst);
+                return true;
+            }
         }
 
     // `x = 0` then `x += a` on a later line: one expression's operators share its start line, so a read-modify-write of
@@ -917,7 +1196,7 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     // `len = len or 1` on a parameter: expression temporaries are never allocated in a parameter's register
     if (inst->operands.size() > 1 && inst->operands[0].type == LiftedOperandType::Register && inst->operands[1].type == LiftedOperandType::Register &&
         inst->operands[1].value.reg == inst->operands[0].value.reg && inst->operands[1].ssaVersion == 0 &&
-        inst->operands[0].value.reg < deserialized->numparams && SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write && !inlinedCode(inst))
+        inst->operands[0].value.reg < deserialized->numparams && SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write && !knownInlined(inst))
         return true;
 
     // `local d = f(); if d > r then ... end`: a freed temporary would be reused by both arms, a local keeps them above it
@@ -1022,7 +1301,18 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     // a captured local stays declared: the closure's upvalue binds to its name, and a by-reference capture shares its writes
     if (inst->operands[0].type == LiftedOperandType::Register) {
         const SSARef defRef{static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion};
-        if (m_referenceCapturedValues.contains(defRef))
+        // a value only feeding the cell before any closure holds it (`local c = a or b:Wait()`) is an operand, not a write to the cell
+        const auto first = m_firstReferenceCapture.find(defRef.regIndex);
+        const int32_t block = BlockOf(inst);
+        const auto readers = m_currentFunction->users.find(defRef);
+        const bool operandOnly = readers != m_currentFunction->users.end() &&
+                                 (readers->second.size() == 1 || std::ranges::all_of(readers->second, [](const LiftedInstruction *reader) {
+                                      return reader->operation == LiftedOperation::PHI || reader->operation == LiftedOperation::JUMPIF ||
+                                             reader->operation == LiftedOperation::JUMPIFNOT;
+                                  }));
+        const bool beforeCell = operandOnly && first != m_firstReferenceCapture.end() && inst->instructionIndex < first->second && block >= 0 &&
+                                m_loopsOfBlock[static_cast<size_t>(block)].empty() && !m_referenceCaptureStarts.contains(defRef);
+        if (m_referenceCapturedValues.contains(defRef) && !beforeCell)
             return true;
         if (auto it = m_currentFunction->users.find(defRef); it != m_currentFunction->users.end()) {
             auto &captured = m_capturedByUser[defRef];
@@ -1097,16 +1387,18 @@ std::optional<bool> ASTLifter::InlinesConstructor(const LiftedInstruction *inst)
                     if (user->operands.empty() || user->operands[0].type != LiftedOperandType::Register)
                         continue;
                     const int32_t callBase = user->operands[0].value.reg;
-                    for (const auto &candidate : m_currentFunction->lpLiftedFunction->instructions) {
-                        if (candidate.operation != LiftedOperation::FORGPREP && candidate.operation != LiftedOperation::FORGPREP_NEXT &&
-                            candidate.operation != LiftedOperation::FORGPREP_INEXT)
-                            continue;
-                        if (!candidate.operands.empty() && candidate.operands[0].type == LiftedOperandType::Register &&
-                            candidate.operands[0].value.reg == callBase && candidate.instructionIndex > user->instructionIndex) {
-                            genericForGenerator = true;
-                            break;
-                        }
+                    if (m_lastGenericPrepOf != m_currentFunction) {
+                        m_lastGenericPrep.fill(-1);
+                        for (const auto &candidate : m_currentFunction->lpLiftedFunction->instructions)
+                            if ((candidate.operation == LiftedOperation::FORGPREP || candidate.operation == LiftedOperation::FORGPREP_NEXT ||
+                                 candidate.operation == LiftedOperation::FORGPREP_INEXT) &&
+                                !candidate.operands.empty() && candidate.operands[0].type == LiftedOperandType::Register)
+                                m_lastGenericPrep[candidate.operands[0].value.reg] =
+                                    std::max(m_lastGenericPrep[candidate.operands[0].value.reg], candidate.instructionIndex);
+                        m_lastGenericPrepOf = m_currentFunction;
                     }
+                    if (callBase >= 0 && callBase < 256 && m_lastGenericPrep[callBase] > user->instructionIndex)
+                        genericForGenerator = true;
                 }
                 if (!copy)
                     break;
@@ -1144,7 +1436,13 @@ std::optional<bool> ASTLifter::InlinesConstructor(const LiftedInstruction *inst)
                 return false;
             }
             // a temporary sits at or above the register its consumer writes; a constructor kept below it was a local
-            if (const auto *reader = *readers.begin(); reader->operation != LiftedOperation::PHI && reader->operation != LiftedOperation::MOVE &&
+            const auto &lifted = *m_currentFunction->lpLiftedFunction;
+            const auto copiedOut = [&](const LiftedInstruction *reader) {
+                const auto at = static_cast<size_t>(reader->instructionIndex);
+                return reader->operation == LiftedOperation::MOVE && lifted.lpDeserialized->locvars.empty() &&
+                       (at >= lifted.inlineOrigin.size() || lifted.inlineOrigin[at] < 0) && (at >= lifted.recoveredCallAt.size() || lifted.recoveredCallAt[at] < 0);
+            };
+            if (const auto *reader = *readers.begin(); reader->operation != LiftedOperation::PHI && (reader->operation != LiftedOperation::MOVE || copiedOut(reader)) &&
                                                        !reader->operands.empty() && reader->operands[0].type == LiftedOperandType::Register &&
                                                        SSABuilder::GetRegisterAccess(*reader, 0) == AccessType::Write &&
                                                        reader->operands[0].value.reg > defRef.regIndex) {
@@ -1163,8 +1461,13 @@ std::optional<bool> ASTLifter::InlinesConstructor(const LiftedInstruction *inst)
                     return false;
                 }
             const auto plan = PlanTableLiteral(*inst, true);
+            // one lookup per population store instead of a scan over the plan's stores
+            std::unordered_set<int32_t> planned;
+            if (plan)
+                for (const auto &store : plan->stores)
+                    planned.insert(store.index);
             for (const auto *user : users->second)
-                if (ownStore(user) && (!plan || std::ranges::none_of(plan->stores, [&](const auto &store) { return store.index == user->instructionIndex; }))) {
+                if (ownStore(user) && !planned.contains(user->instructionIndex)) {
                     ExplainKeep(inst, "a population store does not fold into the constructor", user);
                     return false;
                 }
@@ -1183,6 +1486,20 @@ std::optional<bool> ASTLifter::InlinesConstructor(const LiftedInstruction *inst)
         SSARef defRef{inst->operands[0].value.reg, inst->operands[0].ssaVersion};
         if (m_currentFunction->useCounts.contains(defRef)) {
             const auto &users = m_currentFunction->users[defRef];
+            // a temporary sits at or above the register its consumer writes; a list kept below it was a local, unless a rebuilt call placed it
+            const auto &rebuiltCalls = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+            if (const auto reader = std::ranges::find_if(users, [&](const LiftedInstruction *user) {
+                    return user && user->operation != LiftedOperation::PHI && user->operation != LiftedOperation::SETLIST && !IsFastCall(user->operation) &&
+                           (user->instructionIndex < 0 || static_cast<size_t>(user->instructionIndex) >= rebuiltCalls.size() ||
+                            rebuiltCalls[user->instructionIndex] < 0) &&
+                           !user->operands.empty() && user->operands[0].type == LiftedOperandType::Register &&
+                           SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > defRef.regIndex;
+                });
+                reader != users.end()) {
+                ExplainKeep(inst, "its reader writes above its register", *reader);
+                m_heldRegisterDefs.insert(inst);
+                return false;
+            }
             for (const auto *user : users) {
                 if (!user || user->operation != LiftedOperation::SETLIST || user->operands.size() < 2 ||
                     user->operands[0].value.reg != inst->operands[0].value.reg || user->operands[0].ssaVersion != inst->operands[0].ssaVersion)
@@ -1208,8 +1525,10 @@ std::optional<bool> ASTLifter::InlinesConstructor(const LiftedInstruction *inst)
                 if ((user->operation == LiftedOperation::SETLIST && user->operands[0].value.reg == inst->operands[0].value.reg) || IsFastCall(user->operation))
                     continue;
 
-                // a copy aliases the table under another name
-                if (user->operation == LiftedOperation::MOVE)
+                // a copy aliases the table under another name, unless it only places a rebuilt call's argument
+                const auto &rebuilt = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+                if (user->operation == LiftedOperation::MOVE &&
+                    (user->instructionIndex < 0 || static_cast<size_t>(user->instructionIndex) >= rebuilt.size() || rebuilt[user->instructionIndex] < 0))
                     return false;
                 if (realUser && (realUser != user || user->operation != LiftedOperation::SETLIST))
                     return false;
@@ -1243,7 +1562,7 @@ bool ASTLifter::InlinesCall(const LiftedInstruction *inst) {
     SSARef usedRef;
     if (const auto defsIt = m_defsByInstruction.find(inst); defsIt != m_defsByInstruction.end())
         for (const auto &ref : defsIt->second) {
-            if (m_currentFunction->useCounts[ref] > 0) {
+            if (m_currentFunction->UseCount(ref) > 0) {
                 usedDefs++;
                 usedRef = ref;
             }
@@ -1315,11 +1634,26 @@ bool ASTLifter::RebuiltResultFeedsLowerCall(const LiftedInstruction *copy, bool 
     const auto *argument = soleUserOf(copy);
     const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
     // consumed straight away by work that writes lower, the result was that expression's temporary
+    const bool consumedByCall = argument && (argument->operation == LiftedOperation::CALL || argument->operation == LiftedOperation::CALLFB);
     if (adjacent && argument && !rebuilt(argument) && argument->operation != LiftedOperation::MOVE && argument->instructionIndex > copy->instructionIndex &&
         !argument->operands.empty() && argument->operands[0].type == LiftedOperandType::Register &&
-        SSABuilder::GetRegisterAccess(*argument, 0) == AccessType::Write && argument->operands[0].value.reg < copy->operands[0].value.reg)
-        return std::all_of(instructions.begin() + copy->instructionIndex + 1, instructions.begin() + argument->instructionIndex,
-                           [](const LiftedInstruction &between) { return between.operation == LiftedOperation::NOP; });
+        (consumedByCall || SSABuilder::GetRegisterAccess(*argument, 0) == AccessType::Write) && argument->operands[0].value.reg < copy->operands[0].value.reg) {
+        // a call's later arguments load above the copy, each into its own slot
+        return std::all_of(instructions.begin() + copy->instructionIndex + 1, instructions.begin() + argument->instructionIndex, [&](const LiftedInstruction &between) {
+            if (between.operation == LiftedOperation::NOP)
+                return true;
+            if (!consumedByCall || between.operands.empty() || between.operands[0].type != LiftedOperandType::Register ||
+                between.operands[0].value.reg <= copy->operands[0].value.reg || SSABuilder::GetRegisterAccess(between, 0) != AccessType::Write)
+                return false;
+            for (const LiftedInstruction *current = &between; current;) {
+                const auto *reader = soleUserOf(current);
+                if (reader == argument)
+                    return m_defsByInstruction.at(current).front().regIndex > copy->operands[0].value.reg;
+                current = reader && reader->instructionIndex > current->instructionIndex && reader->instructionIndex < argument->instructionIndex ? reader : nullptr;
+            }
+            return false;
+        });
+    }
     if (!rebuilt(argument) || argument->operation != LiftedOperation::MOVE || argument->instructionIndex <= copy->instructionIndex)
         return false;
     // only the consuming call's own frame setup may run in between
@@ -1330,8 +1664,10 @@ bool ASTLifter::RebuiltResultFeedsLowerCall(const LiftedInstruction *copy, bool 
     if (!rebuilt(call) || (call->operation != LiftedOperation::CALL && call->operation != LiftedOperation::CALLFB))
         return false;
     int32_t target = call->operands[0].value.reg;
-    if (const auto *landing = soleUserOf(call); rebuilt(landing) && landing->operation == LiftedOperation::MOVE)
-        target = landing->operands[0].value.reg;
+    if (const auto defs = m_defsByInstruction.find(call); defs != m_defsByInstruction.end())
+        for (const auto &result : defs->second)
+            if (const auto *landing = SoleUser(result); rebuilt(landing) && landing->operation == LiftedOperation::MOVE)
+                target = (std::min)(target, static_cast<int32_t>(landing->operands[0].value.reg));
     return target < copy->operands[0].value.reg;
 }
 
@@ -1345,9 +1681,36 @@ bool ASTLifter::InlinesCopy(const LiftedInstruction *inst) {
         // a rebuilt call's result landing where its inlined body left it, then read from above, held that register as a local
         if (const auto &calls = m_currentFunction->lpLiftedFunction->recoveredCallAt;
             static_cast<size_t>(inst->instructionIndex) < calls.size() && calls[inst->instructionIndex] >= 0)
-            if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
-                user && user->operation == LiftedOperation::MOVE && user->operands[0].value.reg > inst->operands[0].value.reg)
-                m_heldRegisterDefs.insert(inst);
+            if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion})) {
+                if (user->operation == LiftedOperation::MOVE && user->operands[0].value.reg > inst->operands[0].value.reg) {
+                    m_heldRegisterDefs.insert(inst);
+                } else if (const auto *call = m_currentFunction->GetDefinition(inst->operands[1]);
+                           user->operation != LiftedOperation::MOVE && call && calls[call->instructionIndex] == calls[inst->instructionIndex] &&
+                           user->instructionIndex > inst->instructionIndex) {
+                    // landing in the register its inlined body wrote, consumed right away: the call's own temporary; the reader's
+                    // later slots may load above it first
+                    const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+                    const auto feedsUser = [&](const LiftedInstruction &between) {
+                        if (between.operation == LiftedOperation::NOP)
+                            return true;
+                        if (between.operands.empty() || between.operands[0].type != LiftedOperandType::Register ||
+                            between.operands[0].value.reg <= inst->operands[0].value.reg || SSABuilder::GetRegisterAccess(between, 0) == AccessType::Read)
+                            return false;
+                        for (const LiftedInstruction *current = &between; current;) {
+                            const auto defs = m_defsByInstruction.find(current);
+                            if (defs == m_defsByInstruction.end() || defs->second.size() != 1 || defs->second.front().regIndex <= inst->operands[0].value.reg)
+                                return false;
+                            const auto *reader = SoleUser(defs->second.front());
+                            if (reader == user)
+                                return true;
+                            current = reader && reader->instructionIndex > current->instructionIndex && reader->instructionIndex < user->instructionIndex ? reader : nullptr;
+                        }
+                        return false;
+                    };
+                    if (std::all_of(instructions.begin() + inst->instructionIndex + 1, instructions.begin() + user->instructionIndex, feedsUser))
+                        return true;
+                }
+            }
         return false;
     }
     // A copy out of a vararg register that feeds a concatenation is the named binding the source
@@ -1587,6 +1950,26 @@ void ASTLifter::DeferIntoCondition(
     }
 }
 
+const ASTLifter::PhiIndex &ASTLifter::Phis() {
+    if (m_phiIndexOf == m_currentFunction)
+        return m_phiIndex;
+    m_phiIndex = {};
+    for (const auto &block : m_currentFunction->basicBlocks)
+        for (const auto &phi : block.phiNodes) {
+            m_phiIndex.blockOf.emplace(&phi, block.dwBlockId);
+            if (phi.operands.empty())
+                continue;
+            m_phiIndex.byOutput[phi.operands[0].value.reg].emplace_back(block.dwBlockId, &phi);
+            for (size_t k = 1; k < phi.operands.size(); ++k) {
+                auto &readers = m_phiIndex.byInput[{phi.operands[k].value.reg, phi.operands[k].ssaVersion}];
+                if (readers.empty() || readers.back() != &phi)
+                    readers.push_back(&phi);
+            }
+        }
+    m_phiIndexOf = m_currentFunction;
+    return m_phiIndex;
+}
+
 bool ASTLifter::DominatesMerges(const LiftedInstruction &def, const LiftedOperand &value) {
     const int32_t home = BlockOf(&def);
     if (home < 0)
@@ -1597,15 +1980,23 @@ bool ASTLifter::DominatesMerges(const LiftedInstruction &def, const LiftedOperan
         m_dominators = AnalyzeDenominators(*m_currentFunction);
     const auto &dominators = *m_dominators;
     const auto &blocks = m_currentFunction->basicBlocks;
-    for (size_t id = 0; id < blocks.size(); ++id) {
-        const bool merges = std::ranges::any_of(blocks[id].phiNodes, [&](const LiftedInstruction &phi) {
-            return std::ranges::any_of(phi.operands.begin() + (phi.operands.empty() ? 0 : 1), phi.operands.end(), [&](const LiftedOperand &input) {
-                return input.type == LiftedOperandType::Register && input.value.reg == value.value.reg && input.ssaVersion == value.ssaVersion;
-            });
-        });
-        if (!merges)
-            continue;
-        int32_t cursor = static_cast<int32_t>(id);
+    if (m_phiMergeBlocksOf != m_currentFunction) {
+        m_phiMergeBlocks.clear();
+        for (size_t id = 0; id < blocks.size(); ++id)
+            for (const auto &phi : blocks[id].phiNodes)
+                for (auto input = phi.operands.begin() + (phi.operands.empty() ? 0 : 1); input != phi.operands.end(); ++input)
+                    if (input->type == LiftedOperandType::Register) {
+                        auto &merges = m_phiMergeBlocks[{input->value.reg, input->ssaVersion}];
+                        if (merges.empty() || merges.back() != static_cast<int32_t>(id))
+                            merges.push_back(static_cast<int32_t>(id));
+                    }
+        m_phiMergeBlocksOf = m_currentFunction;
+    }
+    const auto merging = m_phiMergeBlocks.find({static_cast<uint8_t>(value.value.reg), value.ssaVersion});
+    if (merging == m_phiMergeBlocks.end())
+        return true;
+    for (const int32_t id : merging->second) {
+        int32_t cursor = id;
         while (cursor != -1 && cursor != home) {
             const auto it = dominators.find(cursor);
             cursor = it == dominators.end() ? -1 : it->second.idom;
@@ -1748,7 +2139,12 @@ const ASTLifter::ValueReads &ASTLifter::CollectReads(const LiftedInstruction *de
             reads.registers.push_back(input);
             if (reader == def)
                 reads.directRegisters = reads.registers.size();
-            reads.capturedLocal |= m_referenceCapturedValues.contains({input.value.reg, input.ssaVersion});
+            if (m_referenceCapturedValues.contains({input.value.reg, input.ssaVersion})) {
+                const auto first = m_firstReferenceCapture.find(static_cast<uint8_t>(input.value.reg));
+                const int32_t block = BlockOf(reader);
+                reads.capturedLocal |= first == m_firstReferenceCapture.end() || reader->instructionIndex >= first->second || block < 0 ||
+                                       !m_loopsOfBlock[static_cast<size_t>(block)].empty();
+            }
             // single-use stands in for "inlined here"; asking ShouldInline would recurse back into this check
             // an input already decided as materialized renders as its local's name, so its own reads stay put
             const auto *inputDef = m_currentFunction->GetDefinition(input);
@@ -1901,6 +2297,8 @@ bool ASTLifter::ReachAvoiding(std::vector<uint32_t> pending, bool forward, int32
 
 void ASTLifter::ComputeLoopBodies() {
     const auto &blocks = m_currentFunction->basicBlocks;
+    m_closesBeforeReturnOf = nullptr;
+    m_loopSpansOf = nullptr;
     m_loopsOfBlock.assign(blocks.size(), {});
     // latches grouped by header in first-seen order, so one header's floods run back to back and share visited marks
     boost::unordered_flat_map<uint32_t, size_t> byHeader;
@@ -1992,7 +2390,7 @@ bool ASTLifter::ChangedOnPath(const LiftedInstruction *def, const LiftedInstruct
                     computed.blocks.push_back(id);
             computed.loopsAroundUse = std::ranges::any_of(blocks[useId].successors, [&](uint32_t next) { return before.contains(next); });
         }
-        constexpr size_t kMaxCachedPaths = 128;
+        constexpr size_t kMaxCachedPaths = 8192;
         path = m_effectPaths.size() < kMaxCachedPaths ? &m_effectPaths.emplace(key, std::move(computed)).first->second : &computed;
     }
     if (!path->complete)
@@ -2039,20 +2437,28 @@ static std::optional<int> InputRank(const LiftedInstruction &use, const SSARef &
 }
 
 const LiftedInstruction *ASTLifter::ValueReader(const SSARef &ref) const {
+    if (m_valueReadersOf != m_currentFunction) {
+        m_valueReaders.clear();
+        m_valueReadersOf = m_currentFunction;
+    }
+    if (const auto known = m_valueReaders.find(ref); known != m_valueReaders.end())
+        return known->second;
     const auto users = m_currentFunction->users.find(ref);
     if (users == m_currentFunction->users.end())
-        return nullptr;
+        return m_valueReaders.emplace(ref, nullptr).first->second;
     const LiftedInstruction *reader = nullptr;
     for (const auto *user : users->second) {
         if ((IsTableStore(*user) && user->operands.size() > 1 && StoredTable(*user).value.reg == ref.regIndex &&
              StoredTable(*user).ssaVersion == ref.version) ||
             IsFastCall(user->operation) || user == reader)
             continue;
-        if (reader)
-            return nullptr;
+        if (reader) {
+            reader = nullptr;
+            break;
+        }
         reader = user;
     }
-    return reader;
+    return m_valueReaders.emplace(ref, reader).first->second;
 }
 
 std::optional<SSARef> ASTLifter::InlinedChainInto(const LiftedInstruction &inst, const LiftedInstruction *target, int depthLimit) {
@@ -2089,6 +2495,26 @@ std::optional<SSARef> ASTLifter::InlinedChainInto(const LiftedInstruction &inst,
         current = next;
     }
     return std::nullopt;
+}
+
+std::pair<SSARef, const LiftedInstruction *> ASTLifter::RebuiltCallSlot(const SSARef &value, const LiftedInstruction *user, bool landing) const {
+    const auto &rebuilt = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+    if (user->operation != LiftedOperation::MOVE || static_cast<size_t>(user->instructionIndex) >= rebuilt.size() || rebuilt[user->instructionIndex] < 0)
+        return {value, user};
+    const SSARef slot{static_cast<uint8_t>(user->operands[0].value.reg), user->operands[0].ssaVersion};
+    const auto *call = SoleUser(slot);
+    if (!call)
+        return {value, user};
+    // the rebuilt call's result landing below its frame, read straight on by its consumer
+    if (const auto *definition = m_currentFunction->GetDefinition(user->operands[1]);
+        landing && definition && (definition->operation == LiftedOperation::CALL || definition->operation == LiftedOperation::CALLFB) &&
+        static_cast<size_t>(definition->instructionIndex) < rebuilt.size() && rebuilt[definition->instructionIndex] == rebuilt[user->instructionIndex] &&
+        user->operands[0].value.reg < user->operands[1].value.reg)
+        return {slot, call};
+    if ((call->operation != LiftedOperation::CALL && call->operation != LiftedOperation::CALLFB) ||
+        static_cast<size_t>(call->instructionIndex) >= rebuilt.size() || rebuilt[call->instructionIndex] != rebuilt[user->instructionIndex])
+        return {value, user};
+    return {slot, call};
 }
 
 bool ASTLifter::RendersAfter(const LiftedInstruction &inst, const SSARef &value, const LiftedInstruction *use) {
@@ -2133,8 +2559,10 @@ bool ASTLifter::ReadLocationChanged(const LiftedInstruction *def) {
     // CALL operand 0 carries the callee's input version, not the result's version.
     const SSARef value = *result;
     const auto writes = [&](const LiftedInstruction &inst, const LiftedInstruction *user) {
-        if (inst.operation == LiftedOperation::CALL || inst.operation == LiftedOperation::CALLFB)
-            return !RendersAfter(inst, value, user);
+        if (inst.operation == LiftedOperation::CALL || inst.operation == LiftedOperation::CALLFB) {
+            const auto [read, reader] = RebuiltCallSlot(value, user);
+            return !RendersAfter(inst, read, reader);
+        }
         if (inst.operands.size() < 2)
             return false;
         return (inst.operation == LiftedOperation::SETGLOBAL && reads.globals.contains(inst.operands[1].value.imm.n)) ||
@@ -2387,7 +2815,8 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
             ExplainKeep(def, "intervening write to a captured local", use, &insts[k]);
             return true;
         }
-        if (defValue && RendersAfter(insts[k], *defValue, directUse)) {
+        if (defValue && std::apply([&](const SSARef &read, const LiftedInstruction *reader) { return RendersAfter(insts[k], read, reader); },
+                                   RebuiltCallSlot(*defValue, directUse, true))) {
             k = constructorEnd(k);
             continue;
         }

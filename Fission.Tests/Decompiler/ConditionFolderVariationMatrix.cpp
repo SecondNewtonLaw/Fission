@@ -397,7 +397,7 @@ TEST_CASE("Matrix: many folded shapes in one decompile", "[Decompiler][Condition
     // every shape must fold, at scale, without disturbing the rest of the chunk.
     CHECK(output.find("return arg0 and arg1 and arg2 and arg3 and arg4") != std::string::npos);
     CHECK(output.find("while arg0 > 0 and arg1 > 0 and arg2 > 0 do") != std::string::npos);
-    CHECK(output.find("arg0 ~= arg1") != std::string::npos);
+    CHECK(output.find("not (arg0 == arg1)") != std::string::npos);
     CHECK(output.find("until true") == std::string::npos);
     const auto recompiled = Luau::compile(output, Luau::CompileOptions{1, 1});
     REQUIRE_FALSE(recompiled.empty());

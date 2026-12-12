@@ -7,14 +7,23 @@
 #include "SafetyGuard.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <ranges>
 #include <string>
+#include <type_traits>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <boost/unordered/unordered_node_map.hpp>
 #include <unordered_map>
 #include <unordered_set>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
+
+#ifdef FISSION_VERIFY_MENTION_CACHE
+inline thread_local const char *g_verifyPass = "";
+#endif
 
 class DeclarationHoister {
   public:
@@ -43,6 +52,20 @@ class DeclarationHoister {
         return std::move(set.names);
     }
 
+    // a closure's reads that none of its own bindings resolve
+    struct ClosureReads {
+        NameSet names;
+        bool everything = false;
+    };
+    using ClosureCache = boost::unordered_node_map<std::shared_ptr<FunctionDeclarationNode>, ClosureReads>;
+    // a MentionSet that walks each closure once and reuses its reads at every enclosing level
+    struct CachedMentionSet {
+        NameSet names;
+        bool everything = false;
+        ClosureCache *closures = nullptr;
+        void Add(const std::string &name) { names.insert(name); }
+    };
+
     // Per-statement mention sets built from the children's cached sets, so a deep tree is walked once rather than once
     // per enclosing level. Keys are node addresses: Forget a statement before it is replaced or freed.
     class MentionCache {
@@ -57,12 +80,37 @@ class DeclarationHoister {
         }
 
         const Names &Of(const std::shared_ptr<Statement> &statement) {
+            const auto &names = Compose(statement);
+#ifdef FISSION_VERIFY_MENTION_CACHE
+            bool movedOut = false;
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { movedOut = movedOut || std::ranges::any_of(body, [](const auto &c) { return !c; }); });
+            if (!movedOut && MentionedNames(statement) != names) {
+                const auto fresh = MentionedNames(statement);
+                size_t nulls = 0, total = 0;
+                ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { for (const auto &c : body) { ++total; nulls += !c; } });
+                std::fprintf(stderr, "mention cache stale at statement kind %d in %s: cached %d/%zu fresh %d/%zu children %zu nulls %zu\n", static_cast<int>(statement->nodeKind), g_verifyPass,
+                             (bool)names, names ? names->size() : 0, (bool)fresh, fresh ? fresh->size() : 0, total, nulls);
+                if (names && fresh) { for (const auto &n : *names) if (!fresh->contains(n)) std::fprintf(stderr, " -%s", n.c_str()); for (const auto &n : *fresh) if (!names->contains(n)) std::fprintf(stderr, " +%s", n.c_str()); std::fprintf(stderr, "\n"); }
+                std::abort();
+            }
+#endif
+            return names;
+        }
+
+        void Forget(const Statement *statement) { m_names.erase(statement); }
+        void ForgetClosure(FunctionDeclarationNode *function) { m_closures.erase(std::shared_ptr<FunctionDeclarationNode>(std::shared_ptr<void>{}, function)); }
+
+      private:
+        const Names &Compose(const std::shared_ptr<Statement> &statement) {
             if (const auto cached = m_names.find(statement.get()); cached != m_names.end())
-                return cached->second;
+                return cached->second.second;
             Names names;
-            if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode)
-                names = MentionedNames(statement);
-            else {
+            if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode || statement->nodeKind == ASTNodeKind::ClassDeclaration) {
+                CachedMentionSet set{{}, false, &m_closures};
+                CollectStatementMentions(statement, set);
+                if (!set.everything)
+                    names = std::move(set.names);
+            } else {
                 names.emplace();
                 const auto merge = [&](const Names &from) {
                     if (!names)
@@ -72,20 +120,127 @@ class DeclarationHoister {
                     else
                         names->insert(from->begin(), from->end());
                 };
-                ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { merge(ExpressionMentionedNames(expression)); });
+                ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) {
+                    CachedMentionSet set{{}, false, &m_closures};
+                    CollectExprMentions(expression, set);
+                    merge(set.everything ? Names{} : Names{std::move(set.names)});
+                });
                 ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
                     for (const auto &child : body)
                         if (child)
-                            merge(Of(child));
+                            merge(Compose(child));
                 });
             }
-            return m_names.insert_or_assign(statement.get(), std::move(names)).first->second;
+            return m_names.insert_or_assign(statement.get(), std::pair{statement, std::move(names)}).first->second.second;
         }
 
-        void Forget(const Statement *statement) { m_names.erase(statement); }
+        // pinned, so a freed node's address never answers for a new one
+        boost::unordered_node_map<const Statement *, std::pair<std::shared_ptr<Statement>, Names>> m_names;
+        ClosureCache m_closures;
+    };
+
+    // the names WritesName and StatementCapturesNameInClosure answer true for, per statement; Forget a statement before changing it
+    class EffectCache {
+      public:
+        struct Effects {
+            NameSet written, captured;
+        };
+
+        const Effects &Of(const std::shared_ptr<Statement> &statement) {
+            static const Effects none;
+            if (!statement)
+                return none;
+            if (const auto cached = m_effects.find(statement.get()); cached != m_effects.end())
+                return cached->second.second;
+            Effects effects;
+            const auto bare = [&](const std::shared_ptr<Expression> &expression) {
+                if (const auto identifier = NodeCast<IdentifierExpressionNode>(expression); identifier && identifier->identifier)
+                    effects.written.insert(identifier->identifier->name);
+            };
+            const auto closure = [&](const FunctionDeclarationNode &function, const bool nested) {
+                if (nested)
+                    effects.captured.insert(function.capturedNames.begin(), function.capturedNames.end());
+                if (function.lpFunctionBody)
+                    for (const auto &child : function.lpFunctionBody->body) {
+                        const auto &inner = Of(child);
+                        effects.written.insert(inner.written.begin(), inner.written.end());
+                        if (nested)
+                            effects.captured.insert(inner.captured.begin(), inner.captured.end());
+                    }
+            };
+            if (const auto assignment = NodeCast<AssignmentStatementNode>(statement))
+                bare(assignment->left);
+            if (statement->nodeKind == ASTNodeKind::CompoundAssignment)
+                bare(std::static_pointer_cast<CompoundBinaryExpressionNode>(statement)->left);
+            if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
+                if (!function->bIsLocalDeclaration)
+                    effects.written.insert(function->functionName);
+                effects.captured.insert(function->capturedNames.begin(), function->capturedNames.end());
+                closure(*function, false);
+            }
+            if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
+                if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && !call->bIsLocalDeclaration)
+                    std::ranges::for_each(call->rets, bare);
+                if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression); call && !call->bIsLocalDeclaration)
+                    std::ranges::for_each(call->rets, bare);
+            }
+            const std::function<void(const std::shared_ptr<Expression> &)> visit = [&](const std::shared_ptr<Expression> &expression) {
+                if (const auto function = NodeCast<FunctionDeclarationNode>(expression))
+                    closure(*function, true);
+                else if (expression)
+                    ForEachSubExpression(expression, visit);
+            };
+            ForEachStatementExpression(statement, visit);
+            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) {
+                for (const auto &child : body) {
+                    const auto &inner = Of(child);
+                    effects.written.insert(inner.written.begin(), inner.written.end());
+                    effects.captured.insert(inner.captured.begin(), inner.captured.end());
+                }
+            });
+            return m_effects.insert_or_assign(statement.get(), std::pair{statement, std::move(effects)}).first->second.second;
+        }
+
+        void Forget(const Statement *statement) { m_effects.erase(statement); }
 
       private:
-        boost::unordered_node_map<const Statement *, Names> m_names;
+        boost::unordered_node_map<const Statement *, std::pair<std::shared_ptr<Statement>, Effects>> m_effects;
+    };
+
+    // KeepsReferenceCapture for one list queried at rising `from`, where only statements before `from` change between queries
+    class ReferenceCaptureScan {
+      public:
+        ReferenceCaptureScan(const std::vector<std::shared_ptr<Statement>> &body, EffectCache &effects) {
+            for (size_t i = 0; i < body.size(); ++i) {
+                const auto &of = effects.Of(body[i]);
+                for (const auto &name : of.written)
+                    m_writes[name].push_back(i);
+                for (const auto &name : of.captured)
+                    m_captures[name].push_back(i);
+            }
+        }
+
+        // a statement before the next query's `from` left the list
+        void Erased() { ++m_shift; }
+
+        bool Keeps(size_t from, const std::string &name) const {
+            from += m_shift;
+            const auto captures = m_captures.find(name);
+            if (captures == m_captures.end())
+                return false;
+            const auto capture = std::ranges::lower_bound(captures->second, from);
+            if (capture == captures->second.end())
+                return false;
+            const auto writes = m_writes.find(name);
+            if (writes == m_writes.end())
+                return true;
+            const auto write = std::ranges::lower_bound(writes->second, from);
+            return write == writes->second.end() || *capture < *write;
+        }
+
+      private:
+        boost::unordered_flat_map<std::string, std::vector<size_t>> m_writes, m_captures;
+        size_t m_shift = 0;
     };
 
     // every name the expression mentions; nullopt when it may mention any name
@@ -207,12 +362,15 @@ class DeclarationHoister {
                 m_scopes.clear();
                 m_subtreeEnd.clear();
                 m_mentions.clear();
+                m_closures.clear();
+                m_effects = {};
                 m_access.clear();
                 m_bareAssigned.clear();
                 m_bareAssignmentScopes.clear();
                 m_declCount.clear();
                 m_declScope.clear();
                 m_scopedBindings.clear();
+                m_bindingSpans.clear();
                 m_accessSites.clear();
                 m_readSites.clear();
                 m_writeSites.clear();
@@ -224,18 +382,16 @@ class DeclarationHoister {
                 m_namedCaptureDiscovered = false;
             };
 
+            // the walk's own bookkeeping depends on every named capture in the body, so a first walk only finds them
             resetWalk();
-            int root = NewScope(/*parent*/ -1, /*isLoopBody*/ false, functions[i].body);
+            m_discovering = true;
+            WalkBlock(*functions[i].body, NewScope(/*parent*/ -1, /*isLoopBody*/ false, functions[i].body));
+            m_discovering = false;
+            resetWalk();
+            const int root = NewScope(/*parent*/ -1, /*isLoopBody*/ false, functions[i].body);
             if (functions[i].implicitSelf)
                 m_scopedBindings["self"].insert(root);
             WalkBlock(*functions[i].body, root);
-            if (m_namedCaptureDiscovered) {
-                resetWalk();
-                root = NewScope(/*parent*/ -1, /*isLoopBody*/ false, functions[i].body);
-                if (functions[i].implicitSelf)
-                    m_scopedBindings["self"].insert(root);
-                WalkBlock(*functions[i].body, root);
-            }
 
             InsertMissingDeclarations();
             DemoteDeepDeclarations();
@@ -245,6 +401,8 @@ class DeclarationHoister {
             for (auto &scope : m_scopes)
                 PredeclareRepeatConditionLocals(*scope.body);
             m_mentions.clear();
+            m_closures.clear();
+            m_effects = {};
             functions.insert(functions.end(), m_nestedFunctions.begin(), m_nestedFunctions.end());
         }
     }
@@ -268,6 +426,12 @@ class DeclarationHoister {
     std::vector<ScopeInfo> m_scopes;
     // per scope, the id of its last descendant
     mutable std::vector<int> m_subtreeEnd;
+    // per name, its binding scopes in id order and the furthest subtree end among each prefix of them
+    struct BindingSpans {
+        size_t bindings = 0, scopes = 0;
+        std::vector<int> ids, reach;
+    };
+    mutable boost::unordered_flat_map<std::string, BindingSpans> m_bindingSpans;
     // what each queried statement mentions (StatementMentions); held by pointer so an entry never outlives its node
     struct MentionSet {
         NameSet names;
@@ -283,6 +447,8 @@ class DeclarationHoister {
         bool Found() const { return everything || hit; }
     };
     boost::unordered_node_map<std::shared_ptr<Statement>, MentionSet> m_mentions;
+    ClosureCache m_closures;
+    EffectCache m_effects;
     // name -> the set of scope ids in which it is read or written
     std::unordered_map<std::string, std::unordered_set<int>> m_access;
     // names that appear as the lhs of a bare `name = expr` assignment. Only these are safe to insert
@@ -308,6 +474,8 @@ class DeclarationHoister {
     std::unordered_set<std::string> m_locallyCapturedNames;
     std::unordered_set<std::string> m_capturedNames;
     bool m_namedCaptureDiscovered{};
+    // a walk that only collects the body's named captures; it still grows the iterated maps, whose bucket history orders them
+    bool m_discovering{};
     size_t m_walkOrder{};
     size_t m_currentOrder{};
 
@@ -335,6 +503,10 @@ class DeclarationHoister {
 
     void RecordDecl(const std::string &name, int scopeId, bool nonGlobal = false) {
         if (IsTrackedBinding(name, nonGlobal)) {
+            if (m_discovering) {
+                m_declCount.try_emplace(name);
+                return;
+            }
             m_declCount[name]++;
             m_declScope[name] = scopeId;
             m_declSites[name].emplace_back(scopeId, m_currentOrder);
@@ -342,7 +514,7 @@ class DeclarationHoister {
     }
 
     void RecordScopedBinding(const std::string &name, int scopeId) {
-        if (IsTrackedBinding(name))
+        if (!m_discovering && IsTrackedBinding(name))
             m_scopedBindings[name].insert(scopeId);
     }
 
@@ -394,6 +566,10 @@ class DeclarationHoister {
 
     void RecordAccess(const std::string &name, int scopeId) {
         if (IsOwnedRegisterName(name)) {
+            if (m_discovering) {
+                m_access.try_emplace(name);
+                return;
+            }
             m_access[name].insert(scopeId);
             m_accessSites[name].emplace_back(scopeId, m_currentOrder);
             (m_recordingWrite ? m_writeSites : m_readSites)[name].emplace_back(scopeId, m_currentOrder);
@@ -402,6 +578,10 @@ class DeclarationHoister {
 
     void RecordTrackedAccess(const std::string &name, int scopeId, bool nonGlobal = false) {
         if (IsTrackedBinding(name, nonGlobal)) {
+            if (m_discovering) {
+                m_access.try_emplace(name);
+                return;
+            }
             m_access[name].insert(scopeId);
             m_accessSites[name].emplace_back(scopeId, m_currentOrder);
             (m_recordingWrite ? m_writeSites : m_readSites)[name].emplace_back(scopeId, m_currentOrder);
@@ -452,16 +632,16 @@ class DeclarationHoister {
             return;
         switch (e->nodeKind) {
         case ASTNodeKind::IdentifierExpression:
-            if (auto id = std::static_pointer_cast<IdentifierExpressionNode>(e); id->identifier && !id->identifier->bIsGlobal)
+            if (auto *id = static_cast<IdentifierExpressionNode *>(e.get()); id->identifier && !id->identifier->bIsGlobal)
                 RecordTrackedAccess(id->identifier->name, scopeId, true);
             break;
         case ASTNodeKind::Identifier:
-            if (auto id = NodeCast<Identifier>(e))
+            if (auto id = NodeAs<Identifier>(e))
                 RecordAccess(id->name, scopeId);
             break;
         case ASTNodeKind::BinaryExpression:
         case ASTNodeKind::TableBinaryExpression: {
-            auto b = std::static_pointer_cast<BinaryExpressionNode>(e);
+            auto *b = static_cast<BinaryExpressionNode *>(e.get());
             // `{key = v}`: the key names a field, not a binding
             if (e->nodeKind == ASTNodeKind::BinaryExpression && b->op == "=") {
                 CollectExpr(b->right, scopeId);
@@ -472,7 +652,7 @@ class DeclarationHoister {
             break;
         }
         case ASTNodeKind::CompoundAssignment: {
-            auto b = std::static_pointer_cast<CompoundBinaryExpressionNode>(e);
+            auto *b = static_cast<CompoundBinaryExpressionNode *>(e.get());
             CollectExpr(b->left, scopeId);
             CollectExpr(b->right, scopeId);
             break;
@@ -481,26 +661,26 @@ class DeclarationHoister {
             CollectExpr(std::static_pointer_cast<UnaryExpressionNode>(e)->operand, scopeId);
             break;
         case ASTNodeKind::IfExpression: {
-            auto conditional = std::static_pointer_cast<IfExpressionNode>(e);
+            auto *conditional = static_cast<IfExpressionNode *>(e.get());
             CollectExpr(conditional->condition, scopeId);
             CollectExpr(conditional->thenExpr, scopeId);
             CollectExpr(conditional->elseExpr, scopeId);
             break;
         }
         case ASTNodeKind::IndexExpression: {
-            auto ix = std::static_pointer_cast<IndexExpressionNode>(e);
+            auto *ix = static_cast<IndexExpressionNode *>(e.get());
             CollectExpr(ix->left, scopeId);
             CollectExpr(ix->right, scopeId);
             break;
         }
         case ASTNodeKind::MemberExpression: {
-            auto m = std::static_pointer_cast<MemberExpressionNode>(e);
+            auto *m = static_cast<MemberExpressionNode *>(e.get());
             CollectExpr(m->table, scopeId);
             CollectExpr(m->key, scopeId);
             break;
         }
         case ASTNodeKind::CallExpression: {
-            auto c = std::static_pointer_cast<CallExpressionNode>(e);
+            auto *c = static_cast<CallExpressionNode *>(e.get());
             CollectExpr(c->callee, scopeId);
             for (const auto &a : c->arguments)
                 CollectExpr(a, scopeId);
@@ -509,7 +689,7 @@ class DeclarationHoister {
             break;
         }
         case ASTNodeKind::MethodCallExpression: {
-            auto c = std::static_pointer_cast<NameCallExpressionNode>(e);
+            auto *c = static_cast<NameCallExpressionNode *>(e.get());
             CollectExpr(c->calledOn, scopeId);
             // callWhat is the method name, not a variable reference.
             for (const auto &a : c->arguments)
@@ -525,7 +705,7 @@ class DeclarationHoister {
                     CollectExpr(el, scopeId);
             break;
         case ASTNodeKind::FunctionDeclarationNode: {
-            auto fn = std::static_pointer_cast<FunctionDeclarationNode>(e);
+            auto *fn = static_cast<FunctionDeclarationNode *>(e.get());
             if (fn->lpFunctionBody) {
                 for (const auto &name : fn->capturedNames) {
                     if (!IsRegisterName(name) && !m_excludedNames.contains(name)) {
@@ -535,7 +715,8 @@ class DeclarationHoister {
                     RecordTrackedAccess(name, scopeId);
                     m_capturedNames.insert(name);
                 }
-                m_nestedFunctions.push_back({&fn->lpFunctionBody->body, BoundOutsideBody(*fn), fn->functionName.find(':') != std::string::npos});
+                if (!m_discovering)
+                    m_nestedFunctions.push_back({&fn->lpFunctionBody->body, BoundOutsideBody(*fn), fn->functionName.find(':') != std::string::npos});
             }
             break;
         }
@@ -697,7 +878,8 @@ class DeclarationHoister {
                     RecordTrackedAccess(name, scopeId);
                     m_capturedNames.insert(name);
                 }
-                m_nestedFunctions.push_back({&fdn->lpFunctionBody->body, BoundOutsideBody(*fdn), fdn->functionName.find(':') != std::string::npos});
+                if (!m_discovering)
+                    m_nestedFunctions.push_back({&fdn->lpFunctionBody->body, BoundOutsideBody(*fdn), fdn->functionName.find(':') != std::string::npos});
             }
             return;
         }
@@ -731,7 +913,26 @@ class DeclarationHoister {
         const auto bindings = m_scopedBindings.find(name);
         if (bindings == m_scopedBindings.end())
             return false;
-        return std::any_of(bindings->second.begin(), bindings->second.end(), [&](int bindingScope) { return IsAncestorOrSelf(bindingScope, scopeId); });
+        // subtrees nest or stay apart, so one encloses `scopeId` exactly when some binding at or before it reaches it
+        if (m_scopes.empty())
+            return false;
+        IsAncestorOrSelf(0, 0);
+        auto &spans = m_bindingSpans[name];
+        if (spans.bindings != bindings->second.size() || spans.scopes != m_scopes.size()) {
+            spans.bindings = bindings->second.size();
+            spans.scopes = m_scopes.size();
+            spans.ids.clear();
+            for (const int id : bindings->second)
+                if (id >= 0 && static_cast<size_t>(id) < m_subtreeEnd.size())
+                    spans.ids.push_back(id);
+            std::ranges::sort(spans.ids);
+            spans.reach.resize(spans.ids.size());
+            int reach = -1;
+            for (size_t at = 0; at < spans.ids.size(); ++at)
+                spans.reach[at] = reach = (std::max)(reach, m_subtreeEnd[spans.ids[at]]);
+        }
+        const auto after = std::ranges::upper_bound(spans.ids, scopeId);
+        return after != spans.ids.begin() && spans.reach[static_cast<size_t>(after - spans.ids.begin()) - 1] >= scopeId;
     }
 
     bool HasUnboundBareAssignment(const std::string &name) const {
@@ -808,12 +1009,12 @@ class DeclarationHoister {
     }
 
     // a declaration below the hoisted one would shadow it from the uncovered access; nested shadows keep their own binding
-    void DemoteOutermostDeclarations(int target, const std::string &name) {
+    bool DemoteOutermostDeclarations(int target, const std::string &name) {
         if (m_capturedNames.contains(name))
-            return;
+            return false;
         const auto declarations = m_declSites.find(name);
         if (declarations == m_declSites.end())
-            return;
+            return false;
         const auto covered = [&](const std::pair<int, size_t> &read) {
             return IsWithinScopedBinding(name, read.first) || std::any_of(declarations->second.begin(), declarations->second.end(), [&](const auto &decl) {
                        return decl.second <= read.second && IsAncestorOrSelf(decl.first, read.first);
@@ -863,19 +1064,23 @@ class DeclarationHoister {
                         DemoteLocal(stmt);
                 }
             }
+        return !scopes.empty();
     }
 
     // Walks `body` in order; false when `name` may be read before this walk assigned it. `assigned` is the state after the body;
     // a declaration of `name` shadows the rest of its block, and loops leave the state as they found it.
     // `leftUnassigned` collects whether a `break` or `continue` of the enclosing loop leaves before the assignment
-    static bool AssignedBeforeRead(const std::vector<std::shared_ptr<Statement>> &body, const std::string &name, bool &assigned, bool *leftUnassigned = nullptr) {
+    using Matters = std::function<bool(const std::shared_ptr<Statement> &)>;
+    // `matters`, when given, names the statements that can change the walk; the rest are passed over
+    static bool AssignedBeforeRead(const std::vector<std::shared_ptr<Statement>> &body, const std::string &name, bool &assigned, bool *leftUnassigned = nullptr,
+                                   const Matters *matters = nullptr) {
         const auto reads = [&](const std::shared_ptr<Expression> &expression) { return !assigned && expression && ExpressionMentions(expression, name); };
         const auto loop = [&](const std::vector<std::shared_ptr<Statement>> &inner) {
             bool state = assigned;
-            return AssignedBeforeRead(inner, name, state);
+            return AssignedBeforeRead(inner, name, state, nullptr, matters);
         };
         for (const auto &statement : body) {
-            if (!statement)
+            if (!statement || (matters && !(*matters)(statement)))
                 continue;
             switch (statement->nodeKind) {
             case ASTNodeKind::Comment:
@@ -941,9 +1146,9 @@ class DeclarationHoister {
                 if (reads(branch->condition))
                     return false;
                 bool thenAssigned = assigned, elseAssigned = assigned;
-                if (branch->thenBranch && !AssignedBeforeRead(branch->thenBranch->body, name, thenAssigned, leftUnassigned))
+                if (branch->thenBranch && !AssignedBeforeRead(branch->thenBranch->body, name, thenAssigned, leftUnassigned, matters))
                     return false;
-                if (branch->elseBranch && !AssignedBeforeRead(branch->elseBranch->body, name, elseAssigned, leftUnassigned))
+                if (branch->elseBranch && !AssignedBeforeRead(branch->elseBranch->body, name, elseAssigned, leftUnassigned, matters))
                     return false;
                 assigned = thenAssigned && elseAssigned;
                 break;
@@ -957,7 +1162,7 @@ class DeclarationHoister {
             case ASTNodeKind::RepeatStatement: {
                 const auto repeatLoop = std::static_pointer_cast<RepeatStatementNode>(statement);
                 bool state = assigned, left = false;
-                if (repeatLoop->body && !AssignedBeforeRead(repeatLoop->body->body, name, state, &left))
+                if (repeatLoop->body && !AssignedBeforeRead(repeatLoop->body->body, name, state, &left, matters))
                     return false;
                 if (!state && repeatLoop->condition && ExpressionMentions(repeatLoop->condition, name))
                     return false;
@@ -985,7 +1190,7 @@ class DeclarationHoister {
             }
             case ASTNodeKind::BlockStatement: {
                 bool state = assigned;
-                if (!AssignedBeforeRead(std::static_pointer_cast<BlockStatementNode>(statement)->body, name, state, leftUnassigned))
+                if (!AssignedBeforeRead(std::static_pointer_cast<BlockStatementNode>(statement)->body, name, state, leftUnassigned, matters))
                     return false;
                 assigned = state;
                 break;
@@ -997,6 +1202,26 @@ class DeclarationHoister {
             }
         }
         return true;
+    }
+
+    // AssignedBeforeRead over the statements that can matter: one that neither mentions `name` nor holds an exit leaves the
+    // walk as it was
+    bool AssignedBeforeReadIn(const std::vector<std::shared_ptr<Statement>> &body, const std::string &name, bool &assigned) {
+        const Matters matters = [&](const std::shared_ptr<Statement> &statement) { return HoldsExit(statement) || StatementMentions(statement, name); };
+        return AssignedBeforeRead(body, name, assigned, nullptr, &matters);
+    }
+
+    boost::unordered_flat_map<std::shared_ptr<Statement>, bool> m_holdsExit;
+    bool HoldsExit(const std::shared_ptr<Statement> &statement) {
+        if (const auto known = m_holdsExit.find(statement); known != m_holdsExit.end())
+            return known->second;
+        bool exits = statement->nodeKind == ASTNodeKind::ReturnExpression || statement->nodeKind == ASTNodeKind::BreakStatement ||
+                     statement->nodeKind == ASTNodeKind::ContinueStatement;
+        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &inner) {
+            for (const auto &child : inner)
+                exits = exits || (child && HoldsExit(child));
+        });
+        return m_holdsExit.emplace(statement, exits).first->second;
     }
 
     // Accesses of a register name split across sibling scopes, each assigning before it reads, are separate locals that
@@ -1023,7 +1248,7 @@ class DeclarationHoister {
             return false;
         for (const auto &[child, members] : groups) {
             bool assigned = false;
-            if (!AssignedBeforeRead(*m_scopes[child].body, name, assigned))
+            if (!AssignedBeforeReadIn(*m_scopes[child].body, name, assigned))
                 return false;
         }
         for (const auto &[child, members] : groups) {
@@ -1047,6 +1272,30 @@ class DeclarationHoister {
     // for a name with no declaration anywhere, insert `local vN` at the lowest scope dominating all
     // its accesses, hoisted out of any loop body (a loop-carried value must be declared outside the
     // loop or it re-initialises each iteration).
+    // the first statement of a body that may mention each name; a promotion keeps every position, any other edit drops the index
+    struct FirstMentions {
+        boost::unordered_flat_map<std::string, size_t> first;
+        size_t everything = SIZE_MAX;
+    };
+    boost::unordered_flat_map<const std::vector<std::shared_ptr<Statement>> *, FirstMentions> m_firstMentions;
+
+    const FirstMentions &FirstMentionsOf(const std::vector<std::shared_ptr<Statement>> &body) {
+        auto [entry, fresh] = m_firstMentions.try_emplace(&body);
+        if (fresh)
+            for (size_t i = 0; i < body.size(); ++i) {
+                if (!body[i])
+                    continue;
+                auto [mentions, computed] = m_mentions.try_emplace(body[i]);
+                if (computed)
+                    mentions->second = CollectCached(body[i]);
+                if (mentions->second.everything && entry->second.everything == SIZE_MAX)
+                    entry->second.everything = i;
+                for (const auto &mentioned : mentions->second.names)
+                    entry->second.first.try_emplace(mentioned, i);
+            }
+        return entry->second;
+    }
+
     void InsertMissingDeclarations() {
         for (const auto &[name, scopeSet] : m_access) {
             if (scopeSet.empty())
@@ -1071,21 +1320,27 @@ class DeclarationHoister {
             if (!HasUnboundBareAssignment(name) && !m_declSites.contains(name))
                 continue;
 
-            if (DeclareIndependentArms(name, unboundScopes, target))
+            if (DeclareIndependentArms(name, unboundScopes, target)) {
+                m_firstMentions.clear();
                 continue;
+            }
 
             // Prefer PROMOTION: when the target block itself holds the first bare `name = expr` (and no
             // earlier statement references the name), rewrite it to `local name = expr` in place :
             // keeps decl+value as one node, which the downstream naming passes match on.
+            // only the first statement that mentions the name can hold the promotable assignment; a use before it blocks promotion
             const auto promote = [&](std::vector<std::shared_ptr<Statement>> &body) {
-                for (auto &stmt : body) {
-                    if (auto asn = NodeCast<AssignmentStatementNode>(stmt);
-                        asn && IsBareIdentifier(asn->left, name) && !ExpressionMentions(asn->right, name)) {
-                        stmt = Fission::MakeShared<VariableDeclarationNode>(asn->left, asn->right);
-                        return true;
-                    }
-                    if (StatementMentions(stmt, name))
-                        return false; // a use precedes the assignment in this block; cannot promote here
+                const auto &mentions = FirstMentionsOf(body);
+                size_t at = mentions.everything;
+                if (const auto found = mentions.first.find(name); found != mentions.first.end())
+                    at = (std::min)(at, found->second);
+                if (at >= body.size())
+                    return false;
+                auto &stmt = body[at];
+                if (auto asn = NodeCast<AssignmentStatementNode>(stmt);
+                    asn && IsBareIdentifier(asn->left, name) && !ExpressionMentions(asn->right, name)) {
+                    stmt = Fission::MakeShared<VariableDeclarationNode>(asn->left, asn->right);
+                    return true;
                 }
                 return false;
             };
@@ -1093,8 +1348,9 @@ class DeclarationHoister {
                 continue;
             // a captured name set before any read in each iteration is that iteration's cell; above the loop all closures would share one
             if (bool assigned = false; m_scopes[target].isLoopBody && m_capturedNames.contains(name) &&
-                                       AssignedBeforeRead(*m_scopes[target].body, name, assigned) && assigned) {
+                                       AssignedBeforeReadIn(*m_scopes[target].body, name, assigned) && assigned) {
                 InsertLeadingDeclaration(*m_scopes[target].body, name);
+                m_firstMentions.clear();
                 continue;
             }
 
@@ -1104,7 +1360,8 @@ class DeclarationHoister {
             if (target < 0)
                 continue;
 
-            DemoteOutermostDeclarations(target, name);
+            if (DemoteOutermostDeclarations(target, name))
+                m_firstMentions.clear();
             auto *body = m_scopes[target].body;
             const bool promoted = promote(*body);
 
@@ -1114,8 +1371,10 @@ class DeclarationHoister {
             if (!promoted) {
                 InsertLeadingDeclaration(*body, name);
                 DemoteNestedLocalFunctions(*body, name);
+                m_firstMentions.clear();
             }
         }
+        m_firstMentions.clear();
     }
 
     // is `anc` an ancestor of (or equal to) scope `s` in the scope tree? The walk numbers scopes in preorder, so a
@@ -1182,7 +1441,7 @@ class DeclarationHoister {
             MentionSet collected;
             const auto cached = m_mentions.find(statement);
             if (cached == m_mentions.end())
-                CollectStatementMentions(statement, collected);
+                collected = CollectCached(statement);
             const auto &mentions = cached == m_mentions.end() ? collected : cached->second;
             if (mentions.everything)
                 index.firstUnknown = (std::min)(index.firstUnknown, i);
@@ -1345,12 +1604,18 @@ class DeclarationHoister {
         return false;
     }
 
+    MentionSet CollectCached(const std::shared_ptr<Statement> &s) {
+        CachedMentionSet set{{}, false, &m_closures};
+        CollectStatementMentions(s, set);
+        return {std::move(set.names), set.everything};
+    }
+
     bool StatementMentions(const std::shared_ptr<Statement> &s, const std::string &name) {
         if (!s)
             return false;
         auto [entry, fresh] = m_mentions.try_emplace(s);
         if (fresh)
-            CollectStatementMentions(s, entry->second);
+            entry->second = CollectCached(s);
         return entry->second.everything || entry->second.names.contains(name);
     }
 
@@ -1362,7 +1627,7 @@ class DeclarationHoister {
             // `function t.f()` reads `t`
             if (!fdn->bIsLocalDeclaration && !fdn->functionName.empty())
                 out.Add(fdn->functionName.substr(0, fdn->functionName.find_first_of(".:")));
-            CollectFunctionMentions(*fdn, out);
+            CollectFunctionMentions(fdn, out);
             return;
         }
         if (auto cls = NodeCast<ClassDeclarationNode>(s)) {
@@ -1370,7 +1635,7 @@ class DeclarationHoister {
             CollectExprMentions(cls->superclass, out);
             for (const auto &method : cls->methods)
                 if (method)
-                    CollectFunctionMentions(*method, out);
+                    CollectFunctionMentions(method, out);
             return;
         }
         ForEachStatementExpression(s, [&](const std::shared_ptr<Expression> &e) { CollectExprMentions(e, out); });
@@ -1385,8 +1650,8 @@ class DeclarationHoister {
     // the read. Only reads that stay unresolved reach an enclosing function or global.
     // per-frame declarations plus how many open frames declare each name, so a lookup is one probe at any depth
     struct ScopeChain {
-        std::vector<std::unordered_set<std::string>> frames;
-        std::unordered_map<std::string, uint32_t> active;
+        std::vector<boost::unordered_flat_set<std::string>> frames;
+        boost::unordered_flat_map<std::string, uint32_t> active;
         explicit ScopeChain(size_t depth) : frames(depth) {}
         void Declare(const std::string &name) {
             if (frames.back().insert(name).second)
@@ -1410,7 +1675,7 @@ class DeclarationHoister {
     static bool IsActive(const ScopeChain &scopes, const std::string &name) { return scopes.active.contains(name); }
 
     static void DeclareName(ScopeChain &scopes, const std::shared_ptr<Expression> &identifier) {
-        if (const auto id = NodeCast<IdentifierExpressionNode>(identifier); id && id->identifier)
+        if (auto *const id = NodeAs<IdentifierExpressionNode>(identifier); id && id->identifier)
             scopes.Declare(id->identifier->name);
     }
 
@@ -1420,33 +1685,51 @@ class DeclarationHoister {
                 DeclareName(scopes, argument->argumentName);
     }
 
+    static const ClosureReads &InnerReads(const std::shared_ptr<FunctionDeclarationNode> &fn, CachedMentionSet &out) {
+        if (const auto known = out.closures->find(fn); known != out.closures->end())
+            return known->second;
+        CachedMentionSet inner{{}, false, out.closures};
+        ScopeChain scopes(1);
+        DeclareFunctionArguments(*fn, scopes);
+        for (const auto &statement : fn->lpFunctionBody->body)
+            WalkStmtOuterReads(statement, scopes, inner);
+        return out.closures->insert_or_assign(fn, ClosureReads{std::move(inner.names), inner.everything}).first->second;
+    }
+
+    static void AddOuterReads(const ClosureReads &reads, const ScopeChain &scopes, CachedMentionSet &out) {
+        for (const auto &name : reads.names)
+            if (!IsActive(scopes, name))
+                out.Add(name);
+        out.everything = out.everything || reads.everything;
+    }
+
     template <class Out> static void WalkExprOuterReads(const std::shared_ptr<Expression> &expression, ScopeChain &scopes, Out &out) {
         if (!expression)
             return;
         switch (expression->nodeKind) {
         case ASTNodeKind::IdentifierExpression:
-            if (const auto id = std::static_pointer_cast<IdentifierExpressionNode>(expression); id->identifier && !IsActive(scopes, id->identifier->name))
+            if (auto *const id = static_cast<IdentifierExpressionNode *>(expression.get()); id->identifier && !IsActive(scopes, id->identifier->name))
                 out.Add(id->identifier->name);
             return;
         case ASTNodeKind::MemberExpression: {
-            const auto member = std::static_pointer_cast<MemberExpressionNode>(expression);
+            auto *const member = static_cast<MemberExpressionNode *>(expression.get());
             WalkExprOuterReads(member->table, scopes, out); // `.key` is a field name, not a read
             return;
         }
         case ASTNodeKind::IndexExpression: {
-            const auto index = std::static_pointer_cast<IndexExpressionNode>(expression);
+            auto *const index = static_cast<IndexExpressionNode *>(expression.get());
             WalkExprOuterReads(index->left, scopes, out);
             WalkExprOuterReads(index->right, scopes, out);
             return;
         }
         case ASTNodeKind::TableBinaryExpression: {
-            const auto binary = std::static_pointer_cast<TableBinaryExpressionNode>(expression);
+            auto *const binary = static_cast<TableBinaryExpressionNode *>(expression.get());
             WalkExprOuterReads(binary->left, scopes, out);
             WalkExprOuterReads(binary->right, scopes, out);
             return;
         }
         case ASTNodeKind::BinaryExpression: {
-            const auto binary = std::static_pointer_cast<BinaryExpressionNode>(expression);
+            auto *const binary = static_cast<BinaryExpressionNode *>(expression.get());
             if (binary->op == "=") {
                 WalkExprOuterReads(binary->right, scopes, out); // table entry key
                 return;
@@ -1456,14 +1739,14 @@ class DeclarationHoister {
             return;
         }
         case ASTNodeKind::CallExpression: {
-            const auto call = std::static_pointer_cast<CallExpressionNode>(expression);
+            auto *const call = static_cast<CallExpressionNode *>(expression.get());
             WalkExprOuterReads(call->callee, scopes, out);
             for (const auto &argument : call->arguments)
                 WalkExprOuterReads(argument, scopes, out);
             return;
         }
         case ASTNodeKind::MethodCallExpression: {
-            const auto call = std::static_pointer_cast<NameCallExpressionNode>(expression);
+            auto *const call = static_cast<NameCallExpressionNode *>(expression.get());
             WalkExprOuterReads(call->calledOn, scopes, out);
             for (const auto &argument : call->arguments)
                 WalkExprOuterReads(argument, scopes, out);
@@ -1471,6 +1754,11 @@ class DeclarationHoister {
         }
         case ASTNodeKind::FunctionDeclarationNode: {
             const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expression);
+            if constexpr (std::is_same_v<Out, CachedMentionSet>) {
+                if (fn->lpFunctionBody)
+                    AddOuterReads(InnerReads(fn, out), scopes, out);
+                return;
+            }
             if (fn->lpFunctionBody) {
                 const ScopePush push{scopes};
                 auto &inner = scopes;
@@ -1487,10 +1775,10 @@ class DeclarationHoister {
     }
 
     static void DeclareCallResults(const std::shared_ptr<Expression> &expression, ScopeChain &scopes) {
-        if (const auto call = NodeCast<CallExpressionNode>(expression); call && call->bIsLocalDeclaration)
+        if (auto *const call = NodeAs<CallExpressionNode>(expression); call && call->bIsLocalDeclaration)
             for (const auto &ret : call->rets)
                 DeclareName(scopes, ret);
-        else if (const auto call = NodeCast<NameCallExpressionNode>(expression); call && call->bIsLocalDeclaration)
+        else if (auto *const call = NodeAs<NameCallExpressionNode>(expression); call && call->bIsLocalDeclaration)
             for (const auto &ret : call->rets)
                 DeclareName(scopes, ret);
     }
@@ -1500,14 +1788,14 @@ class DeclarationHoister {
             return;
         switch (statement->nodeKind) {
         case ASTNodeKind::VariableDeclaration: {
-            const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(statement);
+            auto *const declaration = static_cast<VariableDeclarationNode *>(statement.get());
             WalkExprOuterReads(declaration->value, scopes, out);
             DeclareName(scopes, declaration->identifier);
             return;
         }
         case ASTNodeKind::AssignmentStatement: {
-            const auto assignment = std::static_pointer_cast<AssignmentStatementNode>(statement);
-            if (const auto id = NodeCast<IdentifierExpressionNode>(assignment->left); id && id->identifier) {
+            auto *const assignment = static_cast<AssignmentStatementNode *>(statement.get());
+            if (auto *const id = NodeAs<IdentifierExpressionNode>(assignment->left); id && id->identifier) {
                 if (!IsActive(scopes, id->identifier->name))
                     out.Add(id->identifier->name);
             } else {
@@ -1517,25 +1805,25 @@ class DeclarationHoister {
             return;
         }
         case ASTNodeKind::CompoundAssignment: {
-            const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(statement);
+            auto *const compound = static_cast<CompoundBinaryExpressionNode *>(statement.get());
             WalkExprOuterReads(compound->left, scopes, out);
             WalkExprOuterReads(compound->right, scopes, out);
             return;
         }
         case ASTNodeKind::ExpressionStatement: {
-            const auto expression = std::static_pointer_cast<ExpressionStatementNode>(statement);
+            auto *const expression = static_cast<ExpressionStatementNode *>(statement.get());
             WalkExprOuterReads(expression->expression, scopes, out);
             DeclareCallResults(expression->expression, scopes);
             return;
         }
         case ASTNodeKind::ReturnExpression: {
-            const auto ret = std::static_pointer_cast<ReturnStatementNode>(statement);
+            auto *const ret = static_cast<ReturnStatementNode *>(statement.get());
             for (const auto &value : ret->returnValues)
                 WalkExprOuterReads(value, scopes, out);
             return;
         }
         case ASTNodeKind::IfStatement: {
-            const auto branch = std::static_pointer_cast<IfStatementNode>(statement);
+            auto *const branch = static_cast<IfStatementNode *>(statement.get());
             WalkExprOuterReads(branch->condition, scopes, out);
             if (branch->thenBranch) {
                 const ScopePush push{scopes};
@@ -1552,7 +1840,7 @@ class DeclarationHoister {
             return;
         }
         case ASTNodeKind::WhileStatement: {
-            const auto loop = std::static_pointer_cast<WhileStatementNode>(statement);
+            auto *const loop = static_cast<WhileStatementNode *>(statement.get());
             WalkExprOuterReads(loop->condition, scopes, out);
             if (loop->body) {
                 const ScopePush push{scopes};
@@ -1563,7 +1851,7 @@ class DeclarationHoister {
             return;
         }
         case ASTNodeKind::RepeatStatement: {
-            const auto loop = std::static_pointer_cast<RepeatStatementNode>(statement);
+            auto *const loop = static_cast<RepeatStatementNode *>(statement.get());
             const ScopePush push{scopes};
             auto &inner = scopes;
             if (loop->body)
@@ -1573,7 +1861,7 @@ class DeclarationHoister {
             return;
         }
         case ASTNodeKind::ForNumeric: {
-            const auto loop = std::static_pointer_cast<ForNumericNode>(statement);
+            auto *const loop = static_cast<ForNumericNode *>(statement.get());
             WalkExprOuterReads(loop->startVariable, scopes, out);
             WalkExprOuterReads(loop->increaseBy, scopes, out);
             WalkExprOuterReads(loop->maxIncreased, scopes, out);
@@ -1586,7 +1874,7 @@ class DeclarationHoister {
             return;
         }
         case ASTNodeKind::ForGeneral: {
-            const auto loop = std::static_pointer_cast<ForGeneralNode>(statement);
+            auto *const loop = static_cast<ForGeneralNode *>(statement.get());
             WalkExprOuterReads(loop->generator, scopes, out);
             WalkExprOuterReads(loop->state, scopes, out);
             WalkExprOuterReads(loop->index, scopes, out);
@@ -1605,6 +1893,11 @@ class DeclarationHoister {
                 if (!fn->functionName.empty())
                     scopes.Declare(fn->functionName);
             }
+            if constexpr (std::is_same_v<Out, CachedMentionSet>) {
+                if (fn->lpFunctionBody)
+                    AddOuterReads(InnerReads(fn, out), scopes, out);
+                return;
+            }
             if (fn->lpFunctionBody) {
                 const ScopePush push{scopes};
                 auto &inner = scopes;
@@ -1615,7 +1908,7 @@ class DeclarationHoister {
             return;
         }
         case ASTNodeKind::BlockStatement: {
-            const auto block = std::static_pointer_cast<BlockStatementNode>(statement);
+            auto *const block = static_cast<BlockStatementNode *>(statement.get());
             const ScopePush push{scopes};
             auto &inner = scopes;
             for (const auto &child : block->body)
@@ -1633,9 +1926,18 @@ class DeclarationHoister {
     }
 
     // a closure reaches outer locals only through captures; its own same-named locals are not outer uses
-    template <class Out> static void CollectFunctionMentions(const FunctionDeclarationNode &fn, Out &out) {
+    template <class Out> static void CollectFunctionMentions(const std::shared_ptr<FunctionDeclarationNode> &function, Out &out) {
+        const auto &fn = *function;
         if (!fn.lpFunctionBody)
             return;
+        if constexpr (std::is_same_v<Out, CachedMentionSet>) {
+            const auto &reads = InnerReads(function, out);
+            out.names.insert(reads.names.begin(), reads.names.end());
+            out.everything = out.everything || reads.everything;
+            for (const auto &name : fn.capturedNames)
+                out.Add(name);
+            return;
+        }
         ScopeChain scopes(1);
         DeclareFunctionArguments(fn, scopes);
         for (const auto &c : fn.lpFunctionBody->body)
@@ -1649,16 +1951,16 @@ class DeclarationHoister {
             return;
         switch (e->nodeKind) {
         case ASTNodeKind::IdentifierExpression:
-            if (auto id = std::static_pointer_cast<IdentifierExpressionNode>(e); id->identifier)
+            if (auto *id = static_cast<IdentifierExpressionNode *>(e.get()); id->identifier)
                 out.Add(id->identifier->name);
             return;
         case ASTNodeKind::Identifier:
-            if (auto id = NodeCast<Identifier>(e))
+            if (auto id = NodeAs<Identifier>(e))
                 out.Add(id->name);
             return;
         case ASTNodeKind::BinaryExpression:
         case ASTNodeKind::TableBinaryExpression: {
-            auto b = std::static_pointer_cast<BinaryExpressionNode>(e);
+            auto *b = static_cast<BinaryExpressionNode *>(e.get());
             if (e->nodeKind == ASTNodeKind::BinaryExpression && b->op == "=") {
                 CollectExprMentions(b->right, out);
                 return;
@@ -1668,35 +1970,35 @@ class DeclarationHoister {
             return;
         }
         case ASTNodeKind::CompoundAssignment: {
-            auto b = std::static_pointer_cast<CompoundBinaryExpressionNode>(e);
+            auto *b = static_cast<CompoundBinaryExpressionNode *>(e.get());
             CollectExprMentions(b->left, out);
             CollectExprMentions(b->right, out);
             return;
         }
         case ASTNodeKind::UnaryExpression:
-            CollectExprMentions(std::static_pointer_cast<UnaryExpressionNode>(e)->operand, out);
+            CollectExprMentions(static_cast<UnaryExpressionNode *>(e.get())->operand, out);
             return;
         case ASTNodeKind::IfExpression: {
-            auto i = std::static_pointer_cast<IfExpressionNode>(e);
+            auto *i = static_cast<IfExpressionNode *>(e.get());
             CollectExprMentions(i->condition, out);
             CollectExprMentions(i->thenExpr, out);
             CollectExprMentions(i->elseExpr, out);
             return;
         }
         case ASTNodeKind::IndexExpression: {
-            auto ix = std::static_pointer_cast<IndexExpressionNode>(e);
+            auto *ix = static_cast<IndexExpressionNode *>(e.get());
             CollectExprMentions(ix->left, out);
             CollectExprMentions(ix->right, out);
             return;
         }
         case ASTNodeKind::MemberExpression: {
-            auto m = std::static_pointer_cast<MemberExpressionNode>(e);
+            auto *m = static_cast<MemberExpressionNode *>(e.get());
             CollectExprMentions(m->table, out);
             CollectExprMentions(m->key, out);
             return;
         }
         case ASTNodeKind::CallExpression: {
-            auto c = std::static_pointer_cast<CallExpressionNode>(e);
+            auto *c = static_cast<CallExpressionNode *>(e.get());
             CollectExprMentions(c->callee, out);
             for (const auto &a : c->arguments)
                 CollectExprMentions(a, out);
@@ -1705,7 +2007,7 @@ class DeclarationHoister {
             return;
         }
         case ASTNodeKind::MethodCallExpression: {
-            auto c = std::static_pointer_cast<NameCallExpressionNode>(e);
+            auto *c = static_cast<NameCallExpressionNode *>(e.get());
             CollectExprMentions(c->calledOn, out);
             // callWhat is the method name, not a variable reference.
             for (const auto &a : c->arguments)
@@ -1720,7 +2022,7 @@ class DeclarationHoister {
                     CollectExprMentions(el, out);
             return;
         case ASTNodeKind::FunctionDeclarationNode:
-            CollectFunctionMentions(*std::static_pointer_cast<FunctionDeclarationNode>(e), out);
+            CollectFunctionMentions(std::static_pointer_cast<FunctionDeclarationNode>(e), out);
             return;
         case ASTNodeKind::VarArgExpression:
             return;
@@ -1821,6 +2123,7 @@ class DeclarationHoister {
     }
 
     void CoalesceAdjacentDeclarations(std::vector<std::shared_ptr<Statement>> &stmts) {
+        std::optional<ReferenceCaptureScan> scan;
         for (size_t i = 0; i + 1 < stmts.size(); ++i) {
             auto decl =
                 stmts[i] && stmts[i]->nodeKind == ASTNodeKind::VariableDeclaration ? std::static_pointer_cast<VariableDeclarationNode>(stmts[i]) : nullptr;
@@ -1844,12 +2147,18 @@ class DeclarationHoister {
                 fn->bIsLocalDeclaration = true;
                 stmts[i] = fn;
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1));
+                if (scan)
+                    scan->Erased();
                 continue;
             }
-            if (decl && !decl->value && !name.empty() && lhs && lhs->identifier && lhs->identifier->name == name && !ExpressionMentions(asn->right, name) &&
-                !KeepsReferenceCapture(stmts, i + 2, name)) {
+            if (decl && !decl->value && !name.empty() && lhs && lhs->identifier && lhs->identifier->name == name && !ExpressionMentions(asn->right, name)) {
+                if (!scan)
+                    scan.emplace(stmts, m_effects);
+                if (scan->Keeps(i + 2, name))
+                    continue;
                 decl->value = asn->right;
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1));
+                scan->Erased();
                 --i;
             }
         }

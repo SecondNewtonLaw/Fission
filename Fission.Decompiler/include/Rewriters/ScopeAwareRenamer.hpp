@@ -38,6 +38,9 @@ class ScopeAwareRenamer {
         boost::unordered_node_map<const std::vector<std::shared_ptr<Statement>> *, std::vector<std::shared_ptr<FunctionDeclarationNode>>> nested;
     };
 
+    // per closure, the names `FreeNames` collects; cleared whenever a rename rewrites the tree
+    using FreeNameMemo = std::unordered_map<const FunctionDeclarationNode *, std::pair<std::shared_ptr<FunctionDeclarationNode>, std::unordered_set<std::string>>>;
+
     // `usedNames`/`usedReady`: a caller already holding every name of `root` shares that set instead of a fresh walk
     static void
     Run(std::vector<std::shared_ptr<Statement>> &root, const Detector &detect, bool includeParams = false,
@@ -59,10 +62,11 @@ class ScopeAwareRenamer {
     ) {
         bool usedReady = false;
         boost::unordered_flat_set<std::string> usedNames; // computed lazily: only if some scope has candidates
+        FreeNameMemo free;
         if (sharedUsed && sharedReady)
-            ProcessScope(root, root, passes, *sharedUsed, *sharedReady, enclosingFn, memo, false);
+            ProcessScope(root, root, passes, *sharedUsed, *sharedReady, enclosingFn, memo, false, free);
         else
-            ProcessScope(root, root, passes, usedNames, usedReady, enclosingFn, memo, false);
+            ProcessScope(root, root, passes, usedNames, usedReady, enclosingFn, memo, false, free);
     }
 
     static void PruneStaleRenameComments(std::vector<std::shared_ptr<Statement>> &root) { PruneStaleRenameCommentsInScope(root, nullptr); }
@@ -102,6 +106,40 @@ class ScopeAwareRenamer {
         rename.emplace(from, to);
         std::unordered_set<std::string> shadowed;
         RenameStmt(stmt, rename, shadowed);
+    }
+
+    static void RenameInExpression(const std::shared_ptr<Expression> &expr, const std::string &from, const std::string &to) {
+        std::unordered_map<std::string, std::string> rename;
+        rename.emplace(from, to);
+        std::unordered_set<std::string> shadowed;
+        RenameExpr(expr, rename, shadowed);
+    }
+
+    // every name RenameInStatement could rewrite in `stmt`, with each nested statement (closure bodies too) handed to
+    // `child`; a statement without the old name among them stays as it was
+    template <class Set, class Child> static void CollectRenamableNames(const std::shared_ptr<Statement> &stmt, Set &out, Child &&child) {
+        ForEachPart(stmt, [&](const auto &s) { child(s); }, [&](const auto &e) { CollectRenamableNamesExpr(e, out, child); });
+    }
+
+    template <class Set, class Child> static void CollectRenamableNamesExpr(const std::shared_ptr<Expression> &expr, Set &out, Child &child) {
+        if (!expr)
+            return;
+        if (expr->nodeKind == ASTNodeKind::IdentifierExpression) {
+            if (const auto &id = static_cast<IdentifierExpressionNode *>(expr.get())->identifier)
+                out.insert(id->name);
+            return;
+        }
+        if (expr->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+            auto *const fn = static_cast<FunctionDeclarationNode *>(expr.get());
+            out.insert(fn->functionName.substr(0, fn->functionName.find_first_of(".:")));
+            out.insert(fn->capturedNames.begin(), fn->capturedNames.end());
+            for (const auto &[idx, arg] : fn->argumentsNames)
+                if (arg)
+                    CollectRenamableNamesExpr(arg->argumentName, out, child);
+            child(fn->lpFunctionBody);
+            return;
+        }
+        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &sub) { CollectRenamableNamesExpr(sub, out, child); });
     }
 
     // Collect every identifier name appearing in a statement subtree (used for collision checks).
@@ -181,13 +219,13 @@ class ScopeAwareRenamer {
     static bool ProcessScope(
         std::vector<std::shared_ptr<Statement>> &scope, std::vector<std::shared_ptr<Statement>> &root, std::span<const Pass> passes,
         boost::unordered_flat_set<std::string> &usedNames, bool &usedReady, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn, ScopeMemo *memo,
-        bool functionBody
+        bool functionBody, FreeNameMemo &free
     ) {
         // only a function body: a root block may carry statements appended for this run alone
         if (functionBody && memo && memo->inert.contains(&scope))
             return true;
         for (const auto &pass : passes)
-            ApplyPass(scope, root, pass.detect, usedNames, usedReady, pass.includeParams, enclosingFn);
+            ApplyPass(scope, root, pass.detect, usedNames, usedReady, pass.includeParams, enclosingFn, free);
         bool settled = memo && memo->settled(scope);
 
         // Recurse into each nested function as its own scope.
@@ -198,7 +236,7 @@ class ScopeAwareRenamer {
             else
                 CollectNestedFunctions(s, fns);
         for (const auto &fn : fns)
-            if (fn->lpFunctionBody && !ProcessScope(fn->lpFunctionBody->body, root, passes, usedNames, usedReady, fn, memo, true))
+            if (fn->lpFunctionBody && !ProcessScope(fn->lpFunctionBody->body, root, passes, usedNames, usedReady, fn, memo, true, free))
                 settled = false;
         if (functionBody && settled)
             memo->inert.insert(&scope);
@@ -207,7 +245,8 @@ class ScopeAwareRenamer {
 
     static void ApplyPass(
         std::vector<std::shared_ptr<Statement>> &scope, std::vector<std::shared_ptr<Statement>> &root, const Detector &detect,
-        boost::unordered_flat_set<std::string> &usedNames, bool &usedReady, bool includeParams, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn
+        boost::unordered_flat_set<std::string> &usedNames, bool &usedReady, bool includeParams, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn,
+        FreeNameMemo &free
     ) {
         auto candidates = detect(scope);
         if (!candidates.empty()) {
@@ -270,7 +309,7 @@ class ScopeAwareRenamer {
                     if (keys.empty())
                         continue;
                     std::unordered_set<std::string> mentioned;
-                    FreeMentions(s, keys, mentioned);
+                    FreeMentions(s, keys, mentioned, &free);
                     for (const auto &name : mentioned) {
                         selfShadowing.insert(name);
                         pending.erase(name);
@@ -290,7 +329,7 @@ class ScopeAwareRenamer {
                             if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
                                 bound.insert(id->identifier->name);
                 if (!keys.empty())
-                    CollectUnboundMentions(scope, keys, bound, unbound);
+                    CollectUnboundMentions(scope, keys, bound, unbound, free);
                 selfShadowing.insert(unbound.begin(), unbound.end());
             }
 
@@ -316,6 +355,7 @@ class ScopeAwareRenamer {
                 usedNames.insert(leaf); // claim it so later scopes don't reuse
             }
             if (!rename.empty()) {
+                free.clear();
                 std::unordered_set<std::string> shadowed;
                 for (const auto &s : scope)
                     RenameStmt(s, rename, shadowed);
@@ -333,7 +373,7 @@ class ScopeAwareRenamer {
     // enclosing one, binds it.
     static void CollectUnboundMentions(
         const std::vector<std::shared_ptr<Statement>> &block, const std::unordered_map<std::string, std::string> &keys, std::unordered_set<std::string> &bound,
-        std::unordered_set<std::string> &out
+        std::unordered_set<std::string> &out, FreeNameMemo &free
     ) {
         // `bound` is shared down the walk; each level undoes the names it added
         std::vector<std::string> boundHere;
@@ -360,11 +400,11 @@ class ScopeAwareRenamer {
                 if (!hits.empty())
                     hits.clear();
                 if (!hasBlocks)
-                    FreeMentions(s, keys, hits);
+                    FreeMentions(s, keys, hits, &free);
                 else
                     ForEachStatementExpression(s, [&](const std::shared_ptr<Expression> &e) {
                         if (e)
-                            FreeMentions(Fission::MakeShared<ExpressionStatementNode>(e), keys, hits);
+                            FreeMentions(Fission::MakeShared<ExpressionStatementNode>(e), keys, hits, &free);
                     });
                 for (const auto &name : hits)
                     if (open(name))
@@ -376,7 +416,7 @@ class ScopeAwareRenamer {
                     if (const auto id = NodeCast<IdentifierExpressionNode>(binding); id && id->identifier)
                         bind(id->identifier->name, loopBound);
                 });
-                ForEachChildBlock(s, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectUnboundMentions(body, keys, bound, out); });
+                ForEachChildBlock(s, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectUnboundMentions(body, keys, bound, out, free); });
                 for (const auto &name : loopBound)
                     bound.erase(name);
             }
@@ -387,17 +427,62 @@ class ScopeAwareRenamer {
             bound.erase(name);
     }
 
-    // Adds each of `keys` the statement reads where no closure on the way down rebinds it; one walk for every key.
-    static void
-    FreeMentions(const std::shared_ptr<Statement> &stmt, const std::unordered_map<std::string, std::string> &keys, std::unordered_set<std::string> &found) {
+    // every name a closure's body reads that neither its parameters nor its body's declarations bind, closures inside included:
+    // FreeMentions over a closure is its keys among these
+
+    static const std::unordered_set<std::string> &FreeNames(const std::shared_ptr<FunctionDeclarationNode> &fn, FreeNameMemo &free) {
+        if (const auto found = free.find(fn.get()); found != free.end())
+            return found->second.second;
+        std::unordered_set<std::string> names;
         std::function<void(const std::shared_ptr<Expression> &)> expression;
         std::function<void(const std::shared_ptr<Statement> &)> statement = [&](const std::shared_ptr<Statement> &s) { ForEachPart(s, statement, expression); };
         expression = [&](const std::shared_ptr<Expression> &e) {
             if (!e)
                 return;
             if (e->nodeKind == ASTNodeKind::IdentifierExpression) {
-                if (const auto id = std::static_pointer_cast<IdentifierExpressionNode>(e); id->identifier && keys.contains(id->identifier->name))
+                if (auto *const id = static_cast<IdentifierExpressionNode *>(e.get()); id->identifier)
+                    names.insert(id->identifier->name);
+                return;
+            }
+            if (e->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                const auto &inner = FreeNames(std::static_pointer_cast<FunctionDeclarationNode>(e), free);
+                names.insert(inner.begin(), inner.end());
+                return;
+            }
+            ForEachSubExpression(e, expression);
+        };
+        statement(fn->lpFunctionBody);
+        for (const auto &[idx, arg] : fn->argumentsNames)
+            if (arg)
+                if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
+                    names.erase(id->identifier->name);
+        std::unordered_map<std::string, int> bodyDecls;
+        CountScopeDecls(fn->lpFunctionBody, bodyDecls);
+        for (const auto &[name, _] : bodyDecls)
+            names.erase(name);
+        return free.try_emplace(fn.get(), fn, std::move(names)).first->second.second;
+    }
+
+    // Adds each of `keys` the statement reads where no closure on the way down rebinds it; one walk for every key.
+    static void FreeMentions(
+        const std::shared_ptr<Statement> &stmt, const std::unordered_map<std::string, std::string> &keys, std::unordered_set<std::string> &found,
+        FreeNameMemo *free = nullptr
+    ) {
+        std::function<void(const std::shared_ptr<Expression> &)> expression;
+        std::function<void(const std::shared_ptr<Statement> &)> statement = [&](const std::shared_ptr<Statement> &s) { ForEachPart(s, statement, expression); };
+        expression = [&](const std::shared_ptr<Expression> &e) {
+            if (!e)
+                return;
+            if (e->nodeKind == ASTNodeKind::IdentifierExpression) {
+                if (auto *const id = static_cast<IdentifierExpressionNode *>(e.get()); id->identifier && keys.contains(id->identifier->name))
                     found.insert(id->identifier->name);
+                return;
+            }
+            if (e->nodeKind == ASTNodeKind::FunctionDeclarationNode && free) {
+                const auto &names = FreeNames(std::static_pointer_cast<FunctionDeclarationNode>(e), *free);
+                for (const auto &[key, _] : keys)
+                    if (names.contains(key))
+                        found.insert(key);
                 return;
             }
             if (e->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
@@ -432,7 +517,7 @@ class ScopeAwareRenamer {
             if (found || !e)
                 return;
             if (e->nodeKind == ASTNodeKind::IdentifierExpression) {
-                const auto id = std::static_pointer_cast<IdentifierExpressionNode>(e);
+                auto *const id = static_cast<IdentifierExpressionNode *>(e.get());
                 found = id->identifier && id->identifier->name == name;
                 return;
             }
@@ -450,9 +535,9 @@ class ScopeAwareRenamer {
 
     template <typename Visit> static void ForEachLoopBinding(const std::shared_ptr<Statement> &stmt, Visit &&visit) {
         if (stmt->nodeKind == ASTNodeKind::ForNumeric)
-            visit(std::static_pointer_cast<ForNumericNode>(stmt)->loopVariable);
+            visit(static_cast<ForNumericNode *>(stmt.get())->loopVariable);
         else if (stmt->nodeKind == ASTNodeKind::ForGeneral)
-            for (const auto &lv : std::static_pointer_cast<ForGeneralNode>(stmt)->loopVariables)
+            for (const auto &lv : static_cast<ForGeneralNode *>(stmt.get())->loopVariables)
                 visit(lv);
     }
 
@@ -462,7 +547,7 @@ class ScopeAwareRenamer {
         if (!stmt)
             return;
         if (stmt->nodeKind == ASTNodeKind::ExpressionStatement) {
-            const auto es = std::static_pointer_cast<ExpressionStatementNode>(stmt);
+            auto *const es = static_cast<ExpressionStatementNode *>(stmt.get());
             onExpression(es->expression);
             return;
         }
@@ -471,7 +556,7 @@ class ScopeAwareRenamer {
             return;
         }
         if (stmt->nodeKind == ASTNodeKind::FunctionArgument) {
-            const auto fa = std::static_pointer_cast<FunctionArgumentExpression>(stmt);
+            auto *const fa = static_cast<FunctionArgumentExpression *>(stmt.get());
             onExpression(fa->argumentName);
             return;
         }
@@ -494,17 +579,17 @@ class ScopeAwareRenamer {
         if (!stmt)
             return;
         if (stmt->nodeKind == ASTNodeKind::ExpressionStatement) {
-            const auto es = std::static_pointer_cast<ExpressionStatementNode>(stmt);
+            auto *const es = static_cast<ExpressionStatementNode *>(stmt.get());
             CountDeclExpr(es->expression, out);
             return;
         }
         if (stmt->nodeKind == ASTNodeKind::VariableDeclaration) {
-            const auto decl = std::static_pointer_cast<VariableDeclarationNode>(stmt);
+            auto *const decl = static_cast<VariableDeclarationNode *>(stmt.get());
             CountDeclName(decl->identifier, out);
             return;
         }
         if (stmt->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(stmt);
+            auto *const fn = static_cast<FunctionDeclarationNode *>(stmt.get());
             if (fn->bIsLocalDeclaration && IsBareIdentifier(fn->functionName))
                 out[fn->functionName]++;
             return; // do NOT descend into the function body
@@ -520,13 +605,13 @@ class ScopeAwareRenamer {
         if (!expr)
             return;
         if (expr->nodeKind == ASTNodeKind::CallExpression) {
-            const auto call = std::static_pointer_cast<CallExpressionNode>(expr);
+            auto *const call = static_cast<CallExpressionNode *>(expr.get());
             if (!call->bIsLocalDeclaration)
                 return;
             for (const auto &r : call->rets)
                 CountDeclName(r, out);
         } else if (expr->nodeKind == ASTNodeKind::MethodCallExpression) {
-            const auto nc = std::static_pointer_cast<NameCallExpressionNode>(expr);
+            auto *const nc = static_cast<NameCallExpressionNode *>(expr.get());
             if (!nc->bIsLocalDeclaration)
                 return;
             for (const auto &r : nc->rets)
@@ -536,7 +621,7 @@ class ScopeAwareRenamer {
 
     static void CountDeclName(const std::shared_ptr<Expression> &e, std::unordered_map<std::string, int> &out) {
         if (e && e->nodeKind == ASTNodeKind::IdentifierExpression) {
-            const auto id = std::static_pointer_cast<IdentifierExpressionNode>(e);
+            auto *const id = static_cast<IdentifierExpressionNode *>(e.get());
             if (id->identifier)
                 out[id->identifier->name]++;
         }
@@ -572,7 +657,7 @@ class ScopeAwareRenamer {
         if (!expr)
             return;
         if (expr->nodeKind == ASTNodeKind::IdentifierExpression) {
-            const auto id = std::static_pointer_cast<IdentifierExpressionNode>(expr);
+            auto *const id = static_cast<IdentifierExpressionNode *>(expr.get());
             if (id->identifier && !shadowed.contains(id->identifier->name)) {
                 auto it = rename.find(id->identifier->name);
                 if (it != rename.end()) {
@@ -616,16 +701,16 @@ class ScopeAwareRenamer {
             return;
         }
         if (expr->nodeKind == ASTNodeKind::LiteralValue) {
-            const auto literal = std::static_pointer_cast<LiteralNode>(expr);
+            auto *const literal = static_cast<LiteralNode *>(expr.get());
             if (literal->bIsTableLiteral) {
                 // A constructor field's key is a literal name (`{y = 2}`), not a reference to a binding
                 // named `y`; renaming a local must never rewrite it. Only a computed key
                 // (`{[k] = 2}`, a TableBinaryExpression) holds a real expression. A plain element that
                 // happens to be a binary expression (`{a .. b}`) is not a field and is renamed whole.
-                const auto table = std::static_pointer_cast<TableLiteralNode>(expr);
+                auto *const table = static_cast<TableLiteralNode *>(expr.get());
                 for (const auto &element : table->expressions) {
-                    if (element && element->nodeKind == ASTNodeKind::BinaryExpression && std::static_pointer_cast<BinaryExpressionNode>(element)->op == "=") {
-                        const auto field = std::static_pointer_cast<BinaryExpressionNode>(element);
+                    if (element && element->nodeKind == ASTNodeKind::BinaryExpression && static_cast<BinaryExpressionNode *>(element.get())->op == "=") {
+                        auto *const field = static_cast<BinaryExpressionNode *>(element.get());
                         RenameExpr(field->right, rename, shadowed);
                         continue;
                     }
@@ -645,12 +730,12 @@ class ScopeAwareRenamer {
         if (!expr)
             return;
         if (expr->nodeKind == ASTNodeKind::IdentifierExpression) {
-            const auto id = std::static_pointer_cast<IdentifierExpressionNode>(expr);
+            auto *const id = static_cast<IdentifierExpressionNode *>(expr.get());
             f(id->identifier);
             return;
         }
         if (expr->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
+            auto *const fn = static_cast<FunctionDeclarationNode *>(expr.get());
             for (const auto &[idx, arg] : fn->argumentsNames)
                 if (arg)
                     WalkExpr(arg->argumentName, f);
@@ -660,8 +745,8 @@ class ScopeAwareRenamer {
         // a constructor field's key names a field, not a binding (see RenameExpr)
         if (const auto table = AsLiteral<TableLiteralNode>(expr)) {
             for (const auto &element : table->expressions)
-                if (element && element->nodeKind == ASTNodeKind::BinaryExpression && std::static_pointer_cast<BinaryExpressionNode>(element)->op == "=")
-                    WalkExpr(std::static_pointer_cast<BinaryExpressionNode>(element)->right, f);
+                if (element && element->nodeKind == ASTNodeKind::BinaryExpression && static_cast<BinaryExpressionNode *>(element.get())->op == "=")
+                    WalkExpr(static_cast<BinaryExpressionNode *>(element.get())->right, f);
                 else
                     WalkExpr(element, f);
             return;

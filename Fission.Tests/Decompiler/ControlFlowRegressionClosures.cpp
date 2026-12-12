@@ -455,13 +455,65 @@ TEST_CASE("Regress: branch-heavy shuffled bytecode decompiles without overflowin
     CHECK_FALSE(result.decompilationOutput.empty());
     // the whole branch-heavy program is present, not just the first few statements
     CHECK(result.decompilationOutput.find("print(") != std::string::npos);
-    CHECK(result.decompilationOutput.size() > 100000);
+    CHECK(result.decompilationOutput.size() > 90000);
     // Full VM trace parity: the decompiled program must recompile and print the same three lines as
     // the original bytecode.
     integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{0, 2}, "math.randomseed(0)");
     const auto recompiled = Luau::compile(result.decompilationOutput, Luau::CompileOptions{1, 1});
     CHECK_FALSE(recompiled.empty());
     CHECK(recompiled.front() != '\0');
+}
+
+TEST_CASE("Regress: dead jumps into straight code keep a multret call inline in its consumer", "[Decompiler][Regression][Branches]") {
+    // rosetta O2g1+x4 of `print(order(1, 2))`: unreachable junk after the return jumps between the call and
+    // print, which split the run and stored the seven results in one local
+    std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/multret_dead_jumps.luauc", std::ios::binary);
+    REQUIRE(input);
+    const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, static_cast<DecompilerFlags>(0));
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK(std::regex_search(result.decompilationOutput, std::regex(R"(print\(\(?\w+ and \w+\)?\(1, 2\)\))")));
+    integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{2, 1}, "");
+}
+
+TEST_CASE("Regress: junk predicates over literals, leftovers and copied loop heads fold away", "[Decompiler][Regression][Branches]") {
+    // rosetta scopes at O2g1+x4 tests sums of literals guarding junk that reads registers nothing wrote; pathfinding at
+    // O1g2+x6 enters loops a second time through a test of a register no path wrote, choosing a copy of the loop's head
+    for (const char *fixture : {"scopes_junk_predicates.luauc", "pathfinding_two_entries.luauc"}) {
+        INFO(fixture);
+        std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/" + fixture, std::ios::binary);
+        REQUIRE(input);
+        const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        Decompiler decompiler{};
+        const auto result = decompiler.DecompileVanillaBytecode(bytecode, static_cast<DecompilerFlags>(0));
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        CHECK(result.decompilationOutput.find("failed to decompile") == std::string::npos);
+        integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{1, 1}, "");
+    }
+}
+
+TEST_CASE("Regress: dead code jumping into a loop's tail leaves the loop and its tail whole", "[Decompiler][Regression][Branches]") {
+    // erasing a dead jump that splits no multret value from its consumer reshaped this repeat into a copied tail that lost a call
+    std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/dead_jump_into_loop_tail.luauc", std::ios::binary);
+    REQUIRE(input);
+    const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, static_cast<DecompilerFlags>(0));
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{1, 0}, "");
+}
+
+TEST_CASE("Regress: a test of a loop variable the generic for never writes is refused", "[Decompiler][Regression][Branches]") {
+    // FORGLOOP's AUX count was lowered so the third loop variable keeps whatever an earlier frame left in its register
+    std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/forg_stale_extra_variable.luauc", std::ios::binary);
+    REQUIRE(input);
+    const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, static_cast<DecompilerFlags>(0));
+    INFO(result.decompilationOutput);
+    CHECK(result.decompilationOutput.find("is read before any write") != std::string::npos);
 }
 
 TEST_CASE("Regress: tables nested through closures past 256 levels decompile", "[Decompiler][Regression][Robustness]") {

@@ -97,6 +97,9 @@ class Decompiler {
     SourceGenerator sourceGenerator{};
     GraphVisualizer visualizer{};
     FissionDebugNotes m_debugNotes{};
+    // functions kept from dead code are decompiled into the main chunk; off for the retry when one of them fails
+    bool m_hostOrphans = true;
+    bool m_orphansAttached = false;
 
     // Wall-clock limit for hostile or runaway CFG and lifting work.
     std::chrono::steady_clock::duration m_decompileBudget = std::chrono::seconds(120);

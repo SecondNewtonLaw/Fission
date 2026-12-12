@@ -324,7 +324,8 @@ class AstJsonSerializer : public Visitor {
     }
 
     void Visit(AssignmentStatementNode *lpNode) override {
-        Obj(lpNode, "AssignmentStatement", {{"left", Render(lpNode->left)}, {"right", Render(lpNode->right)}});
+        Obj(lpNode, "AssignmentStatement",
+            {{"left", Render(lpNode->left)}, {"right", Render(lpNode->right)}, {"extraLeft", Arr(lpNode->extraLeft)}, {"extraRight", Arr(lpNode->extraRight)}});
     }
 
     void Visit(BinaryExpressionNode *lpNode) override {
@@ -371,7 +372,8 @@ class AstJsonSerializer : public Visitor {
 
     void Visit(VariableDeclarationNode *lpNode) override {
         Obj(lpNode, "VariableDeclaration",
-            {{"identifier", Render(lpNode->identifier)}, {"value", Render(lpNode->value)}, {"type", Render(lpNode->type)}, {"exported", Bool(lpNode->bExported)}});
+            {{"identifier", Render(lpNode->identifier)}, {"value", Render(lpNode->value)}, {"type", Render(lpNode->type)}, {"exported", Bool(lpNode->bExported)},
+             {"extraIdentifiers", Arr(lpNode->extraIdentifiers)}, {"extraValues", Arr(lpNode->extraValues)}});
     }
 
     void Visit(NoExpressionNode *lpNode) override {
