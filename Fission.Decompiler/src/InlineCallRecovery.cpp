@@ -1654,6 +1654,32 @@ static std::optional<Recovery> RecoverRegion(
             bound[parameter] = argument;
         return bound[parameter]->key == argument.key;
     };
+    // a constant the caller's table lacks (the inliner folded away its only use) is appended for the call to load
+    const auto encode = [&](const FoldValue &value) -> std::optional<Argument> {
+        LuauConstant constant{value.index() == 0 ? LUA_TNUMBER : LUA_TVECTOR};
+        if (const auto *number = std::get_if<double>(&value))
+            constant.constantData = *number;
+        else
+            constant.constantData = LuauVectorConstant(std::get<1>(value)[0], std::get<1>(value)[1], std::get<1>(value)[2], std::get<1>(value)[3]);
+        if (value.index() == 0)
+            if (auto argument = argumentOf(constant))
+                return argument;
+        auto &constants = function.lpDeserialized->constants;
+        for (size_t k = 0; k < constants.size(); ++k) {
+            LiftedOperand existing{};
+            existing.type = LiftedOperandType::ImmediateConstant;
+            existing.value.imm.k = static_cast<int32_t>(k);
+            if (const auto literal = FoldLiteral(existing, constants); literal && SameFold(*literal, value))
+                return Argument{std::format("k{}", k), existing};
+        }
+        if (constants.size() >= (1u << 23))
+            return std::nullopt;
+        constants.push_back(constant);
+        LiftedOperand appended{};
+        appended.type = LiftedOperandType::ImmediateConstant;
+        appended.value.imm.k = static_cast<int32_t>(constants.size() - 1);
+        return Argument{std::format("k{}", constants.size() - 1), appended};
+    };
     boost::unordered_flat_set<int32_t> written, folded;
     int32_t maxReturns = 0;
     for (size_t a = 0; a < m; ++a) {
@@ -1767,6 +1793,77 @@ static std::optional<Recovery> RecoverRegion(
             nil.type = LiftedOperandType::ImmediateNil;
             bound[parameter] = Argument{"nil", nil};
         }
+    }
+    // a parameter read only by work the inliner folded (`r2 = radius * radius` became `0.64`): solve it from that constant
+    for (int32_t parameter = 0; !foldedBody && parameter < parameters; ++parameter) {
+        if (bound[parameter] || !folded.contains(parameter) ||
+            std::ranges::any_of(calleeBody, [&](const LiftedInstruction *instruction) { return Writes(*instruction).test(parameter); }))
+            continue;
+        std::optional<FoldValue> solved;
+        bool consistent = true;
+        for (size_t a = 0; a < m && consistent; ++a) {
+            const auto &work = *calleeBody[a];
+            const auto reads = [&](size_t index) {
+                return index < work.operands.size() && work.operands[index].type == LiftedOperandType::Register && work.operands[index].value.reg == parameter &&
+                       SSABuilder::GetRegisterAccess(work, index) == AccessType::Read;
+            };
+            if (!std::ranges::any_of(std::views::iota(size_t{1}, work.operands.size()), reads))
+                continue;
+            const auto operation = BaseOperation(work.operation);
+            consistent = matchOf[a] < 0 && work.operands.size() == 3 && work.operands[0].type == LiftedOperandType::Register &&
+                         (operation == LiftedOperation::ADD || operation == LiftedOperation::SUB || operation == LiftedOperation::MUL ||
+                          operation == LiftedOperation::DIV);
+            if (!consistent)
+                break;
+            // the constant a matched instruction reads in place of this work's result
+            std::optional<FoldValue> expected;
+            const int32_t result = work.operands[0].value.reg;
+            for (size_t c = a + 1; c < m && !expected; ++c) {
+                const auto &consumer = *calleeBody[c];
+                for (size_t index = 1; index < consumer.operands.size() && !expected; ++index)
+                    if (consumer.operands[index].type == LiftedOperandType::Register && consumer.operands[index].value.reg == result &&
+                        SSABuilder::GetRegisterAccess(consumer, index) == AccessType::Read && matchOf[c] >= 0) {
+                        auto operand = SourceOperand(*body[matchOf[c]], index);
+                        if (operand.type == LiftedOperandType::Register)
+                            if (const auto *load = analyzed.GetDefinition(operand); load && load->operation == LiftedOperation::LOAD && load->operands.size() > 1)
+                                operand = load->operands[1];
+                        expected = FoldLiteral(operand, callerConstants);
+                        if (!expected)
+                            break;
+                    }
+                if (Writes(consumer).test(result))
+                    break;
+            }
+            const auto side = [&](size_t index) -> std::optional<FoldValue> {
+                if (reads(index))
+                    return std::nullopt;
+                if (work.operands[index].type == LiftedOperandType::Register)
+                    return work.operands[index].value.reg < parameters && bound[work.operands[index].value.reg] &&
+                                   bound[work.operands[index].value.reg]->operand.type != LiftedOperandType::Register
+                               ? FoldLiteral(bound[work.operands[index].value.reg]->operand, callerConstants)
+                               : std::nullopt;
+                return FoldLiteral(work.operands[index], callee->constants);
+            };
+            const double *value = expected ? std::get_if<double>(&*expected) : nullptr;
+            const auto left = side(1), right = side(2);
+            const double *l = left ? std::get_if<double>(&*left) : nullptr, *r = right ? std::get_if<double>(&*right) : nullptr;
+            std::optional<double> candidate;
+            if (value && reads(1) && reads(2) && operation == LiftedOperation::MUL && *value >= 0)
+                candidate = std::sqrt(*value);
+            else if (value && reads(1) && r)
+                candidate = operation == LiftedOperation::ADD ? *value - *r : operation == LiftedOperation::SUB ? *value + *r : operation == LiftedOperation::MUL ? *value / *r : *value * *r;
+            else if (value && reads(2) && l)
+                candidate = operation == LiftedOperation::ADD ? *value - *l : operation == LiftedOperation::SUB ? *l - *value : operation == LiftedOperation::MUL ? *value / *l : *l / *value;
+            const auto operand = [&](size_t index) -> std::optional<FoldValue> { return reads(index) ? (candidate ? std::optional<FoldValue>(*candidate) : std::nullopt) : side(index); };
+            const auto a1 = operand(1), a2 = operand(2);
+            const auto refolded = candidate && a1 && a2 ? FoldBinary(operation, *a1, *a2) : std::nullopt;
+            consistent = refolded && SameFold(*refolded, *expected) && std::isfinite(*candidate) && (!solved || SameFold(*solved, *candidate));
+            if (consistent)
+                solved = *candidate;
+        }
+        if (consistent && solved)
+            if (const auto argument = encode(*solved))
+                bound[parameter] = *argument;
     }
     if (!foldedBody && std::ranges::any_of(bound, [](const auto &argument) { return !argument.has_value(); }))
         return std::nullopt;
@@ -2051,32 +2148,6 @@ static std::optional<Recovery> RecoverRegion(
         for (int32_t parameter = 0; parameter < parameters; ++parameter)
             if (bound[parameter] && bound[parameter]->operand.type != LiftedOperandType::Register)
                 arguments[parameter] = FoldLiteral(bound[parameter]->operand, callerConstants);
-        // a constant the caller's table lacks (the inliner folded away its only use) is appended for the call to load
-        const auto encode = [&](const FoldValue &value) -> std::optional<Argument> {
-            LuauConstant constant{value.index() == 0 ? LUA_TNUMBER : LUA_TVECTOR};
-            if (const auto *number = std::get_if<double>(&value))
-                constant.constantData = *number;
-            else
-                constant.constantData = LuauVectorConstant(std::get<1>(value)[0], std::get<1>(value)[1], std::get<1>(value)[2], std::get<1>(value)[3]);
-            if (value.index() == 0)
-                if (auto argument = argumentOf(constant))
-                    return argument;
-            auto &constants = function.lpDeserialized->constants;
-            for (size_t k = 0; k < constants.size(); ++k) {
-                LiftedOperand existing{};
-                existing.type = LiftedOperandType::ImmediateConstant;
-                existing.value.imm.k = static_cast<int32_t>(k);
-                if (const auto literal = FoldLiteral(existing, constants); literal && SameFold(*literal, value))
-                    return Argument{std::format("k{}", k), existing};
-            }
-            if (constants.size() >= (1u << 23))
-                return std::nullopt;
-            constants.push_back(constant);
-            LiftedOperand appended{};
-            appended.type = LiftedOperandType::ImmediateConstant;
-            appended.value.imm.k = static_cast<int32_t>(constants.size() - 1);
-            return Argument{std::format("k{}", constants.size() - 1), appended};
-        };
         const auto matches = [&] {
             const auto returned = FoldCall(calleeBody, callee->constants, arguments, count);
             if (!returned || !std::ranges::equal(*returned, loaded, SameFold))

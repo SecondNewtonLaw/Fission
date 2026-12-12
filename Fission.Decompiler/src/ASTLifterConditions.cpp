@@ -1639,8 +1639,8 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             }
         }
         Expr condition = build ? LiftCondition(tail) : Expr{};
-        const auto yes = arm(yesArm);
-        const auto no = yes ? arm(noArm) : std::nullopt;
+        auto yes = arm(yesArm);
+        auto no = yes ? arm(noArm) : std::nullopt;
         if (!yes || !no)
             return std::nullopt;
         if (!build)
@@ -1650,14 +1650,23 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             const auto boolean = AsLiteral<BooleanLiteralNode>(value);
             return boolean && boolean->value == expected;
         };
-        if (literal(*yes, true) && literal(*no, false)) {
-            const auto compare = NodeCast<BinaryExpressionNode>(condition);
-            const auto negation = NodeCast<UnaryExpressionNode>(condition);
-            if ((compare &&
-                 (compare->op == "==" || compare->op == "~=" || compare->op == "<" || compare->op == "<=" || compare->op == ">" || compare->op == ">=")) ||
-                (negation && negation->op == "not "))
-                return condition;
+        const auto comparison = [](const Expr &value) {
+            const auto compare = NodeCast<BinaryExpressionNode>(value);
+            return compare &&
+                   (compare->op == "==" || compare->op == "~=" || compare->op == "<" || compare->op == "<=" || compare->op == ">" || compare->op == ">=");
+        };
+        if (const auto negated = NodeCast<UnaryExpressionNode>(condition); negated && negated->op == "not " && comparison(negated->operand)) {
+            condition = negated->operand;
+            std::swap(yes, no);
         }
+        const auto negation = NodeCast<UnaryExpressionNode>(condition);
+        const bool boolean = comparison(condition) || (negation && negation->op == "not ");
+        if (boolean && literal(*yes, true) && literal(*no, false))
+            return condition;
+        if (boolean && literal(*no, false))
+            return Expr(Fission::MakeShared<BinaryExpressionNode>("and", condition, *yes));
+        if (boolean && literal(*yes, true))
+            return Expr(Fission::MakeShared<BinaryExpressionNode>("or", condition, *no));
         if (const auto negated = NodeCast<UnaryExpressionNode>(condition); negated && negated->op == "not ")
             return Expr(Fission::MakeShared<IfExpressionNode>(negated->operand, *no, *yes));
         return Expr(Fission::MakeShared<IfExpressionNode>(condition, *yes, *no));
@@ -1717,8 +1726,22 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                 break;
             const auto &out = inner.phiNodes.front().operands[0];
             const auto users = m_currentFunction->users.find(SSARef{static_cast<uint8_t>(out.value.reg), out.ssaVersion});
-            if (users == m_currentFunction->users.end() ||
-                !std::ranges::all_of(users->second, [&](const LiftedInstruction *user) { return user == inner.lpTail; }))
+            if (users == m_currentFunction->users.end())
+                break;
+            // `(x and y) == (z or w)`: the first value joins, then the second, and the comparison reads both
+            if (users->second.size() == 1 && users->second.front() != inner.lpTail) {
+                const int32_t later = BlockOf(users->second.front());
+                if (later <= static_cast<int32_t>(testId))
+                    break;
+                const auto &comparison = blocks[later];
+                if (comparison.bType != BlockType::IfHeader || comparison.phiNodes.size() != 1 ||
+                    comparison.bTerminator != BlockTerminator::Conditional ||
+                    !leadsTest(&inner.phiNodes.front(), comparison, comparison.phiNodes.front().operands[0]))
+                    break;
+                testId = static_cast<uint32_t>(later);
+                continue;
+            }
+            if (!std::ranges::all_of(users->second, [&](const LiftedInstruction *user) { return user == inner.lpTail; }))
                 break;
             const int32_t outer = FindMergeBlock(*inner.ifStatementTrue, *inner.ifStatementFalse);
             if (outer <= static_cast<int32_t>(testId) || static_cast<size_t>(outer) >= blocks.size())
@@ -1744,12 +1767,13 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             if (id < entryId || id > testId || term.region.size() >= 16)
                 return std::nullopt;
             const auto &block = blocks[id];
-            // a nested value joins in its own block, read only by that block's test
+            // a nested value joins in its own block, read only by that block's test or as the test's earlier operand
             const auto innerJoin = [&] {
                 const auto &out = block.phiNodes.front().operands[0];
                 const auto users = m_currentFunction->users.find(SSARef{static_cast<uint8_t>(out.value.reg), out.ssaVersion});
                 return block.bTerminator == BlockTerminator::Conditional && users != m_currentFunction->users.end() &&
-                       std::ranges::all_of(users->second, [&](const LiftedInstruction *user) { return user == block.lpTail; });
+                       (std::ranges::all_of(users->second, [&](const LiftedInstruction *user) { return user == block.lpTail; }) ||
+                        leadsTest(&block.phiNodes.front(), test, phiOut));
             };
             if (!block.lpHead || block.successors.empty() || block.phiNodes.size() > 1 ||
                 (block.phiNodes.size() == 1 && block.phiNodes.front().operands[0].value.reg != valueReg && !innerJoin()))
@@ -2008,6 +2032,12 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
     conditions[thenSide] = Fission::MakeShared<BooleanLiteralNode>(true);
     conditions[elseSide] = Fission::MakeShared<BooleanLiteralNode>(false);
     const auto overridesBefore = m_valueTermOverrides;
+    struct Test {
+        Expr condition;
+        uint32_t yes, no;
+    };
+    std::map<uint32_t, Test> tests;
+    bool duplicated = false;
     for (auto it = headers.rbegin(); it != headers.rend(); ++it) {
         const auto &block = blocks[*it];
         const auto termEntry = termEntryOf.find(*it);
@@ -2020,6 +2050,10 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                 *valueOf(valueTerms.at(termEntry->second), termEntry->second, *it, true);
         }
         auto condition = LiftCondition(block.lpTail);
+        // InvertCondition flips a comparison in place; the fold below needs it as lifted
+        Expr lifted = condition;
+        if (const auto compare = NodeCast<BinaryExpressionNode>(condition); compare && (compare->op == "==" || compare->op == "~="))
+            lifted = Fission::MakeShared<BinaryExpressionNode>(*compare);
         // the last test always jumps to the else side
         const auto side = [&](uint32_t target, bool jump) {
             if (!bodiless || target != body)
@@ -2046,12 +2080,62 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             result = binary("or", binary("and", InvertCondition(condition), either->left), yes);
         else if (auto either = NodeCast<BinaryExpressionNode>(yes); either && either->op == "or" && either->right == no)
             result = binary("or", binary("and", condition, either->left), no);
-        else
+        else {
             result = Fission::MakeShared<IfExpressionNode>(condition, yes, no);
+            duplicated = true;
+        }
+        const auto node = [&](uint32_t target) { return valueTerms.contains(target) ? valueTerms.at(target).test : target; };
+        tests[*it] = Test{lifted, node(yesTarget), node(noTarget)};
         conditions[*it] = result;
         if (termEntry != termEntryOf.end())
             conditions[termEntry->second] = result;
     }
     m_valueTermOverrides = overridesBefore;
+    // shared tests (`(a and b or c and d) and e`) fold like the compiler emitted them: a test entered only from x and sharing one of
+    // x's exits joins x by and/or, until one test remains
+    if (duplicated) {
+        std::map<uint32_t, int> entries;
+        for (const auto &[id, test] : tests) {
+            ++entries[test.yes];
+            ++entries[test.no];
+        }
+        for (bool merged = true; merged && tests.size() > 1;) {
+            merged = false;
+            for (auto &[id, x] : tests) {
+                const auto fold = [&](uint32_t next) {
+                    const auto found = tests.find(next);
+                    if (found == tests.end() || found->first == id || entries[next] != 1)
+                        return false;
+                    const Test y = found->second;
+                    if (x.yes == next && x.no == y.no)
+                        x.condition = binary("and", x.condition, y.condition);
+                    else if (x.yes == next && x.no == y.yes)
+                        x.condition = binary("or", InvertCondition(x.condition), y.condition);
+                    else if (x.no == next && x.yes == y.yes)
+                        x.condition = binary("or", x.condition, y.condition);
+                    else if (x.no == next && x.yes == y.no)
+                        x.condition = binary("and", InvertCondition(x.condition), y.condition);
+                    else
+                        return false;
+                    --entries[y.yes == x.yes || y.yes == x.no ? y.yes : y.no];
+                    x.yes = y.yes;
+                    x.no = y.no;
+                    tests.erase(found);
+                    return true;
+                };
+                if (fold(x.yes) || fold(x.no)) {
+                    merged = true;
+                    break;
+                }
+            }
+        }
+        if (tests.size() == 1 && tests.begin()->first == headerId) {
+            const auto &only = tests.begin()->second;
+            if (only.yes == thenSide && only.no == elseSide)
+                return OrChainInfo{only.condition, body, exit, std::move(chainBlocks)};
+            if (only.yes == elseSide && only.no == thenSide)
+                return OrChainInfo{InvertCondition(only.condition), body, exit, std::move(chainBlocks)};
+        }
+    }
     return OrChainInfo{conditions.at(headerId), body, exit, std::move(chainBlocks)};
 }

@@ -5377,3 +5377,126 @@ return next(f1)
         CHECK(verdict.kind != fuzz::SemVerdict::Kind::Diverge);
     }
 }
+
+TEST_CASE("An inlined call whose argument only fed folded work is still its call", "[Decompiler][CheckPending][Inline]") {
+    const auto source = R"LUA(local function vec(x, y, z)
+    return { x = x, y = y, z = z }
+end
+local function makeSphere(center, radius, color)
+    local r2 = radius * radius
+    local function hit(origin)
+        if origin.x - center.x < r2 then
+            return nil
+        end
+        return { t = origin, color = color, kind = "sphere" }
+    end
+    return { hit = hit, name = "sphere" }
+end
+local shapes = {
+    makeSphere(vec(0, 0, -3), 1, vec(0.9, 0.2, 0.2)),
+    makeSphere(vec(-1.8, -0.2, -4.5), 0.8, vec(0.2, 0.8, 0.3)),
+}
+for _, shape in shapes do
+    local hit = shape.hit(vec(3, 0, 0))
+    print(shape.name, hit and hit.color.x)
+end
+return shapes
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments |
+                       DecompilerFlags::RecoverInline;
+    CheckTraceWith(source, 2, 1, flags);
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(output.find("makeSphere(vec(-1.8, -0.2, -4.5), 0.8, vec(0.2, 0.8, 0.3)),") != std::string::npos);
+    CHECK(lifting_semantics_test::CountOccurrences(output, "local function hit") == 1);
+}
+
+TEST_CASE("A list whose items needed control flow is still one constructor", "[Decompiler][CheckPending][Table]") {
+    const auto source = R"LUA(function g(x)
+    print("g", x)
+    return x * 2
+end
+local function f(a, b, d)
+    local list = { a, b, math.max(math.ceil(g(b)), 3), bit32.band(((b + d) or (d // 2)) % 256, 85), #`{d}:{a}` }
+    return list
+end
+print(table.concat(f(1, 2, 3), ","))
+return f
+)LUA";
+    for (int optimization : {1, 2}) {
+        CheckTraceWith(source, optimization, 1);
+        const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("g(arg1))") != std::string::npos);
+        CHECK(output.find("[1] =") == std::string::npos);
+    }
+}
+
+TEST_CASE("An or whose second term compares two joined values keeps one body", "[Decompiler][CheckPending][Condition]") {
+    const auto source = R"LUA(local function f(a, b, c, d)
+    if a <= 1 or (d > 13 and c) == (b >= 255 and (b > c or d == a)) then
+        print("body", a)
+    else
+        print("else")
+    end
+    print("after")
+end
+for _, args in { {1, 2, 3, 4}, {5, 300, 3, 20}, {5, 300, 400, 20}, {5, 2, false, 20}, {5, 2, 3, 4}, {5, 300, 400, 5} } do
+    f(table.unpack(args))
+end
+return f
+)LUA";
+    for (int optimization : {0, 1, 2}) {
+        CheckTraceWith(source, optimization, 1);
+        const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        size_t bodies = 0;
+        for (size_t at = output.find("\"body\""); at != std::string::npos; at = output.find("\"body\"", at + 1))
+            ++bodies;
+        CHECK(bodies == 1);
+        CHECK(output.find(" and arg2) == (") != std::string::npos);
+    }
+}
+
+TEST_CASE("A condition whose alternatives share a later test keeps it once", "[Decompiler][CheckPending][Condition]") {
+    const auto source = R"LUA(local function f(d1, d2, d3, d4)
+    if ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)) then
+        print("cross")
+    end
+    print("done")
+end
+for _, args in { {1, -1, 1, -1}, {-1, 1, -1, 1}, {1, 1, 1, -1}, {1, -1, 0, 0}, {0, 0, 1, -1}, {-1, 1, 1, 1} } do
+    f(table.unpack(args))
+end
+return f
+)LUA";
+    for (int optimization : {0, 1, 2}) {
+        CheckTraceWith(source, optimization, 1);
+        const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("if (arg0 > 0 and arg1 < 0 or arg0 < 0 and arg1 > 0) and (arg2 > 0 and arg3 < 0 or arg2 < 0 and arg3 > 0) then") !=
+              std::string::npos);
+    }
+}
+
+TEST_CASE("An or nested in an and keeps each comparison's sense", "[Decompiler][CheckPending][Condition]") {
+    const auto source = R"LUA(local UNARY_OP = { ["-"] = true, ["not"] = true }
+local function unary(token)
+    if token and (token.kind == "op" or token.kind == "keyword") and UNARY_OP[token.text] then
+        return "unary " .. token.text
+    end
+    return "primary"
+end
+for _, token in { { kind = "op", text = "-" }, { kind = "keyword", text = "not" }, { kind = "ident", text = "-" }, { kind = "op", text = "+" } } do
+    print(unary(token))
+end
+print(unary(nil))
+return unary
+)LUA";
+    for (int optimization : {0, 1, 2}) {
+        CheckTraceWith(source, optimization, 1);
+        const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("kind ~=") == std::string::npos);
+    }
+}

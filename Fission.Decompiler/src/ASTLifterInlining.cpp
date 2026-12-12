@@ -1683,6 +1683,17 @@ bool ASTLifter::InlinesCopy(const LiftedInstruction *inst) {
             static_cast<size_t>(inst->instructionIndex) < calls.size() && calls[inst->instructionIndex] >= 0)
             if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion})) {
                 if (user->operation == LiftedOperation::MOVE && user->operands[0].value.reg > inst->operands[0].value.reg) {
+                    // a register at or above a pending list store's slots is that constructor's temporary, never a local
+                    const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+                    const int32_t reg = inst->operands[0].value.reg;
+                    for (size_t k = static_cast<size_t>(user->instructionIndex) + 1; k < instructions.size() && BlockOf(&instructions[k]) == BlockOf(inst); ++k) {
+                        const auto &list = instructions[k];
+                        if (list.operation != LiftedOperation::SETLIST || list.operands.size() < 3 || list.operands[1].type != LiftedOperandType::Register)
+                            continue;
+                        const auto *table = m_currentFunction->GetDefinition(list.operands[0]);
+                        if (table && table->instructionIndex < inst->instructionIndex && list.operands[1].value.reg <= reg)
+                            return true;
+                    }
                     m_heldRegisterDefs.insert(inst);
                 } else if (const auto *call = m_currentFunction->GetDefinition(inst->operands[1]);
                            user->operation != LiftedOperation::MOVE && call && calls[call->instructionIndex] == calls[inst->instructionIndex] &&
@@ -2778,6 +2789,19 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
                 defValue = *result;
     }
 
+    // where `def`'s value lands, followed through the copies that carry it into the frame of the call reading it
+    std::optional<std::pair<SSARef, const LiftedInstruction *>> landing;
+    if (defValue) {
+        landing = RebuiltCallSlot(*defValue, directUse, true);
+        while (landing->second && landing->second->operation == LiftedOperation::MOVE && ShouldInline(landing->second)) {
+            const SSARef moved{static_cast<uint8_t>(landing->second->operands[0].value.reg), landing->second->operands[0].ssaVersion};
+            const auto *reader = SoleUser(moved);
+            if (!reader || reader->instructionIndex <= landing->second->instructionIndex)
+                break;
+            landing = std::pair{moved, reader};
+        }
+    }
+
     for (int32_t k = defIdx + 1; k < useIdx && static_cast<size_t>(k) < insts.size(); ++k) {
         if (k == useOwnNameCall || fastCallCallee(k) || ownStore(insts[k]) || frameCopy(k))
             continue;
@@ -2834,8 +2858,7 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
             ExplainKeep(def, "intervening write to a captured local", use, &insts[k]);
             return true;
         }
-        if (defValue && std::apply([&](const SSARef &read, const LiftedInstruction *reader) { return RendersAfter(insts[k], read, reader); },
-                                   RebuiltCallSlot(*defValue, directUse, true))) {
+        if (landing && RendersAfter(insts[k], landing->first, landing->second)) {
             k = constructorEnd(k);
             continue;
         }

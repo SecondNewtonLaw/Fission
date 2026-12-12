@@ -9,8 +9,10 @@
 #include "Rewriters/DeclarationHoister.hpp"
 
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <vector>
 
@@ -158,6 +160,101 @@ class TableConstructorRebuilder : public ASTRewriter {
             const auto found = last->byName.find(mentioned);
             return found != last->byName.end() && found->second >= from;
         };
+        // everything the lifter left between a list's table and its SETLIST items is item work, evaluated in item order: a
+        // temporary each item reads once, in order, goes back into its item
+        // `local v = expr` or `local v = call(...)`: a single binding with its value
+        struct Temporary {
+            std::string name;
+            std::shared_ptr<Expression> value;
+            std::vector<std::shared_ptr<Expression>> *rets = nullptr;
+        };
+        const auto temporaryAt = [&](size_t at) -> std::optional<Temporary> {
+            if (const auto declaration = NodeCast<VariableDeclarationNode>(stmts[at])) {
+                const auto bound = NodeCast<IdentifierExpressionNode>(declaration->identifier);
+                if (!declaration->value || declaration->type || !bound || !bound->identifier)
+                    return std::nullopt;
+                return Temporary{bound->identifier->name, declaration->value};
+            }
+            const auto statement = NodeCast<ExpressionStatementNode>(stmts[at]);
+            const auto single = [](const auto &call) {
+                const auto bound = call->rets.size() == 1 ? NodeCast<IdentifierExpressionNode>(call->rets.front()) : nullptr;
+                return call->bIsLocalDeclaration && bound && bound->identifier ? std::optional<std::string>(bound->identifier->name) : std::nullopt;
+            };
+            if (const auto call = statement ? NodeCast<CallExpressionNode>(statement->expression) : nullptr; call && !call->bSpreadsVarArgs)
+                if (const auto bound = single(call))
+                    return Temporary{*bound, statement->expression, &call->rets};
+            if (const auto call = statement ? NodeCast<NameCallExpressionNode>(statement->expression) : nullptr)
+                if (const auto bound = single(call))
+                    return Temporary{*bound, statement->expression, &call->rets};
+            return std::nullopt;
+        };
+        // everything the lifter left between a list's table and its SETLIST items is item work, evaluated in item order: a
+        // temporary each item reads once, in order, goes back into its item
+        const auto inlineListTemporaries = [&](size_t index, const std::string &name) {
+            const size_t first = index + 1;
+            std::vector<Temporary> temporaries;
+            while (first + temporaries.size() < stmts.size()) {
+                auto temporary = temporaryAt(first + temporaries.size());
+                if (!temporary || DeclarationHoister::ExpressionMentions(temporary->value, name))
+                    break;
+                temporaries.push_back(std::move(*temporary));
+            }
+            const size_t stores = first + temporaries.size();
+            size_t end = stores;
+            for (double position = 1; end < stmts.size(); ++end, ++position) {
+                const auto assignment = NodeCast<AssignmentStatementNode>(stmts[end]);
+                bool matches = false;
+                const auto key = assignment ? FieldKey(assignment->left, name, matches) : nullptr;
+                const auto at = key ? AsLiteral<NumberLiteralNode>(key) : nullptr;
+                if (!matches || !assignment->bListItem || !at || at->value != position || !assignment->right ||
+                    DeclarationHoister::ExpressionMentions(assignment->right, name))
+                    break;
+            }
+            if (temporaries.empty() || end == stores)
+                return;
+            std::vector<std::shared_ptr<Expression> *> reads;
+            std::function<void(std::shared_ptr<Expression> &)> collect = [&](std::shared_ptr<Expression> &expression) {
+                if (expression && expression->nodeKind == ASTNodeKind::IdentifierExpression)
+                    reads.push_back(&expression);
+                else
+                    ForEachSubExpression(expression, collect);
+            };
+            for (size_t at = stores; at < end; ++at)
+                collect(std::static_pointer_cast<AssignmentStatementNode>(stmts[at])->right);
+            std::vector<size_t> readAt;
+            for (size_t t = 0; t < temporaries.size(); ++t) {
+                const std::string &temporaryName = temporaries[t].name;
+                std::optional<size_t> found;
+                for (size_t read = 0; read < reads.size(); ++read)
+                    if (const auto reader = std::static_pointer_cast<IdentifierExpressionNode>(*reads[read]);
+                        reader->identifier && reader->identifier->name == temporaryName) {
+                        if (found)
+                            return;
+                        found = read;
+                    }
+                const bool mentioned = std::ranges::any_of(std::views::iota(stores, end), [&](size_t store) {
+                    return DeclarationHoister::ExpressionMentions(std::static_pointer_cast<AssignmentStatementNode>(stmts[store])->right, temporaryName);
+                });
+                if (!found || !mentioned || (!readAt.empty() && *found <= readAt.back()) || mentionedFrom(end, temporaryName) ||
+                    std::ranges::any_of(temporaries.begin() + static_cast<std::ptrdiff_t>(t) + 1, temporaries.end(),
+                                        [&](const Temporary &later) { return DeclarationHoister::ExpressionMentions(later.value, temporaryName); }))
+                    return;
+                readAt.push_back(*found);
+            }
+            for (size_t t = 0; t < temporaries.size(); ++t) {
+                if (temporaries[t].rets) {
+                    temporaries[t].rets->clear();
+                    if (const auto call = NodeCast<CallExpressionNode>(temporaries[t].value))
+                        call->inlineCall = true;
+                    else if (const auto namecall = NodeCast<NameCallExpressionNode>(temporaries[t].value))
+                        namecall->inlineCall = true;
+                }
+                *reads[readAt[t]] = temporaries[t].value;
+            }
+            stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(first), stmts.begin() + static_cast<std::ptrdiff_t>(stores));
+            if (last)
+                last->erased += temporaries.size();
+        };
         for (size_t index = 0; index < stmts.size(); ++index) {
             const auto declaration = NodeCast<VariableDeclarationNode>(stmts[index]);
             if (!declaration || !IsEmptyTable(declaration->value))
@@ -166,6 +263,7 @@ class TableConstructorRebuilder : public ASTRewriter {
             if (!identifier || !identifier->identifier)
                 continue;
             const std::string name = identifier->identifier->name;
+            inlineListTemporaries(index, name);
 
             const auto table = std::make_shared<TableLiteralNode>();
             size_t lastListItem = 0;
