@@ -118,7 +118,7 @@ namespace {
             for (int i = 0; i < n; ++i)
                 args.push_back(expr(depth - 1));
             AstArray<AstTypeOrPack> noTypes{}; // a406 AstExprCall carries explicit type args; we emit none
-            return mk<AstExprCall>(L, prefix(depth - 1), arr(args), /*self*/ false, noTypes, L);
+            return mk<AstExprCall>(L, prefix(depth - 1), arr(args), /*self*/ false, /*tableCall*/ false, noTypes, L);
         }
 
         // method call `obj:m(args)`; AstExprCall with self=true and a `:`-indexed callee.
@@ -130,7 +130,7 @@ namespace {
             for (int i = 0; i < n; ++i)
                 args.push_back(expr(depth - 1));
             AstArray<AstTypeOrPack> noTypes{};
-            return mk<AstExprCall>(L, callee, arr(args), /*self*/ true, noTypes, L);
+            return mk<AstExprCall>(L, callee, arr(args), /*self*/ true, /*tableCall*/ false, noTypes, L);
         }
 
         // function body: statements + a trailing return. params/outer locals are in scope, so a
@@ -363,7 +363,7 @@ namespace {
             const auto block = [&](std::vector<AstStat *> body) { return mk<AstStatBlock>(L, arr(body), true); };
             const auto field = [&](AstLocal *v, const char *key, char op = '.') { return mk<AstExprIndexName>(L, local(v), name(key), L, Position(0, 0), op); };
             const auto call = [&](AstExpr *callee, std::vector<AstExpr *> args, bool self = false) {
-                return mk<AstExprCall>(L, callee, arr(args), self, AstArray<AstTypeOrPack>{}, L);
+                return mk<AstExprCall>(L, callee, arr(args), self, false, AstArray<AstTypeOrPack>{}, L);
             };
             const auto print = [&](std::vector<AstExpr *> args) { return mk<AstStatExpr>(L, call(mk<AstExprGlobal>(L, name("print")), args)); };
             const auto decl = [&](AstLocal *v, AstExpr *value) {
@@ -551,7 +551,7 @@ namespace {
                         arr<AstStat *>({mk<AstStatExpr>(
                             L,
                             mk<AstExprCall>(
-                                L, mk<AstExprGlobal>(L, name("print")), arr<AstExpr *>({mk<AstExprConstantNumber>(L, n)}), false, AstArray<AstTypeOrPack>{}, L
+                                L, mk<AstExprGlobal>(L, name("print")), arr<AstExpr *>({mk<AstExprConstantNumber>(L, n)}), false, false, AstArray<AstTypeOrPack>{}, L
                             )
                         )}),
                         true
@@ -577,7 +577,7 @@ namespace {
                 stats.push_back(
                     mk<AstStatExpr>(
                         L, mk<AstExprCall>(
-                               L, mk<AstExprLocal>(L, run, false), arr<AstExpr *>({value, mk<AstExprTable>(L, arr(items))}), false, AstArray<AstTypeOrPack>{}, L
+                               L, mk<AstExprLocal>(L, run, false), arr<AstExpr *>({value, mk<AstExprTable>(L, arr(items))}), false, false, AstArray<AstTypeOrPack>{}, L
                            )
                     )
                 );
@@ -1026,7 +1026,7 @@ static bool FoldsToConstant(Luau::AstExpr *expr, const ConstantLocals &constants
     if (auto *n = expr->as<Luau::AstExprGroup>())
         return FoldsToConstant(n->expr, constants);
     if (expr->is<Luau::AstExprConstantNil>() || expr->is<Luau::AstExprConstantBool>() || expr->is<Luau::AstExprConstantNumber>() ||
-        expr->is<Luau::AstExprConstantInteger>() || expr->is<Luau::AstExprConstantString>())
+        expr->is<Luau::AstExprConstantString>())
         return true;
     if (auto *n = expr->as<Luau::AstExprLocal>()) {
         const auto found = constants.find(n->local);
@@ -1049,7 +1049,7 @@ static std::optional<bool> ConstantTruth(Luau::AstExpr *expr, const ConstantLoca
         return false;
     if (auto *n = expr->as<Luau::AstExprConstantBool>())
         return n->value;
-    if (expr->is<Luau::AstExprConstantNumber>() || expr->is<Luau::AstExprConstantInteger>() || expr->is<Luau::AstExprConstantString>())
+    if (expr->is<Luau::AstExprConstantNumber>() || expr->is<Luau::AstExprConstantString>())
         return true;
     if (auto *n = expr->as<Luau::AstExprLocal>()) {
         const auto found = constants.find(n->local);
