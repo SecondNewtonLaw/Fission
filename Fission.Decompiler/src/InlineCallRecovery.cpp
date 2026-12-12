@@ -1279,7 +1279,8 @@ static std::optional<Recovery> RecoverRegion(
         };
         const bool straight = std::ranges::none_of(calleeBody, [](const LiftedInstruction *instruction) { return JumpTarget(*instruction).has_value(); });
         constantWork.assign(m, -1);
-        const auto constantIn = [&](this const auto &self, size_t a) -> bool {
+        // std::function: Linux clang 18 crashes in codegen on a capturing deducing-this lambda here
+        const std::function<bool(size_t)> constantIn = [&](size_t a) -> bool {
             if (constantWork[a] >= 0)
                 return constantWork[a] == 1;
             constantWork[a] = 0;
@@ -1300,7 +1301,7 @@ static std::optional<Recovery> RecoverRegion(
                         reg = writer.operands[1].value.reg;
                         continue;
                     }
-                    if (!(writer.operation == LiftedOperation::LOAD && writer.operands.size() > 1 && calleeLiterals[calleeLiteralAt[at] + 1] >= 0) && !self(at))
+                    if (!(writer.operation == LiftedOperation::LOAD && writer.operands.size() > 1 && calleeLiterals[calleeLiteralAt[at] + 1] >= 0) && !constantIn(at))
                         return false;
                     resolved = true;
                 }

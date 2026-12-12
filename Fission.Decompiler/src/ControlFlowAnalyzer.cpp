@@ -11,6 +11,7 @@
 
 #include <bitset>
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <functional>
 #include <libassert/assert.hpp>
 #include <ranges>
 
@@ -3290,7 +3291,8 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         if (block.dwBlockId >= reachable.size() || !reachable[block.dwBlockId] || !block.lpTail || !isBranch(block.lpTail->operation))
             return false;
         bool computed = false;
-        const auto literal = [&](this const auto &self, const LiftedInstruction *before, uint8_t reg, int depth) -> bool {
+        // std::function: Linux clang 18 crashes in codegen on capturing deducing-this lambdas
+        const std::function<bool(const LiftedInstruction *, uint8_t, int)> literal = [&](const LiftedInstruction *before, uint8_t reg, int depth) -> bool {
             for (const auto *inst = before; depth < 8 && inst != block.lpHead;) {
                 --inst;
                 std::bitset<256> used;
@@ -3309,7 +3311,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
                 case LiftedOperation::SUBK:
                 case LiftedOperation::MULK:
                     for (size_t index = 1; index < inst->operands.size(); ++index)
-                        if (inst->operands[index].type == LiftedOperandType::Register && !self(inst, inst->operands[index].value.reg, depth + 1))
+                        if (inst->operands[index].type == LiftedOperandType::Register && !literal(inst, inst->operands[index].value.reg, depth + 1))
                             return false;
                     computed = true;
                     return true;
