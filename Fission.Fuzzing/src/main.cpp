@@ -271,6 +271,53 @@ namespace {
         }
         return cand;
     }
+    void PrintUsage(std::FILE *stream) {
+        std::fputs(
+            "usage: Fission.Fuzzing [options]\n"
+            "With no mode option, runs a source-generation campaign of --count programs and writes findings to --out.\n"
+            "\n"
+            "Campaign:\n"
+            "  --seed <n>                  RNG seed (default 1)\n"
+            "  --count <n>                 programs to generate (default 2000)\n"
+            "  --out <dir>                 corpus/crashes root (default: the Fission.Fuzzing source dir)\n"
+            "  --max-corpus <n>            corpus entries to keep (default 300)\n"
+            "  --threads <n>               parallel workers\n"
+            "  --sugar-only                only check sugar round-trips\n"
+            "  --mutate                    also feed mutated bytecode (a hard fault crashes the run)\n"
+            "  --deser                     deserializer-level fuzzing on raw bytes\n"
+            "  --ssa-oracle                compare SSA reaching definitions against VM dataflow\n"
+            "  --explain-unchecked         explain effect diffs the oracle cannot check\n"
+            "  --emit-seeds <dir>          write compiled generator programs as libFuzzer seeds and exit\n"
+            "\n"
+            "Single inputs:\n"
+            "  --file <path>               decompile one source through the raw pipeline\n"
+            "  --sem-file <path>           decompile one source, run both in the VM, diff traces\n"
+            "  --sem-plain                 run --sem-file under an empty prelude\n"
+            "  --sem-prelude <path>        run --sem-file under this source as its only prelude\n"
+            "  --check-sugar <src> <out>   check one sugar round-trip\n"
+            "  --minimize-file <path>      minimize one finding\n"
+            "  --minimize-budget <n>       minimizer attempts (default 64)\n"
+            "  --deser-file <path>         re-run one raw bytecode sample\n"
+            "  --repro-mutate <path> <n>   compile, flip bytes with seed n, decompile\n"
+            "  --replay-dir <dir>          validate every saved source finding\n"
+            "\n"
+            "Roblox bytecode:\n"
+            "  --roblox-file <path>        decompile one Roblox-encoded sample\n"
+            "  --roblox-compare <path>     compare against a Roblox sample\n"
+            "  --roblox-recompile <path>   recompile-only comparison\n"
+            "  --roblox-corpus <dir>       run a Roblox corpus\n"
+            "  --corpus-start <n>          first corpus entry\n"
+            "  --corpus-limit <n>          corpus entries to run\n"
+            "\n"
+            "Decompiler settings:\n"
+            "  --opt <0-2>                 Luau optimization level\n"
+            "  --debug <0-2>               Luau debug level\n"
+            "  --recover-inline            recover inlined calls\n"
+            "  --server-flags              auto-name, vanilla environment, no Fission comments\n"
+            "  -h, --help                  show this help\n",
+            stream
+        );
+    }
 } // namespace
 
 int main(int argc, char **argv) {
@@ -302,9 +349,14 @@ int main(int argc, char **argv) {
     bool explainUnchecked = false;
     uint32_t mutateSeed = 0;
     bool ssaOracle = false; // --ssa-oracle: compare SSA reaching definitions against VM dataflow (generated or --replay-dir)
+    std::string seedDir;    // --emit-seeds <dir>: write compiled generator programs as libFuzzer seed bytecode
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
+        if (a == "--help" || a == "-h") {
+            PrintUsage(stdout);
+            return 0;
+        }
         if (a == "--seed" && i + 1 < argc)
             seed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--count" && i + 1 < argc)
@@ -359,18 +411,28 @@ int main(int argc, char **argv) {
             explainUnchecked = true;
         else if (a == "--ssa-oracle")
             ssaOracle = true;
+        else if (a == "--emit-seeds" && i + 1 < argc)
+            seedDir = argv[++i];
         else if (a == "--opt" && i + 1 < argc)
             fuzz::optimizationLevel = std::clamp(std::atoi(argv[++i]), 0, 2);
         else if (a == "--debug" && i + 1 < argc)
             fuzz::debugLevel = std::clamp(std::atoi(argv[++i]), 0, 2);
         else if (a == "--recover-inline")
             fuzz::decompileFlags = fuzz::decompileFlags | DecompilerFlags::RecoverInline;
+        else if (a == "--server-flags")
+            fuzz::decompileFlags = fuzz::decompileFlags | DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment |
+                                   DecompilerFlags::OmitFissionComments;
         else if (a == "--repro-mutate" && i + 2 < argc) {
             mutateFile = argv[++i];
             mutateSeed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (a == "--threads" && i + 1 < argc) {
             const int tn = std::atoi(argv[++i]);
             threads = tn < 1 ? 1 : tn;
+        } else {
+            // an unknown or argument-less option must not fall through to a full default campaign
+            std::fprintf(stderr, "unknown or incomplete option: %s\n\n", a.c_str());
+            PrintUsage(stderr);
+            return 2;
         }
     }
     // --mutate feeds corrupted bytecode to the deserializer. The decompiler's safety boundary
@@ -384,6 +446,29 @@ int main(int argc, char **argv) {
     // route every libassert failure (incl. our out-of-boundary direct stage calls) through a throw
     // so one bad sample is attributed and skipped, not an _Exit that kills the whole campaign.
     Fission::ScopedThrowingAssertHandler guard;
+
+    if (!seedDir.empty()) {
+        fs::create_directories(seedDir);
+        LuauAstGenerator luauGen{seed};
+        FissionAstGenerator fissionGen{seed ^ 0x5bd1e995u};
+        int written = 0;
+        for (int i = 0; i < count; ++i) {
+            std::string source;
+            try {
+                source = (i % 2) == 0 ? luauGen.Generate(false) : fissionGen.Generate();
+            } catch (...) {
+                continue;
+            }
+            Luau::CompileOptions opts{};
+            opts.optimizationLevel = i % 3;
+            opts.debugLevel = (i / 3) % 3;
+            const std::string bc = Luau::compile(source, opts);
+            if (!bc.empty() && bc[0] != '\0')
+                WriteBin(fs::path(seedDir) / (std::to_string(written++) + ".bc"), bc);
+        }
+        std::printf("wrote %d bytecode seeds to %s\n", written, seedDir.c_str());
+        return 0;
+    }
 
     if (ssaOracle) {
         const fs::path findingDir = fs::path(out) / "ssa-oracle";
@@ -1212,14 +1297,6 @@ int main(int argc, char **argv) {
                 continue;
             }
 
-            // per-stage attributed crash tracking (direct calls, outside the safety boundary).
-            if (const char *stage = fuzz::RunStagesAttributed(bc)) {
-                c.buckets["CRASH"]++;
-                c.crashStages[stage]++;
-                dumpCrash(stage, source, "crash");
-                continue;
-            }
-
             // mutated/garbage bytecode hardening (opt-in; every few samples to keep throughput up).
             if (doMutate && (i % 4) == 0) {
                 if (const char *stage = fuzz::ProbeMutatedBytecode(bc, static_cast<uint32_t>(i) ^ seed)) {
@@ -1230,9 +1307,16 @@ int main(int argc, char **argv) {
             }
 
             // Behavioral comparison decides success; opcode equality is diagnostic.
-            const auto dec = fuzz::FullDecompile(source);
+            const auto dec = fuzz::DecompileBytecode(bc);
             if (dec.code != DecompileResult::Success) {
-                c.buckets["FAILED_DECOMPILE"]++; // graceful refusal (unsupported/hostile); not a crash
+                // per-stage attribution reruns the pipeline outside the safety boundary, so only failures pay for it
+                if (const char *stage = fuzz::RunStagesAttributed(bc)) {
+                    c.buckets["CRASH"]++;
+                    c.crashStages[stage]++;
+                    dumpCrash(stage, source, "crash");
+                } else {
+                    c.buckets["FAILED_DECOMPILE"]++; // graceful refusal (unsupported/hostile); not a crash
+                }
                 continue;
             }
             std::string outBc;
@@ -1248,7 +1332,7 @@ int main(int argc, char **argv) {
                 }
                 continue;
             }
-            const auto before = fuzz::LiftOpcodes(source);
+            const auto before = fuzz::TraceBytecode(bc);
             const auto inputSugar = LuauAstGenerator::MeasureSugar(source);
             const auto outputSugar = LuauAstGenerator::MeasureSugar(dec.output);
             std::string sugarLoss;
@@ -1268,8 +1352,8 @@ int main(int argc, char **argv) {
                 if (!sugarLoss.empty())
                     c.buckets["SUGAR_COUNT_REDUCED"]++;
             }
-            const auto after = fuzz::LiftOpcodes(dec.output);
-            const bool irSame = before && after && *before == *after;
+            const auto after = fuzz::TraceBytecode(outBc);
+            const bool irSame = before && after && before->ops == after->ops;
             static const std::vector<std::string> preludeBcs =
                 fuzz::CompilePreludes([](const std::string &s, std::string *o) { return fuzz::LuauCompiles(s, o); });
             if (preludeBcs.empty()) {
@@ -1313,7 +1397,8 @@ int main(int argc, char **argv) {
                                                               : ":unchecked")]++;
 
             // execution cannot judge most erroring programs; the recompiled effect order still can
-            const auto originalEffects = fuzz::EffectTrace(source), liftedEffects = fuzz::EffectTrace(dec.output);
+            const auto *originalEffects = before ? &before->effects : nullptr;
+            const auto *liftedEffects = after ? &after->effects : nullptr;
             const bool effectsDiffer = originalEffects && liftedEffects && *originalEffects != *liftedEffects;
             const std::string effectBucket = v.kind == fuzz::SemVerdict::Kind::Match        ? "MATCH_EFFECT_DIFF"
                                              : v.kind == fuzz::SemVerdict::Kind::Unrunnable ? "UNCHECKED_EFFECT_DIFF"

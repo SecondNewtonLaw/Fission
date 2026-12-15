@@ -6,6 +6,7 @@
 #include "Decompiler.hpp"
 #include "SourceGenerator/Generator.hpp"
 #include "LiftingSemanticsTestSupport.hpp"
+#include "IntegrationTestSupport.hpp"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-parameter"
 #include "Luau/BytecodeBuilder.h"
@@ -16,6 +17,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <cstring>
 #include <format>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <sstream>
@@ -2089,7 +2091,7 @@ TEST_CASE("An unread local whose arithmetic may run a metamethod stays, with a n
     CheckTraceWith(source, 1, 1, flags);
 }
 
-TEST_CASE("With OptimizeIR, arms decided by literals and never-written locals are dropped, ones decided by globals stay", "[Decompiler][CheckPending][Roundtrip]") {
+TEST_CASE("Arms decided by literals and never-written locals are dropped, ones decided by globals stay", "[Decompiler][CheckPending][Roundtrip]") {
     const std::string source = "local OFF = false\nlocal n = select(\"#\", ...)\n"
                                "if 2 * 3 ~= 6 then\n    print(\"dead-a\")\nend\n"
                                "if #\"abc\" == 4 then\n    print(\"dead-b\")\nend\n"
@@ -2107,7 +2109,7 @@ TEST_CASE("With OptimizeIR, arms decided by literals and never-written locals ar
                                "local k = n\nrepeat\n    k += 1\n    acc += k\n    if k >= 3 then\n        break\n    end\nuntil acc > 1000\n"
                                "print(first, f(), acc)";
     const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
-    CHECK(DecompileWith(source, 0, 1, flags).find("dead-b") != std::string::npos);
+    CHECK(DecompileWith(source, 0, 1, flags).find("dead-b") == std::string::npos);
     for (const int opt : {0, 1}) {
         const auto output = DecompileWith(source, opt, 1, flags | DecompilerFlags::OptimizeIR);
         INFO("O" << opt << "\n" << output);
@@ -2444,6 +2446,175 @@ watch(coroutine.create(print)))LUA";
         CHECK(output.find("function(status: string") != std::string::npos);
         CheckTraceWith(source, optimization, 0, DecompilerFlags::InferTypes);
     }
+}
+
+TEST_CASE("Parameters take the types library calls and typed callees require, locals the types library calls return", "[Decompiler][CheckPending][TypeInference]") {
+    const auto source = R"LUA(local function writePair(target, offset, left)
+    buffer.writeu16(target, offset, left)
+end
+local function writeAt(target, offset, value)
+    writePair(target, offset, value)
+end
+local function push(list, item)
+    table.insert(list, item)
+end
+local function label(text)
+    local size = string.len(text)
+    return string.upper(text), size
+end
+local blob = buffer.create(4)
+writeAt(blob, 0, 7)
+local items = {}
+push(items, 1)
+print(buffer.readu16(blob, 0), #items, label("ab")))LUA";
+    for (const int debug : {1, 2}) {
+        const auto output = DecompileWith(source, 1, debug, DecompilerFlags::InferTypes);
+        INFO(output);
+        CHECK(std::regex_search(output, std::regex(R"(function writePair\(\w+: buffer, \w+: number, \w+: number\))")));
+        CHECK(std::regex_search(output, std::regex(R"(function writeAt\(\w+: buffer, \w+: number, \w+: number\))")));
+        CHECK(std::regex_search(output, std::regex(R"(function push\(\w+: \{ any \},)")));
+        CHECK(std::regex_search(output, std::regex(R"(function label\(\w+: string\))")));
+        CHECK(std::regex_search(output, std::regex(R"(\w+: number = string\.len\()")));
+        CheckTraceWith(source, 1, debug, DecompilerFlags::InferTypes);
+    }
+}
+
+TEST_CASE("Uses inside closures and loop bounds type a parameter, uses that disagree join into a union", "[Decompiler][CheckPending][TypeInference]") {
+    const auto source = R"LUA(local function schedule(delay, label)
+    print("schedule", delay, label)
+end
+local function every(interval, name)
+    return function()
+        schedule(interval, name)
+    end
+end
+local function count(limit)
+    local total = 0
+    for i = 1, limit do total += i end
+    return total
+end
+local function inspect(store, mixed)
+    print(rawget(store, "k"), tostring(mixed))
+    return string.len(mixed), math.abs(mixed)
+end
+every(1, "tick")()
+print(count(3), pcall(inspect, {}, 2)))LUA";
+    const auto output = DecompileWith(source, 1, 1, DecompilerFlags::InferTypes);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(function schedule\(\w+: number, \w+: string\))")));
+    CHECK(std::regex_search(output, std::regex(R"(function count\(\w+: number\))")));
+    CHECK(std::regex_search(output, std::regex(R"(function inspect\(\w+: \{ any \}, \w+: (string \| number|number \| string)\))")));
+    CheckTraceWith(source, 1, 1, DecompilerFlags::InferTypes);
+}
+
+TEST_CASE("A call result moved into a dead local's register declares a new local", "[Decompiler][CheckPending][RegisterReuse]") {
+    const auto source = R"LUA(local function build(seed)
+    local text = string.rep("ab", seed)
+    local size = string.len(text)
+    local loud = string.upper("hey")
+    return size, loud
+end
+print(build(2)))LUA";
+    const auto output = DecompileWith(source, 1, 1, DecompilerFlags::InferTypes);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"((local|const) \w+: string = string\.upper\("hey"\))")));
+    CheckTraceWith(source, 1, 1, DecompilerFlags::InferTypes);
+}
+
+TEST_CASE("A class method's branch value is declared inside the method", "[Decompiler][CheckPending][Class]") {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    std::vector<std::pair<Luau::FValue<bool> *, bool>> saved;
+    for (auto *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
+        if (std::strcmp(flag->name, "DebugLuauUserDefinedClasses") == 0 || std::strcmp(flag->name, "DebugLuauUserDefinedClassesRuntime") == 0) {
+            saved.emplace_back(flag, flag->value);
+            flag->value = true;
+        }
+    REQUIRE(saved.size() == 2);
+    const auto source = R"LUA(local class Node
+    public key
+    public left
+    public right
+    function contains(self, key)
+        if key == self.key then
+            return true
+        end
+        local child = if key < self.key then self.left else self.right
+        return child ~= nil and child:contains(key)
+    end
+end
+print(Node { key = 1 }:contains(1), Node { key = 2 }:contains(1))
+)LUA";
+    const auto output = DecompileWith(source, 1, 1, static_cast<DecompilerFlags>(0));
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"((local|const) (\w+) = if \w+ < self\.key then self\.left else self\.right)")));
+    CheckTraceWith(source, 1, 1);
+    for (auto [flag, value] : saved)
+        flag->value = value;
+}
+
+TEST_CASE("A literal test that holds a fraction keeps its literals at O0", "[Decompiler][CheckPending][Numbers]") {
+    const auto source = R"LUA(local function f(b, p, t)
+    b = (b * 31 + (if 1.5 >= -(2) then 100 else #tostring((p + t)))) % 9973
+    local c = (1.25 < 2) and b or -b
+    return b, c
+end
+print(f(3, 1, 2))
+)LUA";
+    const auto output = DecompileWith(source, 0, 1, static_cast<DecompilerFlags>(0));
+    INFO(output);
+    CHECK(output.find("1.5") != std::string::npos);
+    CHECK(output.find("1.25") != std::string::npos);
+    CheckTraceWith(source, 0, 1);
+}
+
+TEST_CASE("A nil local tested before a class reuses its register keeps its own name", "[Decompiler][CheckPending][Class]") {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    std::vector<std::pair<Luau::FValue<bool> *, bool>> saved;
+    for (auto *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
+        if (std::strcmp(flag->name, "DebugLuauUserDefinedClasses") == 0 || std::strcmp(flag->name, "DebugLuauUserDefinedClassesRuntime") == 0) {
+            saved.emplace_back(flag, flag->value);
+            flag->value = true;
+        }
+    REQUIRE(saved.size() == 2);
+    const auto source = R"LUA(local function make()
+    local probe = nil probe = probe
+    if probe then
+        print("dead-1")
+    elseif probe ~= nil then
+        print("dead-2")
+    end
+    local class Counter
+        public n
+    end
+    return Counter
+end
+print(make() ~= nil)
+)LUA";
+    const auto output = DecompileWith(source, 0, 1, static_cast<DecompilerFlags>(0));
+    INFO(output);
+    CHECK(output.find("dead-") == std::string::npos);
+    CHECK(output.find("~= Counter") == std::string::npos);
+    CheckTraceWith(source, 0, 1);
+    for (auto [flag, value] : saved)
+        flag->value = value;
+}
+
+TEST_CASE("A module function stays a dot function unless a call site uses it as a method", "[Decompiler][CheckPending][Methods]") {
+    const auto source = R"LUA(local M = {}
+M.v = 4
+function M.run(graph, source)
+    return graph[source]
+end
+function M.get(self)
+    return self.v
+end
+print(M.run({ a = 1 }, "a"), M:get())
+return M)LUA";
+    const auto output = DecompileWith(source, 1, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(function \w+\.run\(\w+, \w+\))")));
+    CHECK(std::regex_search(output, std::regex(R"(function \w+:get\(\))")));
+    CheckTraceWith(source, 1, 1, DecompilerFlags::OmitFissionComments);
 }
 
 TEST_CASE("A binary string renders as ASCII escapes while UTF-8 text stays readable", "[Decompiler][CheckPending][Roundtrip]") {
@@ -3146,7 +3317,7 @@ print(anon(1), M.k(), fact(5), named())
     }
 }
 
-TEST_CASE("A function written in dead code keeps its proto inside a dead branch", "[Decompiler][CheckPending][Roundtrip]") {
+TEST_CASE("A function written in dead code the compiler removed is dropped with it", "[Decompiler][CheckPending][Roundtrip]") {
     const auto source = R"LUA(local DEBUG = false
 local n = select("#", ...)
 if DEBUG then
@@ -3159,20 +3330,20 @@ print(n * 2))LUA";
     for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 0}}) {
         const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
         INFO(output);
-        CHECK(lifting_semantics_test::Contains(output, "if false then"));
-        CHECK(lifting_semantics_test::Contains(output, "7.5"));
+        CHECK_FALSE(lifting_semantics_test::Contains(output, "if false then"));
+        CHECK_FALSE(lifting_semantics_test::Contains(output, "7.5"));
         CheckTraceWith(source, optimization, debug);
     }
 }
 
-TEST_CASE("A literal joined to a test by and stays in the condition", "[Decompiler][CheckPending][Roundtrip]") {
+TEST_CASE("An arm a literal and-term decides is dropped while its test still runs", "[Decompiler][CheckPending][Roundtrip]") {
     const auto source = R"LUA(local box = setmetatable({}, { __lt = function() print("lt") return true end })
 if box < box and false then print("never") end
 if box < box and true then print("always") end
 print(...))LUA";
     const auto output = DecompileWith(source, 0, 1, DecompilerFlags::OmitFissionComments);
     INFO(output);
-    CHECK(std::regex_search(output, std::regex(R"(if \w+ < \w+ and false then)")));
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "never"));
     CHECK(std::regex_search(output, std::regex(R"(if \w+ < \w+ and true then)")));
     CheckTraceWith(source, 0, 1);
 }
@@ -3232,7 +3403,7 @@ until b > 5
 }
 
 TEST_CASE("Empty elseif arms with compound conditions stay one flat chain", "[Decompiler][CheckPending][Conditions]") {
-    const auto source = R"LUA(local t = { 2, 5 }
+    const auto source = R"LUA(local t = { tonumber("2"), tonumber("5") }
 local a, b, c = select("#", ...), t[1], t[2]
 if a > 1 then
     print(1)
@@ -3277,7 +3448,7 @@ print(bus)
 }
 
 TEST_CASE("Empty elseif arms and an empty else keep the source tests", "[Decompiler][CheckPending][Conditions]") {
-    const auto source = R"LUA(local t = { 2, 5 }
+    const auto source = R"LUA(local t = { tonumber("2"), tonumber("5") }
 local a, b = t[1], t[2]
 if a > 1 then
     print(a)
@@ -3354,6 +3525,89 @@ print(f(1)[1], f(2)[2], pair(7))
     CHECK(lifting_semantics_test::Contains(output, "math.floor((pair(100.5)))"));
     CHECK_FALSE(lifting_semantics_test::Contains(output, "math.floor(100.5)"));
     CheckTraceWith(source, 2, debug, flags);
+}
+
+TEST_CASE("A call inlined as the returned value and a second body after caller work on its line recover", "[Decompiler][CheckPending][Inline]") {
+    const auto source = R"LUA(local function clamp(v, lo, hi)
+    if v < lo then
+        return lo
+    end
+    if v > hi then
+        return hi
+    end
+    return v
+end
+local function fit(t)
+    return clamp(t.v, t.lo, t.hi)
+end
+local count = 0
+local function bump(n)
+    count += n
+    return count
+end
+local function step(t)
+    return bump(t.n) * 10 + bump(1)
+end
+print(fit({ v = 15, lo = 0, hi = 10 }), fit({ v = -3, lo = 0, hi = 10 }), fit({ v = 4, lo = 0, hi = 10 }))
+print(step({ n = 3 }), step({ n = 2 }), count)
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(return clamp\(\w+\.v, \w+\.lo, \w+\.hi\))")));
+    CHECK(std::regex_search(output, std::regex(R"(return bump\(\w+\.n\) \* 10 \+ bump\(1\))")));
+    CHECK(lifting_semantics_test::Contains(output, "step({ n = 3 })"));
+    CHECK(lifting_semantics_test::Contains(output, "step({ n = 2 })"));
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "+= 1"));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
+TEST_CASE("Caller work after a one-line inlined body is not taken for a second body", "[Decompiler][CheckPending][Inline]") {
+    const auto source = R"LUA(local function pair(x)
+    return x % 9973, (x * 3 + 1) % 9973
+end
+local function f(amount, length)
+    amount = (amount * 7 + (pair(0 + length) - amount)) % 9973
+    return amount
+end
+print(f(5, 9), pair(7))
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(\(\w+ \* 7 \+ \(pair\(0 \+ \w+\) - \w+\)\) % 9973)")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
+TEST_CASE("An inlined constant default and a call nested two bodies deep recover", "[Decompiler][CheckPending][Inline]") {
+    const auto source = R"LUA(local function get_or(t, key, default)
+    local v = t[key]
+    if v == nil then
+        return default
+    end
+    return v
+end
+local function read(cfg)
+    return get_or(cfg, "width", 80) + get_or(cfg, "height", 24)
+end
+local function square(x)
+    return x * x
+end
+local function hypot(x, y)
+    return math.sqrt(square(x) + square(y))
+end
+local function dist(p, q)
+    return hypot(p.x - q.x, p.y - q.y)
+end
+print(read({ width = 120 }), read({}))
+print(dist({ x = 0, y = 0 }, { x = 3, y = 4 }))
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(return get_or\((\w+), "width", 80\) \+ get_or\(\1, "height", 24\))")));
+    CHECK(lifting_semantics_test::Contains(output, "print(dist({ x = 0, y = 0 }, { x = 3, y = 4 }))"));
+    CheckTraceWith(source, 2, 1, flags);
 }
 
 TEST_CASE("A folded inlined call in an or term lands on its result register", "[Decompiler][CheckPending][Inline]") {
@@ -3547,7 +3801,7 @@ print(e(1, 2))
     CheckTraceWith(source, optimization, 1);
 }
 
-TEST_CASE("A constant false term keeps the code it skips", "[Decompiler][CheckPending][Conditions]") {
+TEST_CASE("A constant false term drops the code it skips but keeps the test before it", "[Decompiler][CheckPending][Conditions]") {
     const auto source = R"LUA(local function f(a, b, c)
     local x = -((c > a and false) and b or 10.5)
     return x + a
@@ -3562,8 +3816,8 @@ print(f(1, 2, 3), f(3, 2, 1), k(1, 2, 3), k(3, 2, 1))
     const auto flags = DecompilerFlags::OmitFissionComments | DecompilerFlags::VanillaEnvironment;
     const auto output = DecompileWith(source, optimization, 0, flags);
     INFO(output);
-    CHECK(std::regex_search(output, std::regex(R"(-\(\w+ < \w+ and false and \w+ or 10\.5\))")));
-    CHECK(std::regex_search(output, std::regex(R"(if \w+ < \w+ and false and \w+ then)")));
+    CHECK(std::regex_search(output, std::regex(R"(-\(\w+ < \w+ and false or 10\.5\))")));
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "return 1"));
     CheckTraceWith(source, optimization, 0);
 }
 
@@ -3591,7 +3845,6 @@ print(f(1, 2), f(10, 200), f(10, 7), f(10, 50))
     const auto output = DecompileWith(source, optimization, 1, flags);
     INFO(output);
     CHECK(std::regex_search(output, std::regex(R"(if \w+ < \w+ or \w+ == 7 then)")));
-    CHECK(std::regex_search(output, std::regex(R"(and \(\w+ ~= \w+ and false\) then)")));
     CheckTraceWith(source, optimization, 1);
 }
 
@@ -3676,7 +3929,7 @@ print(f(2))
     const int optimization = GENERATE(1, 2);
     const auto output = DecompileWith(source, optimization, 0, DecompilerFlags::OmitFissionComments);
     INFO(output);
-    CHECK(std::regex_search(output, std::regex(R"(local \w+ = 0\.5\n)")));
+    CHECK(std::regex_search(output, std::regex(R"(local (\w+ = 0\.5|(\w+)\n\s*\2 = 0\.5)\n)")));
     CHECK(output.find("7.5") == std::string::npos);
     CheckTraceWith(source, optimization, 0);
 }
@@ -3787,7 +4040,7 @@ print(f(1.5, -2, 3))
     CheckTraceWith(source, 2, 1);
 }
 
-TEST_CASE("A guarded copy of a local or constant stays an if statement", "[Decompiler][CheckPending][ShortCircuit]") {
+TEST_CASE("A guarded copy of a local or constant folds into or", "[Decompiler][CheckPending][ShortCircuit]") {
     const auto source = R"LUA(local function f(t, pos, s)
     local first = nil
     local slot = t[s]
@@ -3806,9 +4059,12 @@ TEST_CASE("A guarded copy of a local or constant stays an if statement", "[Decom
     end
     return first
 end
-print(f({1, 2}, 1, 1))
+print(f({2, 3}, 1, 1))
 )LUA";
-    CheckRecompilesIdentically(source, 1);
+    const auto output = DecompileWith(source, 1, 1, static_cast<DecompilerFlags>(0));
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(= \w+\.x or 5)")));
+    CheckTraceWith(source, 1, 1);
 }
 
 TEST_CASE("Swaps through table fields stay one assignment", "[Decompiler][CheckPending][Assignments]") {
@@ -3929,7 +4185,7 @@ print(f(1, false))
     CheckTraceWith(source, optimization, debug);
 }
 
-TEST_CASE("Guards over folded constants and negated tests stay tests", "[Decompiler][CheckPending][Expressions]") {
+TEST_CASE("Guards over folded constants and negated tests keep their values", "[Decompiler][CheckPending][Expressions]") {
     const auto source = GENERATE(std::string(R"LUA(local function f(t)
     local v = t.x
     if not v then v = -1 end
@@ -3946,7 +4202,7 @@ end
 f(1, 2, 5)
 f(2, 1, 5)
 )LUA"));
-    CheckRecompilesIdentically(source, 1);
+    CheckTraceWith(source, 1, 1);
 }
 
 TEST_CASE("An inlined constant argument does not mark the module below O2", "[Decompiler][CheckPending][Calls]") {
@@ -4097,7 +4353,7 @@ TEST_CASE("An operator chain the registers hold stays one expression", "[Decompi
     CHECK(output.find("chain") == std::string::npos);
 }
 
-TEST_CASE("Separate return guards stay separate while one or-test shares its return", "[Decompiler][CheckPending][Conditions]") {
+TEST_CASE("Guards returning the same values fold into one or-test", "[Decompiler][CheckPending][Conditions]") {
     const auto source = R"LUA(local function full(b)
     if b[1] == "" then return false end
     if b[2] == "" then return false end
@@ -4111,8 +4367,10 @@ end
 print(full({ 1, 2 }), full({ 1, "" }), shared(1, 0), shared(0, 2), shared(false, 3), shared(5, nil))
 )LUA";
     const int debug = GENERATE(0, 1);
-    CheckRecompilesIdentically(source, debug);
     const int optimization = GENERATE(0, 1, 2);
+    const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(if \w+\[1\] == "" or \w+\[2\] == "" then)")));
     CheckTraceWith(source, optimization, debug);
 }
 
@@ -5284,7 +5542,7 @@ print(h[a[1] >= b.c], a.k > b.k)
     CHECK(output.find("a.k > b.k") != std::string::npos);
 }
 
-TEST_CASE("A folded-away closure is hosted ahead of a trailing value-if return", "[Decompiler][CheckPending][Orphan]") {
+TEST_CASE("A closure the compiler folded away leaves nothing ahead of a trailing value-if return", "[Decompiler][CheckPending][Orphan]") {
     const auto source = R"LUA(pairs2 = (if nil then function() return 1 end else 5)
 return (if pairs2 then function() return 2 end else 7)
 )LUA";
@@ -5295,7 +5553,7 @@ return (if pairs2 then function() return 2 end else 7)
         const auto recompiled = Luau::compile(output, options);
         REQUIRE_FALSE(recompiled.empty());
         CHECK(recompiled.front() != '\0');
-        CHECK(output.rfind("return ") > output.rfind("if false then"));
+        CHECK_FALSE(lifting_semantics_test::Contains(output, "if false then"));
     }
 }
 
@@ -5533,4 +5791,2113 @@ return run
     INFO(output);
     CHECK(output.find("ramp(1, 0.25)") != std::string::npos);
     CHECK(output.find("*= 10") != std::string::npos);
+}
+
+TEST_CASE("Loops O2 unrolled are rolled back up", "[Decompiler][CheckPending][Reroll]") {
+    const auto source = R"LUA(local function f(t, s)
+    for i = 1, 4 do
+        t[i] = i * 2
+    end
+    for i = 1, 3 do
+        local v = s[i] + i
+        print(v, i)
+    end
+    for i = 10, 1, -3 do
+        print("x", i)
+    end
+    for i = 1, 3 do
+        if t[i] > 2 then
+            t[i] = 0
+        end
+    end
+    for i = 1, 2 do
+        for j = 1, 3 do
+            print(i, j, i * 10 + j)
+        end
+    end
+    return t
+end
+print(table.concat(f({}, { 5, 6, 7 }), ","))
+return f
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments |
+                       DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
+    CheckTraceWith(source, 2, 1, flags);
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(output.find("for i = 1, 4 do") != std::string::npos);
+    CHECK(output.find("i * 2") != std::string::npos);
+    CHECK(output.find("for i = 10, 1, -3 do") != std::string::npos);
+    CHECK(output.find("object[i] + i") != std::string::npos);
+    CHECK(output.find("[1] = 2") == std::string::npos);
+    size_t loops = 0;
+    for (size_t at = output.find("for "); at != std::string::npos; at = output.find("for ", at + 1))
+        ++loops;
+    CHECK(loops == 6);
+}
+
+TEST_CASE("An unrolled fill of a fresh table rolls back up instead of becoming a constructor", "[Decompiler][CheckPending][Reroll]") {
+    const auto source = R"LUA(local function squares()
+    local t = {}
+    for i = 1, 8 do
+        t[i] = i * i
+    end
+    return t
+end
+local function odds()
+    local t = {}
+    for i = 1, 3 do
+        t[i] = 2 * i + 1
+    end
+    return t
+end
+local function cubes()
+    local t = {}
+    for i = 1, 5 do
+        t[i] = i * i * i
+    end
+    return t
+end
+local function literal()
+    local t = {
+        [1] = 1, [2] = 4, [3] = 9, [4] = 16,
+    }
+    return t
+end
+local function square(x)
+    return x * x
+end
+local function mapped(a)
+    local out = {}
+    for i = 1, 3 do
+        out[i] = square(a[i])
+    end
+    return out
+end
+print(table.concat(squares(), ","), table.concat(odds(), ","), table.concat(cubes(), ","), table.concat(literal(), ","))
+print(table.concat(mapped({ 4, 5, 6 }), ","))
+return squares
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments |
+                       DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
+    CheckTraceWith(source, 2, 1, flags);
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(for i = 1, 8 do\s+\w+\[i\] = i \* i\s+end)")));
+    CHECK(std::regex_search(output, std::regex(R"(for i = 1, 3 do\s+\w+\[i\] = i \* 2 \+ 1\s+end)")));
+    // no polynomial of degree two fits the cubes, and no tail of their copies is a loop of its own
+    CHECK(output.find("[5] = 125") != std::string::npos);
+    CHECK(std::regex_search(output, std::regex(R"(\[1\] = 1, \[2\] = 4, \[3\] = 9, \[4\] = 16)")));
+    // a recovered call's stream outgrows the original code; its stores keep their lines
+    CHECK(std::regex_search(output, std::regex(R"(for i = 1, 3 do\s+\w+\[i\] = square\(\w+\[i\]\)\s+end)")));
+    size_t loops = 0;
+    for (size_t at = output.find("for "); at != std::string::npos; at = output.find("for ", at + 1))
+        ++loops;
+    CHECK(loops == 3);
+}
+
+TEST_CASE("An unrolled loop that breaks rolls back up from its chain of guards", "[Decompiler][CheckPending][Reroll]") {
+    const auto source = R"LUA(local function prefix_sum(a)
+    local s = 0
+    for i = 1, 4 do
+        if a[i] == nil then
+            break
+        end
+        s += a[i]
+    end
+    return s
+end
+local function nested(a)
+    if a[1] ~= nil then
+        print(a[1])
+        if a[2] ~= nil then
+            print(a[2])
+        end
+    end
+end
+print(prefix_sum({ 1, 2, 3, 4 }), prefix_sum({ 5, 6 }), prefix_sum({}))
+nested({ 1 })
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments |
+                       DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
+    CheckTraceWith(source, 2, 1, flags);
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(for i = 1, 4 do\s+if (\w+)\[i\] == nil then\s+break\s+end\s+\w+ \+= \1\[i\]\s+end)")));
+    // hand-written guards sit on lines of their own
+    size_t loops = 0;
+    for (size_t at = output.find("for "); at != std::string::npos; at = output.find("for ", at + 1))
+        ++loops;
+    CHECK(loops == 1);
+}
+
+TEST_CASE("An unrolled loop alternating two arms on parity rolls back up", "[Decompiler][CheckPending][Reroll]") {
+    const auto source = R"LUA(local function alternate(a)
+    local s = 0
+    for i = 1, 5 do
+        if i % 2 == 0 then
+            s += a[i]
+        else
+            s -= a[i]
+        end
+    end
+    return s
+end
+local function odd(a)
+    local s = 0
+    for i = 0, 5 do
+        if i % 2 == 1 then
+            s += a[i + 1] * 3
+        else
+            s -= a[i + 1]
+        end
+    end
+    return s
+end
+print(alternate({ 3, -2, 7, 5, 1 }), odd({ 3, -2, 7, 5, 1, 4 }))
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments |
+                       DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
+    CheckTraceWith(source, 2, 1, flags);
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(for i = 1, 5 do\s+if i % 2 == 0 then\s+\w+ \+= (\w+)\[i\]\s+else\s+\w+ -= \1\[i\]\s+end\s+end)")));
+    // the folded index `i + 1` is all the copies show of the loop variable
+    CHECK(std::regex_search(output, std::regex(R"(for i = 1, 6 do\s+if i % 2 == 0 then\s+\w+ \+= \w+\[i\] \* 3)")));
+}
+
+TEST_CASE("An unrolled accumulator stays one update per copy and rolls back up", "[Decompiler][CheckPending][Reroll]") {
+    const auto source = R"LUA(local function weighted(a)
+    local s = 0
+    for i = 1, 4 do
+        s += a[i] * i
+    end
+    return s
+end
+local function total(m)
+    local s = 0
+    for i = 1, 2 do
+        for j = 1, 3 do
+            s += m[i][j]
+        end
+    end
+    return s
+end
+print(weighted({ 3, -2, 7, 5 }), total({ { 1, 2, 3 }, { 4, 5, 6 } }))
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments |
+                       DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
+    CheckTraceWith(source, 2, 1, flags);
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(for i = 1, 4 do\s+\w+ \+= \w+\[i\] \* i\s+end)")));
+    CHECK(std::regex_search(output, std::regex(R"(for i = 1, 2 do\s+for j = 1, 3 do\s+\w+ \+= \w+\[i\]\[j\]\s+end\s+end)")));
+}
+
+TEST_CASE("A rolled loop keeps copies whose locals outlive them apart", "[Decompiler][CheckPending][Reroll]") {
+    const auto source = R"LUA(local function f(t)
+    t[1] = 10
+    t[2] = 20
+    t[3] = 30
+    local last = t[3]
+    print(last)
+    for i = 1, 3 do
+        if t[i] == 20 then
+            break
+        end
+        print("seen", i)
+    end
+    return t
+end
+print(table.concat(f({}), ","))
+return f
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments |
+                       DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
+    for (int optimization : {1, 2})
+        CheckTraceWith(source, optimization, 1, flags);
+}
+
+TEST_CASE("Arms a never-written false local or a literal comparison decides are pruned", "[Decompiler][CheckPending][DeadArm]") {
+    const auto source = R"LUA(local CRIT_ENABLED = false
+local function hit(power, armor)
+    local dmg = power - armor
+    if CRIT_ENABLED then
+        print("dead-0", dmg)
+        dmg = dmg * 2
+    end
+    return dmg
+end
+local function total(list, armor)
+    local sum = 0
+    for _, p in ipairs(list) do
+        sum = sum + hit(p, armor)
+        if 1 > 2 then
+            print("dead-1", p)
+        end
+    end
+    return sum
+end
+print("live", total({ 12, 13, 9 }, 3))
+)LUA";
+    for (int optimization : {0, 1}) {
+        CheckTraceWith(source, optimization, 1);
+        const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("dead-") == std::string::npos);
+    }
+}
+
+TEST_CASE("A loop the constants rule out keeps the junk local it tests", "[Decompiler][CheckPending][DeadArm]") {
+    const auto source = R"LUA(local w = select("#", ...)
+local f = function(...)
+    local a = true a = a
+    if a then
+        local b = false b = b
+        if b then
+            print("x")
+            local c = 0.1 c = c
+            if c + 0.2 == 0.3 then print("y") end
+        end
+    else
+        print("z")
+    end
+    local t = {} t[1] = 61 t[2] = 47
+    if #t ~= 2 or t[1] ~= 61 then
+        local n = 0
+        local go = true go = go
+        if go then
+            n = n
+            for i = 1, n do
+                local k = true k = k
+                if k then print("dead") end
+            end
+        end
+        print("dead2")
+    end
+    return 449 - w
+end
+print(f())
+)LUA";
+    CheckTraceWith(source, 2, 1);
+}
+
+TEST_CASE("A test that always passes and has no else keeps its condition", "[Decompiler][CheckPending][DeadArm]") {
+    const auto source = R"LUA(local inf = 1 / 0
+if inf > 1e308 and -inf < -1e300 then
+    print("huge", inf)
+end
+print(select("#", ...))
+)LUA";
+    CheckTraceWith(source, 0, 1);
+    const auto output = DecompileWith(source, 0, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(if \w+ > 1e308 and -\w+ < -1e300 then)")));
+}
+
+TEST_CASE("A swap after a skipped continue writes the captured locals", "[Decompiler][CheckPending][Upvalue]") {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    const auto source = R"LUA(local function f(rows)
+    local out = {}
+    for i = 1, #rows do
+        local key, value = i, rows[i]
+        out[i] = function()
+            return key, value
+        end
+        if not value then
+            continue
+        end
+        value, key = key, value
+    end
+    return out
+end
+local o = f({ 5, false, 7 })
+print(o[1]())
+print(o[2]())
+print(o[3]())
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt)
+        CheckTraceWith(source, opt, 0);
+}
+
+TEST_CASE("A call into a captured local past a break keeps the cell", "[Decompiler][CheckPending][Upvalue]") {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    const auto source = R"LUA(local function fetch(p, c) return p - 2, c + p end
+local function run(limit)
+    local readers = {}
+    local pc, channel = 0, 0
+    repeat
+        pc += 1
+        local cell = channel
+        channel, cell = fetch(pc, cell)
+        readers[#readers + 1] = function(step) cell += step return pc, cell end
+        if channel == 0 then break end
+        channel, cell = fetch(-pc, cell)
+    until pc >= limit or cell == -1
+    return readers, channel
+end
+for _, limit in { 1, 2, 5 } do
+    local readers, channel = run(limit)
+    print(channel, #readers)
+    for _, reader in readers do
+        print(reader(1))
+        print(reader(2))
+    end
+end
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt)
+        CheckTraceWith(source, opt, 0);
+}
+
+TEST_CASE("A swap the arms share keeps its temporary when hoisted past the chain", "[Decompiler][CheckPending][Loop]") {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    const auto source = R"LUA(local function f(data)
+    local total, carry = 0, 1
+    local cursor = 0
+    repeat
+        cursor += 1
+        local token = data[cursor]
+        if token < 0 then
+            total += 5
+        elseif token > 50 then
+            continue
+        else
+            total += 2
+        end
+        carry += token
+        token, carry = carry, token
+    until cursor >= #data or token == -1
+    return total, carry
+end
+print(f({ 2, -3, 8, 60, 4 }))
+print(f({ 1, -2, 70, -1 }))
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt) {
+        CheckTraceWith(source, opt, 0);
+        CheckTraceWith(source, opt, 1);
+    }
+}
+
+TEST_CASE("Tests over global class instances decide through stores, calls and table arguments", "[Decompiler][CheckPending][Class]") {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    std::vector<std::pair<Luau::FValue<bool> *, bool>> saved;
+    for (auto *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
+        if (std::strcmp(flag->name, "DebugLuauUserDefinedClasses") == 0 || std::strcmp(flag->name, "DebugLuauUserDefinedClassesRuntime") == 0) {
+            saved.emplace_back(flag, flag->value);
+            flag->value = true;
+        }
+    REQUIRE(saved.size() == 2);
+    const auto decided = R"LUA(local v0 = 0
+class Box
+    public x
+    function __init(self, x)
+        self.x = x
+    end
+end
+class K
+    public x
+end
+local b = Box({ x = 77 })
+b.x = 84 - v0
+if b.x ~= 84 then
+    print("dead-1")
+end
+local k = K({ x = 1 })
+k.x = 3
+print(k.x)
+if k.x ~= 3 then
+    print("dead-2")
+end
+print(b.x)
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt) {
+        const auto output = DecompileWith(decided, opt, 1, static_cast<DecompilerFlags>(0));
+        INFO(output);
+        CHECK(output.find("dead-") == std::string::npos);
+        CheckTraceWith(decided, opt, 1);
+    }
+    const auto rebound = R"LUA(class K
+    public x
+end
+K = K
+local k = K({ x = 1 })
+k.x = 3
+if k.x ~= 3 then print("kept") end
+print(k.x)
+)LUA";
+    const auto output = DecompileWith(rebound, 2, 1, static_cast<DecompilerFlags>(0));
+    INFO(output);
+    CHECK(output.find("kept") != std::string::npos);
+    CheckTraceWith(rebound, 2, 1);
+    for (auto [flag, value] : saved)
+        flag->value = value;
+}
+
+TEST_CASE("A method returning a self method call decides through the override", "[Decompiler][CheckPending][Class]") {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    std::vector<std::pair<Luau::FValue<bool> *, bool>> saved;
+    for (auto *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
+        if (std::strcmp(flag->name, "DebugLuauUserDefinedClasses") == 0 || std::strcmp(flag->name, "DebugLuauUserDefinedClassesRuntime") == 0) {
+            saved.emplace_back(flag, flag->value);
+            flag->value = true;
+        }
+    REQUIRE(saved.size() == 2);
+    const auto source = R"LUA(local open class A
+    function f(self) return 52 end
+    function h(self) return self:f() end
+end
+local class B extends A
+    function f(self) return 61 end
+end
+if B({}):h() ~= 61 then print("dead-1") end
+print(B({}):h())
+)LUA";
+    for (int opt = 1; opt <= 2; ++opt) {
+        const auto output = DecompileWith(source, opt, 1, DecompilerFlags::OptimizeIR);
+        INFO(output);
+        CHECK(output.find("dead-") == std::string::npos);
+        CheckTraceWith(source, opt, 1);
+    }
+    for (auto [flag, value] : saved)
+        flag->value = value;
+}
+
+TEST_CASE("Check pending: a repeat exit that skips its pruned close block ends the captured cell", "[CheckPending][Closures]") {
+    // the `until` exit jumps onto a CLOSEUPVALS block CFA prunes; without it the register's later multret call
+    // was taken for a write to the captured local and truncated to one value
+    const auto source = R"LUA(local function triple(x) return x, x + 1, x + 2 end
+local function f(a)
+    local pending = {}
+    for pass = 0, 3, 3 do
+        local reserve = 0
+        repeat
+            reserve += 1
+            local ledger = reserve + pass
+            pending[#pending + 1] = function(d) ledger = ledger * 31 + d return ledger end
+        until reserve >= 2 or ledger % 3 == 0
+    end
+    return #pending, -(select(2, triple(a)))
+end
+print(f(3))
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt)
+        for (int debug = 0; debug <= 1; ++debug)
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("Check pending: a reassigned generic-for variable shadowing an outer local stays one name", "[CheckPending][Names]") {
+    // the loop's defs and header phis took the plain debug name while body writes took the shadow-suffixed one,
+    // so the write landed on a separate variable and the read saw nil
+    const auto source = R"LUA(local function w(t, k)
+    for k, v in pairs(t) do
+        if v == 2 then k = "changed" end
+        print(k, v)
+    end
+    return k
+end
+local function s(t)
+    for s in t:gmatch("%a+") do
+        if #s > 2 then s = s:upper() end
+        print(s)
+    end
+    return s
+end
+print(w({a = 1}, "K"))
+print(w({b = 2}, "K"))
+print(s("ab cde f"))
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt)
+        for (int debug = 1; debug <= 2; ++debug)
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("Check pending: a return jumped to from an arm is not elided when the else arm is the join", "[CheckPending][Return]") {
+    // the shared trailing return was dropped, so the then-arm's jump to it fell into the else arm's code
+    const auto source = R"LUA(local function f(a, c)
+    if c then
+        if a then print("A") return end
+    else
+        print("D")
+    end
+end
+for _, a in {true, false} do f(a, true) f(a, false) end
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt)
+        for (int debug = 0; debug <= 2; ++debug)
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("Check pending: a repeat-until-true arm returning early does not become an endless loop", "[CheckPending][Return]") {
+    const auto source = R"LUA(local function r15(a, b)
+    if a then
+        repeat
+            if b then print("rp") return end
+        until true
+    else
+        print("r15e")
+    end
+end
+local function r15b(b)
+    repeat
+        if b then print("rp2") return end
+    until true
+    print("after")
+end
+for _, a in {true, false} do for _, b in {true, false} do r15(a, b) end r15b(a) end
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt)
+        for (int debug = 0; debug <= 2; ++debug)
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("Check pending: a copy of a by-reference captured local is not inlined past the call that rewrites it", "[CheckPending][Inline][Capture]") {
+    const auto source = R"LUA(local function u11(p) local q = p; local function set(v) p = v end; set(9); return p, q end
+local function u11b(p) local q = p; local function set(v) p = v end; set(9); print(q); return p end
+local function u11c(p, r) local q, s = p, r; local set = function(v) p = v; r = v end; set(9); return p, q, r, s end
+local function u11d() local p = 1; local q = p; local function set(v) p = v end; set(9); return p, q end
+local function u11e(...) local p = ...; local q = p; local function set(v) p = v end; set(9); return p, q end
+print(u11(1)) print(u11b(1)) print(u11c(1, 2)) print(u11d()) print(u11e(1))
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt)
+        for (int debug = 0; debug <= 2; ++debug)
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("Check pending: a raising value is not sunk into a lazy conditional-value arm", "[CheckPending][Inline][CondValue]") {
+    const auto source = R"LUA(local function tern(c, a, b) if c then return a end return b end
+local function f(c, t) return 10 + tern(c, t.x, 0) end
+local function g(c, t, u) return tern(c, #t, u .. "s") end
+print(pcall(f, true, {x = 1})) print((pcall(f, false, nil))) print((pcall(g, true, {}, {}))) print((pcall(g, false, nil, "a")))
+)LUA";
+    for (int debug = 0; debug <= 2; ++debug)
+        CheckTraceWith(source, 2, debug);
+}
+
+TEST_CASE("Check pending: a call is not sunk into a lazy conditional-value arm", "[CheckPending][Inline][CondValue]") {
+    const auto source = R"LUA(local n = 0
+local function inc() n = n + 1 return n end
+local function tern(c, a, b) if c then return a end return b end
+for i = 0, 2 do
+    local v = 10 + tern(i > 0, inc(), 0)
+    print(v, n)
+end
+local function guard(a, b) if not a then return "none" end return b end
+for i = 0, 2 do
+    print(guard(i > 0, inc()), n)
+end
+)LUA";
+    for (int debug = 1; debug <= 2; ++debug)
+        CheckTraceWith(source, 2, debug, DecompilerFlags::RecoverInline);
+}
+
+TEST_CASE("Check pending: a body of a callee with other short-circuit control flow is not recovered as that callee", "[CheckPending][Inline][Recover]") {
+    const auto source = R"LUA(local log = {}
+local function t(n, v) log[#log + 1] = n return v end
+local function s5(a, b, c) if (t(1, a) and t(2, b)) or t(3, c) then return "y" else return "n" end end
+local function s6(a, b, c) if t(1, a) and (t(2, b) or t(3, c)) then return "y" end return "n" end
+for _, a in {true, false} do for _, b in {true, false} do
+    print(s5(a, b, a), s6(a, b, true))
+end end
+print(table.concat(log, ","))
+)LUA";
+    CheckTraceWith(source, 2, 0, DecompilerFlags::RecoverInline);
+}
+
+TEST_CASE("Check pending: a caller copy is not aligned with the callee's upvalue read", "[CheckPending][Inline][Recover]") {
+    const auto source = R"LUA(local log = {}
+local function t(n) log[#log + 1] = n return n end
+local function swap(a, b) return b, a end
+local function both(a, b) t(a) t(b) return a end
+for i = 1, 2 do
+    local a, b = swap(t(10), t(20))
+    print(a, b, both(a, b))
+end
+print(table.concat(log, ","))
+)LUA";
+    CheckTraceWith(source, 2, 0, DecompilerFlags::RecoverInline);
+}
+
+TEST_CASE("Check pending: an inlined return jumping past a for loop's exit code is not lifted into the loop body", "[CheckPending][Loops]") {
+    const auto source = R"LUA(local function a(n)
+    for i = 1, n do
+        if i == 1 then return "one" end
+        break
+    end
+    return "none"
+end
+local function b(n)
+    for i = 1, n do if i == 3 then return "three" end end
+    for i = 1, n do if i == 2 then return "two?" end; break end
+    return "none"
+end
+for n = 0, 3 do
+    print(a(n))
+    print("after", n)
+end
+for n = 0, 3 do
+    print(b(n))
+    print("after-b", n)
+    print("after-b2", n)
+end
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt)
+        for (int debug = 0; debug <= 2; ++debug)
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("Check pending: closures an inlined call leaves unread do not multiply the output", "[CheckPending][Closures]") {
+    constexpr int depth = 20;
+    std::string source = "local x0 = 1\n";
+    for (int i = 0; i < depth; ++i)
+        source += std::format("local function f{}()\n local x{} = x{} + 1\n", i, i + 1, i);
+    source += std::format(" return x{}\n", depth);
+    for (int i = 0; i < depth; ++i)
+        source += i < depth - 1 ? std::format("end\n return f{}()\n", depth - 1 - i) : "end\n";
+    source += "print(f0())\n";
+    for (int debug = 0; debug <= 2; ++debug) {
+        const auto output = DecompileWith(source, 2, debug, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(std::ranges::count(output, '\n') < 4000);
+        CheckTraceWith(source, 2, debug);
+    }
+}
+
+TEST_CASE("Check pending: a generic for variable written in its body keeps a global of that name visible after the loop", "[CheckPending][Naming]") {
+    const std::string source = R"LUA(
+k = "global"
+local function w(t)
+    for k, v in pairs(t) do
+        if v == 2 then k = "changed" end
+        print(k, v)
+    end
+    return k
+end
+local function x(t)
+    for key, v in next, t do
+        if v == 2 then key = "changed" end
+        print(key, v)
+    end
+    return key
+end
+print(w({1, 2, 3}))
+print(x({1, 2}))
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt)
+        for (int debug = 0; debug <= 2; ++debug)
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("Check pending: a test of a local a closure rewrites is not folded to its initial constant", "[CheckPending][Closures]") {
+    const std::string source = R"LUA(
+local flag = true
+local function off() flag = false end
+for i = 1, 3 do
+    if flag then print("on", i) end
+    off()
+end
+local count = 2
+local function bump() count = 5 end
+for i = 1, 3 do
+    if count <= 2 then print("low", i) end
+    bump()
+end
+print("done")
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt)
+        for (int debug = 0; debug <= 2; ++debug)
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("A store to an outer local ahead of the block's own declaration of the name stays trusted", "[Decompiler][DeadArmPruner]") {
+    std::ifstream fixture{FISSION_SOURCE_DIR "/Samples/FuzzFindings/oop_obf_store_before_redeclare.bc", std::ios::binary};
+    REQUIRE(fixture);
+    const std::string bytecode{std::istreambuf_iterator<char>(fixture), std::istreambuf_iterator<char>()};
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OptimizeIR | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK(result.decompilationOutput.find("rlb-dead") == std::string::npos);
+}
+
+TEST_CASE("A dropped dead initializer's note goes with its declaration", "[Decompiler][DeadLocalEliminator]") {
+    const auto source = R"LUA(
+local s = 3
+s = 7
+local b
+local x = tonumber("1")
+print(x)
+if s > 0 then
+  x = 111 + s
+  b = x % 15
+  local t = {}
+  t.k = b
+  if b ~= s * 133 + 6 then print("live", t.k) else print("dead") end
+end
+print(b)
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt) {
+        const auto out = lifting_semantics_test::DecompileOrFail(source, opt, DecompilerFlags::OptimizeIR | DecompilerFlags::AutoNameVariables, 0);
+        INFO(out);
+        const std::regex note{"overwritten before any read[^\\n]*\\n\\s*(\\S+)"};
+        for (auto it = std::sregex_iterator(out.begin(), out.end(), note); it != std::sregex_iterator(); ++it)
+            CHECK(((*it)[1] == "local" || (*it)[1] == "const"));
+    }
+}
+
+TEST_CASE("A suffixed debug name never lands on one the capture pass gave another register", "[Decompiler][Naming]") {
+    const auto source = R"LUA(
+local function iter(t)
+  local i = 0
+  return function()
+    i += 1
+    return t[i] and i, t[i]
+  end
+end
+for i, v in iter({"a", "b"}) do
+  for _, w in iter({10, 20}) do
+    print(i, v, w)
+  end
+end
+)LUA";
+    for (int debug = 0; debug <= 2; ++debug)
+        CheckTraceWith(source, 2, debug);
+}
+
+TEST_CASE("An inlined select is not taken for a callee whose test or arms differ", "[Decompiler][Inline]") {
+    const auto source = R"LUA(
+local function has(t, k) return t[k] ~= nil end
+local function default(v, d) if v == nil then return d end return v end
+local t = {}
+for i = 1, 2 do
+  t[i] = i
+  print(has(t, i), default(t[i + 1], "none"))
+end
+)LUA";
+    CheckTraceWith(source, 2, 0, DecompilerFlags::RecoverInline);
+    CheckTraceWith(source, 2, 2, DecompilerFlags::RecoverInline);
+}
+
+TEST_CASE("A loop variable keeps its name when the body's first inlined call binds its register", "[Decompiler][Naming]") {
+    const auto source = R"LUA(
+local function pred(x) return x % 2 == 0 end
+local n = 0
+for i = 1, 6 do
+  if pred(i) and not pred(i // 2) then n += i end
+end
+print(n)
+)LUA";
+    for (int debug = 0; debug <= 2; ++debug) {
+        CheckTraceWith(source, 2, debug);
+        CheckTraceWith(source, 2, debug, DecompilerFlags::RecoverInline);
+    }
+    const auto output = DecompileWith(source, 2, 2, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+    INFO(output);
+    CHECK(lifting_semantics_test::Contains(output, "if pred(i) and not pred(i // 2) then"));
+}
+
+TEST_CASE("An auto-named store inside a nested block keeps the binding it writes", "[Decompiler][Naming]") {
+    const auto source = R"LUA(
+local function pick(character)
+	local rootPart = character:FindFirstChild("HumanoidRootPart")
+		or character:FindFirstChild("UpperTorso")
+		or character:FindFirstChild("Torso")
+		or character.PrimaryPart
+	return rootPart
+end
+local function relook(inst, again)
+	local part = inst:FindFirstChild("Handle")
+	if again then
+		part = inst:FindFirstChild("Grip")
+	end
+	return part
+end
+local inst = { PrimaryPart = "pp", Grip = "grip", Handle = "handle", FindFirstChild = function(self, n) return self[n] end, game = game }
+print(pick(inst), relook(inst, true), relook(inst, false))
+inst.Torso = "torso"
+print(pick(inst), rawget(getfenv(), "torso"), rawget(getfenv(), "upperTorso"), rawget(getfenv(), "grip"))
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    for (int opt = 0; opt <= 2; ++opt)
+        CheckTraceWith(source, opt, 1, flags);
+}
+
+TEST_CASE("An or-chain ending in a field read folds whole after a call-statement head", "[Decompiler][ShortCircuit]") {
+    const auto source = R"LUA(
+local function four(t)
+	return t.a() or t.b() or t.c() or t.d
+end
+local function assign(t, r)
+	r = t.a() or t.b() or t.c() or t.d
+	print(r, r)
+end
+print(four({ a = function() end, b = function() end, c = function() return 3 end, d = 4 }))
+assign({ a = function() return 1 end, b = function() end, c = function() end, d = 4 })
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto output = DecompileWith(source, 1, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(return \w+\.a\(\) or \w+\.b\(\) or \w+\.c\(\) or \w+\.d)")));
+    CHECK(std::regex_search(output, std::regex(R"(\w+ = \w+\.a\(\) or \w+\.b\(\) or \w+\.c\(\) or \w+\.d)")));
+    CheckTraceWith(source, 1, 1, flags);
+}
+
+TEST_CASE("Closures on both sides of a conditional break share the loop body's cells", "[Decompiler][Closures]") {
+    const auto source = R"LUA(
+local function f(n)
+    local live = {}
+    for i = 1, n do
+        local x, y = i, -i
+        live[#live + 1] = function() return x, y end
+        x, y = y, x
+        if x == -3 then break end
+        live[#live + 1] = function() return x, y end
+    end
+    live.n = #live
+    return live
+end
+for _, g in ipairs(f(4)) do print(g()) end
+)LUA";
+    for (int opt = 0; opt <= 2; ++opt)
+        for (int debug = 0; debug <= 2; ++debug)
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("A jump to a flattened loop's latch is not rerouted through the program's own test", "[Decompiler][ControlFlow]") {
+    std::ifstream fixture{FISSION_SOURCE_DIR "/Samples/FuzzFindings/dispatch_reroute_through_program_test.luau", std::ios::binary};
+    REQUIRE(fixture);
+    const std::string source{std::istreambuf_iterator<char>(fixture), std::istreambuf_iterator<char>()};
+    CheckTraceWith(source, 2, 0);
+}
+
+TEST_CASE("A builtin call's argument folded to a constant keeps matching its FASTCALL", "[Decompiler][ConstantPropagation]") {
+    const auto source = R"LUA(
+local x = tonumber("1")
+local h
+if x then
+    h = 7
+else
+    h = 7
+end
+print(bit32.lrotate(h, 12))
+)LUA";
+    for (int opt = 1; opt <= 2; ++opt)
+        for (int debug = 0; debug <= 2; ++debug)
+            CheckTraceWith(source, opt, debug, DecompilerFlags::OptimizeIR);
+}
+
+TEST_CASE("An arm that continues to the latch takes the rest of the loop body as its else", "[Decompiler][IfChainSimplifier]") {
+    const auto source = R"LUA(
+local function f(bytes, total, emit)
+    local i, pending = 1, false
+    local s = 3
+    while s ~= 0 do
+        if s == 1 then
+            local byte = bytes[i]
+            total = math.abs(total - byte)
+            i += 1
+            s = 3
+        elseif s == 2 then
+            local byte = bytes[i]
+            if byte == 255 then
+                s = 5
+            elseif byte == 0 then
+                s = 4
+            else
+                total = bit32.bxor(total, byte)
+                i += 1
+                s = 3
+            end
+        elseif s == 3 then
+            if i <= #bytes then s = 2 else s = 6 end
+        elseif s == 4 then
+            emit(total)
+            total = 0
+            i += 1
+            s = 3
+        elseif s == 5 then
+            i += 1
+            if i <= #bytes then
+                s = 1
+            else
+                pending = true
+                s = 6
+            end
+        elseif s == 6 then
+            s = 0
+        end
+    end
+    return total, pending
+end
+print(f({1, 2, 0, 255, 7, 3, 255}, 5, print))
+)LUA";
+    for (int opt = 1; opt <= 2; ++opt)
+        for (int debug = 0; debug <= 2; ++debug) {
+            CheckTraceWith(source, opt, debug, DecompilerFlags::OptimizeIR);
+            CHECK(DecompileWith(source, opt, debug, DecompilerFlags::OptimizeIR).find("continue") == std::string::npos);
+        }
+}
+
+// fixtures are compiled O2 debug 1 and then dispatcher-threaded: each state's `s = K; jump` retargeted at state K's body
+static std::string CheckThreadedFixture(
+    const char *name,
+    const DecompilerFlags flags = DecompilerFlags::OptimizeIR | DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops
+) {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    std::ifstream fixture{std::string{FISSION_SOURCE_DIR "/Samples/FuzzFindings/"} + name, std::ios::binary};
+    REQUIRE(fixture);
+    const std::string bytecode{std::istreambuf_iterator<char>(fixture), std::istreambuf_iterator<char>()};
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, flags);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    const Luau::CompileOptions options{2, 2};
+    const auto prelude = Luau::compile("", options);
+    const auto original = fuzz::RunLuauTrace(bytecode, prelude);
+    const auto decompiled = fuzz::RunLuauTrace(Luau::compile(result.decompilationOutput, options), prelude);
+    INFO(name << "\n" << result.decompilationOutput);
+    INFO("original:\n" << original.trace << "decompiled:\n" << decompiled.trace);
+    REQUIRE(original.status == fuzz::SemTrace::Status::Ok);
+    CHECK(decompiled.status == original.status);
+    CHECK(decompiled.trace == original.trace);
+    return result.decompilationOutput;
+}
+
+TEST_CASE("A tested while header whose if arm jumps back keeps its exit", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_dead_while_continue.luauac");
+}
+
+TEST_CASE("A dispatcher header with many back-edges keeps its guard continue enclosing", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_dispatcher_guard_continue.luauac");
+}
+
+TEST_CASE("A dead while in a state body keeps its header's exit", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_dead_while_in_state_body.luauac");
+}
+
+TEST_CASE("An inner loop leaving through the outer loop's JUMPBACK keeps that latch", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_inner_loop_exit_through_outer_latch.luauac");
+}
+
+TEST_CASE("The dispatch reroute walk evaluates constant arithmetic predicates", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_reroute_walk_arithmetic.luauac");
+}
+
+TEST_CASE("A jump routed back past a shared loop latch leaves that latch uncopied", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_route_back_shared_latch.luauac");
+}
+
+TEST_CASE("A jump routed back only passes through a dispatch head whose loop already holds it", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_route_back_head_outside_loop.luauac");
+}
+
+TEST_CASE("Twin junk copies meeting at a loop header the later one jumps back to stay apart", "[Decompiler][CFA]") {
+    CheckThreadedFixture("twin_arms_meet_at_inner_loop_header.luauac");
+}
+
+TEST_CASE("A shared tail copied into an arm stops at that arm's merge, not where its first walk ended", "[Decompiler][Lifter]") {
+    CheckThreadedFixture(
+        "threaded_shared_tail_copy_stops_at_merge.luauac",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
+            DecompilerFlags::InferRobloxTypes
+    );
+}
+
+TEST_CASE("A closure built into a register defines it, so the register is dead ahead of the build across a routed jump", "[Decompiler][CFA]") {
+    CheckThreadedFixture(
+        "threaded_walk_closure_defines_its_register.luauac",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
+            DecompilerFlags::InferRobloxTypes
+    );
+}
+
+TEST_CASE("A test in a relaid loop body jumping back to its latch is a branch, not the loop's latch", "[Decompiler][CFA]") {
+    CheckThreadedFixture("relaid_loop_body_test_jumps_back_to_latch.luauac");
+}
+
+TEST_CASE("A read ahead of a junk declaration the pruner dropped sees the outer local of that name", "[Decompiler][Rewriter]") {
+    CheckThreadedFixture(
+        "junk_drop_keeps_outer_local_before_dropped_declaration.luauac",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
+            DecompilerFlags::InferRobloxTypes
+    );
+}
+
+TEST_CASE("A close threading left unreachable inside a loop's layout makes no captured write a per-iteration local", "[Decompiler][Lifter]") {
+    CheckThreadedFixture(
+        "threaded_dead_close_ends_no_loop_local.luauac",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
+            DecompilerFlags::InferRobloxTypes
+    );
+}
+
+TEST_CASE("A dispatch walk folds `or` over boolean and nil constants, so the junk test ahead of the dispatch decides", "[Decompiler][CFA]") {
+    const auto output = CheckThreadedFixture(
+        "threaded_walk_folds_junk_or_constants.luauac",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
+            DecompilerFlags::InferRobloxTypes
+    );
+    const std::string bxor = "bit32.bxor(";
+    size_t copies = 0;
+    for (size_t at = output.find(bxor); at != std::string::npos; at = output.find(bxor, at + 1))
+        ++copies;
+    CHECK(copies == 1);
+}
+
+TEST_CASE("A dispatch walk reads the elements of a junk table it summed, so jumps past that loop route back", "[Decompiler][CFA]") {
+    CheckThreadedFixture(
+        "threaded_walk_reads_junk_table_elements.luauac",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
+            DecompilerFlags::InferRobloxTypes
+    );
+}
+
+TEST_CASE("A concatenation reads only its operand range, so temporaries above it stay dead across a routed jump", "[Decompiler][CFA]") {
+    CheckThreadedFixture(
+        "threaded_concat_reads_only_its_range.luauac",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
+            DecompilerFlags::InferRobloxTypes
+    );
+}
+
+TEST_CASE("A fast call settles no more than its call, so constants across it still route jumps back through the dispatch", "[Decompiler][CFA]") {
+    const auto output = CheckThreadedFixture(
+        "threaded_fastcall_keeps_dispatch_constants.luauac",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
+            DecompilerFlags::InferRobloxTypes
+    );
+    CHECK_FALSE(std::regex_search(output, std::regex{R"(while \w+ ~= 0 do)"}));
+}
+
+TEST_CASE("State body copies keep their line info, so relaid code rolls no loop out of unrelated statements", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_body_copies_keep_line_info.luauac");
+    std::ifstream fixture{FISSION_SOURCE_DIR "/Samples/FuzzFindings/threaded_body_copies_keep_line_info.luauac", std::ios::binary};
+    REQUIRE(fixture);
+    const std::string bytecode{std::istreambuf_iterator<char>(fixture), std::istreambuf_iterator<char>()};
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(
+        bytecode, DecompilerFlags::OptimizeIR | DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK_FALSE(std::regex_search(result.decompilationOutput, std::regex{R"(for \w+ = 15, 16 do)"}));
+}
+
+TEST_CASE("Twin-arm folding survives its signature map growing mid-scan", "[Decompiler][CFA]") {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    std::ifstream fixture{FISSION_SOURCE_DIR "/Samples/FuzzFindings/fold_twin_arms_rehash.luauac", std::ios::binary};
+    REQUIRE(fixture);
+    const std::string bytecode{std::istreambuf_iterator<char>(fixture), std::istreambuf_iterator<char>()};
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(
+        bytecode, DecompilerFlags::OptimizeIR | DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops
+    );
+    CHECK(result.resultCode == DecompileResult::Success);
+}
+
+TEST_CASE("A break tail two arms of an if-chain share is emitted in both", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_shared_break_tail.luauac");
+}
+
+TEST_CASE("A join reached past a dead loop in one arm follows the if", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_join_after_dead_loop_in_arm.luauac");
+}
+
+TEST_CASE("A captured cell survives a return followed by pruned blocks", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_capture_return_before_pruned_blocks.luauac");
+}
+
+TEST_CASE("A while leaving to an enclosing for latch keeps its exit", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_while_exit_through_outer_for_latch.luauac");
+}
+
+TEST_CASE("A sibling back-edge does not overwrite the exit of the latch its header keeps", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_sibling_latch_keeps_header_exit.luauac");
+}
+
+TEST_CASE("An inner loop body jumping to the outer latch continues the outer loop", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_inner_loop_jumps_to_outer_latch.luauac");
+}
+
+TEST_CASE("A loop-carried write into a by-reference capture cell stays the captured local", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_ref_capture_loop_write_keeps_cell.luauac");
+}
+
+TEST_CASE("Several latches into the same outer header all continue the outer loop", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_inner_loop_many_latches_to_outer_header.luauac");
+}
+
+TEST_CASE("The dispatch reroute walk passes arithmetic yielding infinities or NaN", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_reroute_walk_nonfinite_arithmetic.luauac");
+}
+
+TEST_CASE("The dispatch reroute walk decides constant string order tests", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_reroute_walk_string_order.luauac");
+}
+
+TEST_CASE("Inline recovery walks a reconverging phi web in linear time", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_string_order_dispatch_inline_phi_web.luauac");
+}
+
+TEST_CASE("A forward bridge laid out after a shared tail does not count as its back edge", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_sibling_tail_past_forward_bridge.luauac");
+}
+
+TEST_CASE("A back-edge only the loop body reaches is not an enclosing infinite while", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_body_only_latch_not_enclosing_while.luauac");
+}
+
+TEST_CASE("A frozen string upvalue outlives inline recovery growing its parent's constants", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_frozen_string_upvalue_inline_recovery.luauac");
+}
+
+TEST_CASE("With OptimizeIR, a local table only its own field stores reach is dropped with them", "[Decompiler][CheckPending][Optimization]") {
+    const auto source = R"LUA(local function f(n)
+    local t = {}
+    print(n)
+    t.k = 22
+    t[2] = n
+    print(n + 1)
+    t[1] = 5
+    return n + 1
+end
+print(f(1))
+)LUA";
+    const int optimization = GENERATE(1, 2);
+    const auto flags = DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR;
+    const auto output = DecompileWith(source, optimization, 1, flags);
+    INFO(output);
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "= 5"));
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "= 22"));
+    CheckTraceWith(source, optimization, 1, DecompilerFlags::OptimizeIR);
+}
+
+TEST_CASE("With OptimizeIR, a dispatcher whose states add a frozen upvalue threads away", "[Decompiler][CheckPending][Optimization]") {
+    const auto source = R"LUA(local Z = 0 Z = Z
+local function f(x)
+    local s = 1
+    while s ~= 0 do
+        if s == 1 then
+            x = x + 1
+            s = 2 + Z
+        elseif s == 2 then
+            x = x * 2
+            s = 3 - Z
+        elseif s == 3 then
+            x = x - 5
+            s = Z
+        end
+    end
+    return x
+end
+print(f(1), f(2))
+)LUA";
+    const int optimization = GENERATE(1, 2);
+    const auto flags = DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR;
+    const auto output = DecompileWith(source, optimization, 1, flags);
+    INFO(output);
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "while"));
+    CheckTraceWith(source, optimization, 1, DecompilerFlags::OptimizeIR);
+}
+
+TEST_CASE("Nested guards sharing their else fold into and; a veto guard ahead of its own tail folds into or not", "[Decompiler][CheckPending][Conditions]") {
+    const auto source = R"LUA(local log = {}
+local function test(tag, v)
+    log[#log + 1] = tag
+    return v
+end
+local function all(a, b)
+    if test("a", a) then
+        if test("b", b) then
+            return true, 1
+        else
+            return false, "denied"
+        end
+    else
+        return false, "denied"
+    end
+end
+local function veto(a, b)
+    if test("b", b) then
+        return "skip"
+    elseif test("a", a) then
+        return "ok"
+    else
+        return "skip"
+    end
+end
+print(all(true, true), all(true, false), all(false, true), veto(true, false), veto(false, true), veto(false, false), table.concat(log))
+)LUA";
+    const int optimization = GENERATE(0, 1);
+    const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(if test\("a", \w+\) and test\("b", \w+\) then)")));
+    CHECK(std::regex_search(output, std::regex(R"(if test\("b", \w+\) or not test\("a", \w+\) then)")));
+    CheckTraceWith(source, optimization, 1);
+}
+
+TEST_CASE("A numeric loop guarded by a progression of its index steps over just those indices", "[Decompiler][CheckPending][Loops]") {
+    const auto source = R"LUA(local n = select("#", ...)
+local items = {}
+for i = 1, n % 23 + 9 do
+    items[i] = (3 * i + n) % 11 - 5
+end
+local back, odd, middle = {}, {}, {}
+for i = #items, 1, -1 do
+    if (#items - i) % 3 == 0 then
+        back[#back + 1] = items[i]
+    end
+end
+for i = 1, #items do
+    if i % 2 == 1 then
+        odd[#odd + 1] = items[i] * 2
+    end
+end
+for i = 1, #items do
+    if i > 1 and i < #items then
+        middle[#middle + 1] = items[i] + i
+    end
+end
+local grown = {}
+for i = 1, #items do
+    if i % 2 == 0 then
+        items[#items + 1] = i
+        grown[#grown + 1] = #items
+    end
+end
+print(table.concat(back, ","), table.concat(odd, ","), table.concat(middle, ","), table.concat(grown, ","))
+)LUA";
+    const int optimization = GENERATE(0, 1);
+    const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(for \w+ = #\w+, 1, -3 do)")));
+    CHECK(std::regex_search(output, std::regex(R"(for \w+ = 1, #\w+, 2 do)")));
+    CHECK(std::regex_search(output, std::regex(R"(for \w+ = 2, #\w+ - 1 do)")));
+    CHECK(std::regex_search(output, std::regex(R"(% 2 == 0 then)")));
+    CheckTraceWith(source, optimization, 1);
+}
+
+TEST_CASE("A boolean field store on a parameter folds into the test, read at the store as before", "[Decompiler][CheckPending][Conditions]") {
+    const auto source = R"LUA(local function apply(object)
+    local first = object
+    local swap = setmetatable({}, { __index = function() object = { tag = "new" } return "fast" end })
+    if swap.mode == "fast" then
+        object.fast = true
+    else
+        object.fast = false
+    end
+    return first.fast, object.fast
+end
+local function plain(cfg, object)
+    if cfg.mode == "fast" then
+        object.fast = true
+    else
+        object.fast = false
+    end
+    return object
+end
+print(apply({}), plain({ mode = "fast" }, {}).fast, plain({}, { fast = "unset" }).fast)
+)LUA";
+    const int optimization = GENERATE(0, 1);
+    const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(\w+\.fast = \w+\.mode == "fast")")));
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "fast = true"));
+    CheckTraceWith(source, optimization, 1);
+}
+
+TEST_CASE("A pick between proven numbers folds into math.clamp, min, abs and max; an unproven or shadowed value keeps its branches", "[Decompiler][CheckPending][Conditions]") {
+    const auto source = R"LUA(local n = select("#", ...)
+local input = { n % 16 - 5, 12 - n % 4, n % 11, 2 - n % 17, n % 13 - 9, 0, -0, 4.5 }
+local out = {}
+for i, x in ipairs(input) do
+    local clip
+    if x < -3 then
+        clip = -3
+    elseif x > 7 then
+        clip = 7
+    else
+        clip = x
+    end
+    local closer
+    if x < 9 - x then
+        closer = x
+    else
+        closer = 9 - x
+    end
+    local distance
+    if x > 3 then
+        distance = x - 3
+    else
+        distance = 3 - x
+    end
+    local floor
+    if x <= 2 then
+        floor = 0
+    else
+        floor = x - 2
+    end
+    out[i] = tostring(clip) .. " " .. tostring(closer) .. " " .. tostring(distance) .. " " .. tostring(floor)
+end
+local function loose(x)
+    local value
+    if x < 4 then
+        value = x
+    else
+        value = 4
+    end
+    return value
+end
+local x = n
+local x = tostring(n)
+local text
+if x < "5" then
+    text = x
+else
+    text = "5"
+end
+print(table.concat(out, "|"), loose(2), loose(9), text)
+)LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    if (optimization < 2) {
+        CHECK(std::regex_search(output, std::regex(R"(math\.clamp\(\w+, -3, 7\))")));
+        CHECK(std::regex_search(output, std::regex(R"(math\.min\(9 - \w+, \w+\))")));
+        CHECK(std::regex_search(output, std::regex(R"(math\.abs\(\w+ - 3\))")));
+        CHECK(std::regex_search(output, std::regex(R"(math\.max\(\w+ - 2, 0\))")));
+    }
+    CHECK(std::regex_search(output, std::regex(R"(< 4 then)")));
+    CHECK(std::regex_search(output, std::regex(R"(< "5" then)")));
+    CheckTraceWith(source, optimization, 1);
+}
+
+TEST_CASE("A search loop over a sequence of primitives folds into table.find only when every start is an index", "[Decompiler][CheckPending][Loops]") {
+    const auto source = R"LUA(local n = select("#", ...)
+local items = {}
+local target = string.char(97 + n % 9)
+for i = 1, 14 + n % 9 do
+    items[i] = string.char(97 + (i * 5 + n) % 9)
+end
+local function find(from)
+    for i = from, #items do
+        if items[i] == target then
+            return i
+        end
+    end
+    return #items + 1
+end
+local start = 1 + n % #items
+local first = find(start)
+local marks = {}
+for i = 1, 10 + n % 3 do
+    marks[i] = (i + n) % 4 == 0
+end
+local function scan(from)
+    for i = from, #marks do
+        if marks[i] == true then
+            return i
+        end
+    end
+    return 0
+end
+local boxes = {}
+for i = 1, 6 do
+    boxes[i] = { i }
+end
+local function pick(from)
+    for i = from, #boxes do
+        if boxes[i] == boxes[3] then
+            return i
+        end
+    end
+    return -1
+end
+print(first, find(first + 1), find(#items - 4), scan(0), scan(2), pick(1))
+)LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    if (optimization < 2)
+        CHECK(std::regex_search(output, std::regex(R"(return table\.find\(\w+, \w+, \w+\) or #\w+ \+ 1)")));
+    CHECK(std::regex_search(output, std::regex(R"(== true then)")));
+    CHECK(std::regex_search(output, std::regex(R"(== \w+\[3\] then)")));
+    CheckTraceWith(source, optimization, 1);
+}
+
+TEST_CASE("Dropping commuting number annotations stays linear over an obfuscated chain of locals", "[Decompiler][CheckPending][Types]") {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    std::ifstream fixture{std::string{FISSION_SOURCE_DIR "/Samples/FuzzFindings/luraph_checksum_codec_number_guard.luauac"}, std::ios::binary};
+    REQUIRE(fixture);
+    const std::string bytecode{std::istreambuf_iterator<char>(fixture), std::istreambuf_iterator<char>()};
+    Decompiler decompiler{};
+    decompiler.SetDecompileBudget(std::chrono::seconds(20));
+    const auto result = decompiler.DecompileVanillaBytecode(
+        bytecode, DecompilerFlags::AutoNameVariables | DecompilerFlags::OmitFissionComments | DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+}
+
+TEST_CASE("A failed inner test of an or-chain arm still reaches the shared second arm", "[Decompiler][CheckPending][Conditions]") {
+    const auto source = R"LUA(local function check(read)
+    return if (read("local") and (if read("expired") then false else read("trusted")))
+        or (read("shared") and (if read("signed") then read("owner") else nil))
+        then read("accept") else read("reject")
+end
+local function run(values)
+    local log = {}
+    local result = check(function(key)
+        table.insert(log, key)
+        return values[key]
+    end)
+    return tostring(result) .. ":" .. table.concat(log, ",")
+end
+print(run({ reject = false }))
+print(run({ ["local"] = true, trusted = 0, accept = "local" }))
+print(run({ ["local"] = true, expired = true, shared = true, signed = true, owner = "", accept = false }))
+print(run({ ["local"] = 0, trusted = false, shared = true, signed = false, reject = "none" }))
+print(run({ shared = true, signed = true, owner = false, reject = 0 }))
+print(run({ shared = true, signed = true, owner = true }))
+)LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    const int debug = GENERATE(0, 1);
+    CheckTraceWith(source, optimization, debug);
+}
+
+TEST_CASE("A tail shared by an elseif arm and its first branch runs every statement on both paths", "[Decompiler][CheckPending][Conditions]") {
+    const auto source = R"LUA(local function auction(bidders, stop, read)
+    local i, high, winner = 0, 0, nil
+    if #bidders > 0 then
+        repeat
+            i += 1
+            local entry = bidders[i]
+            local bid = entry.amount
+            local price
+            if bid > 0 and read("signed", i) then
+                price = math.max(0, bid - entry.credit)
+            elseif bid < 0 or read("backup", i) then
+                price = entry.credit + entry.cap
+            else
+                read("skip", i)
+                continue
+            end
+            if entry.units > 1 and price > high then
+                high, winner = price, i
+            end
+            if high >= stop then break end
+            read("standing", i, high, winner)
+        until i == #bidders
+    end
+    return high, winner, i
+end
+local log = {}
+local function read(key, ...)
+    table.insert(log, key .. ":" .. table.concat({ ... }, "/"))
+    return key ~= "skip" and (... % 3 ~= 0)
+end
+local bidders = {
+    { amount = 5, credit = 1, cap = 2, units = 2 },
+    { amount = -4, credit = 3, cap = 4, units = 2 },
+    { amount = 7, credit = 2, cap = 1, units = 1 },
+    { amount = 9, credit = 0, cap = 9, units = 3 },
+    { amount = 2, credit = 9, cap = 5, units = 2 },
+}
+print(auction(bidders, 100, read))
+print(auction(bidders, 7, read))
+print(table.concat(log, ","))
+)LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    const int debug = GENERATE(0, 1);
+    CheckTraceWith(source, optimization, debug);
+}
+
+TEST_CASE("A kind name given in a nested block never repeats a name an enclosing block binds", "[Decompiler][CheckPending][Naming]") {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    const auto read = [](const char *name) {
+        std::ifstream fixture{std::string{FISSION_SOURCE_DIR "/Samples/FuzzFindings/"} + name, std::ios::binary};
+        REQUIRE(fixture);
+        return std::string{std::istreambuf_iterator<char>(fixture), std::istreambuf_iterator<char>()};
+    };
+    const auto source = read("kind_names_nested_block_shadow.luau");
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(
+        read("kind_names_nested_block_shadow.luauac"), DecompilerFlags::AutoNameVariables | DecompilerFlags::OmitFissionComments |
+                                                           DecompilerFlags::VanillaEnvironment | DecompilerFlags::RecoverInline |
+                                                           DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    const Luau::CompileOptions options{2, 0};
+    const auto prelude = Luau::compile("", options);
+    const auto original = fuzz::RunLuauTrace(Luau::compile(source, options), prelude);
+    const auto decompiled = fuzz::RunLuauTrace(Luau::compile(result.decompilationOutput, options), prelude);
+    INFO("decompiled:\n" << result.decompilationOutput);
+    REQUIRE(original.status == fuzz::SemTrace::Status::Ok);
+    CHECK(decompiled.status == original.status);
+    CHECK(decompiled.trace == original.trace);
+}
+
+TEST_CASE("A store inside a loop that also builds a closure keeps the local unknown after the loop", "[Decompiler][CheckPending][DeadArms]") {
+    const auto source = R"LUA(local function trackBlock(seed)
+    local acc = seed % 997
+    local captured = {}
+    for outer = 1, 3 do
+        local index = 0
+        local last = 0
+        repeat
+            index += 1
+            local snapshot = outer * 100 + index + acc % 7
+            local closure = function() return snapshot + index + outer end
+            captured[#captured + 1] = closure
+            acc = (acc + snapshot) % 100003
+            if index == 2 then
+                last = closure()
+                continue
+            end
+            if acc % 11 == 0 then
+                last = -snapshot
+                break
+            end
+            acc = (acc + 13) % 100003
+        until snapshot > 400 or index > 5
+        if last ~= 0 and outer > 1 then
+            acc = (acc + last) % 100003
+        end
+    end
+    return acc, #captured
+end
+print(trackBlock(3))
+)LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    CheckTraceWith(source, optimization, 2, DecompilerFlags::OptimizeIR);
+}
+
+TEST_CASE("A threaded counting state machine folds into a numeric for with one exit test", "[Decompiler][CheckPending][Loops]") {
+    const auto source = R"LUA(local function sample(shift, requested)
+    local n = 3 + shift
+    local limit = math.max(1, math.floor(requested))
+    local total = 0
+    local seen = {}
+    local i, v = 0, 0
+    local state = "read"
+    while true do
+        if state == "read" then
+            i += 1
+            v = (i * i + n + 3) % 17
+            seen[i] = v
+            state = "check"
+        elseif state == "check" then
+            if total + v >= 14 then
+                state = "alarm"
+            else
+                state = "review"
+            end
+        elseif state == "review" then
+            if i > 1 and i % 4 == seen[1] % 4 then
+                state = "alarm"
+            else
+                state = "commit"
+            end
+        elseif state == "commit" then
+            total += i * v
+            if i < limit then
+                state = "read"
+            else
+                state = "done"
+            end
+        elseif state == "alarm" then
+            return #seen, total, i, false
+        else
+            return #seen, total, i, true
+        end
+    end
+end
+for shift = 0, 24, 3 do
+    print(sample(shift, shift % 4 + 3))
+end
+print(sample(0, 1), sample(7, 0), sample(2, 0 / 0), sample(5, 2.5))
+)LUA";
+    const int optimization = GENERATE(1, 2);
+    CheckTraceWith(source, optimization, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment);
+    const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex{R"(for (\w+) = 1, \w+ do[\s\S]*if [^\n]* or [^\n]*\n\s*return [^\n]*\1, false)"}));
+    CHECK(output.find("while") == std::string::npos);
+}
+
+TEST_CASE("A loop guarded on its index matching an integer's residue steps over just those indices", "[Decompiler][CheckPending][Loops]") {
+    const auto source = R"LUA(local function run(...)
+    local n = select("#", ...)
+    local items = {}
+    for i = 1, n % 23 do
+        items[i] = (3 * i + n) % 11 - 5
+    end
+    local state = n
+    local picked = {}
+    for i = 1, #items do
+        if (i - 1) % 4 == n % 4 then
+            state += items[i]
+            picked[#picked + 1] = i
+        end
+    end
+    for i = 1, #items do
+        if (i + 1) % 3 == n % 3 then
+            state = state * 2 + i
+        end
+    end
+    local half = n / 2
+    for i = 1, #items do
+        if (i - 1) % 4 == half % 4 then
+            state -= i
+        end
+    end
+    return state, table.concat(picked, ",")
+end
+for count = 0, 30, 3 do
+    print(run(table.unpack({}, 1, count)))
+end
+)LUA";
+    const int optimization = GENERATE(0, 1, 2);
+    CheckTraceWith(source, optimization, 1);
+    const auto output = DecompileWith(source, optimization, 1, static_cast<DecompilerFlags>(0));
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex{R"(for \w+ = \w+ % 4 \+ 1, #\w+, 4 do)"}));
+    CHECK(std::regex_search(output, std::regex{R"(for \w+ = \(\w+ \+ 1\) % 3 \+ 1, #\w+, 3 do)"}));
+    CHECK(std::regex_search(output, std::regex{R"(% 4 == \w+ % 4)"}));
+}
+
+TEST_CASE("A search over fresh tables that are only ever compared folds into table.find", "[Decompiler][CheckPending][Loops]") {
+    const auto source = R"LUA(local function run(...)
+    local n = select("#", ...)
+    local tokens = { {}, {}, {} }
+    local items = {}
+    local target = tokens[n % 3 + 1]
+    for i = 1, 14 + n % 9 do
+        items[i] = tokens[(i * i + n) % 3 + 1]
+    end
+    local function find(from)
+        for i = from, #items do
+            if items[i] == target then
+                return i
+            end
+        end
+        return #items + 1
+    end
+    return find(1), find(#items - 4)
+end
+for count = 0, 12 do
+    print(run(table.unpack({}, 1, count)))
+end
+)LUA";
+    const auto escaped = R"LUA(local function run(...)
+    local n = select("#", ...)
+    local tokens = { {}, {}, {} }
+    local items = {}
+    local target = tokens[n % 3 + 1]
+    for i = 1, 14 + n % 9 do
+        items[i] = tokens[(i * i + n) % 3 + 1]
+    end
+    setmetatable(target, { __eq = function() return true end })
+    local function find(from)
+        for i = from, #items do
+            if items[i] == target then
+                return i
+            end
+        end
+        return #items + 1
+    end
+    return find(1), find(#items - 4)
+end
+for count = 0, 12 do
+    print(run(table.unpack({}, 1, count)))
+end
+)LUA";
+    const int optimization = GENERATE(0, 1);
+    CheckTraceWith(source, optimization, 1);
+    CheckTraceWith(escaped, optimization, 1);
+    const auto output = DecompileWith(source, optimization, 1, static_cast<DecompilerFlags>(0));
+    INFO(output);
+    CHECK(output.find("return table.find(") != std::string::npos);
+    const auto kept = DecompileWith(escaped, optimization, 1, static_cast<DecompilerFlags>(0));
+    INFO(kept);
+    CHECK(kept.find("table.find") == std::string::npos);
+}
+
+TEST_CASE("An unread local written over an expression temporary's register is declared, not assigned", "[Decompiler][CheckPending][Naming]") {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    std::ifstream fixture{std::string{FISSION_SOURCE_DIR "/Samples/FuzzFindings/dead_local_in_temp_register.luau"}, std::ios::binary};
+    REQUIRE(fixture);
+    const std::string source{std::istreambuf_iterator<char>(fixture), std::istreambuf_iterator<char>()};
+    const Luau::CompileOptions compiled{0, 0};
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(
+        Luau::compile(source, compiled), DecompilerFlags::AutoNameVariables | DecompilerFlags::OmitFissionComments | DecompilerFlags::VanillaEnvironment |
+                                             DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO("decompiled:\n" << result.decompilationOutput);
+    CHECK(std::regex_search(result.decompilationOutput, std::regex{R"((local|const) \w+ = 1\.5 \+ 10\n)"}));
+    const Luau::CompileOptions options{1, 0};
+    const auto prelude = Luau::compile("", options);
+    const auto original = fuzz::RunLuauTrace(Luau::compile(source, options), prelude);
+    const auto decompiled = fuzz::RunLuauTrace(Luau::compile(result.decompilationOutput, options), prelude);
+    REQUIRE(original.status == fuzz::SemTrace::Status::Ok);
+    CHECK(decompiled.status == original.status);
+    CHECK(decompiled.trace == original.trace);
+}
+
+TEST_CASE("A threaded counter loop stays one loop, and a counted repeat with a literal bound is a numeric for", "[Decompiler][CheckPending][Loops]") {
+    const auto early = R"LUA(local function run(n)
+    local state = 1
+    local acc = n
+    local i = 0
+    while state ~= 0 do
+        if state == 1 then
+            i += 1
+            acc += i * 2
+            if i >= 5 or acc > 30 then
+                state = 9
+            else
+                state = 1
+            end
+        elseif state == 9 then
+            state = 0
+        end
+    end
+    return acc, i
+end
+for n = 0, 40, 7 do
+    print(run(n))
+end
+)LUA";
+    const auto exits = R"LUA(local function run(n)
+    local state = 2
+    local acc = n + 1
+    local step = 0
+    while state ~= 0 do
+        if state == 2 then
+            step += 1
+            acc *= 3
+            if acc > 500 then
+                state = 40
+            else
+                state = 3
+            end
+        elseif state == 3 then
+            acc += 20
+            if step >= 3 then
+                state = 41
+            else
+                state = 2
+            end
+        elseif state == 40 then
+            acc -= 1
+            state = 0
+        elseif state == 41 then
+            acc -= 2
+            state = 0
+        end
+    end
+    print("live", acc, step)
+    return acc
+end
+for n = 0, 30, 6 do
+    print(run(n))
+end
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment;
+    CheckTraceWith(early, 1, 1, flags);
+    CheckTraceWith(exits, 1, 1, flags);
+    const auto first = DecompileWith(early, 1, 1, flags);
+    INFO(first);
+    CHECK(std::regex_search(first, std::regex{R"(repeat\n[\s\S]*until \w+ >= 5 or)"}));
+    CHECK_FALSE(std::regex_search(first, std::regex{R"(\bif \w+)"}));
+    const auto second = DecompileWith(exits, 1, 1, flags);
+    INFO(second);
+    CHECK(std::regex_search(second, std::regex{R"(for (\w+) = 1, 3 do[\s\S]*print\("live", \w+, \1\)[\s\S]*end[\s\S]*print\("live", \w+, 3\))"}));
+}
+
+TEST_CASE("A loop bound in a register an expression later targets stays a literal, and a counter declared ahead of its loop is a local", "[Decompiler][CheckPending][Loops]") {
+    const auto source = R"LUA(local function f(a, b, t)
+    local c = -#tostring(b)
+    t[(a - (if b <= 64 then (if a ~= a then a else 5) else 10)) % 5 + 1] = c
+    for s = 0, 3, 2 do
+        local fence = 0
+        while true do
+            fence += 1
+            if fence > 3 then
+                break
+            end
+            c, a = ((if c <= s then b else b) or 100) - t.x, (t[a] ~= nil and #t or c)
+        end
+    end
+    return c, a, b
+end
+print(f(3, 4, { x = 1 }))
+print(f(100, 2, { 1, 2, x = 7 }))
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment;
+    CheckTraceWith(source, 2, 1, flags);
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex{R"(local (\w+) = 0\n\s*while true do\n\s*\1 \+= 1\n\s*if \1 > 3 then\n\s*break)"}));
+    CHECK_FALSE(std::regex_search(output, std::regex{R"(local \w+ = 3\b)"}));
+}
+
+TEST_CASE("A builtin call ahead of a later argument's nested builtin call still renders inline", "[Decompiler][CheckPending][Inlining]") {
+    const auto source = R"LUA(local function recover(data, offset, label, key)
+    return string.lower(label), math.max(buffer.readi8(data, offset), -math.abs(key))
+end
+print(recover(buffer.create(4), 0, "A", 3))
+print(pcall(recover, nil, 0, "A", 3))
+)LUA";
+    for (const int optimization : {1, 2}) {
+        CheckTraceWith(source, optimization, 1, DecompilerFlags::AutoNameVariables);
+        const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::AutoNameVariables);
+        INFO(output);
+        CHECK(std::regex_search(output, std::regex{R"(return string\.lower\(\w+\), math\.max\(buffer\.readi8\(\w+, \w+\), -math\.abs\(\w+\)\))"}));
+    }
+}
+
+TEST_CASE("A swap temporary reused by an or-expression copied into a local stays one local, not a scoped block per swap", "[Decompiler][CheckPending][Locals]") {
+    const auto source = R"LUA(local function crunch(flag, seed)
+    local a, b, c, d = seed, seed + 1, seed * 2, 0
+    if flag then
+        c = c ~= 7049 and c or c + 1 a, b = b, a + 9352 c = c ~= 8396 and c or c + 1 d = d + (a - b) // 53
+        a, b = b, a + 5884 d = d + (a - b) // 33 a, b = b, a + 5791 a, b = b, a + 9139 c = c ~= 5945 and c or c + 1
+    end
+    return a, b, c, d
+end
+print(crunch(true, 3), crunch(false, 4))
+)LUA";
+    CheckTraceWith(source, 1, 1, DecompilerFlags::AutoNameVariables);
+    const auto output = DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables);
+    INFO(output);
+    CHECK_FALSE(std::regex_search(output, std::regex{R"(\n\s*do\n)"}));
+}
+
+TEST_CASE("A boolean diamond merging into a repeat loop's head is the value the loop tests", "[Decompiler][Lifter]") {
+    CheckThreadedFixture(
+        "bool_diamond_into_repeat_header.luauac",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
+            DecompilerFlags::InferRobloxTypes
+    );
+}
+
+TEST_CASE("A loop a threaded jump enters past its head gets a copy of what that entry runs", "[Decompiler][CFA]") {
+    CheckThreadedFixture(
+        "threaded_loop_second_entry_split.luauac",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
+            DecompilerFlags::InferRobloxTypes
+    );
+}
+
+TEST_CASE("A latch recorded with another loop's exit still closes the loop its header heads", "[Decompiler][Lifter]") {
+    CheckThreadedFixture(
+        "threaded_five_state_web_split.luauac",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
+            DecompilerFlags::InferRobloxTypes
+    );
+}
+
+TEST_CASE("A jump past a junk test the walk recomputes is not routed back through its body", "[Decompiler][CFA]") {
+    CheckThreadedFixture(
+        "threaded_junk_test_not_a_dispatch.luauac",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
+            DecompilerFlags::InferRobloxTypes
+    );
+}
+
+static constexpr auto kBenchFlags =
+    DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes;
+
+TEST_CASE("Two fresh tables compare unequal, so a guard on them folds", "[Decompiler][CFA]") {
+    CheckThreadedFixture("cfa_fresh_tables_compare_unequal.luauac", kBenchFlags);
+}
+
+TEST_CASE("A guard on values that differ by path still folds where every path decides it alike", "[Decompiler][CFA]") {
+    CheckThreadedFixture("cfa_phi_guard_range_join.luauac", kBenchFlags);
+}
+
+TEST_CASE("A numeric for loop leaves the guards above its registers known", "[Decompiler][CFA]") {
+    CheckThreadedFixture("cfa_guard_survives_numeric_loop.luauac", kBenchFlags);
+}
+
+TEST_CASE("A peeled copy of a loop header ahead of the loop jumps to the header instead", "[Decompiler][CFA]") {
+    CheckThreadedFixture("cfa_peeled_loop_header_rejoins.luauac", kBenchFlags);
+}
+
+TEST_CASE("What only fed folded junk tests is dropped with them", "[Decompiler][CFA]") {
+    const auto output = CheckThreadedFixture("cfa_junk_test_operands_dropped.luauac", kBenchFlags);
+    CHECK_FALSE(std::regex_search(output, std::regex{R"(= not \w+|= #\w+\n)"}));
+}
+
+TEST_CASE("An inner loop that sets a flag and jumps back to the outer test of it leaves both loops", "[Decompiler][CFA]") {
+    CheckThreadedFixture("cfa_flag_exit_from_inner_loop.luauac", kBenchFlags);
+}
+
+TEST_CASE("A local declared with a length and later given a table keeps a constant-led product in order at O2", "[Decompiler][Types]") {
+    CheckThreadedFixture("o2_commuted_product_initializer_typed.luauac", kBenchFlags);
+}
+
+TEST_CASE("Two conditional back edges into one header each keep their exit", "[Decompiler][CFA]") {
+    CheckThreadedFixture("cfa_two_conditional_latches.luauac", kBenchFlags);
+}
+
+TEST_CASE("A jump to the outer loop's back edge leaves a while-true wrap through a flag", "[Decompiler][CFA]") {
+    CheckThreadedFixture("cfa_flag_continue_out_of_while_true_wrap.luauac", kBenchFlags);
+}
+
+TEST_CASE("A loop whose only way out returns keeps the return, and a copied walk stops at its own merge", "[Decompiler][CFA]") {
+    CheckThreadedFixture("cfa_return_only_exit_and_shared_trailer.luauac", kBenchFlags);
+}
+
+TEST_CASE("A test whose false edge runs through constant tests past the enclosing merge stays an if", "[Decompiler][CFA]") {
+    CheckThreadedFixture("cfa_or_chain_else_past_outer_merge.luauac", kBenchFlags);
+}
+
+TEST_CASE("A jump into a state body routes back through a dispatch whose concatenation temporaries are dead there", "[Decompiler][CFA]") {
+    CheckThreadedFixture("cfa_reroute_past_concat_temporaries.luauac", kBenchFlags);
+}
+
+TEST_CASE("A jump into a state body routes back through loop-head junk that concatenates a known upvalue", "[Decompiler][CFA]") {
+    CheckThreadedFixture("cfa_reroute_past_upvalue_concat_junk.luauac", kBenchFlags);
+}
+
+TEST_CASE("An if whose arm opens an infinite loop takes no merge from inside that loop", "[Decompiler][CFA]") {
+    CheckThreadedFixture("cfa_if_merge_not_inside_arm_loop.luauac", kBenchFlags);
+}
+
+TEST_CASE("A captured cell its loop header carries into the next lap is not a per-iteration local", "[Decompiler][Lifter]") {
+    CheckThreadedFixture("threaded_captured_cell_carried_by_header.luauac", kBenchFlags);
+}
+
+TEST_CASE("Threading that closes a loop through an inner loop's exit is undone", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_latch_through_inner_loop_exit.luauac", kBenchFlags);
+}
+
+TEST_CASE("A dispatch walk never lands partway round a junk loop it is not in", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_walk_lands_mid_junk_loop.luauac", kBenchFlags);
+}
+
+TEST_CASE("A never-run numeric for skipping onto another loop's latch jumps to that latch", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_never_run_skip_onto_outer_latch.luauac", kBenchFlags);
+}
+
+TEST_CASE("A for skip threaded onto an enclosing loop's FORNLOOP lands on that latch, not past it", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_never_run_skip_onto_sibling_register_latch.luauac", kBenchFlags);
+}
+
+TEST_CASE("A threaded loop whose header has no test still breaks out through its one exit", "[Decompiler][CFA]") {
+    CheckThreadedFixture("threaded_test_free_header_keeps_loop_exit.luauac", kBenchFlags);
+}
+
+TEST_CASE("Deep pruning keeps a repeat body's local its until reads", "[Decompiler][DeadArmPruner]") {
+    CheckThreadedFixture("deep_prune_repeat_local_read_by_until.luauac", kBenchFlags);
+}
+
+TEST_CASE("Deep pruning drops locals and junk tables nothing reads once dead tests go", "[Decompiler][DeadArmPruner]") {
+    const auto out = CheckThreadedFixture("deep_prune_store_only_local_frees_dead_loop.luauac", kBenchFlags);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\n\s*for\b)")));
+    CHECK(out.find("+ 67") == std::string::npos);
+}
+
+TEST_CASE("Deep pruning evaluates a stored value against what was stored before it", "[Decompiler][DeadArmPruner]") {
+    const auto out = CheckThreadedFixture("deep_prune_store_reads_values_stored_before_it.luauac", kBenchFlags);
+    CHECK(out.find("rlb-dead-359") == std::string::npos);
+}
+
+TEST_CASE("Deep pruning repeats its block sweeps until neither frees more", "[Decompiler][DeadArmPruner]") {
+    const auto out = CheckThreadedFixture("deep_prune_passes_repeat_until_settled.luauac", kBenchFlags);
+    CHECK(out.find("9937") == std::string::npos);
+}
+
+TEST_CASE("Deep pruning tells a local from a same-named one declared further in", "[Decompiler][DeadArmPruner]") {
+    const auto out = CheckThreadedFixture("deep_prune_register_named_shadow_locals.luauac", kBenchFlags);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\n\s*while\b)")));
+}
+
+TEST_CASE("Deep pruning drops a declared value a store replaces before anything reads it", "[Decompiler][DeadArmPruner]") {
+    const auto out = CheckThreadedFixture("deep_prune_declared_value_overwritten_unread.luauac", kBenchFlags);
+    CHECK(out.find("42, 46, 68") == std::string::npos);
+}
+
+TEST_CASE("Deep pruning decides a test in an arm on values its enclosing block set", "[Decompiler][DeadArmPruner]") {
+    const auto out = CheckThreadedFixture("deep_prune_arm_reads_enclosing_values.luauac", kBenchFlags);
+    CHECK(out.find("* 242 + 463") == std::string::npos);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(for \w+ = 1 - )")));
+}
+
+TEST_CASE("Deep pruning reads a loop body's untouched locals from before the loop", "[Decompiler][DeadArmPruner]") {
+    const auto out = CheckThreadedFixture("deep_prune_loop_body_reads_entry_values.luauac", kBenchFlags);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\n\s*(while|if)\b)")));
+}
+
+TEST_CASE("A state register reused for junk math on constants is no surviving dispatch", "[Decompiler][CFA]") {
+    const auto out = CheckThreadedFixture("cfa_state_register_junk_math_not_dispatch.luauac", kBenchFlags);
+    CHECK(out.find("< 67 do") == std::string::npos);
+}
+
+TEST_CASE("Deep pruning runs a repeat that exits on entry as part of its block", "[Decompiler][DeadArmPruner]") {
+    const auto out = CheckThreadedFixture("deep_prune_single_pass_repeat_joins_block.luauac", kBenchFlags);
+    CHECK(out.find("== 48946") == std::string::npos);
+}
+
+TEST_CASE("Deep pruning unrolls a dispatch loop whose condition reads the state", "[Decompiler][DeadArmPruner]") {
+    const auto out = CheckThreadedFixture("deep_prune_state_loop_condition_unrolls.luauac", kBenchFlags);
+    CHECK(out.find("12730") == std::string::npos);
+}
+
+TEST_CASE("A dispatcher threads past junk tests on constants and junk or-conditions", "[Decompiler][ControlFlowAnalyzer]") {
+    const auto out = CheckThreadedFixture("cfa_dispatch_threads_past_constant_junk_tests.luauac", kBenchFlags);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\bwhile\b)")));
+}
+
+TEST_CASE("Deep pruning drops junk tables an arm stores into locals from outside it", "[Decompiler][DeadArmPruner]") {
+    const auto out = CheckThreadedFixture("cfa_dispatch_threads_past_constant_junk_tests.luauac", kBenchFlags);
+    CHECK(out.find("98 - i") == std::string::npos);
+    CHECK(out.find("= 75") == std::string::npos);
+}
+
+TEST_CASE("Deep pruning folds a loop's test local into its while once the junk reusing it goes", "[Decompiler][DeadArmPruner]") {
+    const auto out = CheckThreadedFixture("deep_prune_loop_test_local_folds_into_while.luauac", kBenchFlags);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\bif not \w+ then\s+break\b)")));
+}
+
+static void CheckModuleFixture(const char *name, const char *driver) {
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    std::ifstream fixture{std::string{FISSION_SOURCE_DIR "/Samples/FuzzFindings/"} + name, std::ios::binary};
+    REQUIRE(fixture);
+    const std::string bytecode{std::istreambuf_iterator<char>(fixture), std::istreambuf_iterator<char>()};
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, kBenchFlags | DecompilerFlags::OmitFissionComments | DecompilerFlags::VanillaEnvironment);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{2, 0}, "", driver);
+}
+
+TEST_CASE("A copy chain read in another block renders before the copied register is reassigned", "[Decompiler][Inlining]") {
+    CheckModuleFixture(
+        "ssa_copy_chain_across_blocks_reads_rebound_register.luauac",
+        R"(local m = __integration_subject(); for _, n in { 5, 1, -2 } do print(m.classify(n, {}, "")) end)"
+    );
+}
+
+TEST_CASE("A copy of a copy renders before a later write to the captured local it reads", "[Decompiler][Inlining]") {
+    integration_test::Check(R"(local function tally(n, xs)
+    local count = n
+    local function bump(k)
+        count += k or 1
+        return count
+    end
+    bump(2)
+    count = count * 10
+    local after = bump()
+    return count, after, bump(#xs)
+end
+return tally)", "local f = __integration_subject(); print(f(1, {1, 2})); print(f(4, {}))");
+}
+
+TEST_CASE("Renaming a call's local declaration leaves the outer binding its arguments read", "[Decompiler][Renaming]") {
+    CheckModuleFixture(
+        "ssa_renamer_keeps_outer_read_in_call_declaration.luauac",
+        R"(local m = __integration_subject(); print(m.nearest(1, { 5 }, "")); print(m.nearest(6, { 4, 6, 6, 1, 3, 9, 12 }, "")))"
+    );
 }

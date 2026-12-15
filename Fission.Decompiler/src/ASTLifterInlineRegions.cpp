@@ -8,6 +8,8 @@
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 
+#include <cstring>
+
 void ASTLifter::StampInlineSources(std::vector<std::shared_ptr<Statement>> &statements) {
     const auto &lifted = *m_currentFunction->lpLiftedFunction;
     const auto at = [](const std::vector<int32_t> &table, int32_t pc, int32_t fallback) {
@@ -21,8 +23,18 @@ void ASTLifter::StampInlineSources(std::vector<std::shared_ptr<Statement>> &stat
             rebuilt.push_back(std::move(statement));
             continue;
         }
-        if (statement->originPc >= 0)
+        if (statement->originPc >= 0) {
             statement->inlineSource = at(lifted.inlineOrigin, statement->originPc, -1);
+            const auto *function = lifted.lpDeserialized;
+            if (const auto pc = static_cast<size_t>(statement->originPc); function && !function->lineinfo.empty() && pc < function->abslineinfoOffset) {
+                const size_t offset = function->abslineinfoOffset + (pc >> function->linegaplog2) * sizeof(int);
+                if (offset + sizeof(int) <= function->lineinfo.size() && pc < function->lineinfo.size()) {
+                    int base = 0;
+                    std::memcpy(&base, function->lineinfo.data() + offset, sizeof(int));
+                    statement->sourceLine = base + function->lineinfo[pc];
+                }
+            }
+        }
         ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { StampInlineSources(body); });
         const int32_t call = at(lifted.recoveredCallAt, statement->originPc, -1);
         if (call >= 0 && call != lastCall && m_inlineSources) {

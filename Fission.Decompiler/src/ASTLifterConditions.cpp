@@ -86,8 +86,13 @@ std::optional<ASTLifter::BoolMaterialization> ASTLifter::DetectBooleanMaterializ
     if (bF == bT)
         return std::nullopt; // not a true/false split; leave it alone.
 
-    // The merge must be entered only from the two loads, so that `reg` is provably the diamond's boolean.
-    if (mIdx >= blocks.size() || std::set<uint32_t>(blocks[mIdx].predecessors.begin(), blocks[mIdx].predecessors.end()) != std::set<uint32_t>{tIdx, fIdx})
+    // The merge must be entered only from the two loads, so that `reg` is provably the diamond's boolean; a loop the merge
+    // heads comes back to it from inside, past the diamond
+    if (mIdx >= blocks.size() ||
+        std::ranges::count_if(blocks[mIdx].predecessors, [&](uint32_t pred) { return pred == tIdx || pred == fIdx; }) != 2 ||
+        std::ranges::any_of(blocks[mIdx].predecessors, [&](uint32_t pred) {
+            return pred != tIdx && pred != fIdx && !BlockDominates(static_cast<int32_t>(mIdx), static_cast<int32_t>(pred));
+        }))
         return std::nullopt;
     if (!build)
         return BoolMaterialization{nullptr, mIdx};
@@ -178,6 +183,9 @@ void ASTLifter::HoistPhiLocals(
 
     for (const auto &phi : mergeBlock.phiNodes) {
         if (phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register)
+            continue;
+        // without debug locals every arm write of a register shares its name; a merge nothing reads joins none of them
+        if (m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() && !m_livePhis.contains(&phi))
             continue;
 
         int32_t reg = phi.operands[0].value.reg;
@@ -381,8 +389,19 @@ ASTLifter::SharedTailRegion(uint32_t start, uint32_t stop, size_t maxInstruction
     }
     if (!singleEntry)
         return region;
+    // a block that rejoins the stop (or leaves the loop) must be entered only through the region; one whose every path ends in a
+    // return is copied wherever it is reached, as a shared return is
+    boost::unordered_flat_set<uint32_t> rejoins;
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (const uint32_t id : region)
+            if (!rejoins.contains(id) && std::ranges::any_of(blocks[id].successors, [&](uint32_t successor) {
+                    return successor == stop || successor == loopExit || IsInnermostLoopLatch(successor) || rejoins.contains(successor);
+                }))
+                grew = rejoins.insert(id).second || grew;
+    }
     for (const uint32_t id : region)
-        if (id != start)
+        if (id != start && rejoins.contains(id))
             for (const uint32_t predecessor : blocks[id].predecessors)
                 if (!inRegion.contains(predecessor))
                     return std::nullopt;
@@ -481,9 +500,10 @@ bool ASTLifter::IsInnermostLoopLatch(uint32_t blockId) const {
     if (std::ranges::find(latch.successors, loopExit) != latch.successors.end())
         return true;
     // A `while`/`repeat` latch jumps back to its header, but records the same exit as the header.
-    if (latch.loopExit.has_value())
-        return *latch.loopExit == loopExit;
-    if (latch.loopHeader.has_value() && *latch.loopHeader < blocks.size())
+    if (latch.loopExit.has_value() && *latch.loopExit == loopExit)
+        return true;
+    // a latch recorded with another loop's exit closes the loop its header heads only where a copied tail ends
+    if (latch.loopHeader.has_value() && *latch.loopHeader < blocks.size() && (!latch.loopExit.has_value() || m_latchByHeader))
         return blocks[*latch.loopHeader].loopExit == loopExit;
     return false;
 }
@@ -1062,9 +1082,16 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
         if (result < 0 && loopJumpsExit && onlyLeavesRegion(branchA) != onlyLeavesRegion(branchB)) {
             // ascending over everything either arm reaches; the forward reach from A grows in id order as it is asked
             // the fallthrough arm is the `then` body, never the join
+            // a block inside a loop neither arm is in is entered through that loop's header, so it is no join of theirs
+            const auto insideForeignLoop = [&](uint32_t id) {
+                const auto armIn = [&](uint32_t arm, uint32_t loop) { return arm < m_loopsOfBlock.size() && std::ranges::contains(m_loopsOfBlock[arm], loop); };
+                return id < m_loopsOfBlock.size() && std::ranges::any_of(m_loopsOfBlock[id], [&](uint32_t loop) {
+                           return loop < m_loops.size() && m_loops[loop].header != id && !armIn(branchA, loop) && !armIn(branchB, loop);
+                       });
+            };
             for (uint32_t cur = (std::min)(branchA, branchB); cur < blocks.size(); ++cur)
-                if ((visited.contains(cur) || reachedFromA(cur)) && cur != branchB && !witnessFails(cur, branchB) && postDominates(cur, branchA) &&
-                    postDominates(cur, branchB)) {
+                if ((visited.contains(cur) || reachedFromA(cur)) && cur != branchB && !insideForeignLoop(cur) && !witnessFails(cur, branchB) &&
+                    postDominates(cur, branchA) && postDominates(cur, branchB)) {
                     result = static_cast<int32_t>(cur);
                     break;
                 }
@@ -1369,6 +1396,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
             info.bodyIdx = body;
             info.elseIdx = next;
             info.chainBlocks = {headerId};
+            info.passedBlocks.assign(skipped.begin(), skipped.end());
             if (!build)
                 return info;
             info.condition = LiftCondition(head.lpTail);

@@ -53,7 +53,7 @@ namespace fuzz {
             return;
         done = true;
         for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
-            if (std::strncmp(flag->name, "Luau", 4) == 0)
+            if (std::strncmp(flag->name, "Luau", 4) == 0 || std::strncmp(flag->name, "DebugLuauUserDefinedClasses", 27) == 0)
                 flag->value = true;
     }
 
@@ -67,40 +67,16 @@ namespace fuzz {
         return !bc.empty() && bc[0] != '\0';
     }
 
-    // flatten every function's opcode stream depth-first; nullopt if it does not compile/lift.
-    inline std::optional<std::vector<LiftedOperation>> LiftOpcodes(const std::string &source) {
-        std::string bc;
-        if (!LuauCompiles(source, &bc))
-            return std::nullopt;
-        try {
-            Deserializer des{};
-            auto d = des.Deserialize(bc);
-            if (!d || d->functions.empty())
-                return std::nullopt;
-            Fission::InstructionDecoder decoder{};
-            BytecodeLifter lifter{&decoder};
-            const LiftedFunction lifted = lifter.LiftDeserializedBytecode(*d);
-            std::vector<LiftedOperation> ops;
-            std::function<void(const LiftedFunction &)> walk = [&](const LiftedFunction &f) {
-                for (const auto &inst : f.instructions)
-                    ops.push_back(inst.operation);
-                for (const auto &sub : f.subfunctions)
-                    walk(sub);
-            };
-            walk(lifted);
-            return ops;
-        } catch (...) {
-            return std::nullopt;
-        }
-    }
+    struct LiftTraces {
+        // every function's opcode stream depth-first
+        std::vector<LiftedOperation> ops;
+        // The lookups, stores and calls in order, per function depth-first. Register traffic, constants and jumps
+        // legitimately differ; an import chain counts as one index per link past its root, a method lookup as an
+        // index, and stores that populate a constructor before anything can observe it are skipped.
+        std::vector<char> effects;
+    };
 
-    // The lookups, stores and calls of the compiled program in order, per function depth-first. Register traffic,
-    // constants and jumps legitimately differ; an import chain counts as one index per link past its root, a
-    // method lookup as an index, and stores that populate a constructor before anything can observe it are skipped.
-    inline std::optional<std::vector<char>> EffectTrace(const std::string &source) {
-        std::string bc;
-        if (!LuauCompiles(source, &bc))
-            return std::nullopt;
+    inline std::optional<LiftTraces> TraceBytecode(const std::string &bc) {
         try {
             Deserializer des{};
             auto d = des.Deserialize(bc);
@@ -109,10 +85,12 @@ namespace fuzz {
             Fission::InstructionDecoder decoder{};
             BytecodeLifter lifter{&decoder};
             const LiftedFunction lifted = lifter.LiftDeserializedBytecode(*d);
-            std::vector<char> trace;
+            LiftTraces traces;
+            std::vector<char> &trace = traces.effects;
             std::function<void(const LiftedFunction &)> walk = [&](const LiftedFunction &f) {
                 std::array<bool, 256> fresh{};
                 for (const auto &inst : f.instructions) {
+                    traces.ops.push_back(inst.operation);
                     const auto reg = [&](size_t i) { return inst.operands.size() > i ? inst.operands[i].value.reg & 0xff : 0; };
                     switch (inst.operation) {
                     case LiftedOperation::GETIMPORT:
@@ -161,10 +139,22 @@ namespace fuzz {
                     walk(sub);
             };
             walk(lifted);
-            return trace;
+            return traces;
         } catch (...) {
             return std::nullopt;
         }
+    }
+
+    inline std::optional<LiftTraces> TraceSource(const std::string &source) {
+        std::string bc;
+        if (!LuauCompiles(source, &bc))
+            return std::nullopt;
+        return TraceBytecode(bc);
+    }
+
+    inline std::optional<std::vector<LiftedOperation>> LiftOpcodes(const std::string &source) {
+        auto traces = TraceSource(source);
+        return traces ? std::optional{std::move(traces->ops)} : std::nullopt;
     }
 
     // Run the pipeline stage-by-stage, returning the stage name that threw, or nullptr if all
@@ -245,6 +235,16 @@ namespace fuzz {
             return r;
         }
         return r;
+    }
+
+    inline DecompiledOut DecompileBytecode(const std::string &bytecode) {
+        Decompiler decompiler{};
+        try {
+            auto result = decompiler.DecompileVanillaBytecode(bytecode, decompileFlags);
+            return {result.resultCode, std::move(result.decompilationOutput)};
+        } catch (...) {
+            return {DecompileResult::FailedToDecompile, {}};
+        }
     }
 
     struct GeneratedNames {

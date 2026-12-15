@@ -7,6 +7,7 @@
 #include "Decompiler.hpp"
 #include "IntegrationTestSupport.hpp"
 #include <catch2/catch_test_macros.hpp>
+#include <regex>
 #include <string>
 
 namespace RecycledRegisterDeclarations {
@@ -157,4 +158,32 @@ print("global-delta", table.concat(changed, ","))
             environment
         );
     }
+    // O1 hands `character`'s register to `distance` once nothing reads it, though `distance` opens in a nested arm
+    static const char *kNestedArmReuse = R"(
+        local function closest(list, origin, maxDistance)
+            local best, bestDistance = nil, maxDistance
+            for _, item in ipairs(list) do
+                local character = item.character
+                local root = character and character.root
+                if root then
+                    local distance = math.abs(root.x - origin)
+                    if distance < bestDistance then
+                        bestDistance = distance
+                        best = item
+                    end
+                end
+            end
+            return best, bestDistance
+        end
+        local best, distance = closest({ { character = { root = { x = 3 } } }, { character = false }, { character = { root = { x = 9 } } } }, 5, 100)
+        print(best.character.root.x, distance)
+    )";
+
+    TEST_CASE("a local a nested arm opens in a dead local's register is a new binding") {
+        const auto output = DecompileWithFlags(kNestedArmReuse, 1, 0, static_cast<DecompilerFlags>(0));
+        INFO("decompiled:\n" << output);
+        CHECK(std::regex_search(output, std::regex(R"((local|const) \w+ = math\.abs\()")));
+    }
+
+    TEST_CASE("the nested arm's new binding keeps behaviour") { integration_test::Check(kNestedArmReuse); }
 } // namespace RecycledRegisterDeclarations

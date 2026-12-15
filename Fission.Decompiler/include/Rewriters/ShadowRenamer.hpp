@@ -12,6 +12,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -32,6 +33,7 @@ class ShadowRenamer {
     };
     // every rename applied so far, in order; a cached set replays the ones after it so it never misses a name
     std::vector<std::pair<std::string, std::string>> m_renames;
+    std::unordered_map<const Identifier *, std::string> m_parameterNames;
     boost::unordered_node_map<const Statement *, Renamable> m_renamable;
 
     // what RenameInStatement could rewrite in `statement`: a superset, so a statement without the name is left alone
@@ -134,6 +136,16 @@ class ShadowRenamer {
     static bool Rebinds(const std::shared_ptr<Statement> &statement, const std::string &name) {
         if (const auto function = NodeCast<FunctionDeclarationNode>(statement))
             return function->bIsLocalDeclaration && function->functionName == name;
+        const auto bindsResult = [&](const std::vector<std::shared_ptr<Expression>> &rets) {
+            return std::ranges::any_of(rets, [&](const std::shared_ptr<Expression> &result) {
+                const auto identifier = NodeCast<IdentifierExpressionNode>(result);
+                return identifier && identifier->identifier && identifier->identifier->name == name;
+            });
+        };
+        if (const auto call = NodeCast<CallExpressionNode>(AsExpression(statement)); call && call->bIsLocalDeclaration)
+            return bindsResult(call->rets);
+        if (const auto call = NodeCast<NameCallExpressionNode>(AsExpression(statement)); call && call->bIsLocalDeclaration)
+            return bindsResult(call->rets);
         const auto declaration = NodeCast<VariableDeclarationNode>(statement);
         const auto identifier = declaration ? NodeCast<IdentifierExpressionNode>(declaration->identifier) : nullptr;
         return identifier && identifier->identifier && identifier->identifier->name == name;
@@ -229,13 +241,24 @@ class ShadowRenamer {
             (void)index;
             if (!argument)
                 continue;
-            const auto identifier = NodeCast<IdentifierExpressionNode>(argument->argumentName);
+            auto identifier = NodeCast<IdentifierExpressionNode>(argument->argumentName);
             if (!identifier || !identifier->identifier)
                 continue;
-            const std::string previous = identifier->identifier->name;
-            const std::string chosen = FreeName(previous, visible, function->lpFunctionBody->body);
-            if (chosen != previous) {
+            // copies of one closure share parameter identifiers: a later copy's body still reads the name the first copy renamed away
+            const auto [seen, first] = m_parameterNames.try_emplace(identifier->identifier.get(), identifier->identifier->name);
+            const std::string previous = seen->second;
+            const std::string current = identifier->identifier->name;
+            const std::string chosen = !first && !visible.contains(current) ? current : FreeName(previous, visible, function->lpFunctionBody->body);
+            if (chosen != current) {
+                if (!first) {
+                    identifier = Fission::MakeShared<IdentifierExpressionNode>(*identifier);
+                    identifier->identifier = Fission::MakeShared<Identifier>(*identifier->identifier);
+                    argument->argumentName = identifier;
+                    m_parameterNames.emplace(identifier->identifier.get(), previous);
+                }
                 identifier->identifier->name = chosen;
+            }
+            if (chosen != previous) {
                 for (const auto &statement : function->lpFunctionBody->body)
                     if (RenamableOf(statement).contains(previous))
                         ScopeAwareRenamer::RenameInStatement(statement, previous, chosen);
@@ -300,6 +323,16 @@ class ShadowRenamer {
                     if ((rebound = Rebinds(body[later], name))) {
                         if (const auto declaration = NodeCast<VariableDeclarationNode>(body[later]))
                             ScopeAwareRenamer::RenameInExpression(declaration->value, name, chosen);
+                        if (const auto call = NodeCast<CallExpressionNode>(AsExpression(body[later]))) {
+                            ScopeAwareRenamer::RenameInExpression(call->callee, name, chosen);
+                            for (const auto &argument : call->arguments)
+                                ScopeAwareRenamer::RenameInExpression(argument, name, chosen);
+                        }
+                        if (const auto call = NodeCast<NameCallExpressionNode>(AsExpression(body[later]))) {
+                            ScopeAwareRenamer::RenameInExpression(call->calledOn, name, chosen);
+                            for (const auto &argument : call->arguments)
+                                ScopeAwareRenamer::RenameInExpression(argument, name, chosen);
+                        }
                     } else if (RenamableOf(body[later]).contains(name))
                         ScopeAwareRenamer::RenameInStatement(body[later], name, chosen);
                 }

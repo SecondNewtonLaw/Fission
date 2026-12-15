@@ -86,6 +86,13 @@ class ScopeBlockIntroducer {
         ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectExprRefs(child, refs); });
     }
 
+    // `function M.f` / `function M:f` writes through the base binding M; `function f` writes f.
+    void InsertFunctionPathRef(const std::shared_ptr<FunctionDeclarationNode> &fn, Names &refs) {
+        if (fn->bIsLocalDeclaration || fn->bAnonymousInline || fn->functionName.empty())
+            return;
+        refs.insert(Intern(fn->functionName.substr(0, fn->functionName.find_first_of(".:"))));
+    }
+
     // A binding's own name is not a use of an outer binding: counting it made every redeclaration
     // look like a use of the previous one, so lifetimes of repeated `local temporary` phases chained
     // into one ever-growing block.
@@ -94,6 +101,7 @@ class ScopeBlockIntroducer {
             return;
         if (auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
             InsertAll(fn->capturedNames, refs);
+            InsertFunctionPathRef(fn, refs);
             return;
         }
         if (auto declaration = NodeCast<VariableDeclarationNode>(stmt)) {
@@ -201,6 +209,10 @@ class ScopeBlockIntroducer {
             out.push_back(fn->functionName);
             return;
         }
+        if (const auto declaration = NodeCast<ClassDeclarationNode>(stmt); declaration && declaration->bLocal) {
+            out.push_back(declaration->className);
+            return;
+        }
         const auto collectRets = [&](const std::vector<std::shared_ptr<Expression>> &rets) {
             for (const auto &ret : rets)
                 if (const auto id = NodeCast<IdentifierExpressionNode>(ret); id && id->identifier)
@@ -269,9 +281,23 @@ class ScopeBlockIntroducer {
             CollectDeclaredNames(body[i], declNames[i]);
         const std::vector<size_t> lifeLastUse = BindingLastUses(body, refs, declNames);
 
+        // Without blocks every binding of this list stays live to its end; a block is only worth its
+        // nesting when that approaches Luau's 200-local limit or a later redeclaration would be renamed.
+        constexpr size_t kLocalPressure = 150;
+        size_t declaredCount = 0;
+        std::unordered_map<std::string, size_t> lastDecl;
+        for (size_t i = 0; i < n; ++i) {
+            declaredCount += declNames[i].size();
+            for (const auto &name : declNames[i])
+                lastDecl[name] = i;
+        }
+        const bool pressure = declaredCount >= kLocalPressure;
+
         std::vector<std::pair<size_t, size_t>> intervals;
         for (size_t d = 0; d < n; ++d) {
             if (declNames[d].empty() || IsModuleLevel(body[d]))
+                continue;
+            if (!pressure && !std::any_of(declNames[d].begin(), declNames[d].end(), [&](const std::string &name) { return lastDecl[name] > d; }))
                 continue;
             const size_t lastUse = lifeLastUse[d];
             // a binding that dies with the list gains nothing from a block
@@ -565,6 +591,8 @@ class ScopeBlockIntroducer {
         }
         if (auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && !fn->bAnonymousInline)
             return fn->functionName;
+        if (auto declaration = NodeCast<ClassDeclarationNode>(stmt); declaration && declaration->bLocal)
+            return declaration->className;
         // call-result local, e.g. `local v = o:m()`; usually an ExpressionStatement wrapping the call.
         if (auto inner = LocalDeclCall(stmt)) {
             if (auto c = NodeCast<CallExpressionNode>(inner))

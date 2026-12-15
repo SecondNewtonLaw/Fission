@@ -391,9 +391,20 @@ class SourceGenerator : public Visitor {
 
     void Visit(Identifier *lpNode) override { buffer << RestoreReservedNames(lpNode->name); }
 
+    static bool IsSelfIdentifier(const std::shared_ptr<Expression> &expression) {
+        const auto id = NodeCast<IdentifierExpressionNode>(expression);
+        return id && id->identifier && id->identifier->name == "self";
+    }
+
     void EmitFunctionArguments(FunctionDeclarationNode *lpNode) {
+        const bool classMethod = std::exchange(m_classMethod, false);
         for (int32_t i = 0; i < lpNode->argumentCount; i++) {
-            lpNode->argumentsNames.at(i)->Accept(this);
+            const auto &argument = lpNode->argumentsNames.at(i);
+            // Luau rejects a type annotation on a method's `self`
+            if (classMethod && i == 0 && argument->type && IsSelfIdentifier(argument->argumentName))
+                argument->argumentName->Accept(this);
+            else
+                argument->Accept(this);
             if (i < (lpNode->argumentCount - 1))
                 buffer << ", ";
         }
@@ -445,6 +456,8 @@ class SourceGenerator : public Visitor {
                 buffer << "export ";
             else if (lpNode->bIsLocalDeclaration)
                 buffer << "local ";
+            else if (lpNode->bPrivateMember)
+                buffer << "private ";
             buffer << std::format("function {}(", RestoreReservedNames(lpNode->functionName));
         }
 
@@ -485,6 +498,8 @@ class SourceGenerator : public Visitor {
         buffer << this->GetIndentation();
         if (lpNode->bExported)
             buffer << "export ";
+        else if (lpNode->bLocal)
+            buffer << "local ";
         if (lpNode->bOpen)
             buffer << "open ";
         buffer << "class " << lpNode->className;
@@ -503,15 +518,22 @@ class SourceGenerator : public Visitor {
             buffer << this->GetIndentation() << "public " << prop;
             this->NextLine();
         }
+        for (const auto &prop : lpNode->privatePropertyNames) {
+            buffer << this->GetIndentation() << "private " << prop;
+            this->NextLine();
+        }
         for (const auto &method : lpNode->methods)
-            if (method)
+            if (method) {
+                m_classMethod = true;
                 method->Accept(this); // renders `function name(self, ...) ... end` at the class-body indent.
+            }
         this->DecreaseIndentation();
 
         buffer << this->GetIndentation() << "end";
         this->NextLine();
     }
 
+    bool m_classMethod = false;
     // Drop informational comments but retain warnings.
     bool bOmitInformationalComments = false;
     // Roblox compiles `Vector3.new` to vector constants; stock Luau only has `vector.create`.
@@ -1062,9 +1084,13 @@ class SourceGenerator : public Visitor {
             buffer << ": ";
             lpNode->type.value()->Accept(this);
         }
-        for (const auto &identifier : lpNode->extraIdentifiers) {
+        for (size_t index = 0; index < lpNode->extraIdentifiers.size(); ++index) {
             buffer << ", ";
-            identifier->Accept(this);
+            lpNode->extraIdentifiers[index]->Accept(this);
+            if (index < lpNode->extraTypes.size() && lpNode->extraTypes[index] && ShouldEmitTypeAnnotation(lpNode->extraTypes[index])) {
+                buffer << ": ";
+                lpNode->extraTypes[index]->Accept(this);
+            }
         }
         if (lpNode->value != nullptr) {
             buffer << " = ";

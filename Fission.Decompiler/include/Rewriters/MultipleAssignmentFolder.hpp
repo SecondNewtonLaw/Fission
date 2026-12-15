@@ -74,7 +74,7 @@ class MultipleAssignmentFolder : public ASTRewriter {
         if (!first || first->listTemp < 0 || first->declRegister < 0)
             return;
         const auto count = static_cast<size_t>(first->listTemp - first->declRegister);
-        std::vector<std::shared_ptr<Expression>> identifiers, values;
+        std::vector<std::shared_ptr<Expression>> identifiers, values, types;
         std::vector<std::string> names;
         bool constant = true;
         const auto take = [&](const std::shared_ptr<Expression> &identifier, const std::shared_ptr<Expression> &value) {
@@ -94,34 +94,41 @@ class MultipleAssignmentFolder : public ASTRewriter {
             const auto declaration = NodeCast<VariableDeclarationNode>(stmts[at]);
             if (declaration && declaration->listTemp == first->listTemp &&
                 declaration->declRegister == first->declRegister + static_cast<int16_t>(identifiers.size())) {
-                if ((!NodeCast<CallExpressionNode>(declaration->value) && !NodeCast<NameCallExpressionNode>(declaration->value)) || declaration->type ||
+                if ((!NodeCast<CallExpressionNode>(declaration->value) && !NodeCast<NameCallExpressionNode>(declaration->value)) ||
                     declaration->bExported || !declaration->extraIdentifiers.empty() || !take(declaration->identifier, declaration->value))
                     return;
+                types.resize(identifiers.size() - 1);
+                types.push_back(declaration->type.value_or(nullptr));
                 constant = constant && declaration->bConst;
                 continue;
             }
-            if (declaration && declaration->declRegister + 1 == first->listTemp && identifiers.size() + 1 == count && declaration->value && !declaration->type &&
+            if (declaration && declaration->declRegister + 1 == first->listTemp && identifiers.size() + 1 == count && declaration->value &&
                 !declaration->bExported && declaration->extraIdentifiers.empty() && take(declaration->identifier, declaration->value)) {
+                types.resize(identifiers.size() - 1);
+                types.push_back(declaration->type.value_or(nullptr));
                 constant = constant && declaration->bConst;
                 continue;
             }
             // the last value a call, its results filling the targets left
             const auto statement = NodeCast<ExpressionStatementNode>(stmts[at]);
-            if (!statement || (!CloseWithCall<CallExpressionNode>(statement->expression, count, identifiers, constant, take) &&
-                                  !CloseWithCall<NameCallExpressionNode>(statement->expression, count, identifiers, constant, take)))
+            if (!statement || (!CloseWithCall<CallExpressionNode>(statement->expression, count, identifiers, types, constant, take) &&
+                                  !CloseWithCall<NameCallExpressionNode>(statement->expression, count, identifiers, types, constant, take)))
                 return;
         }
         if (identifiers.size() != count || identifiers.size() < 2)
             return;
         first->extraIdentifiers.assign(identifiers.begin() + 1, identifiers.end());
         first->extraValues.assign(values.begin() + 1, values.end());
+        types.resize(identifiers.size());
+        if (std::ranges::any_of(types | std::views::drop(1), [](const auto &type) { return type != nullptr; }))
+            first->extraTypes.assign(types.begin() + 1, types.end());
         first->bConst = constant;
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(start + 1), stmts.begin() + static_cast<std::ptrdiff_t>(at));
     }
 
     template <typename Call, typename Take>
     static bool CloseWithCall(const std::shared_ptr<Expression> &expression, size_t count, const std::vector<std::shared_ptr<Expression>> &identifiers,
-                              bool &constant, const Take &take) {
+                              std::vector<std::shared_ptr<Expression>> &types, bool &constant, const Take &take) {
         const auto call = NodeCast<Call>(expression);
         if (!call || call->rets.empty() || !call->bIsLocalDeclaration || identifiers.size() + call->rets.size() != count)
             return false;
@@ -129,13 +136,17 @@ class MultipleAssignmentFolder : public ASTRewriter {
             if (call->bSpreadsVarArgs)
                 return false;
         const auto rets = call->rets;
+        types.resize(identifiers.size());
         if (!take(rets.front(), call))
             return false;
         for (size_t index = 1; index < rets.size(); ++index)
             if (!take(rets[index], nullptr))
                 return false;
         constant = constant && call->bConst;
+        for (size_t index = 0; index < rets.size(); ++index)
+            types.push_back(index < call->retTypes.size() ? call->retTypes[index] : nullptr);
         call->rets.clear();
+        call->retTypes.clear();
         call->inlineCall = true;
         return true;
     }

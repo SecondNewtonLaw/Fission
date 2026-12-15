@@ -1,0 +1,269 @@
+//
+// Created by Dottik on 15/12/2026.
+//
+
+#include "../../Fission.Fuzzing/include/FuzzOracle.hpp"
+#include "../../Fission.Fuzzing/include/SemanticOracle.hpp"
+#include "Decompiler.hpp"
+#include <Luau/Compiler.h>
+#include <catch2/catch_test_macros.hpp>
+#include <regex>
+#include <string>
+
+// decompiles with the obfuscated-program pruning on and checks the output behaves like the source
+static std::string DeepPruned(const std::string &source, const int optimization = 1) {
+    fuzz::EnableLuauFlags();
+    const Luau::CompileOptions options{optimization, 2};
+    const auto bytecode = Luau::compile(source, options);
+    DecompilerSettings settings{DecompilerFlags::OmitFissionComments};
+    settings.deepDeadArms = true;
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, settings);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    const auto &output = result.decompilationOutput;
+    INFO(output);
+    const auto prelude = Luau::compile(fuzz::kSemPreludes[0], options);
+    const auto original = fuzz::RunLuauTrace(bytecode, prelude);
+    const auto reconstructed = fuzz::RunLuauTrace(Luau::compile(output, options), prelude);
+    REQUIRE(original.status == fuzz::SemTrace::Status::Ok);
+    CHECK(reconstructed.status == original.status);
+    CHECK(reconstructed.trace == original.trace);
+    return output;
+}
+
+TEST_CASE("Deep pruning keeps a store a closure reads after it", "[Decompiler][DeadArmPruner]") {
+    DeepPruned(R"(
+local x = 1
+local f = function() return x end
+x = 2
+print(f())
+)");
+}
+
+TEST_CASE("Deep pruning drops a dead loop that runs out on known values", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local q = 1
+while q < 60 do
+    q = q * 2
+end
+print("done")
+)");
+    INFO(out);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\bwhile\b)")));
+}
+
+TEST_CASE("Deep pruning drops a dead chain of compound stores", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local function f(a)
+    local count = 1
+    count += 2
+    count += 3
+    return a
+end
+print(f(4))
+)");
+    INFO(out);
+    CHECK(out.find("+=") == std::string::npos);
+}
+
+TEST_CASE("Deep pruning drops a block's dead local whose name the code after the block reuses", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local n = tonumber("2")
+for i = 1, n do
+    local count = 1
+    count += 2
+    count += 3
+    print(i)
+end
+local count = n * 5
+print(count)
+)");
+    INFO(out);
+    CHECK(out.find("+= 2") == std::string::npos);
+}
+
+TEST_CASE("Deep pruning unwraps a one-pass loop whose bound the block computed", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local n = 0
+n = n + 1
+for i = 1, n do
+    print(i)
+end
+)");
+    INFO(out);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\bfor\b)")));
+}
+
+TEST_CASE("Deep pruning drops a dead loop that fills fresh tables of its own", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local v0 = 0 v0 = v0
+for k, v in {1, 2} do
+    local r = 0.1 + 0.2
+    local z = 1
+    local q = v0 + 1
+    while q < 442 do
+        r = {}
+        local a
+        a = 71
+        r[1] = a
+        r[2] = 57
+        local b = #r
+        b = r[1]
+        q *= 2
+    end
+end
+)");
+    INFO(out);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\bwhile\b)")));
+}
+
+TEST_CASE("Deep pruning sees a forever loop store over a local before it reads it", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local v0 = 0 v0 = v0
+local function f(a)
+    local c = 0
+    for i = 1, 9 do
+        c += i
+    end
+    while true do
+        if v0 == 0 then
+            c = 0
+            print(a, c)
+            if a > 5 then
+                return a
+            end
+            a += 1
+        else
+            return
+        end
+    end
+end
+print(f(3))
+)");
+    INFO(out);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\bfor\b)")));
+}
+
+TEST_CASE("Deep pruning follows a fresh table a reused local takes", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local v0 = 0 v0 = v0
+local function f(o)
+    local c = 0
+    for i = 1, 9 do
+        local s = {22, 34, 21}
+        local t = 0
+        for j = 1, #s do
+            t += s[j]
+        end
+        if t ~= 77 then
+            print("dead1")
+        end
+        if 0 == v0 + 0 then
+            c += i
+            t = {[1] = 20}
+            t[2] = 87
+            if #t ~= 2 or t[1] ~= 20 then
+                print("dead2")
+            end
+        else
+            print("dead3")
+        end
+    end
+    return o
+end
+print(f(3))
+)");
+    INFO(out);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\bfor\b)")));
+}
+
+TEST_CASE("Deep pruning drops an arm's loop over locals nothing after the arm reads", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local v0 = 0 v0 = v0
+local function g(a, b)
+    local s = 1
+    local q = a * 3
+    if bit32.band(a, 4) ~= 0 then
+        a = -a
+        q = v0 + 1
+        while q < 69 do
+            q *= 2
+            s = 1
+        end
+        a = a + 3
+    end
+    return a + b
+end
+print(g(1, 2), g(5, 2))
+)");
+    INFO(out);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\bwhile\b)")));
+}
+
+TEST_CASE("Deep pruning runs a loop that builds tables with bracketed keys", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local function g(a, r)
+    local e = {49, 27}
+    local s = #e
+    if r % 16 < 1 then
+        e = 1
+        s = 1
+        while e < 79 do
+            s = {}
+            s[1] = 74
+            s[2] = 87
+            e *= 2
+        end
+        e = {}
+        a = a + 1
+    end
+    return a
+end
+print(g(3, 0), g(3, 5))
+)");
+    INFO(out);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\bwhile\b)")));
+}
+
+TEST_CASE("Deep pruning keeps a never-written local's value across a dispatcher whose closures read it", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local v0 = 0 v0 = v0
+local s = 5
+local f
+while true do
+    if s == 5 then
+        f = function() return v0 + 1 end
+        s = s * 2 + v0
+    elseif s == 10 + v0 then
+        print(f())
+        s = 3
+    elseif s == 3 then
+        break
+    end
+end
+print(s)
+)");
+    INFO(out);
+    CHECK_FALSE(std::regex_search(out, std::regex(R"(\bwhile\b)")));
+}
+
+TEST_CASE("Deep pruning drops a store into a local no loop around it reads", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local function f(t)
+    local w = 0
+    local s = 0
+    for i = 1, #t do
+        local c = t[i] > 2
+        if s > 100 then
+            c = 0
+            w = c
+        end
+        s += t[i]
+    end
+    return s
+end
+print(f({1, 2, 3, 4}))
+)");
+    INFO(out);
+    CHECK(out.find("c = 0") == std::string::npos);
+}

@@ -6,6 +6,7 @@
 
 #include <cctype>
 #include <format>
+#include <unordered_set>
 
 std::shared_ptr<Expression> RobloxTypeInferer::MakeTypeAnnotation(const std::string &typeName) {
     return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(typeName));
@@ -198,6 +199,27 @@ std::optional<std::string> RobloxTypeInferer::LibraryFunctionType(const std::str
             return "string";
         return std::nullopt;
     }
+    if (library == "task") {
+        if (methodName == "wait")
+            return "number";
+        if (methodName == "spawn" || methodName == "defer" || methodName == "delay")
+            return "thread";
+        return std::nullopt;
+    }
+    static const std::unordered_set<std::string> dataTypes{
+        "Vector3",       "Vector2",         "CFrame",          "Color3",       "UDim2",          "UDim",          "TweenInfo",
+        "BrickColor",    "Random",          "DateTime",        "NumberRange",  "NumberSequence", "ColorSequence", "Ray",
+        "Rect",          "Region3",         "Vector3int16",    "Vector2int16", "Font",           "RaycastParams", "OverlapParams",
+        "PhysicalProperties", "NumberSequenceKeypoint", "ColorSequenceKeypoint"
+    };
+    static const std::unordered_set<std::string> constructors{
+        "new",           "fromRGB",       "fromHSV",          "fromHex",          "fromOffset",      "fromScale",      "now",
+        "fromUnixTimestamp", "fromUnixTimestampMillis", "fromIsoDate", "fromLocalTime", "fromUniversalTime", "Angles",
+        "fromEulerAnglesXYZ", "fromEulerAnglesYXZ", "fromEulerAngles", "fromOrientation", "fromAxisAngle", "lookAt",
+        "fromMatrix",    "fromNormalId",  "fromAxis",         "palette",          "random",          "fromName",       "fromEnum"
+    };
+    if (dataTypes.contains(library) && constructors.contains(methodName))
+        return library;
     return std::nullopt;
 }
 
@@ -240,7 +262,7 @@ std::optional<std::string> RobloxTypeInferer::GlobalFunctionType(const std::stri
         return "(...any) -> ...any";
     if (name == "loadstring")
         return "(...any) -> ...any";
-    if (name == "collectgarbage" || name == "gcinfo")
+    if (name == "collectgarbage" || name == "gcinfo" || name == "tick" || name == "time" || name == "elapsedTime")
         return "number";
     if (name == "getfenv")
         return "table";
@@ -362,7 +384,10 @@ std::optional<std::string> RobloxTypeInferer::ExpressionType(const std::shared_p
     if (auto call = NodeCast<CallExpressionNode>(expr)) {
         if (auto member = NodeCast<MemberExpressionNode>(call->callee)) {
             if (auto methodName = MemberKeyName(member->key)) {
-                if (auto libName = IdentifierName(member->table))
+                const auto libName = IdentifierName(member->table);
+                if (libName && *libName == "Instance" && *methodName == "new")
+                    return ClassArgument(call->arguments, 0).value_or("Instance");
+                if (libName)
                     if (auto result = LibraryFunctionType(*libName, *methodName))
                         return result;
                 if (auto result = CallReturnType(*methodName, call->arguments, 1))
@@ -554,7 +579,11 @@ void RobloxTypeInferer::Visit(ExpressionStatementNode *lpNode) {
             for (const auto &ret : call->rets)
                 if (auto name = IdentifierName(ret))
                     m_renames.erase(*name);
-        if (m_autoNameVariables && !call->rets.empty())
+        // a store into an existing binding keeps that binding's name; only a declaration may take a new one
+        if (m_autoNameVariables && !call->bIsLocalDeclaration)
+            for (const auto &ret : call->rets)
+                VisitNode(ret);
+        if (m_autoNameVariables && call->bIsLocalDeclaration && !call->rets.empty())
             if (auto current = IdentifierName(call->rets[0]))
                 if (auto wanted = ExpressionAutoName(call)) {
                     auto resolved = ResolveAutoName(*current, *wanted);
@@ -572,7 +601,10 @@ void RobloxTypeInferer::Visit(ExpressionStatementNode *lpNode) {
             for (const auto &ret : nameCall->rets)
                 if (auto name = IdentifierName(ret))
                     m_renames.erase(*name);
-        if (m_autoNameVariables && !nameCall->rets.empty())
+        if (m_autoNameVariables && !nameCall->bIsLocalDeclaration)
+            for (const auto &ret : nameCall->rets)
+                VisitNode(ret);
+        if (m_autoNameVariables && nameCall->bIsLocalDeclaration && !nameCall->rets.empty())
             if (auto current = IdentifierName(nameCall->rets[0]))
                 if (auto wanted = ExpressionAutoName(nameCall)) {
                     auto resolved = ResolveAutoName(*current, *wanted);

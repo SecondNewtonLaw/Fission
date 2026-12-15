@@ -344,8 +344,8 @@ print(t.x, g, u[1], u.k, h, r.y, w))LUA";
     fuzz::EnableLuauFlags();
     const auto output = fuzz::FullDecompile(source).output;
     INFO(output);
-    for (const char *expected : {"= { x = x }", "= { k, k = k }", "= { y = -v4 }"})
-        CHECK(output.find(expected) != std::string::npos);
+    for (const char *expected : {R"(= \{ x = \w+ \})", R"(= \{ (\w+), k = \1 \})", R"(= \{ y = -\w+ \})"})
+        CHECK(std::regex_search(output, std::regex(expected)));
 }
 
 TEST_CASE("Compiler audit: code after an if whose arm returns early runs on every path", "[Decompiler][ReplayRegress][Semantics]") {

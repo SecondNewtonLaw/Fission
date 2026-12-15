@@ -688,6 +688,21 @@ TEST_CASE("Compiler audit: truncated AUX word is rejected as malformed bytecode"
     CHECK(result.debugNotes.find("missing its AUX word") != std::string::npos);
 }
 
+TEST_CASE("Compiler audit: global name constant outside the pool is rejected without reading it", "[Decompiler][CompilerAudit][Hostile]") {
+    // libFuzzer find: the rejection message read the out-of-range constant it was rejecting.
+    for (const auto op : {LOP_GETGLOBAL, LOP_SETGLOBAL}) {
+        const std::vector<uint32_t> instructions = {
+            static_cast<uint32_t>(op),
+            0x7fffffffu,
+            static_cast<uint32_t>(LOP_RETURN) | (1u << 16),
+        };
+        Decompiler decompiler{};
+        const auto result = decompiler.DecompileVanillaBytecode(SingleFunctionBytecode(instructions), DecompilerFlags::FissionDebugNotes);
+        CHECK(result.resultCode == DecompileResult::FailedToDeserialize);
+        CHECK(result.debugNotes.find("global name K2147483647") != std::string::npos);
+    }
+}
+
 TEST_CASE("Compiler audit: GETIMPORT with an empty AUX path is rejected instead of desynchronising", "[Decompiler][CompilerAudit][Hostile]") {
     // getImportId encodes a path length of 1..3 in the top two bits and luaV_getimport asserts count > 0.
     // A zero count used to skip the padding NOP, so the lifted stream was one slot shorter than the raw

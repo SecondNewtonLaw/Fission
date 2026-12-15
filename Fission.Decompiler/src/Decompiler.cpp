@@ -5,12 +5,14 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Analysis/ConstantPropagation.hpp"
 #include "Analysis/RobloxTypeInferer.hpp"
+#include "LuauIdentifiers.hpp"
 #include "Luau/Bytecode.h"
 #include "Luau/Parser.h"
 #include "Rewriters/AttributeRenamer.hpp"
 #include "Rewriters/ChildLookupRenamer.hpp"
 #include "Rewriters/ClassMethodRewriter.hpp"
 #include "Rewriters/ConditionFolder.hpp"
+#include "Rewriters/CommutedNumberGuard.hpp"
 #include "Rewriters/ConstLocalMarker.hpp"
 #include "Rewriters/ConstantConditionFolder.hpp"
 #include "Rewriters/ConstructorResultRenamer.hpp"
@@ -36,6 +38,10 @@
 #include "Rewriters/LocalDeclarationSplitter.hpp"
 #include "Rewriters/LocalFusion.hpp"
 #include "Rewriters/LoopVariableRenamer.hpp"
+#include "Rewriters/LoopReroller.hpp"
+#include "Rewriters/LoopStrideFolder.hpp"
+#include "Rewriters/LibraryIdiomFolder.hpp"
+#include "Rewriters/CounterLoopFolder.hpp"
 #include "Rewriters/LoopVariableWriteFolder.hpp"
 #include "Rewriters/NameFieldRenamer.hpp"
 #include "Rewriters/ParameterRenamer.hpp"
@@ -63,6 +69,9 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <map>
+#include <set>
+#include <unordered_set>
 #include <future>
 #include <iostream>
 #include <optional>
@@ -78,6 +87,110 @@
 #else
 #include <pthread.h>
 #endif
+
+// Private members are unnamed slots: name each once and rewrite its accesses to plain field operations.
+static void NamePrivateMembers(DeserializedBytecode &bytecode, Fission::InstructionDecoder *decoder) {
+    std::unordered_set<std::string> taken;
+    std::vector<LuauClassShape *> shapes;
+    for (auto &function : bytecode.functions)
+        for (auto &constant : function.constants)
+            if (auto *shape = std::get_if<LuauClassShape>(&constant.constantData)) {
+                shapes.push_back(shape);
+                taken.insert(shape->className);
+                taken.insert(shape->propertyNames.begin(), shape->propertyNames.end());
+                taken.insert(shape->methodNames.begin(), shape->methodNames.end());
+            }
+    if (shapes.empty())
+        return;
+
+    const auto decode = [&](const LuauInstruction &word) { return LuauInstruction{decoder->DecodeInstruction(word.instruction)}; };
+    const auto walk = [&](DeserializedFunction &function, const std::function<void(size_t, const LuauInstruction &)> &visit) {
+        for (size_t pc = 0; pc < function.instructions.size();) {
+            const auto instruction = decode(function.instructions[pc]);
+            visit(pc, instruction);
+            pc += static_cast<size_t>((std::max)(1, instruction.GetOpCodeSize()));
+        }
+    };
+
+    std::map<uint32_t, std::set<std::string>> methodNames;
+    for (auto &function : bytecode.functions) {
+        std::unordered_map<uint8_t, const DeserializedFunction *> closures;
+        walk(function, [&](const size_t pc, const LuauInstruction &instruction) {
+            const auto a = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
+            if (instruction.GetOpCode() == LOP_NEWCLOSURE) {
+                const auto child = static_cast<size_t>(LUAU_INSN_D(instruction.instruction));
+                closures[a] = child < function.subfunctions.size() ? function.subfunctions[child] : nullptr;
+            } else if (instruction.GetOpCode() == LOP_DUPCLOSURE) {
+                const auto k = static_cast<size_t>(LUAU_INSN_D(instruction.instruction));
+                const auto *proto = k < function.constants.size() ? std::get_if<LuauProto>(&function.constants[k].constantData) : nullptr;
+                closures[a] = proto ? *proto : nullptr;
+            } else if (instruction.GetOpCode() == LOP_NEWCLASSMEMBER && instruction.GetABCOperand(LuauInstruction::LuauOperand::B) == LCMV_PRIVATE &&
+                       pc + 1 < function.instructions.size()) {
+                const auto *method = closures[instruction.GetABCOperand(LuauInstruction::LuauOperand::C)];
+                methodNames[function.instructions[pc + 1].instruction].insert(method && method->debugName ? *method->debugName : std::string{});
+            }
+        });
+    }
+
+    const auto fresh = [&](std::string name) {
+        while (taken.contains(name))
+            name += '_';
+        taken.insert(name);
+        return name;
+    };
+    std::vector<std::string> fields;
+    const auto field = [&](const uint32_t slot) -> const std::string & {
+        while (fields.size() <= slot)
+            fields.push_back(fresh(std::format("_private{}", fields.size() + 1)));
+        return fields[slot];
+    };
+    std::map<uint32_t, std::string> methods;
+    const auto method = [&](const uint32_t slot) -> const std::string & {
+        if (const auto known = methods.find(slot); known != methods.end())
+            return known->second;
+        const auto written = methodNames.find(slot);
+        const bool named = written != methodNames.end() && written->second.size() == 1 && Fission::IsValidLuauIdentifier(*written->second.begin());
+        return methods[slot] = fresh(named ? *written->second.begin() : std::format("_method{}", slot + 1));
+    };
+    for (const auto *shape : shapes)
+        for (uint32_t slot = 0; slot < shape->numPrivateStaticProps; ++slot)
+            method(slot);
+    for (auto *shape : shapes)
+        for (uint32_t slot = 0; slot < shape->numPrivateInstanceProps; ++slot)
+            shape->privatePropertyNames.push_back(field(slot));
+
+    const auto key = [](DeserializedFunction &function, const std::string &name) {
+        for (size_t k = 0; k < function.constants.size(); ++k)
+            if (const auto *text = std::get_if<LuauString>(&function.constants[k].constantData); text && function.constants[k].kType == LUA_TSTRING && *text == name)
+                return static_cast<uint32_t>(k);
+        auto &constant = function.constants.emplace_back(LUA_TSTRING);
+        constant.constantData = name;
+        return static_cast<uint32_t>(function.constants.size() - 1);
+    };
+    const auto encode = [&](const LuauInstruction &word, const LuauOpcode op) {
+        const uint32_t operands = word.instruction & 0x00FFFF00u;
+        for (uint32_t raw = 0; raw < 256; ++raw)
+            if (LUAU_INSN_OP(decoder->DecodeInstruction(operands | raw)) == op)
+                return LuauInstruction{operands | raw};
+        throw Fission::DecompilerError("the instruction decoder cannot encode a field access");
+    };
+    for (auto &function : bytecode.functions)
+        walk(function, [&](const size_t pc, const LuauInstruction &instruction) {
+            const auto op = instruction.GetOpCode();
+            if (pc + 1 >= function.instructions.size())
+                return;
+            const uint32_t aux = function.instructions[pc + 1].instruction;
+            if (op == LOP_GETPRIVATEFIELD || op == LOP_SETPRIVATEFIELD) {
+                const bool member = op == LOP_GETPRIVATEFIELD && (aux >> 8 & 1);
+                const bool namecall = op == LOP_GETPRIVATEFIELD && (aux >> 9 & 1);
+                const auto name = member ? method(aux & 0xFF) : field(aux & 0xFF);
+                function.instructions[pc] = encode(function.instructions[pc], op == LOP_SETPRIVATEFIELD ? LOP_SETTABLEKS : namecall ? LOP_NAMECALL : LOP_GETTABLEKS);
+                function.instructions[pc + 1].instruction = key(function, name);
+            } else if (op == LOP_NEWCLASSMEMBER && instruction.GetABCOperand(LuauInstruction::LuauOperand::B) == LCMV_PRIVATE) {
+                function.instructions[pc + 1].instruction = key(function, method(aux));
+            }
+        });
+}
 
 // A vanilla host cannot resolve Roblox globals, so their presence is what separates a Roblox
 // program carried in plain bytecode from stock Luau. Used to keep Roblox-only naming off chunks
@@ -436,6 +549,8 @@ static std::string FormatDecompilerOptions(DecompilerFlags flags) {
         enabled.emplace_back("OmitFissionComments");
     if ((flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline)
         enabled.emplace_back("RecoverInline");
+    if ((flags & DecompilerFlags::RerollLoops) == DecompilerFlags::RerollLoops)
+        enabled.emplace_back("RerollLoops");
     if (enabled.empty())
         return "None";
 
@@ -473,9 +588,39 @@ static std::optional<std::string> GetSimpleIdentifierName(const std::shared_ptr<
     return std::nullopt;
 }
 
+static std::optional<std::pair<std::string, std::string>> LibraryCallee(const std::shared_ptr<Expression> &callee);
+
+// the name a function statement declares for what `callee` reads: `f`, or `t.f` for a field of a plain table
+static std::optional<std::string> DeclaredCalleeName(const std::shared_ptr<Expression> &callee) {
+    if (const auto member = NodeCast<MemberExpressionNode>(callee))
+        if (const auto table = GetSimpleIdentifierName(member->table))
+            if (const auto key = AsLiteral<StringLiteralNode>(member->key); key || GetSimpleIdentifierName(member->key))
+                return *table + "." + (key ? key->value : *GetSimpleIdentifierName(member->key));
+    return GetSimpleIdentifierName(callee);
+}
+
+
+static std::optional<std::string> CallResultType(const CallExpressionNode &call) {
+    std::optional<std::string> type;
+    if (const auto callee = LibraryCallee(call.callee))
+        type = RobloxTypeInferer::LibraryFunctionType(callee->first, callee->second);
+    else if (const auto name = GetSimpleIdentifierName(call.callee); name && (*name == "tostring" || *name == "typeof" || *name == "type"))
+        type = "string";
+    else if (name && *name == "tonumber")
+        type = "number?";
+    else if (const auto count = !call.arguments.empty() ? AsLiteral<StringLiteralNode>(call.arguments.front()) : nullptr;
+             name && *name == "select" && count && count->value == "#")
+        type = "number";
+    if (type && *type != "number" && *type != "number?" && *type != "string" && *type != "boolean" && *type != "buffer" && *type != "thread")
+        return std::nullopt;
+    return type;
+}
+
 static std::optional<std::string> InferExpressionType(const std::shared_ptr<Expression> &expr) {
     if (!expr)
         return std::nullopt;
+    if (const auto call = NodeCast<CallExpressionNode>(expr))
+        return CallResultType(*call);
     if (AsLiteral<NilLiteralNode>(expr))
         return "nil";
     if (AsLiteral<BooleanLiteralNode>(expr))
@@ -507,26 +652,64 @@ static std::optional<std::string> InferExpressionType(const std::shared_ptr<Expr
 
 struct TypeFact {
     std::vector<std::string> concrete;
+    // a nil the source itself tests or passes
     bool sawNil = false;
+    // a value handed to an optional parameter, which a plain use of the same value outranks
+    bool passedOptional = false;
+    bool plain = false;
+    // with type info shipped, only what the language itself requires (a declared parameter type, a loop bound, a call, a nil test) types an untyped value
+    bool declaredOnly = false;
 
     void Add(const std::optional<std::string> &type) {
         if (!type)
+            return;
+        if (const auto bar = type->find(" | "); bar != std::string::npos) {
+            for (size_t start = 0; start <= type->size();) {
+                const auto end = (std::min)(type->find(" | ", start), type->size());
+                const auto member = type->substr(start, end - start);
+                if (member == "nil")
+                    passedOptional = true;
+                else
+                    Add(member);
+                start = end + 3;
+            }
+            return;
+        }
+        if (*type == "unknown" || *type == "any")
             return;
         if (*type == "nil") {
             sawNil = true;
             return;
         }
-        if (std::ranges::find(concrete, *type) == concrete.end())
-            concrete.push_back(*type);
+        if (type->ends_with('?')) {
+            passedOptional = true;
+            AddConcrete(type->substr(0, type->size() - 1));
+            return;
+        }
+        plain = true;
+        AddConcrete(*type);
     }
 
+    void AddConcrete(const std::string &type) {
+        if (type == "table" && std::ranges::find(concrete, "{ any }") != concrete.end())
+            return;
+        if (type == "{ any }")
+            std::erase(concrete, "table");
+        if (std::ranges::find(concrete, type) == concrete.end())
+            concrete.push_back(type);
+    }
+
+    // facts that disagree join into a union
     std::optional<std::string> Resolve() const {
         if (concrete.empty())
             return std::nullopt;
+        const bool optional = sawNil || (passedOptional && !plain);
+        if (concrete.size() == 1)
+            return optional ? concrete.front() + "?" : concrete.front();
         std::string type = concrete.front();
         for (size_t i = 1; i < concrete.size(); ++i)
             type += " | " + concrete[i];
-        if (sawNil)
+        if (optional)
             type += " | nil";
         return type;
     }
@@ -563,15 +746,111 @@ static void CollectFunctionsFromStatements(const std::vector<std::shared_ptr<Sta
 
 using InferenceFacts = std::unordered_map<FunctionDeclarationNode *, std::vector<TypeFact>>;
 
-static void AddIdentifierUseFact(const std::shared_ptr<Expression> &expr, const std::string &argName, const std::string &type, TypeFact &fact) {
+static void AddIdentifierUseFact(const std::shared_ptr<Expression> &expr, const std::string &argName, const std::string &type, TypeFact &fact, const bool declared = false) {
     auto ident = GetSimpleIdentifierName(expr);
-    if (ident && *ident == argName)
+    if (ident && *ident == argName && (declared || !fact.declaredOnly))
         fact.Add(type);
 }
 
-static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> &expr, const std::string &argName, TypeFact &fact) {
+// The type a standard library function requires of its argument at `index`, when it requires one.
+static std::optional<std::string> LibraryParameterType(const std::string_view library, const std::string_view function, const size_t index) {
+    if (library == "math" || library == "bit32")
+        return "number";
+    if (library == "string") {
+        if (function == "char")
+            return "number";
+        if (index == 0)
+            return "string";
+        if (function == "rep" || function == "sub" || function == "byte")
+            return "number";
+        if (function == "find" || function == "match" || function == "gmatch" || function == "gsub" || function == "split")
+            return index == 1 ? std::optional<std::string>{"string"} : std::nullopt;
+        return std::nullopt;
+    }
+    if (library == "buffer") {
+        if (function == "create")
+            return "number";
+        if (function == "fromstring")
+            return "string";
+        if (index == 0)
+            return "buffer";
+        if (function == "copy")
+            return index == 2 ? "buffer" : "number";
+        if (function == "writestring")
+            return index == 2 ? "string" : "number";
+        if (function.starts_with("read") || function.starts_with("write") || function == "fill")
+            return "number";
+        return std::nullopt;
+    }
+    if (library == "table") {
+        if (function == "create")
+            return index == 0 ? std::optional<std::string>{"number"} : std::nullopt;
+        if (function == "pack")
+            return std::nullopt;
+        if (index == 0)
+            return "{ any }";
+        if (function == "concat")
+            return index == 1 ? "string" : "number";
+        if (function == "remove" || function == "unpack")
+            return "number";
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+// The type a Roblox datatype constructor or global library requires of its argument at `index` of `count`.
+static std::optional<std::string> RobloxParameterType(const std::string_view library, const std::string_view function, const size_t index, const size_t count) {
+    if (library == "Instance" && function == "new")
+        return index == 0 ? std::optional<std::string>{"string"} : std::nullopt;
+    if (library == "CFrame" && (function == "new" || function == "lookAt"))
+        return count <= 3 && (function == "lookAt" || count < 3) ? "Vector3" : "number";
+    if ((library == "Vector3" || library == "Vector2" || library == "UDim" || library == "UDim2" || library == "Color3") &&
+        (function == "new" || function == "fromRGB" || function == "fromHSV" || function == "fromOffset" || function == "fromScale"))
+        return "number";
+    if (library == "CFrame" && (function == "Angles" || function == "fromEulerAnglesXYZ" || function == "fromEulerAnglesYXZ" || function == "fromOrientation"))
+        return "number";
+    if (library == "TweenInfo" && function == "new")
+        return index == 0 || index == 3 || index == 5 ? std::optional<std::string>{"number"}
+               : index == 4                         ? std::optional<std::string>{"boolean"}
+                                                    : std::nullopt;
+    if (library == "task" && (function == "wait" || function == "delay"))
+        return index == 0 ? std::optional<std::string>{"number"} : std::nullopt;
+    return std::nullopt;
+}
+
+static std::optional<std::pair<std::string, std::string>> LibraryCallee(const std::shared_ptr<Expression> &callee) {
+    if (const auto member = NodeCast<MemberExpressionNode>(callee)) {
+        const auto library = GetSimpleIdentifierName(member->table);
+        const auto key = AsLiteral<StringLiteralNode>(member->key);
+        const auto function = key ? std::optional<std::string>{key->value} : GetSimpleIdentifierName(member->key);
+        if (library && function)
+            return std::pair{*library, *function};
+        return std::nullopt;
+    }
+    if (const auto path = GetSimpleIdentifierName(callee); path && std::ranges::count(*path, '.') == 1)
+        return std::pair{path->substr(0, path->find('.')), path->substr(path->find('.') + 1)};
+    return std::nullopt;
+}
+
+static void CollectBodyUseFactsFromStatements(
+    const std::vector<std::shared_ptr<Statement>> &stmts, const std::string &argName, TypeFact &fact, const FunctionMap &functions
+);
+
+// a closure that does not rebind the name reads the same value as an upvalue
+static bool ClosureSeesName(const FunctionDeclarationNode &function, const std::string &name) {
+    return function.lpFunctionBody && function.functionName != name && std::ranges::none_of(function.argumentsNames, [&](const auto &argument) {
+               return argument.second && GetSimpleIdentifierName(argument.second->argumentName) == name;
+           });
+}
+
+static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> &expr, const std::string &argName, TypeFact &fact, const FunctionMap &functions) {
     if (!expr)
         return;
+    if (const auto closure = NodeCast<FunctionDeclarationNode>(expr)) {
+        if (ClosureSeesName(*closure, argName))
+            CollectBodyUseFactsFromStatements(closure->lpFunctionBody->body, argName, fact, functions);
+        return;
+    }
 
     if (auto binary = NodeCast<BinaryExpressionNode>(expr)) {
         if (binary->op == "+" || binary->op == "-" || binary->op == "*" || binary->op == "/" || binary->op == "//" || binary->op == "%" || binary->op == "^") {
@@ -581,13 +860,15 @@ static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> 
             AddIdentifierUseFact(binary->left, argName, "string", fact);
             AddIdentifierUseFact(binary->right, argName, "string", fact);
         } else if (binary->op == "<" || binary->op == ">" || binary->op == "<=" || binary->op == ">=" || binary->op == "==" || binary->op == "~=") {
-            AddIdentifierUseFact(binary->left, argName, InferExpressionType(binary->right).value_or("unknown"), fact);
-            AddIdentifierUseFact(binary->right, argName, InferExpressionType(binary->left).value_or("unknown"), fact);
+            // a nil test is the source marking the value optional
+            const bool nilTest = (binary->op == "==" || binary->op == "~=") && (AsLiteral<NilLiteralNode>(binary->left) || AsLiteral<NilLiteralNode>(binary->right));
+            AddIdentifierUseFact(binary->left, argName, InferExpressionType(binary->right).value_or("unknown"), fact, nilTest);
+            AddIdentifierUseFact(binary->right, argName, InferExpressionType(binary->left).value_or("unknown"), fact, nilTest);
         }
     } else if (auto unary = NodeCast<UnaryExpressionNode>(expr)) {
         if (unary->op == "not ")
             AddIdentifierUseFact(unary->operand, argName, "boolean", fact);
-        else if (unary->op == "-" || unary->op == "#")
+        else if (unary->op == "-")
             AddIdentifierUseFact(unary->operand, argName, "number", fact);
     } else if (auto index = NodeCast<IndexExpressionNode>(expr)) {
         AddIdentifierUseFact(index->left, argName, "table", fact);
@@ -595,57 +876,113 @@ static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> 
         AddIdentifierUseFact(member->table, argName, "table", fact);
     } else if (auto nameCall = NodeCast<NameCallExpressionNode>(expr)) {
         AddIdentifierUseFact(nameCall->calledOn, argName, "table", fact);
+        if (GetSimpleIdentifierName(nameCall->calledOn) == "workspace" && GetSimpleIdentifierName(nameCall->callWhat) == "Raycast")
+            for (size_t index = 0; index < nameCall->arguments.size() && index < 2; ++index)
+                AddIdentifierUseFact(nameCall->arguments[index], argName, "Vector3", fact);
     } else if (auto call = NodeCast<CallExpressionNode>(expr); call && call->arguments.size() >= 2 && ParameterRenamer::IsCoroutineFinally(call->callee)) {
         AddIdentifierUseFact(call->arguments[0], argName, "thread", fact);
         AddIdentifierUseFact(call->arguments[1], argName, "(string, ...any) -> ()", fact);
+    } else if (auto call = NodeCast<CallExpressionNode>(expr)) {
+        AddIdentifierUseFact(call->callee, argName, "((...any) -> ...any)", fact, true);
+        if (const auto callee = LibraryCallee(call->callee))
+            for (size_t index = 0; index < call->arguments.size(); ++index)
+                if (const auto type = LibraryParameterType(callee->first, callee->second, index)
+                                          .or_else([&] { return RobloxParameterType(callee->first, callee->second, index, call->arguments.size()); }))
+                    AddIdentifierUseFact(call->arguments[index], argName, *type, fact);
+        const auto name = GetSimpleIdentifierName(call->callee);
+        if (name && !call->arguments.empty() && (*name == "rawget" || *name == "rawset" || *name == "rawlen" || *name == "next" || *name == "ipairs"))
+            AddIdentifierUseFact(call->arguments.front(), argName, "{ any }", fact);
+        if (const auto found = DeclaredCalleeName(call->callee).transform([&](const std::string &declared) { return functions.find(declared); }).value_or(functions.end());
+            found != functions.end() && found->second.size() == 1)
+            for (size_t index = 0; index < call->arguments.size(); ++index)
+                if (const auto parameter = found->second.front()->argumentsNames.find(static_cast<int32_t>(index));
+                    parameter != found->second.front()->argumentsNames.end() && parameter->second && parameter->second->type)
+                    if (const auto type = GetSimpleIdentifierName(*parameter->second->type); type && *type != "unknown" && *type != "any")
+                        AddIdentifierUseFact(call->arguments[index], argName, *type, fact, true);
     }
-    ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectBodyUseFactsFromExpression(child, argName, fact); });
+    ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectBodyUseFactsFromExpression(child, argName, fact, functions); });
 }
 
-static void CollectBodyUseFactsFromStatements(const std::vector<std::shared_ptr<Statement>> &stmts, const std::string &argName, TypeFact &fact) {
+static void CollectBodyUseFactsFromStatements(
+    const std::vector<std::shared_ptr<Statement>> &stmts, const std::string &argName, TypeFact &fact, const FunctionMap &functions
+) {
     for (const auto &stmt : stmts) {
-        if (NodeCast<FunctionDeclarationNode>(stmt))
+        if (const auto closure = NodeCast<FunctionDeclarationNode>(stmt)) {
+            if (ClosureSeesName(*closure, argName))
+                CollectBodyUseFactsFromStatements(closure->lpFunctionBody->body, argName, fact, functions);
             continue;
+        }
+        if (const auto loop = NodeCast<ForNumericNode>(stmt))
+            for (const auto &bound : {loop->startVariable, loop->maxIncreased, loop->increaseBy})
+                AddIdentifierUseFact(bound, argName, "number", fact, true);
         if (auto ifStmt = NodeCast<IfStatementNode>(stmt))
             AddIdentifierUseFact(ifStmt->condition, argName, "boolean", fact);
         else if (auto whileStmt = NodeCast<WhileStatementNode>(stmt))
             AddIdentifierUseFact(whileStmt->condition, argName, "boolean", fact);
         else if (auto repeatStmt = NodeCast<RepeatStatementNode>(stmt))
             AddIdentifierUseFact(repeatStmt->condition, argName, "boolean", fact);
-        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectBodyUseFactsFromExpression(expr, argName, fact); });
-        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectBodyUseFactsFromStatements(body, argName, fact); });
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectBodyUseFactsFromExpression(expr, argName, fact, functions); });
+        if (const auto expr = AsExpression(stmt))
+            CollectBodyUseFactsFromExpression(expr, argName, fact, functions);
+        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectBodyUseFactsFromStatements(body, argName, fact, functions); });
     }
 }
 
-static std::optional<std::string> InferArgumentTypeFromBody(FunctionDeclarationNode *fn, size_t argIndex) {
+static std::optional<std::string> InferArgumentTypeFromBody(FunctionDeclarationNode *fn, size_t argIndex, const FunctionMap &functions, const bool declaredOnly) {
     if (!fn->argumentsNames.contains(static_cast<int32_t>(argIndex)) || !fn->lpFunctionBody)
         return std::nullopt;
     auto argName = GetSimpleIdentifierName(fn->argumentsNames.at(static_cast<int32_t>(argIndex))->argumentName);
     if (!argName)
         return std::nullopt;
     TypeFact fact;
-    CollectBodyUseFactsFromStatements(fn->lpFunctionBody->body, *argName, fact);
+    fact.declaredOnly = declaredOnly;
+    CollectBodyUseFactsFromStatements(fn->lpFunctionBody->body, *argName, fact, functions);
     return fact.Resolve();
 }
 
-static void CollectCallFactsFromExpression(const std::shared_ptr<Expression> &expr, const FunctionMap &functions, InferenceFacts &facts);
-static void CollectCallFactsFromStatements(const std::vector<std::shared_ptr<Statement>> &stmts, const FunctionMap &functions, InferenceFacts &facts);
+using ParameterTypes = std::unordered_map<std::string, std::string>;
 
-static void CollectCallFactsFromExpression(const std::shared_ptr<Expression> &expr, const FunctionMap &functions, InferenceFacts &facts) {
+static void CollectCallFactsFromExpression(
+    const std::shared_ptr<Expression> &expr, const FunctionMap &functions, InferenceFacts &facts, const ParameterTypes &scope
+);
+static void CollectCallFactsFromStatements(
+    const std::vector<std::shared_ptr<Statement>> &stmts, const FunctionMap &functions, InferenceFacts &facts, const ParameterTypes &scope
+);
+
+// the parameters a function body sees, with the types already given to them
+static ParameterTypes EnterFunction(const FunctionDeclarationNode &fn, const ParameterTypes &outer) {
+    auto scope = outer;
+    for (const auto &[_, argument] : fn.argumentsNames) {
+        const auto name = argument ? GetSimpleIdentifierName(argument->argumentName) : std::nullopt;
+        if (!name)
+            continue;
+        scope.erase(*name);
+        if (const auto type = argument->type ? GetSimpleIdentifierName(*argument->type) : std::nullopt; type && *type != "unknown" && *type != "any")
+            scope.emplace(*name, *type);
+    }
+    return scope;
+}
+
+static void CollectCallFactsFromExpression(
+    const std::shared_ptr<Expression> &expr, const FunctionMap &functions, InferenceFacts &facts, const ParameterTypes &scope
+) {
     if (!expr)
         return;
 
     if (expr->nodeKind == ASTNodeKind::CallExpression) {
         const auto call = std::static_pointer_cast<CallExpressionNode>(expr);
-        auto calleeName = GetSimpleIdentifierName(call->callee);
+        auto calleeName = DeclaredCalleeName(call->callee);
         const auto found = calleeName ? functions.find(*calleeName) : functions.end();
         if (found != functions.end() && found->second.size() == 1) {
             auto *fn = found->second.front().get();
             auto &fnFacts = facts[fn];
             if (fnFacts.size() < static_cast<size_t>(fn->argumentCount))
                 fnFacts.resize(fn->argumentCount);
-            for (size_t i = 0; i < call->arguments.size() && i < fnFacts.size(); ++i)
-                fnFacts[i].Add(InferExpressionType(call->arguments[i]));
+            for (size_t i = 0; i < call->arguments.size() && i < fnFacts.size(); ++i) {
+                const auto name = GetSimpleIdentifierName(call->arguments[i]);
+                const auto typed = name ? scope.find(*name) : scope.end();
+                fnFacts[i].Add(typed != scope.end() ? std::optional{typed->second} : InferExpressionType(call->arguments[i]));
+            }
         }
         if (call->arguments.size() >= 2 && ParameterRenamer::IsCoroutineFinally(call->callee))
             if (const auto callback = NodeCast<FunctionDeclarationNode>(call->arguments[1]);
@@ -655,33 +992,66 @@ static void CollectCallFactsFromExpression(const std::shared_ptr<Expression> &ex
     if (expr->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
         const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
         if (fn->lpFunctionBody)
-            CollectCallFactsFromStatements(fn->lpFunctionBody->body, functions, facts);
+            CollectCallFactsFromStatements(fn->lpFunctionBody->body, functions, facts, EnterFunction(*fn, scope));
         else
-            ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectCallFactsFromExpression(child, functions, facts); });
+            ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectCallFactsFromExpression(child, functions, facts, scope); });
     } else
-        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectCallFactsFromExpression(child, functions, facts); });
+        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectCallFactsFromExpression(child, functions, facts, scope); });
 }
 
-static void CollectCallFactsFromStatements(const std::vector<std::shared_ptr<Statement>> &stmts, const FunctionMap &functions, InferenceFacts &facts) {
+static void CollectCallFactsFromStatements(
+    const std::vector<std::shared_ptr<Statement>> &stmts, const FunctionMap &functions, InferenceFacts &facts, const ParameterTypes &scope
+) {
     for (const auto &stmt : stmts) {
         if (stmt && stmt->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
             const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(stmt);
-            CollectCallFactsFromExpression(fn, functions, facts);
+            CollectCallFactsFromExpression(fn, functions, facts, scope);
             continue;
         }
-        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectCallFactsFromExpression(expr, functions, facts); });
-        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectCallFactsFromStatements(body, functions, facts); });
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectCallFactsFromExpression(expr, functions, facts, scope); });
+        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectCallFactsFromStatements(body, functions, facts, scope); });
     }
 }
 
+// whether every store to `name` in `stmts` (outside closures) puts a table constructor there, and one does
+static bool OnlyTablesStored(const std::vector<std::shared_ptr<Statement>> &stmts, const std::string &name) {
+    bool stored = false, other = false;
+    const std::function<void(const std::vector<std::shared_ptr<Statement>> &)> walk = [&](const std::vector<std::shared_ptr<Statement>> &body) {
+        for (const auto &stmt : body) {
+            if (const auto assignment = NodeCast<AssignmentStatementNode>(stmt); assignment && GetSimpleIdentifierName(assignment->left) == name) {
+                if (AsLiteral<TableLiteralNode>(assignment->right))
+                    stored = true;
+                else
+                    other = true;
+            }
+            ForEachChildBlock(stmt, walk);
+        }
+    };
+    walk(stmts);
+    return stored && !other;
+}
+
 static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &stmts) {
-    for (auto &stmt : stmts) {
+    for (size_t at = 0; at < stmts.size(); ++at) {
+        auto &stmt = stmts[at];
         if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
             auto type = decl->type ? std::nullopt : InferExpressionType(decl->value);
+            if (const auto name = GetSimpleIdentifierName(decl->identifier); !decl->type && (!decl->value || AsLiteral<NilLiteralNode>(decl->value)) && name &&
+                OnlyTablesStored({stmts.begin() + static_cast<std::ptrdiff_t>(at) + 1, stmts.end()}, *name))
+                type = "{ any }";
             if (type && *type != "nil" && *type != "table")
                 decl->type = MakeTypeAnnotation(*type);
+            if (const auto function = NodeCast<FunctionDeclarationNode>(decl->value); function && function->lpFunctionBody)
+                AnnotateLocalDeclarations(function->lpFunctionBody->body);
         } else if (auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->lpFunctionBody) {
             AnnotateLocalDeclarations(fn->lpFunctionBody->body);
+        } else if (const auto wrapped = NodeCast<ExpressionStatementNode>(stmt);
+                   const auto call = NodeCast<CallExpressionNode>(wrapped ? wrapped->expression : AsExpression(stmt))) {
+            if (call->bIsLocalDeclaration && !call->rets.empty() && (call->retTypes.empty() || !call->retTypes.front()))
+                if (const auto type = CallResultType(*call)) {
+                    call->retTypes.resize(call->rets.size());
+                    call->retTypes.front() = MakeTypeAnnotation(*type);
+                }
         } else {
             ForEachChildBlock(stmt, AnnotateLocalDeclarations);
         }
@@ -759,41 +1129,56 @@ static void OptimizeStatements(std::vector<std::shared_ptr<Statement>> &stmts) {
     }
 }
 
-static void ApplyFunctionArgumentFacts(const FunctionMap &functions, const InferenceFacts &facts) {
-    for (const auto &[_, overloads] : functions) {
-        for (const auto &fnPtr : overloads) {
-            auto *fn = fnPtr.get();
-            for (int32_t i = 0; i < fn->argumentCount; ++i) {
-                if (!fn->argumentsNames.contains(i) || fn->argumentsNames.at(i)->type)
-                    continue;
-                std::optional<std::string> type;
-                if (facts.contains(fn) && facts.at(fn).size() > static_cast<size_t>(i))
-                    type = facts.at(fn)[i].Resolve();
-                if (!type)
-                    type = InferArgumentTypeFromBody(fn, i);
-                if (!type)
-                    type = "unknown";
-                if (*type != "table" && *type != "nil")
-                    fn->argumentsNames.at(i)->type = MakeTypeAnnotation(*type);
-            }
-        }
+static void ApplyFunctionArgumentFacts(const std::vector<std::shared_ptr<Statement>> &statements, const FunctionMap &functions, const bool sourceTyped) {
+    // a parameter typed this round types the callers that pass theirs straight into it next round
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const auto &[_, overloads] : functions)
+            for (const auto &fnPtr : overloads)
+                for (int32_t i = 0; i < fnPtr->argumentCount; ++i)
+                    if (fnPtr->argumentsNames.contains(i) && !fnPtr->argumentsNames.at(i)->type)
+                        if (const auto type = InferArgumentTypeFromBody(fnPtr.get(), i, functions, sourceTyped); type && *type != "table") {
+                            fnPtr->argumentsNames.at(i)->type = MakeTypeAnnotation(*type);
+                            changed = true;
+                        }
     }
+    // with type info shipped, a slot still untyped was untyped in the source
+    if (sourceTyped)
+        return;
+    // a caller typed this round passes its parameters on to the functions it calls next round
+    for (bool changed = true; changed;) {
+        changed = false;
+        InferenceFacts facts;
+        CollectCallFactsFromStatements(statements, functions, facts, {});
+        for (const auto &[fn, argumentFacts] : facts)
+            for (int32_t i = 0; i < fn->argumentCount && static_cast<size_t>(i) < argumentFacts.size(); ++i)
+                if (fn->argumentsNames.contains(i) && !fn->argumentsNames.at(i)->type)
+                    if (const auto type = argumentFacts[i].Resolve(); type && *type != "table") {
+                        fn->argumentsNames.at(i)->type = MakeTypeAnnotation(*type);
+                        changed = true;
+                    }
+    }
+    for (const auto &[_, overloads] : functions)
+        for (const auto &fn : overloads)
+            for (int32_t i = 0; i < fn->argumentCount; ++i)
+                if (fn->argumentsNames.contains(i) && !fn->argumentsNames.at(i)->type)
+                    fn->argumentsNames.at(i)->type = MakeTypeAnnotation("unknown");
 }
 
-static void InferTypes(ASTFunction &ast) {
+static void InferTypes(ASTFunction &ast, const bool sourceTyped) {
     FunctionMap functions;
     CollectFunctionsFromStatements(ast.statements, functions);
 
-    InferenceFacts facts;
-    CollectCallFactsFromStatements(ast.statements, functions, facts);
-    ApplyFunctionArgumentFacts(functions, facts);
-    AnnotateLocalDeclarations(ast.statements);
+    ApplyFunctionArgumentFacts(ast.statements, functions, sourceTyped);
+    if (!sourceTyped)
+        AnnotateLocalDeclarations(ast.statements);
 }
 
 static void OptimizeAST(ASTFunction &ast) { OptimizeStatements(ast.statements); }
 
 DecompilationResult
-Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::InstructionDecoder *decoder, DecompilerFlags flags, uint32_t targetBytecodeId) {
+Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId) {
+    const DecompilerFlags flags = settings.flags;
     // outlives the stage release below, which frees most of what the decompile allocated
     Fission::NodeArenaScope arena;
     Fission::ScopedThrowingAssertHandler assertGuard;
@@ -823,25 +1208,10 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
     }
 
     try {
-        auto result = CommonDecompilerEntryImpl(bytecode, decoder, flags, targetBytecodeId);
+        auto result = CommonDecompilerEntryImpl(bytecode, decoder, settings, targetBytecodeId);
         result.debugNotes = m_debugNotes.Render();
         return result;
     } catch (const std::exception &error) {
-        if (m_orphansAttached) {
-            astLifter.ReleaseRetainedState();
-            m_debugNotes.Reset(debugEnabled);
-            m_hostOrphans = false;
-            struct RestoreHosting {
-                bool &flag;
-                ~RestoreHosting() { flag = true; }
-            } restoreHosting{m_hostOrphans};
-            try {
-                auto retried = CommonDecompilerEntryImpl(bytecode, decoder, flags, targetBytecodeId);
-                retried.debugNotes = m_debugNotes.Render();
-                return retried;
-            } catch (const std::exception &) {
-            }
-        }
         // A legitimately deep closure chain is refused by the nesting guard; retry once with closure
         // body sharing, which collapses the DAG unfolding instead of refusing valid compiler output.
         if (std::strstr(error.what(), "closure nesting is too deep") != nullptr) {
@@ -852,7 +1222,7 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
                 ~ResetForced() { SetForcedClosureLifting(false); }
             } resetForced;
             try {
-                auto retried = CommonDecompilerEntryImpl(bytecode, decoder, flags, targetBytecodeId);
+                auto retried = CommonDecompilerEntryImpl(bytecode, decoder, settings, targetBytecodeId);
                 retried.debugNotes = m_debugNotes.Render();
                 return retried;
             } catch (const std::exception &retryError) {
@@ -895,7 +1265,8 @@ static void RequireParsableNesting(const std::string &source, size_t deepestInde
 }
 
 DecompilationResult
-Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, DecompilerFlags flags, uint32_t targetBytecodeId) {
+Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId) {
+    const DecompilerFlags flags = settings.flags;
     DEBUG_ASSERT(decoder != nullptr);
     DecompilationResult res{};
 #ifndef PRODUCTION_BUILD
@@ -929,28 +1300,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         }
         deserializedBytecode->lpMainFunction = target;
     }
-    m_orphansAttached = false;
-    if (m_hostOrphans && targetBytecodeId == UINT32_MAX && deserializedBytecode->lpMainFunction) {
-        // a child list naming itself is malformed: leave the module as it came (unrolled loops list a child more than once)
-        boost::unordered_flat_set<const DeserializedFunction *> listed;
-        bool wellFormed = true;
-        for (const auto &function : deserializedBytecode->functions)
-            for (const auto *child : function.subfunctions) {
-                wellFormed = wellFormed && child != &function;
-                listed.insert(child);
-            }
-        for (const auto &function : deserializedBytecode->functions)
-            for (const auto &constant : function.constants)
-                if (const auto *proto = std::get_if<LuauProto>(&constant.constantData))
-                    listed.insert(*proto);
-        for (auto &function : deserializedBytecode->functions)
-            if (wellFormed && &function != deserializedBytecode->lpMainFunction && !listed.contains(&function)) {
-                function.bOrphan = true;
-                deserializedBytecode->lpMainFunction->subfunctions.push_back(&function);
-                m_orphansAttached = true;
-            }
-    }
-
+    NamePrivateMembers(*deserializedBytecode, decoder);
     auto bytecodeLifter = BytecodeLifter{decoder};
     const auto bytecodeLiftStart = std::chrono::steady_clock::now();
     auto liftedBytecode = bytecodeLifter.LiftDeserializedBytecode(*deserializedBytecode);
@@ -961,6 +1311,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     );
     const auto inlineSources = BuildInlineSourceMap(*deserializedBytecode, decoder, liftedBytecode);
     AssignInlineOrigins(liftedBytecode, *inlineSources);
+    MarkInlinedCallees(liftedBytecode, *inlineSources);
 
     const auto controlFlowAnalyzeStart = std::chrono::steady_clock::now();
     const auto basicBlockIdentificationStart = std::chrono::steady_clock::now();
@@ -968,7 +1319,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto basicBlockIdentificationEnd = std::chrono::steady_clock::now();
 
     const auto optimizeGraphStart = std::chrono::steady_clock::now();
+    controlFlowAnalyzer.DeferInlineSelects((flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline);
     controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
+    controlFlowAnalyzer.DeferInlineSelects(false);
     const auto optimizeGraphEnd = std::chrono::steady_clock::now();
 
     // Dead code after an infinite loop must not contribute back-edges or exits to live loops.
@@ -991,9 +1344,18 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Recover inlined call sites before any folding: the recovery matches the expanded body against the
     // line table, which constant propagation is free to rewrite.
     // A call recovered inside another inlined body joins that body's region, which the next round recovers.
-    for (int round = 0; round < 4 && (flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline &&
+    for (int round = 0; round < settings.inlineRecoveryRounds && (flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline &&
                         RecoverInlinedCalls(controlFlowAnalyzedFunction, *inlineSources);
          ++round) {
+        std::ignore = controlFlowAnalyzer.TakeDeferredInlineSelect();
+        controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
+        controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
+        controlFlowAnalyzer.PruneUnreachable(controlFlowAnalyzedFunction);
+        controlFlowAnalyzer.IdentifyStructures(controlFlowAnalyzedFunction);
+        ssaBuilder.Build(controlFlowAnalyzedFunction);
+    }
+    // selects deferred for a recovery that never came fold now
+    if (controlFlowAnalyzer.TakeDeferredInlineSelect()) {
         controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
         controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
         controlFlowAnalyzer.PruneUnreachable(controlFlowAnalyzedFunction);
@@ -1005,7 +1367,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // instructions and repartitions the graph, which can expose another foldable branch or an empty
     // forwarder. Hosts opt in with OptimizeIR.
     if ((flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR) {
-        for (int round = 0; round < 16; ++round) {
+        for (int round = 0; round < settings.constantPropagationRounds; ++round) {
             if (!Fission::ConstantPropagation{}.Run(controlFlowAnalyzedFunction).Changed())
                 break;
             controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
@@ -1045,7 +1407,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     std::string_view rewriteStage = "Structure";
     // passes are reported per stage; `name` labels the pass at its call site
     const auto timeRewriter = [&](const char *name, auto &&run) {
-        (void)name;
+        if (settings.RewriterDisabled(name))
+            return;
         const auto start = std::chrono::steady_clock::now();
 #ifdef FISSION_VERIFY_MENTION_CACHE
         g_verifyPass = name;
@@ -1112,8 +1475,6 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         passes.push_back({GlobalAssignmentRenamer::Detect});
         ScopeAwareRenamer::Run(liftedAST.statements, passes);
     });
-    if (vanillaEnvironment && (flags & DecompilerFlags::AutoNameVariables) == DecompilerFlags::AutoNameVariables)
-        timeRewriter("Kind Renamer", [&] { KindRenamer{}.Run(liftedAST.statements); });
     // Fold branch assignments before scope blocks separate declarations from their diamonds.
     rewriteStage = "Value Folding";
     timeRewriter("If-Expression Folder", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
@@ -1124,11 +1485,14 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("If-Expression Folder 2", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
     timeRewriter("Write-Only Local Eliminator", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("Bool Store Folder", [&] { BoolStoreFolder{}.Run(liftedAST.statements); });
-    // the compiler keeps only arms it could not decide, so outside flattened code they are the source's own
-    const bool decideArms = controlFlowAnalyzer.Flattened() || (flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR;
-    timeRewriter("Dead Arm Pruner", [&] { DeadArmPruner{decideArms, decideArms}.Run(liftedAST.statements); });
+    const bool deepArms = settings.deepDeadArms.value_or(controlFlowAnalyzer.Flattened() || (flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR);
+    timeRewriter("Dead Arm Pruner", [&] { DeadArmPruner{deepArms, true}.Run(liftedAST.statements); });
     timeRewriter("Write-Only Local Eliminator 2", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("Dead Local Eliminator 2", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
+    timeRewriter("While-True Repeat Rewriter 2", [&] { WhileTrueRepeatRewriter{}.Run(liftedAST.statements); });
+    // kind names collide across register-reused locals, which the name-keyed folders and pruner above would merge
+    if (vanillaEnvironment && (flags & DecompilerFlags::AutoNameVariables) == DecompilerFlags::AutoNameVariables)
+        timeRewriter("Kind Renamer", [&] { KindRenamer{}.Run(liftedAST.statements); });
 
     // Export folding reads the module's statements in their unwrapped shape, so it has to run before
     // scope blocks split them apart.
@@ -1168,7 +1532,13 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Scoped mention resolution can leave a bare declaration above the write that initializes it;
     // sink those so the binding sits at its first use instead of shifting register first-use order.
     timeRewriter("Leading Declaration Sink (late)", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
+    timeRewriter("Library Idiom Folder", [&] { LibraryIdiomFolder{}.Run(liftedAST.statements); });
+    if (deepArms)
+        timeRewriter("Counter Loop Folder", [&] { CounterLoopFolder{}.Run(liftedAST.statements); });
+    timeRewriter("Loop Stride Folder", [&] { LoopStrideFolder{}.Run(liftedAST.statements); });
     timeRewriter("Loop Variable Write Folder", [&] { LoopVariableWriteFolder{}.Run(liftedAST.statements); });
+    if ((flags & DecompilerFlags::RerollLoops) == DecompilerFlags::RerollLoops)
+        timeRewriter("Loop Reroller", [&] { LoopReroller{}.Run(liftedAST.statements); });
     timeRewriter("Deep Chain Splitter", [&] { DeepChainSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Long If-Chain Splitter", [&] { LongIfChainSplitter{}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
@@ -1180,10 +1550,13 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         OptimizeAST(liftedAST);
 
     const auto typeInferenceStart = std::chrono::steady_clock::now();
-    // bytecode type info is the source's own annotations: an untyped slot there was untyped in the source
-    if ((flags & DecompilerFlags::InferTypes) == DecompilerFlags::InferTypes &&
-        std::ranges::none_of(deserializedBytecode->functions, [](const DeserializedFunction &function) { return !function.typeinfo.empty(); }))
-        InferTypes(liftedAST);
+    if ((flags & DecompilerFlags::InferTypes) == DecompilerFlags::InferTypes)
+        InferTypes(liftedAST, std::ranges::any_of(deserializedBytecode->functions, [](DeserializedFunction &function) {
+                       for (int32_t parameter = 0; parameter < function.numparams; ++parameter)
+                           if (const auto type = Deserializer::TryGetTypeName(&function, static_cast<uint8_t>(parameter)); type && *type != "any")
+                               return true;
+                       return false;
+                   }));
     const auto typeInferenceEnd = std::chrono::steady_clock::now();
 
     const auto robloxPropagationStart = std::chrono::steady_clock::now();
@@ -1207,6 +1580,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
     ConstLocalMarker{}.Run(liftedAST.statements);
     timeRewriter("Multiple Assignment Folder", [&] { MultipleAssignmentFolder{}.Run(liftedAST.statements); });
+    timeRewriter("Commuted Number Guard", [&] { CommutedNumberGuard{}.Run(liftedAST.statements); });
     // ConstantConditionFolder{}.Run(liftedAST.statements);
     const auto robloxPropagationEnd = std::chrono::steady_clock::now();
 
@@ -1427,13 +1801,13 @@ namespace {
 } // namespace
 
 DecompilationResult Decompiler::CommonDecompilerEntryOnLargeStack(
-    const std::string &bytecode, Fission::InstructionDecoder *decoder, DecompilerFlags flags, uint32_t targetBytecodeId
+    const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId
 ) {
     DecompilationResult result{};
     std::exception_ptr failure;
     RunOnLargeStack(kDecompileStackSize, [&] {
         try {
-            result = CommonDecompilerEntry(bytecode, decoder, flags, targetBytecodeId);
+            result = CommonDecompilerEntry(bytecode, decoder, settings, targetBytecodeId);
         } catch (...) {
             failure = std::current_exception();
         }
@@ -1443,43 +1817,43 @@ DecompilationResult Decompiler::CommonDecompilerEntryOnLargeStack(
     return result;
 }
 
-DecompilationResult Decompiler::DecompileTestCode(const std::string &testCode, const DecompilerFlags flags, const Luau::CompileOptions &compileOpts) {
+DecompilationResult Decompiler::DecompileTestCode(const std::string &testCode, const DecompilerSettings &settings, const Luau::CompileOptions &compileOpts) {
     try {
         const auto compiledBytecode = CompileOnLargeStack(testCode, compileOpts);
         auto normalDecoder = Fission::InstructionDecoder{};
-        return CommonDecompilerEntryOnLargeStack(compiledBytecode, &normalDecoder, flags);
+        return CommonDecompilerEntryOnLargeStack(compiledBytecode, &normalDecoder, settings);
     } catch (...) {
         return {"", "", "", DecompileResult::FailedToDecompile};
     }
 }
 
-DecompilationResult Decompiler::DecompileTestCodeFromFile(const std::string &fileName, const DecompilerFlags flags, const Luau::CompileOptions &compileOpts) {
+DecompilationResult Decompiler::DecompileTestCodeFromFile(const std::string &fileName, const DecompilerSettings &settings, const Luau::CompileOptions &compileOpts) {
     const auto readFile = readfile(std::filesystem::path(fileName));
     if (!readFile)
         return {"", "", "", DecompileResult::FailedToReadFile};
 
-    return DecompileTestCode(*readFile, flags, compileOpts);
+    return DecompileTestCode(*readFile, settings, compileOpts);
 }
 
-DecompilationResult Decompiler::DecompileVanillaBytecode(const std::string &bytecode, DecompilerFlags flags) {
+DecompilationResult Decompiler::DecompileVanillaBytecode(const std::string &bytecode, const DecompilerSettings &settings) {
     auto normalDecoder = Fission::InstructionDecoder{};
-    return CommonDecompilerEntryOnLargeStack(bytecode, &normalDecoder, flags);
+    return CommonDecompilerEntryOnLargeStack(bytecode, &normalDecoder, settings);
 }
 
-DecompilationResult Decompiler::DecompileVanillaFunction(const std::string &bytecode, uint32_t bytecodeId, DecompilerFlags flags) {
+DecompilationResult Decompiler::DecompileVanillaFunction(const std::string &bytecode, uint32_t bytecodeId, const DecompilerSettings &settings) {
     auto normalDecoder = Fission::InstructionDecoder{};
-    return CommonDecompilerEntryOnLargeStack(bytecode, &normalDecoder, flags, bytecodeId);
+    return CommonDecompilerEntryOnLargeStack(bytecode, &normalDecoder, settings, bytecodeId);
 }
 
-DecompilationResult Decompiler::DecompileRobloxBytecode(const std::string &bytecode, DecompilerFlags flags) {
+DecompilationResult Decompiler::DecompileRobloxBytecode(const std::string &bytecode, const DecompilerSettings &settings) {
     auto robloxDecoder = Fission::RobloxClientDecoder{};
-    return CommonDecompilerEntryOnLargeStack(bytecode, &robloxDecoder, flags);
+    return CommonDecompilerEntryOnLargeStack(bytecode, &robloxDecoder, settings);
 }
 
-DecompilationResult Decompiler::DecompileRobloxBytecodeFromFile(const std::string &fileName, DecompilerFlags flags) {
+DecompilationResult Decompiler::DecompileRobloxBytecodeFromFile(const std::string &fileName, const DecompilerSettings &settings) {
     const auto readFile = readfile(std::filesystem::path(fileName), true);
     if (!readFile)
         return {"", "", "", DecompileResult::FailedToReadFile};
 
-    return DecompileRobloxBytecode(*readFile, flags);
+    return DecompileRobloxBytecode(*readFile, settings);
 }

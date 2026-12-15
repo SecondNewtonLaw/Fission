@@ -185,6 +185,8 @@ class Statement : public ASTNode {
     int32_t originPc = -1;
     // InlineSourceMap source whose inlined body the statement came from; -1 for the function's own code, -2 when unknown
     int32_t inlineSource = -2;
+    // source line of originPc, or -1
+    int32_t sourceLine = -1;
 };
 class Expression : public Statement {
   public:
@@ -255,8 +257,6 @@ class IfStatementNode : public Statement {
     bool bFallthroughInElse = false;
     // lowest register a temporary the test reads sits in; -1 when unknown
     int32_t conditionTemp = -1;
-    // `if false then` around a function the compiler kept although no code creates it; rewriters must not fold it
-    bool bDeadHost = false;
     // the source closes with an empty `else`, which the compiler still jumps over
     bool bEmptyElse = false;
     // the source opens with an empty `then`, which the compiler still jumps over
@@ -391,11 +391,15 @@ class VariableDeclarationNode : public Declaration {
     bool bConst = false;
     // unread on purpose (it pins a closure capture); dead-local elimination must keep it
     bool bRetain = false;
+    // its initializer was a pure store overwritten before any read, and dropped
+    bool bDroppedStore = false;
     // the register the lifter declared it in, and the register its call ran in above the statement's other targets
     int16_t declRegister = -1, listTemp = -1;
     std::optional<std::shared_ptr<Expression>> type = std::nullopt;
     // the names and values after the first of `local a, b = x, y`
     std::vector<std::shared_ptr<Expression>> extraIdentifiers, extraValues;
+    // per extra name, its annotation or null; empty when none is typed
+    std::vector<std::shared_ptr<Expression>> extraTypes;
     VariableDeclarationNode(std::shared_ptr<Identifier> identifier) : identifier(Fission::MakeShared<IdentifierExpressionNode>(identifier)), value(nullptr) {
         this->nodeKind = ASTNodeKind::VariableDeclaration;
     }
@@ -558,6 +562,7 @@ class FunctionDeclarationNode : public Expression {
     // the source closure had no name: a `function name()` declaration would give it a debug name
     bool bAnonymousInSource = false;
     bool bCapturesSelf = false;
+    bool bPrivateMember = false;
     std::shared_ptr<BlockStatementNode> lpFunctionBody = nullptr;
     std::unordered_set<std::string> capturedNames{};
 
@@ -580,7 +585,9 @@ class ClassDeclarationNode : public Statement {
     std::shared_ptr<Expression> superclass;
     bool bOpen = false;
     bool bExported = false;
+    bool bLocal = false;
     std::vector<std::string> propertyNames{};
+    std::vector<std::string> privatePropertyNames{};
     std::vector<std::shared_ptr<FunctionDeclarationNode>> methods{};
 
     ClassDeclarationNode(

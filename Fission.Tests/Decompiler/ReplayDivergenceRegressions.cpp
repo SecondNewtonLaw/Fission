@@ -1313,3 +1313,62 @@ return tostring(probe(nil)) .. "," .. tostring(probe(true)))LUA";
         }
     }
 }
+// With no debug names a by-reference cell is named per captured version; the merge of an `if` that
+// bumps the counter before a later bump in the same loop body has to join the cell, or the arms keep
+// writing one local while the code after the merge reads another.
+TEST_CASE("Replay: a captured counter bumped inside and after an if stays one local", "[Decompiler][ReplayRegress][Semantics]") {
+    const std::string source = R"LUA(local function f(key, x)
+    local i = 1
+    local c = 0
+    local h = 0
+    while c < 3 do
+        h = h + (string.byte(key, i) or 1)
+        i = i + 1
+        if x > c then
+            h = h + (string.byte(key, i) or 2)
+            i = i + 1
+        end
+        h = h * 3 + (string.byte(key, i) or 3)
+        i = i + 1
+        c = c + 1
+    end
+    local g = function() return i end
+    i = i + 5
+    return h, g()
+end
+local a, b = f("abcdefghijkl", 1)
+local c, d = f("abcdefghijkl", 0)
+return a .. "," .. b .. "," .. c .. "," .. d)LUA";
+    for (int optimization = 0; optimization <= 2; ++optimization) {
+        INFO("optimization " << optimization);
+        CheckSemanticParity(source, optimization, 0);
+    }
+}
+
+TEST_CASE("Replay: an inlined result read after its local closes keeps its own name", "[Decompiler][ReplayDivergence]") {
+    const std::string source = R"LUA(
+local function f(a, n)
+    local r = 0
+    if a then
+        local c = 0
+        while true do
+            c += 1
+            if c < n then
+                r += 1
+            else
+                r += 100
+                break
+            end
+        end
+    else
+        r = 5
+    end
+    r = r * 2
+    return r
+end
+print(f(true, 3), f(false, 3), f(true, 1)))LUA";
+    for (int optimization = 0; optimization <= 2; ++optimization) {
+        INFO("optimization " << optimization);
+        CheckSemanticParity(source, optimization, 2);
+    }
+}

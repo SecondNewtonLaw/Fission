@@ -91,6 +91,7 @@ option(ENABLE_PGO_CLANG_USE "Enable Clang PGO usage." OFF)
 
 option(ENABLE_ASAN "Enable AddressSanitizer." OFF)
 option(ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer." OFF)
+option(BUILD_LIBFUZZER "Build Fission.FuzzTarget, the coverage-guided libFuzzer bytecode target (clang, GNU front-end)." OFF)
 cmake_dependent_option(USE_MIMALLOC "Use mimalloc for Fission-owned allocations." OFF "NOT ENABLE_ASAN" OFF)
 
 if (CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
@@ -132,7 +133,22 @@ if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
                 -fsanitize=undefined
         )
     endif ()
+
+    if (BUILD_LIBFUZZER)
+        # fuzzer-no-link without indirect-calls: clang 22 drops std::function destructor calls under that instrumentation
+        add_compile_options(-fsanitize-coverage=inline-8bit-counters,pc-table,trace-cmp)
+        add_link_options(-fsanitize=fuzzer-no-link)
+        # The prebuilt libFuzzer runtime links the static MSVC STL without ASan container annotations.
+        if (WIN32)
+            set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
+            add_compile_definitions(_DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+        endif ()
+    endif ()
 elseif (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    if (BUILD_LIBFUZZER)
+        message(FATAL_ERROR "BUILD_LIBFUZZER needs clang with the GNU front-end.")
+    endif ()
+
     if (ENABLE_UBSAN)
         message(FATAL_ERROR "The Undefined Behaviour Sanitiser is not available on MSVC front-end compilers!")
     endif ()
@@ -354,6 +370,8 @@ add_library(Fission.Decompiler STATIC
         Fission.Decompiler/src/Analysis/RobloxTypeInferer.cpp
         Fission.Decompiler/include/Analysis/ConstantPropagation.hpp
         Fission.Decompiler/src/Analysis/ConstantPropagation.cpp
+        Fission.Decompiler/include/Analysis/CorrelatedReads.hpp
+        Fission.Decompiler/src/Analysis/CorrelatedReads.cpp
         Fission.Decompiler/src/Decompiler.cpp
         Fission.Decompiler/include/SafetyGuard.hpp
         Fission.Decompiler/include/FloatingPointClassify.hpp
@@ -410,6 +428,10 @@ foreach (batch_target Fission.Batch Fission.Batch.Worker)
     target_compile_options(${batch_target} PRIVATE ${CXX_COMPILE_OPTIONS})
     if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND WIN32)
         target_compile_options(${batch_target} PRIVATE -Wno-error=language-extension-token -Wno-error=gnu-anonymous-struct -Wno-error=nested-anon-types)
+    endif ()
+    if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND ALLOW_NON_STANDARD_MATH)
+        # boost.json's parser names infinity, which -ffast-math flags
+        target_compile_options(${batch_target} PRIVATE -Wno-nan-infinity-disabled)
     endif ()
     target_link_options(${batch_target} PRIVATE ${CXX_LINK_OPTIONS})
 endforeach ()
@@ -474,6 +496,13 @@ if (BUILD_FUZZING)
     target_compile_options(Fission.Fuzzing PRIVATE ${CXX_COMPILE_OPTIONS})
     target_link_options(Fission.Fuzzing PRIVATE ${CXX_LINK_OPTIONS})
     target_compile_definitions(Fission.Fuzzing PRIVATE FISSION_FUZZING_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Fission.Fuzzing")
+
+    if (BUILD_LIBFUZZER)
+        add_executable(Fission.FuzzTarget Fission.Fuzzing/src/LibFuzzerTarget.cpp)
+        target_link_libraries(Fission.FuzzTarget PRIVATE Fission.Decompiler)
+        target_compile_options(Fission.FuzzTarget PRIVATE ${CXX_COMPILE_OPTIONS})
+        target_link_options(Fission.FuzzTarget PRIVATE ${CXX_LINK_OPTIONS} -fsanitize=fuzzer)
+    endif ()
 endif()
 
 if (BUILD_TESTING)
@@ -500,6 +529,8 @@ if (BUILD_TESTING)
             Fission.Tests/Decompiler/LiftingSemantics.cpp
             Fission.Tests/Decompiler/LiftingSemanticsPart2.cpp
             Fission.Tests/Decompiler/LiftingSemanticsPart3.cpp
+            Fission.Tests/Decompiler/RewriterReviewRegressions.cpp
+            Fission.Tests/Decompiler/DeepPrunerRegressions.cpp
             Fission.Tests/Decompiler/ControlFlowRegressions.cpp
             Fission.Tests/Decompiler/ControlFlowRegressionRewriters.cpp
             Fission.Tests/Decompiler/ControlFlowRegressionClosures.cpp

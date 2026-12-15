@@ -218,6 +218,8 @@ struct AnalyzedFunction {
 
     // written only through SetVariableName, which keeps variableNameIndex in step
     std::unordered_map<SSARef, std::string> variableNames;
+    // the shadow-suffixed name the debug-local pass gave the local opening at (register, startpc)
+    std::map<std::pair<int32_t, int32_t>, std::string> debugLocalNames;
     // the registers each variableNames name is held by; a holder's stamp orders it against snapshots taken earlier
     struct VariableNameIndex {
         struct Holder {
@@ -646,6 +648,8 @@ inline std::string BlockTerminatorToString(BlockTerminator term) {
     }
 }
 
+struct AppendedCopies;
+
 class ControlFlowAnalyzer {
     FissionDebugNotes *m_debugNotes = nullptr;
     std::string m_debugFunction;
@@ -694,12 +698,25 @@ class ControlFlowAnalyzer {
     // fold on the state's constants
     boost::unordered_flat_map<const LiftedFunction *, std::bitset<256>> m_dispatchStates;
     bool m_threadingAllowed = false;
+    // functions whose threading was undone: a later pass over the same stream sees the undo's output, not the original
+    boost::unordered_flat_set<const LiftedFunction *> m_threadingUndone;
+    // the register each function's inserted loop dispatchers keep their state in
+    boost::unordered_flat_map<const LiftedFunction *, int32_t> m_entryStates;
+    // registers a folded test read: what only fed such tests is junk, never a local the source wrote
+    boost::unordered_flat_map<const LiftedFunction *, std::bitset<256>> m_foldedTests;
     // a JUMP was threaded past, or routed back through, a constant-state dispatcher in this decompile
     bool m_flattened = false;
+    // a constant select inside an inlined body keeps its branch until inline recovery has aligned it with the callee
+    bool m_deferInlineSelects = false, m_deferredInlineSelect = false;
 
     // Lays shuffled code back out in compiler order; true when the instruction stream was rewritten.
     bool NormalizeLayout(AnalyzedFunction &func, bool force = false);
     bool SplitStateBodies(AnalyzedFunction &func, const std::vector<std::pair<uint32_t, uint32_t>> &splits);
+    bool SplitIrreducibleEntries(AnalyzedFunction &func);
+    bool DispatchLoopEntries(
+        AnalyzedFunction &func, const std::vector<uint8_t> &loop, const std::vector<uint32_t> &entries, int32_t size, AppendedCopies &copies,
+        const std::vector<int32_t> &blockAt
+    );
     static bool ConstantSelect(
         AnalyzedFunction &func, const BasicBlock &header, LiftedInstruction *&fallLoad, LiftedInstruction *&fallJump, LiftedInstruction *&takenLoad
     );
@@ -722,12 +739,15 @@ class ControlFlowAnalyzer {
     // keyed by function address, which a later decompile can reuse; a decompile that threw mid-threading leaves it allowed
     void ForgetDispatchStates() {
         m_dispatchStates.clear();
+        m_threadingUndone.clear();
         m_threadingAllowed = false;
         m_flattened = false;
     }
 
     // the program carries a flattened state machine: junk around it is the obfuscator's, not the source's
     [[nodiscard]] bool Flattened() const { return m_flattened; }
+    void DeferInlineSelects(bool defer) { m_deferInlineSelects = defer; }
+    [[nodiscard]] bool TakeDeferredInlineSelect() { return std::exchange(m_deferredInlineSelect, false); }
 
     // operand holding a jump's relative offset and the bias GetJumpOffset adds to it
     static std::optional<std::pair<size_t, int32_t>> JumpOperand(LiftedOperation operation);

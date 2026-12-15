@@ -84,8 +84,46 @@ int VariadicTailCount(AnalyzedFunction &func, const LiftedInstruction &inst, int
     return 1;
 }
 
+void MultretFrameIndex::Build(const std::vector<LiftedInstruction> &instrs) {
+    leaves = 1;
+    while (leaves < instrs.size())
+        leaves <<= 1;
+    lowestDest.assign(leaves * 2, INT32_MAX);
+    producerDest.assign(leaves * 2, INT32_MIN);
+    for (size_t i = 0; i < instrs.size(); ++i) {
+        const auto &p = instrs[i];
+        if (p.operation == LiftedOperation::NOP || p.operands.empty())
+            continue;
+        if (p.operands[0].type == LiftedOperandType::Register)
+            lowestDest[leaves + i] = p.operands[0].value.reg;
+        const bool callMulti =
+            (p.operation == LiftedOperation::CALL || p.operation == LiftedOperation::CALLFB) && p.operands.size() > 2 && p.operands[2].value.imm.n == 0;
+        const bool varargMulti = p.operation == LiftedOperation::GETVARARGS && p.operands.size() > 1 && p.operands[1].value.imm.n == 0;
+        if (callMulti || varargMulti)
+            producerDest[leaves + i] = p.operands[0].value.reg;
+    }
+    for (size_t n = leaves - 1; n >= 1; --n) {
+        lowestDest[n] = (std::min)(lowestDest[2 * n], lowestDest[2 * n + 1]);
+        producerDest[n] = (std::max)(producerDest[2 * n], producerDest[2 * n + 1]);
+    }
+}
+
+// Largest leaf index <= last under `node` (spanning [lo, hi]) for which `agg` holds.
+template <typename Agg> static int32_t LastLeafAtOrBefore(size_t node, size_t lo, size_t hi, size_t last, Agg agg) {
+    if (lo > last || !agg(node))
+        return -1;
+    if (lo == hi)
+        return static_cast<int32_t>(lo);
+    const size_t mid = lo + (hi - lo) / 2;
+    if (const int32_t r = LastLeafAtOrBefore(2 * node + 1, mid + 1, hi, last, agg); r >= 0)
+        return r;
+    return LastLeafAtOrBefore(2 * node, lo, mid, last, agg);
+}
+
 // A B==0 CALL ends at the preceding multret producer, not the highest register used by the function.
-int CalculateLuaStackForInstruction(AnalyzedFunction &func, const LiftedInstruction &inst) {
+// Setup instructions can separate a variadic call from its producer: skip writes at or above the call
+// base, stop at a write below it. The nearest of the two stoppers is found in O(log n) per call.
+int MultretFrameIndex::ArgCount(const LiftedInstruction &inst) const {
     if (LiftedOperation::CALL != inst.operation && LiftedOperation::CALLFB != inst.operation)
         return 0; // why bro.
 
@@ -95,30 +133,17 @@ int CalculateLuaStackForInstruction(AnalyzedFunction &func, const LiftedInstruct
     if (inst.operands[1].value.imm.n != 0 /* not actually var arg, why the fuck was this called? */)
         return 0;
 
-    const int regFunc = inst.operands[0].value.reg;
-    // Setup instructions can separate a variadic call from its producer. Stop when a write leaves the
-    // call frame; higher unrelated registers do not extend the argument list.
-    const auto &instrs = func.lpLiftedFunction->instructions;
-    int32_t idx = inst.instructionIndex - 1;
-    if (idx >= static_cast<int32_t>(instrs.size()))
-        idx = static_cast<int32_t>(instrs.size()) - 1;
-    for (; idx >= 0; --idx) {
-        const auto &p = instrs[idx];
-        if (p.operation == LiftedOperation::NOP)
-            continue;
-        const bool callMulti =
-            (p.operation == LiftedOperation::CALL || p.operation == LiftedOperation::CALLFB) && p.operands.size() > 2 && p.operands[2].value.imm.n == 0;
-        const bool varargMulti = p.operation == LiftedOperation::GETVARARGS && p.operands.size() > 1 && p.operands[1].value.imm.n == 0;
-        if ((callMulti || varargMulti) && !p.operands.empty() && p.operands[0].value.reg >= regFunc + 1)
-            return p.operands[0].value.reg - regFunc; // R(A+1)..R(producerBase) inclusive
-
-        const bool writesInFrame = !p.operands.empty() && p.operands[0].type == LiftedOperandType::Register && p.operands[0].value.reg >= regFunc;
-        const bool noRegDest = p.operands.empty() || p.operands[0].type != LiftedOperandType::Register;
-        if (writesInFrame || noRegDest)
-            continue;
-        break; // wrote a register below the call frame -> outside this call's arg setup
-    }
-    return 0;
+    const int32_t regFunc = inst.operands[0].value.reg;
+    int64_t idx = static_cast<int64_t>(inst.instructionIndex) - 1;
+    idx = (std::min)(idx, static_cast<int64_t>(leaves) - 1);
+    if (idx < 0)
+        return 0;
+    const size_t last = static_cast<size_t>(idx);
+    const int32_t below = LastLeafAtOrBefore(1, 0, leaves - 1, last, [&](size_t n) { return lowestDest[n] < regFunc; });
+    const int32_t producer = LastLeafAtOrBefore(1, 0, leaves - 1, last, [&](size_t n) { return producerDest[n] > regFunc; });
+    if (producer < 0 || producer < below)
+        return 0;
+    return producerDest[leaves + producer] - regFunc; // R(A+1)..R(producerBase) inclusive
 }
 
 std::vector<int> SSABuilder::GetImplicitDefinitions(const LiftedInstruction &inst) {
@@ -223,8 +248,8 @@ static std::bitset<256> GenericForVariables(const AnalyzedFunction &func, const 
 // The CFG routes the loop latch back into the FOR*PREP block, but the VM runs the prep once: its reads
 // happen on entry edges only. `liveInNormal` omits those reads and is what the latch edge observes.
 static void ComputeLiveness(
-    AnalyzedFunction *func, int maxRegs, std::vector<std::bitset<256>> &liveIn, std::vector<std::bitset<256>> &liveInNormal,
-    std::vector<std::bitset<256>> &blockUses
+    AnalyzedFunction *func, const MultretFrameIndex &multretFrames, int maxRegs, std::vector<std::bitset<256>> &liveIn,
+    std::vector<std::bitset<256>> &liveInNormal, std::vector<std::bitset<256>> &blockUses
 ) {
     size_t numBlocks = func->basicBlocks.size();
     liveIn.assign(numBlocks, {});
@@ -278,7 +303,7 @@ static void ComputeLiveness(
                     for (int32_t k = 0; k < effectiveArgCount; ++k)
                         markRead(regFunc + 1 + k);
                 else {
-                    auto max = CalculateLuaStackForInstruction(*func, *inst);
+                    auto max = multretFrames.ArgCount(*inst);
                     for (int32_t k = 0; k < max; ++k)
                         markRead(regFunc + 1 + k);
                 }
@@ -389,7 +414,8 @@ void SSABuilder::CreatePhiNodes(AnalyzedFunction *lpOriginalFunction, const std:
     }
 
     std::vector<std::bitset<256>> liveIn, liveInNormal;
-    ComputeLiveness(lpOriginalFunction, maxRegs, liveIn, liveInNormal, blockUses);
+    m_multretFrames.Build(lpOriginalFunction->lpLiftedFunction->instructions);
+    ComputeLiveness(lpOriginalFunction, m_multretFrames, maxRegs, liveIn, liveInNormal, blockUses);
     entryOnlyPhis.assign(lpOriginalFunction->basicBlocks.size(), std::vector<bool>(maxRegs + 1, false));
 
     std::vector<std::vector<int>> defBlocks(maxRegs + 1);
@@ -654,7 +680,7 @@ std::vector<int> SSABuilder::RenameBlock(int blockId, AnalyzedFunction &func) {
                         func.users[{argReg, v}].push_back(inst);
                     }
                 } else {
-                    auto max = CalculateLuaStackForInstruction(func, *inst);
+                    auto max = m_multretFrames.ArgCount(*inst);
                     for (int32_t k = 0; k < max; ++k) {
                         int32_t argReg = regFunc + 1 + k;
                         int32_t v = CurrentVersion(argReg);
@@ -858,11 +884,8 @@ std::vector<int> SSABuilder::RenameBlock(int blockId, AnalyzedFunction &func) {
                         Explain(succ, "phi R{} input[{}] from latch B{} = undefined because only the loop prep reads it", reg, predIndex, block.dwBlockId);
                         continue;
                     }
+                    // an entry value of a register above the parameters is a stack leftover; the lifter refuses a read that can see it
                     phi.operands[predIndex + 1].ssaVersion = CurrentVersion(reg);
-                    // An entry value flowing into a join is only defined for parameters. Otherwise the
-                    // predecessor path never wrote the register, so the phi would merge a stack leftover.
-                    if (phi.operands[predIndex + 1].ssaVersion == 0 && reg >= numParameters)
-                        throw Fission::DecompilerError(std::format("malformed bytecode: register R{} is read before any write", reg));
                     func.useCounts[SSARef{reg, CurrentVersion(reg)}]++;
                     func.users[SSARef{static_cast<uint8_t>(reg), CurrentVersion(reg)}].push_back(&phi);
                     Explain(

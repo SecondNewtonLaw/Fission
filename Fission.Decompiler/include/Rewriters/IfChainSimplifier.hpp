@@ -39,19 +39,18 @@ class IfChainSimplifier : public ASTRewriter {
 
     // before child rewrites flatten an arm that now ends in an exit out of its chain
     void PrepareLoopStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
-        if (!m_tailScopeExpr)
-            NestTailNegatedCompareGuards(stmts);
+        NestTailNegatedCompareGuards(stmts, m_tailScopeExpr);
     }
 
     // an arm of the statement closing the loop body also falls to the latch
-    static void NestTailNegatedCompareGuards(std::vector<std::shared_ptr<Statement>> &stmts) {
+    static void NestTailNegatedCompareGuards(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tail) {
         // `if a then ...; exit end; rest` runs rest only when not a: once nesting lets the arm fall through, rest is its else
         for (size_t i = 0; i + 1 < stmts.size(); ++i) {
             const auto branch = NodeCast<IfStatementNode>(stmts[i]);
             if (!branch || branch->elseBranch || !branch->thenBranch || !AlwaysExits(branch->thenBranch->body))
                 continue;
-            NestTailNegatedCompareGuards(branch->thenBranch->body);
-            if (AlwaysExits(branch->thenBranch->body))
+            NestTailNegatedCompareGuards(branch->thenBranch->body, nullptr);
+            if (AlwaysExits(branch->thenBranch->body) || DeclaresTailRead(std::span(stmts).subspan(i + 1), tail))
                 continue;
             branch->elseBranch = Fission::MakeShared<BlockStatementNode>();
             branch->elseBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
@@ -67,19 +66,17 @@ class IfChainSimplifier : public ASTRewriter {
                 branch->thenBranch = branch->elseBranch;
                 branch->elseBranch = nullptr;
             }
-        NestNegatedCompareGuards(stmts);
+        NestNegatedCompareGuards(stmts, tail);
         if (const auto branch = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back())) {
             if (branch->thenBranch)
-                NestTailNegatedCompareGuards(branch->thenBranch->body);
+                NestTailNegatedCompareGuards(branch->thenBranch->body, nullptr);
             if (branch->elseBranch)
-                NestTailNegatedCompareGuards(branch->elseBranch->body);
+                NestTailNegatedCompareGuards(branch->elseBranch->body, nullptr);
         }
     }
 
     void RewriteLoopStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
-        // a repeat's `until` reads the body's locals, which nesting would scope away
-        if (!m_tailScopeExpr)
-            NestNegatedCompareGuards(stmts);
+        NestNegatedCompareGuards(stmts, m_tailScopeExpr);
         // a lone `if c then continue end` ahead of the body's last statement: sources write `if not c then <statement> end` far more
         // often, while a run of such guards (or one folded from them with `or`) stays one
         const auto skipGuard = [](const std::shared_ptr<Statement> &statement) {
@@ -87,12 +84,13 @@ class IfChainSimplifier : public ASTRewriter {
             return guard && !guard->elseBranch && guard->thenBranch && !guard->thenBranch->body.empty() &&
                    NodeCast<ContinueStatementNode>(guard->thenBranch->body.back());
         };
-        if (!m_tailScopeExpr && stmts.size() >= 2 && (stmts.size() < 3 || !skipGuard(stmts[stmts.size() - 3])))
+        if (stmts.size() >= 2 && (stmts.size() < 3 || !skipGuard(stmts[stmts.size() - 3])))
             if (const auto guard = NodeCast<IfStatementNode>(stmts[stmts.size() - 2]);
                 guard && skipGuard(guard) && guard->thenBranch->body.size() == 1 &&
                 !(NodeCast<BinaryExpressionNode>(guard->condition) && NodeCast<BinaryExpressionNode>(guard->condition)->op == "or") &&
                 (NodeCast<AssignmentStatementNode>(stmts.back()) || NodeCast<ExpressionStatementNode>(stmts.back()) ||
-                 NodeCast<CompoundBinaryExpressionNode>(stmts.back()) || NodeCast<ReturnStatementNode>(stmts.back()))) {
+                 NodeCast<CompoundBinaryExpressionNode>(stmts.back()) || NodeCast<ReturnStatementNode>(stmts.back())) &&
+                !DeclaresTailRead(std::span(stmts).last(1), m_tailScopeExpr)) {
                 guard->condition = InvertCondition(guard->condition);
                 guard->thenBranch->body.front() = stmts.back();
                 stmts.pop_back();
@@ -100,6 +98,7 @@ class IfChainSimplifier : public ASTRewriter {
         if (const auto tail = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back()))
             NestContinueGuards(tail);
         HoistCopiedLoopTail(stmts);
+        ElseContinuedArms(stmts, m_tailScopeExpr);
         if (stmts.size() < 3 ||
             (!NodeCast<AssignmentStatementNode>(stmts.back()) && !NodeCast<ExpressionStatementNode>(stmts.back())))
             return;
@@ -125,6 +124,33 @@ class IfChainSimplifier : public ASTRewriter {
         auto chain = tail->body.front();
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(first), stmts.end());
         stmts.push_back(chain);
+    }
+
+    // in a body that falls to the latch, `if c then ...; continue end; rest` runs rest only when not c: the continue is the
+    // end of the arm, and rest its else
+    static void ElseContinuedArms(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tail) {
+        const auto continued = [](const std::shared_ptr<BlockStatementNode> &arm) {
+            return arm && arm->body.size() >= 2 && NodeCast<ContinueStatementNode>(arm->body.back());
+        };
+        for (size_t i = 0; i + 1 < stmts.size(); ++i) {
+            const auto branch = NodeCast<IfStatementNode>(stmts[i]);
+            if (!branch || branch->elseBranch || !continued(branch->thenBranch) || DeclaresTailRead(std::span(stmts).subspan(i + 1), tail))
+                continue;
+            branch->thenBranch->body.pop_back();
+            branch->elseBranch = Fission::MakeShared<BlockStatementNode>();
+            branch->elseBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
+            stmts.resize(i + 1);
+            break;
+        }
+        const auto last = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back());
+        if (!last)
+            return;
+        for (const auto &arm : {last->thenBranch, last->elseBranch}) {
+            if (continued(arm))
+                arm->body.pop_back();
+            if (arm)
+                ElseContinuedArms(arm->body, tail);
+        }
     }
 
   private:
@@ -229,10 +255,54 @@ class IfChainSimplifier : public ASTRewriter {
 
     // A false jump of `<`/`<=` to the latch prints as `if not (a < b) then continue end`; the source wrote `if a < b then ... end`
     // around the rest of the body, since a continue guard would test `a >= b` with its own jump.
-    static std::shared_ptr<BinaryExpressionNode> NegatedCompare(const std::shared_ptr<Expression> &condition) {
+    // equality has no NaN gap, so `a ~= b` and `not (a == b)` invert to `a == b` exactly
+    static std::shared_ptr<Expression> NegatedCompare(const std::shared_ptr<Expression> &condition) {
         const auto negation = NodeCast<UnaryExpressionNode>(condition);
         const auto compare = negation && negation->op == "not " ? NodeCast<BinaryExpressionNode>(negation->operand) : nullptr;
-        return compare && (compare->op == "<" || compare->op == "<=" || compare->op == ">" || compare->op == ">=") ? compare : nullptr;
+        if (compare && (compare->op == "<" || compare->op == "<=" || compare->op == ">" || compare->op == ">=" || compare->op == "==" || compare->op == "~="))
+            return compare;
+        if (const auto bare = NodeCast<BinaryExpressionNode>(condition); bare && bare->op == "~=")
+            return InvertCondition(condition);
+        return nullptr;
+    }
+
+    // whether a local declared at the top level of `stmts` is read by `tail`, the expression after a loop body
+    static bool DeclaresTailRead(std::span<const std::shared_ptr<Statement>> stmts, const std::shared_ptr<Expression> &tail) {
+        if (!tail)
+            return false;
+        const auto declaresRead = [&](const std::vector<std::shared_ptr<Expression>> &rets) {
+            return std::ranges::any_of(rets, [&](const std::shared_ptr<Expression> &ret) {
+                const auto identifier = NodeCast<IdentifierExpressionNode>(ret);
+                return identifier && identifier->identifier && Mentions(tail, identifier->identifier->name);
+            });
+        };
+        for (const auto &stmt : stmts) {
+            if (const auto declaration = NodeCast<VariableDeclarationNode>(stmt)) {
+                std::vector<std::shared_ptr<Expression>> names{declaration->identifier};
+                names.insert(names.end(), declaration->extraIdentifiers.begin(), declaration->extraIdentifiers.end());
+                for (const auto &name : names) {
+                    if (!name)
+                        continue;
+                    SourceGenerator generator;
+                    name->Accept(&generator);
+                    std::string text = generator.buffer.str();
+                    std::ranges::replace(text, ',', ' ');
+                    std::istringstream words(text);
+                    for (std::string word; words >> word;)
+                        if (Mentions(tail, word))
+                            return true;
+                }
+            } else if (const auto function = NodeCast<FunctionDeclarationNode>(stmt)) {
+                if (function->bIsLocalDeclaration && Mentions(tail, function->functionName))
+                    return true;
+            } else if (const auto expression = NodeCast<ExpressionStatementNode>(stmt)) {
+                if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration && declaresRead(call->rets))
+                    return true;
+                if (const auto method = NodeCast<NameCallExpressionNode>(expression->expression); method && method->bIsLocalDeclaration && declaresRead(method->rets))
+                    return true;
+            }
+        }
+        return false;
     }
 
     // the chain closing a loop body whose arms end in copies of one tail the lifter duplicated: the source ran it once after the chain,
@@ -264,7 +334,8 @@ class IfChainSimplifier : public ASTRewriter {
         }
         const auto copies = [&](const std::shared_ptr<Statement> &lhs, const std::shared_ptr<Statement> &rhs) {
             return lhs && rhs && lhs->originPc >= 0 && lhs->originPc == rhs->originPc && lhs->nodeKind == rhs->nodeKind &&
-                   (NodeCast<AssignmentStatementNode>(lhs) || NodeCast<ExpressionStatementNode>(lhs) || NodeCast<CompoundBinaryExpressionNode>(lhs)) &&
+                   (NodeCast<AssignmentStatementNode>(lhs) || NodeCast<ExpressionStatementNode>(lhs) || NodeCast<CompoundBinaryExpressionNode>(lhs) ||
+                    NodeCast<VariableDeclarationNode>(lhs)) &&
                    Rendered(lhs) == Rendered(rhs);
         };
         std::vector<size_t> holding;
@@ -327,7 +398,7 @@ class IfChainSimplifier : public ASTRewriter {
         return branch && branch->thenBranch && branch->elseBranch && AlwaysExits(branch->thenBranch->body) && AlwaysExits(branch->elseBranch->body);
     }
 
-    static void NestNegatedCompareGuards(std::vector<std::shared_ptr<Statement>> &stmts) {
+    static void NestNegatedCompareGuards(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tail) {
         for (auto *body = &stmts; body;) {
             auto *next = static_cast<std::vector<std::shared_ptr<Statement>> *>(nullptr);
             for (size_t i = 0; i + 1 < body->size(); ++i) {
@@ -336,7 +407,7 @@ class IfChainSimplifier : public ASTRewriter {
                     !NodeCast<ContinueStatementNode>(guard->thenBranch->body.front()))
                     continue;
                 const auto compare = NegatedCompare(guard->condition);
-                if (!compare)
+                if (!compare || DeclaresTailRead(std::span(*body).subspan(i + 1), body == &stmts ? tail : nullptr))
                     continue;
                 guard->condition = compare;
                 guard->thenBranch->body.assign(body->begin() + static_cast<std::ptrdiff_t>(i + 1), body->end());
@@ -634,10 +705,18 @@ class IfChainSimplifier : public ASTRewriter {
             }
             while (ifS->elseBranch && ifS->elseBranch->body.size() == 1) {
                 auto inner = NodeCast<IfStatementNode>(ifS->elseBranch->body.front());
-                if (!inner || !SameBody(ifS->thenBranch, inner->thenBranch) || SeparateReturns(ifS->thenBranch, inner->thenBranch))
+                if (!inner || !SameBody(ifS->thenBranch, inner->thenBranch))
                     break;
                 ifS->condition = Fission::MakeShared<BinaryExpressionNode>("or", ifS->condition, inner->condition);
                 ifS->elseBranch = inner->elseBranch;
+            }
+            // `if a then if b then X else Y end else Y end` runs Y unless both hold
+            while (ifS->thenBranch && ifS->thenBranch->body.size() == 1 && ifS->elseBranch && !ConstantTest(ifS->condition)) {
+                auto inner = NodeCast<IfStatementNode>(ifS->thenBranch->body.front());
+                if (!inner || !inner->elseBranch || ConstantTest(inner->condition) || !SameBody(ifS->elseBranch, inner->elseBranch))
+                    break;
+                ifS->condition = Fission::MakeShared<BinaryExpressionNode>("and", ifS->condition, inner->condition);
+                ifS->thenBranch = inner->thenBranch;
             }
         }
         ForgetRendered();
@@ -647,21 +726,37 @@ class IfChainSimplifier : public ASTRewriter {
             if (first && next && !first->elseBranch && first->thenBranch && first->thenBranch->body.size() == 1 &&
                 NodeCast<ReturnStatementNode>(first->thenBranch->body.front()) && MayHaveEffects(first->condition) &&
                 MayHaveEffects(next->condition)) {
-                if (SameBody(first->thenBranch, next->thenBranch) && !SeparateReturns(first->thenBranch, next->thenBranch)) {
+                if (SameBody(first->thenBranch, next->thenBranch)) {
                     first->condition = Fission::MakeShared<BinaryExpressionNode>("or", first->condition, next->condition);
                     first->elseBranch = next->elseBranch;
                     stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1));
                     continue;
                 }
-                if (SameBody(first->thenBranch, next->elseBranch) && !SeparateReturns(first->thenBranch, next->elseBranch)) {
+                if (SameBody(first->thenBranch, next->elseBranch)) {
                     first->condition = Fission::MakeShared<BinaryExpressionNode>("or", first->condition, InvertCondition(next->condition));
                     first->elseBranch = next->thenBranch;
                     stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1));
                     continue;
                 }
+                // `if a then return X end; if b then U end; return X`, U leaving: X runs unless `b` alone holds
+                if (!next->elseBranch && next->thenBranch && AlwaysExits(next->thenBranch->body) && i + 3 == stmts.size() &&
+                    SameStatement(first->thenBranch->body.front(), stmts[i + 2])) {
+                    first->condition = Fission::MakeShared<BinaryExpressionNode>("or", first->condition, InvertCondition(next->condition));
+                    auto taken = std::move(next->thenBranch->body);
+                    stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
+                    stmts.insert(stmts.end(), std::make_move_iterator(taken.begin()), std::make_move_iterator(taken.end()));
+                    continue;
+                }
             }
             ++i;
         }
+    }
+
+    // a literal test, possibly negated, is constant folding's to settle
+    static bool ConstantTest(std::shared_ptr<Expression> condition) {
+        for (auto negated = NodeCast<UnaryExpressionNode>(condition); negated && negated->op == "not "; negated = NodeCast<UnaryExpressionNode>(condition))
+            condition = negated->operand;
+        return !condition || condition->nodeKind == ASTNodeKind::LiteralValue;
     }
 
     static bool MayHaveEffects(const std::shared_ptr<Expression> &expression) {
@@ -685,15 +780,6 @@ class IfChainSimplifier : public ASTRewriter {
             return effect;
         }
         }
-    }
-
-    // arms ending in returns lifted from different RETURN instructions: an `or` of their tests shares one, so it compiles differently
-    static bool SeparateReturns(const std::shared_ptr<BlockStatementNode> &lhs, const std::shared_ptr<BlockStatementNode> &rhs) {
-        const auto last = [](const std::shared_ptr<BlockStatementNode> &arm) {
-            return arm && !arm->body.empty() ? NodeCast<ReturnStatementNode>(arm->body.back()) : nullptr;
-        };
-        const auto left = last(lhs), right = last(rhs);
-        return left && right && left->originPc >= 0 && right->originPc >= 0 && left->originPc != right->originPc;
     }
 
     bool SameBody(const std::shared_ptr<BlockStatementNode> &lhs, const std::shared_ptr<BlockStatementNode> &rhs) {

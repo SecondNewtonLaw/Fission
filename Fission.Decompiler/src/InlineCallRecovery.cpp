@@ -304,6 +304,26 @@ static void SettleListOrigins(LiftedFunction &function) {
     }
 }
 
+static void CollectInlinedCallees(const LiftedFunction &function, const InlineSourceMap &map, boost::unordered_flat_set<const DeserializedFunction *> &callees) {
+    for (const int32_t origin : function.inlineOrigin)
+        if (origin >= 0 && static_cast<size_t>(origin) < map.sources.size())
+            callees.insert(map.sources[origin].function);
+    for (const auto &child : function.subfunctions)
+        CollectInlinedCallees(child, map, callees);
+}
+
+static void MarkCallees(LiftedFunction &function, const boost::unordered_flat_set<const DeserializedFunction *> &callees) {
+    function.inlinedElsewhere = callees.contains(function.lpDeserialized);
+    for (auto &child : function.subfunctions)
+        MarkCallees(child, callees);
+}
+
+void MarkInlinedCallees(LiftedFunction &root, const InlineSourceMap &map) {
+    boost::unordered_flat_set<const DeserializedFunction *> callees;
+    CollectInlinedCallees(root, map, callees);
+    MarkCallees(root, callees);
+}
+
 void AssignInlineOrigins(LiftedFunction &function, const InlineSourceMap &map) {
     function.inlineOrigin.assign(function.instructions.size(), -1);
     function.inlineLine.assign(function.instructions.size(), -1);
@@ -862,7 +882,7 @@ static RecoveryCache BuildRecoveryCache(const AnalyzedFunction &analyzed) {
     for (const auto &instruction : instructions) {
         if (instruction.operation == LiftedOperation::RETURN || JumpTarget(instruction))
             cache.control.push_back(&instruction);
-        if (instruction.operation == LiftedOperation::CAPTURE && instruction.operands.size() > 1 && instruction.operands[0].value.imm.n == 1 &&
+        if (instruction.operation == LiftedOperation::CAPTURE && instruction.operands.size() > 1 && EffectiveCaptureMode(instruction) == LCT_REF &&
             instruction.operands[1].type == LiftedOperandType::Register)
             cache.referenceCaptured.set(instruction.operands[1].value.reg);
     }
@@ -1079,11 +1099,34 @@ static std::optional<Recovery> RecoverRegion(
     if (hi < lo)
         return std::nullopt;
 
+    // `return f()` inlined: the compiler folds each exit's jump to the caller's return into a copy of that return, and the
+    // return itself can keep the body's line; no body returns, so a closing return is the caller's
+    for (int32_t tail = hi; tail > lo; --tail)
+        if (instructions[tail].operation == LiftedOperation::RETURN) {
+            hi = tail - 1;
+            break;
+        } else if (instructions[tail].operation != LiftedOperation::NOP) {
+            break;
+        }
+    int32_t after = hi + 1;
+    while (after < static_cast<int32_t>(instructions.size()) && instructions[after].operation == LiftedOperation::NOP)
+        ++after;
+    const auto *callerReturn = after < static_cast<int32_t>(instructions.size()) && instructions[after].operation == LiftedOperation::RETURN &&
+                                       instructions[after].operands.size() > 1
+                                   ? &instructions[after]
+                                   : nullptr;
+    const auto foldedExit = [&](const LiftedInstruction &instruction) {
+        return callerReturn && instruction.operation == LiftedOperation::RETURN && instruction.operands.size() > 1 &&
+               instruction.instructionIndex >= lo && instruction.instructionIndex <= hi &&
+               instruction.operands[0].value.reg == callerReturn->operands[0].value.reg &&
+               instruction.operands[1].value.imm.n == callerReturn->operands[1].value.imm.n;
+    };
+
     // a call carries no control: the body is entered at its head, leaves only to the instruction after it, and returns nothing of the caller's
     for (const auto *instruction : cache.control) {
         const auto target = JumpTarget(*instruction);
         const bool inside = instruction->instructionIndex >= lo && instruction->instructionIndex <= hi;
-        if (inside && instruction->operation == LiftedOperation::RETURN)
+        if (inside && instruction->operation == LiftedOperation::RETURN && !foldedExit(*instruction))
             return instruction->instructionIndex > lo
                        ? RecoverRegion(analyzed, cache, chain, map, state, source, lo, instruction->instructionIndex - 1, frame)
                        : std::nullopt;
@@ -1157,6 +1200,8 @@ static std::optional<Recovery> RecoverRegion(
     }
     // a literal the callee loads is the same literal inlined, so arms differing only in it align to the right one
     const auto same = [&](size_t a, size_t b) {
+        if (foldedExit(*body[b]))
+            return false;
         const auto calleeOperation = BaseOperation(calleeBody[a]->operation);
         const auto bodyOperation = BaseOperation(body[b]->operation);
         // `if c then return end` inlined with its result unused is one test jumping out of the body: `if not c then <exit>`
@@ -1175,6 +1220,12 @@ static std::optional<Recovery> RecoverRegion(
                 if (const auto calleeConstant = calleeLiterals[calleeLiteralAt[a] + index],
                     bodyConstant = bodyLiterals[bodyLiteralAt[b] + index];
                     calleeConstant >= 0 && bodyConstant >= 0 && calleeConstant != bodyConstant)
+                    return false;
+        // a select's test opcode and literal arms are the callee's own; only a parameter arm can turn into something else
+        if (calleeOperation == LiftedOperation::CONDVALUE && calleeBody[a]->operands.size() >= 3)
+            for (size_t index = calleeBody[a]->operands.size() - 3; index < calleeBody[a]->operands.size(); ++index)
+                if (const auto calleeLiteral = calleeLiterals[calleeLiteralAt[a] + index];
+                    calleeLiteral >= 0 && calleeLiteral != bodyLiterals[bodyLiteralAt[b] + index])
                     return false;
         if (calleeOperation != LiftedOperation::LOAD || calleeBody[a]->operands.size() < 2)
             return true;
@@ -1424,13 +1475,34 @@ static std::optional<Recovery> RecoverRegion(
         // alone then reads the same as the caller's own statement, so a call or a constructor must show too
         if (evidence < 2 || matchedWork < calleeWork || (tolerated > 0 && distinct == 0))
             return std::nullopt;
+        const auto nextMatchedAt = [&](const auto &code, int32_t pc, const auto &matched) {
+            size_t at = static_cast<size_t>(
+                std::ranges::lower_bound(code, pc, {}, [](const LiftedInstruction *instruction) { return instruction->instructionIndex; }) - code.begin()
+            );
+            while (at < code.size() && !matched(at))
+                ++at;
+            return at;
+        };
+        for (size_t a = 0; a < m; ++a) {
+            if (matchOf[a] < 0)
+                continue;
+            const auto b = static_cast<size_t>(matchOf[a]);
+            const auto calleeTarget = JumpTarget(*calleeBody[a]);
+            const auto bodyTarget = JumpTarget(*body[b]);
+            if (!calleeTarget || !bodyTarget || BaseOperation(calleeBody[a]->operation) != BaseOperation(body[b]->operation))
+                continue;
+            const size_t calleeNext = nextMatchedAt(calleeBody, *calleeTarget, [&](size_t at) { return matchOf[at] >= 0; });
+            const size_t bodyNext = nextMatchedAt(body, *bodyTarget, [&](size_t at) { return bodyMatched[at]; });
+            if (calleeNext < m ? static_cast<int32_t>(bodyNext) != matchOf[calleeNext] : bodyNext < n)
+                return std::nullopt;
+        }
         for (size_t a = 0; a < m; ++a) {
             if (matchOf[a] < 0)
                 continue;
             const auto b = static_cast<size_t>(matchOf[a]);
             const auto &instruction = *calleeBody[a];
             const auto &mapped = *body[b];
-            const auto read = [&](int32_t reg, const LiftedOperand &operand, int32_t literal) {
+            const auto read =[&](int32_t reg, const LiftedOperand &operand, int32_t literal) {
                 const Origin found = operand.type == LiftedOperandType::Register ? callerOrigin(b, operand.value.reg)
                                      : literal >= 0                              ? Origin{Kind::Literal, literal, 0}
                                                                                  : Origin{Kind::Unknown, 0, 0};
@@ -1479,6 +1551,13 @@ static std::optional<Recovery> RecoverRegion(
                 (std::get<0>(calleeLocal(instruction.operands[1].value.imm.n)) == Kind::Unknown ||
                  calleeLocal(instruction.operands[1].value.imm.n) != callerLocal(mapped.operands[1].value.imm.n)))
                 return std::nullopt;
+            if (operation == LiftedOperation::GETUPVAL && instruction.operands.size() > 1) {
+                const auto local = calleeLocal(instruction.operands[1].value.imm.n);
+                const auto source = BaseOperation(mapped.operation) == LiftedOperation::GETUPVAL ? callerLocal(mapped.operands[1].value.imm.n)
+                                                                                                 : callerOrigin(b, mapped.operands[1].value.reg);
+                if (std::get<0>(local) == Kind::Unknown || local != source)
+                    return std::nullopt;
+            }
         }
         // a copy or load ahead of the body is argument setup only if the body reads it; otherwise it is the caller's own
         const auto readsRegister = [](const LiftedInstruction &instruction, int32_t reg) {
@@ -1530,7 +1609,7 @@ static std::optional<Recovery> RecoverRegion(
         return b >= matchedEnd && !tailSetsUpvalue && body[b]->operation == LiftedOperation::MOVE && capturedLocals.test(body[b]->operands[0].value.reg);
     };
     for (size_t b = 0; b < n; ++b)
-        if (!bodyMatched[b] && (callerCopy(b) || (body[b]->operation != LiftedOperation::MOVE && body[b]->operation != LiftedOperation::JUMP &&
+        if (!bodyMatched[b] && !foldedExit(*body[b]) && (callerCopy(b) || (body[b]->operation != LiftedOperation::MOVE && body[b]->operation != LiftedOperation::JUMP &&
                                                   body[b]->operation != LiftedOperation::LOAD && body[b]->operation != LiftedOperation::LOADNJUMP))) {
             // the caller's own work after an inlined call in the same expression keeps the callee's line; it is not body
             // a call rebuilt from a body nested in this one is this body's own work while the callee still lacks one of its calls
@@ -1725,6 +1804,32 @@ static std::optional<Recovery> RecoverRegion(
             if (defined.test(reg))
                 written.insert(reg);
     }
+    // `return parameter` in an arm: the inliner puts the argument straight into the result where that arm starts
+    for (size_t a = 1; a < m; ++a) {
+        const auto &ret = *calleeBody[a];
+        if (matchOf[a] >= 0 || ret.operation != LiftedOperation::RETURN || ret.operands.size() < 2 || ret.operands[1].value.imm.n != 2 ||
+            ret.operands[0].value.reg >= parameters || bound[ret.operands[0].value.reg] || written.contains(ret.operands[0].value.reg))
+            continue;
+        size_t c = a;
+        while (c-- > 0 && matchOf[c] < 0)
+            ;
+        if (c >= a)
+            continue;
+        const auto calleeTarget = JumpTarget(*calleeBody[c]), bodyTarget = JumpTarget(*body[matchOf[c]]);
+        if (!calleeTarget || !bodyTarget || JumpsAlways(calleeBody[c]->operation))
+            continue;
+        size_t entry = n;
+        if (*calleeTarget == ret.instructionIndex)
+            entry = static_cast<size_t>(std::ranges::find_if(body, [&](const LiftedInstruction *instruction) { return instruction->instructionIndex >= *bodyTarget; }) -
+                                        body.begin());
+        else if (c + 1 == a)
+            entry = static_cast<size_t>(matchOf[c]) + 1;
+        if (entry >= n || bodyMatched[entry] || (body[entry]->operation != LiftedOperation::LOAD && body[entry]->operation != LiftedOperation::MOVE) ||
+            body[entry]->operands.size() < 2)
+            continue;
+        if (const auto argument = argumentFrom(body[entry]->operands[1]))
+            bind(ret.operands[0].value.reg, *argument);
+    }
     // `{ k = parameter }` with a constant argument: the inliner folded the store into the template's value for `k`
     for (size_t a = 0; a < m; ++a) {
         const auto &store = *calleeBody[a];
@@ -1918,18 +2023,28 @@ static std::optional<Recovery> RecoverRegion(
         if (const auto at = cache.definitions.find(instruction); at != cache.definitions.end())
             definitions.emplace_back(instruction, &at->second);
     std::bitset<256> results;
-    const std::function<void(const SSARef &, int)> follow = [&](const SSARef &ref, int depth) {
-        const auto users = analyzed.users.find(ref);
-        if (users == analyzed.users.end() || depth > 8)
-            return;
-        for (const auto *user : users->second) {
-            if (inBody.contains(user))
+    // breadth-first, so each merge is met first at its least depth: phi webs reconverge, and a walk revisiting them is exponential
+    boost::unordered_flat_set<SSARef, std::hash<SSARef>> reached;
+    std::vector<std::pair<SSARef, int>> frontier;
+    const auto follow = [&](const SSARef &start) {
+        reached.clear();
+        frontier.assign(1, {start, 0});
+        for (size_t next = 0; next < frontier.size(); ++next) {
+            const auto [ref, depth] = frontier[next];
+            const auto users = analyzed.users.find(ref);
+            if (users == analyzed.users.end())
                 continue;
-            if (user->operation == LiftedOperation::PHI && !user->operands.empty()) {
-                follow(SSARef{static_cast<uint8_t>(user->operands[0].value.reg), user->operands[0].ssaVersion}, depth + 1);
-                continue;
+            for (const auto *user : users->second) {
+                if (inBody.contains(user))
+                    continue;
+                if (user->operation == LiftedOperation::PHI && !user->operands.empty()) {
+                    const SSARef merged{static_cast<uint8_t>(user->operands[0].value.reg), user->operands[0].ssaVersion};
+                    if (depth < 8 && reached.insert(merged).second)
+                        frontier.emplace_back(merged, depth + 1);
+                    continue;
+                }
+                results.set(ref.regIndex);
             }
-            results.set(ref.regIndex);
         }
     };
     // unless the callee returns what it wrote there: the result can land straight in a captured local (`b, a = a, f()`)
@@ -1955,7 +2070,7 @@ static std::optional<Recovery> RecoverRegion(
     for (const auto &[definition, refs] : definitions)
         for (const auto &ref : *refs)
             if (!captured.test(ref.regIndex) || returned.contains(definition)) {
-                follow(ref, 0);
+                follow(ref);
                 if (definition->operation != LiftedOperation::PHI)
                     bodyWrites.set(ref.regIndex);
                 if (const auto users = analyzed.users.find(ref); users != analyzed.users.end() && !users->second.empty() &&
@@ -2076,6 +2191,10 @@ static std::optional<Recovery> RecoverRegion(
                         changed = true;
                     }
                 };
+                if (foldedExit(instruction)) {
+                    flow(hi + 1);
+                    continue;
+                }
                 const auto target = JumpTarget(instruction);
                 if (target)
                     flow(*target);
@@ -2763,6 +2882,28 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
                     }
                 }
             }
+        // the caller's own work between two bodies on one line (`f(x) * 10 + f(1)`) keeps the last body's line; the next body starts
+        // where the lines fall back to the callee's first one, and its head can be folded away
+        const auto firstLine = [&] {
+            const auto lifted = map.lifted.find(map.sources[origin[pc]].function);
+            if (lifted != map.lifted.end())
+                for (size_t at = 0; at < lifted->second->instructions.size() && at < lifted->second->inlineLine.size(); ++at)
+                    if (const auto operation = lifted->second->instructions[at].operation; operation != LiftedOperation::NOP && operation != LiftedOperation::PREPVARARGS)
+                        return lifted->second->inlineLine[at];
+            return -1;
+        };
+        if (const auto &lines = function.inlineLine; rest && !calleeHead())
+            for (int32_t next = pc + 1, first = firstLine(); first >= 0 && next <= hi && next < static_cast<int32_t>(lines.size()) &&
+                                                             !JumpTarget(function.instructions[next - 1]);
+                 ++next) {
+                if (lines[next] != first || lines[next - 1] <= first)
+                    continue;
+                if ((recovery = RecoverRegion(analyzed, built, chain, map, state, origin[pc], next, hi, frame))) {
+                    std::fill(function.inlineOrigin.begin() + pc, function.inlineOrigin.begin() + next, restEnclosing);
+                    pc = next;
+                    break;
+                }
+            }
         if (!recovery && (!rest || calleeHead()))
             recovery = RecoverRegion(analyzed, built, chain, map, state, origin[pc], pc, hi, frame);
         if (!recovery) {
@@ -2787,10 +2928,13 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
         if (rest) {
             recovery->enclosing = endsRun && trailing(neighbours[1], true) ? neighbours[1] : restEnclosing;
         } else {
-            // a FASTCALL carries its argument's line, so the enclosing body's work can trail the recovered range
-            if (neighbours[0] >= 0 && neighbours[0] != origin[pc] && encloses(neighbours[0], origin[pc]))
+            // a FASTCALL carries its argument's line, so the enclosing body's work can trail the recovered range; of two enclosers
+            // the one after holds the call unless it encloses the one before
+            const bool before = neighbours[0] >= 0 && neighbours[0] != origin[pc] && encloses(neighbours[0], origin[pc]);
+            const bool after = trailing(neighbours[1], endsRun);
+            if (before && (!after || neighbours[1] == neighbours[0] || encloses(neighbours[1], neighbours[0])))
                 recovery->enclosing = neighbours[0];
-            else if (trailing(neighbours[1], endsRun))
+            else if (after)
                 recovery->enclosing = neighbours[1];
             // a body ending in two nested calls leaves the last one between other bodies: it follows its sibling's
             if (recovery->enclosing < 0 && !recoveries.empty() && recoveries.back().enclosing >= 0 && encloses(recoveries.back().enclosing, origin[pc]) &&

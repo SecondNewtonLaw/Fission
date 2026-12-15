@@ -425,6 +425,22 @@ TEST_CASE("Class: NEWCLASS preserves table exports and captured values", "[Decom
                  "class Child extends t.Base end return (Child {}):get()";
         expected = "return: 42\n";
     }
+    SECTION("private fields, private methods and a private static") {
+        source = "class Account public owner private _balance "
+                 "function __init(self, owner, balance) self.owner = owner self._balance = balance end "
+                 "private function _fee(amount) return amount // 100 end "
+                 "private function _covers(self, n) return n <= self._balance end "
+                 "function withdraw(self, n) local total = n + Account._fee(n) if not self:_covers(total) then return false end "
+                 "self._balance -= total return self._balance end "
+                 "function __eq(self, other) return self._balance == other._balance end end "
+                 "local a = Account(\"ann\", 1000) return a:withdraw(500), a:withdraw(900), a == Account(\"bob\", 495)";
+        expected = "return: 495\tfalse\ttrue\n";
+    }
+    SECTION("local class in a block reads an enclosing local") {
+        source = "local k = 2 k = k do local class Q public x function __init(self, w) self.x = w + k end end "
+                 "local q = Q(3) k = q.x end return k";
+        expected = "return: 5\n";
+    }
     const Luau::CompileOptions options{optimization, debug};
     const auto bytecode = Luau::compile(source, options);
     REQUIRE(!bytecode.empty());

@@ -1629,6 +1629,8 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
             const size_t tableOperand = candidate.operation == LiftedOperation::SETLIST ? 0 : 1;
             const bool ownStore = store && candidate.operands.size() > tableOperand && candidate.operands[tableOperand].type == LiftedOperandType::Register &&
                                   candidate.operands[tableOperand].value.reg == tableReg && candidate.operands[tableOperand].ssaVersion == tableVersion;
+            if (ownStore && UnrolledStore(&candidate, &inst))
+                break;
             if (!ownStore) {
                 const auto readsOwnTable = [&](const LiftedOperand &op) {
                     return op.type == LiftedOperandType::Register && op.value.reg == tableReg && op.ssaVersion == tableVersion;

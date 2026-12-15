@@ -4,6 +4,9 @@
 #include "Deserializer.hpp"
 #include "FissionDebugNotes.hpp"
 #include <chrono>
+#include <optional>
+#include <set>
+#include <string>
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -32,7 +35,7 @@ enum class DecompileResult : uint8_t {
     FailedToDecompile, // internal failure caught by the safety boundary
 };
 
-enum class DecompilerFlags : uint16_t {
+enum class DecompilerFlags : uint32_t {
     PrintIR = 1 << 0,
     WriteIRToFile = 1 << 1,
     GenerateIRGraph = 1 << 2,
@@ -55,18 +58,20 @@ enum class DecompilerFlags : uint16_t {
     OmitIR = 1 << 14,
     // The host environment is plain Luau, not Roblox: do not derive Roblox API names
     // (GetService/FindFirstChild/attributes/properties/require paths).
-    VanillaEnvironment = 1 << 15
+    VanillaEnvironment = 1 << 15,
+    // Fold the copies O2 left of a constant `for` it unrolled back into the loop.
+    RerollLoops = 1 << 16
 };
 
 constexpr DecompilerFlags operator|(DecompilerFlags lhs, DecompilerFlags rhs) {
-    return static_cast<DecompilerFlags>(static_cast<uint16_t>(lhs) | static_cast<uint16_t>(rhs));
+    return static_cast<DecompilerFlags>(static_cast<uint32_t>(lhs) | static_cast<uint32_t>(rhs));
 }
 
 constexpr DecompilerFlags operator&(DecompilerFlags lhs, DecompilerFlags rhs) {
-    return static_cast<DecompilerFlags>(static_cast<uint16_t>(lhs) & static_cast<uint16_t>(rhs));
+    return static_cast<DecompilerFlags>(static_cast<uint32_t>(lhs) & static_cast<uint32_t>(rhs));
 }
 
-constexpr DecompilerFlags operator~(DecompilerFlags flag) { return static_cast<DecompilerFlags>(~static_cast<uint16_t>(flag)); }
+constexpr DecompilerFlags operator~(DecompilerFlags flag) { return static_cast<DecompilerFlags>(~static_cast<uint32_t>(flag)); }
 
 inline DecompilerFlags &operator|=(DecompilerFlags &lhs, DecompilerFlags rhs) {
     lhs = lhs | rhs;
@@ -77,6 +82,32 @@ inline DecompilerFlags &operator&=(DecompilerFlags &lhs, DecompilerFlags rhs) {
     lhs = lhs & rhs;
     return lhs;
 }
+
+struct DecompilerSettings {
+    DecompilerFlags flags = static_cast<DecompilerFlags>(0);
+    // Rewriter names as passed to timeRewriter in Decompiler.cpp; required ones (IsRequiredRewriter) still run.
+    std::set<std::string, std::less<>> disabledRewriters{};
+    // Unset keeps the derivation from a flattened CFG or OptimizeIR.
+    std::optional<bool> deepDeadArms{};
+    int inlineRecoveryRounds = 4;
+    int constantPropagationRounds = 16;
+
+    DecompilerSettings() = default;
+    DecompilerSettings(DecompilerFlags f) : flags(f) {}
+
+    // Output is wrong or unparsable without these; the order constraints are noted at their call sites.
+    static bool IsRequiredRewriter(std::string_view name) {
+        constexpr std::string_view required[] = {
+            "Declaration Hoister 1", "Declaration Hoister 2", "Declaration Hoister 3", "Shadow Renamer", "Shadow Renamer (late)",
+            "Local Declaration Splitter (late)", "Deep Chain Splitter", "Long If-Chain Splitter",
+        };
+        for (const auto r : required)
+            if (r == name)
+                return true;
+        return false;
+    }
+    bool RewriterDisabled(std::string_view name) const { return !IsRequiredRewriter(name) && disabledRewriters.find(name) != disabledRewriters.end(); }
+};
 
 struct DecompilationResult {
     std::string decompilationOutput;
@@ -97,37 +128,34 @@ class Decompiler {
     SourceGenerator sourceGenerator{};
     GraphVisualizer visualizer{};
     FissionDebugNotes m_debugNotes{};
-    // functions kept from dead code are decompiled into the main chunk; off for the retry when one of them fails
-    bool m_hostOrphans = true;
-    bool m_orphansAttached = false;
 
     // Wall-clock limit for hostile or runaway CFG and lifting work.
     std::chrono::steady_clock::duration m_decompileBudget = std::chrono::seconds(120);
 
     DecompilationResult
-    CommonDecompilerEntry(const std::string &bytecode, Fission::InstructionDecoder *decoder, DecompilerFlags flags, uint32_t targetBytecodeId = UINT32_MAX);
+    CommonDecompilerEntry(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId = UINT32_MAX);
     // CommonDecompilerEntry converts pipeline exceptions into FailedToDecompile.
     DecompilationResult
-    CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, DecompilerFlags flags, uint32_t targetBytecodeId);
+    CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId);
     // CommonDecompilerEntry runs every rewriter over an AST nested one node per source level. Deeply
     // nested input overflows a default stack in those recursive walks, so the pipeline runs on a
     // dedicated thread with a larger stack.
     DecompilationResult CommonDecompilerEntryOnLargeStack(
-        const std::string &bytecode, Fission::InstructionDecoder *decoder, DecompilerFlags flags, uint32_t targetBytecodeId = UINT32_MAX
+        const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId = UINT32_MAX
     );
 
   public:
     DecompilationResult
-    DecompileTestCode(const std::string &testCode, DecompilerFlags flags = static_cast<DecompilerFlags>(0), const Luau::CompileOptions &compileOpts = {1, 2});
+    DecompileTestCode(const std::string &testCode, const DecompilerSettings &settings = {}, const Luau::CompileOptions &compileOpts = {1, 2});
     DecompilationResult DecompileTestCodeFromFile(
-        const std::string &fileName, DecompilerFlags flags = static_cast<DecompilerFlags>(0), const Luau::CompileOptions &compileOpts = {1, 2}
+        const std::string &fileName, const DecompilerSettings &settings = {}, const Luau::CompileOptions &compileOpts = {1, 2}
     );
-    DecompilationResult DecompileRobloxBytecode(const std::string &bytecode, DecompilerFlags flags = static_cast<DecompilerFlags>(0));
-    DecompilationResult DecompileRobloxBytecodeFromFile(const std::string &fileName, DecompilerFlags flags = static_cast<DecompilerFlags>(0));
+    DecompilationResult DecompileRobloxBytecode(const std::string &bytecode, const DecompilerSettings &settings = {});
+    DecompilationResult DecompileRobloxBytecodeFromFile(const std::string &fileName, const DecompilerSettings &settings = {});
     // Decompile non-Roblox Luau bytecode with the identity decoder.
-    DecompilationResult DecompileVanillaBytecode(const std::string &bytecode, DecompilerFlags flags = static_cast<DecompilerFlags>(0));
+    DecompilationResult DecompileVanillaBytecode(const std::string &bytecode, const DecompilerSettings &settings = {});
     // Decompile a single proto as the root function. Used by per-function views.
-    DecompilationResult DecompileVanillaFunction(const std::string &bytecode, uint32_t bytecodeId, DecompilerFlags flags = static_cast<DecompilerFlags>(0));
+    DecompilationResult DecompileVanillaFunction(const std::string &bytecode, uint32_t bytecodeId, const DecompilerSettings &settings = {});
 
     // Callers handling untrusted input can reduce the default 120-second budget.
     void SetDecompileBudget(std::chrono::steady_clock::duration budget) { m_decompileBudget = budget; }

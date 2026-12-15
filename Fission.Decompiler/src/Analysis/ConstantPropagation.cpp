@@ -648,7 +648,7 @@ namespace Fission::ConstantPropagationDetail {
                         captures.push_back(Value::Overdefined());
                         continue;
                     }
-                    const int32_t mode = capture.operands[0].value.imm.n;
+                    const int32_t mode = EffectiveCaptureMode(capture);
                     if (mode == 0) {
                         captures.push_back(ReadOperand(function, capture.operands[1], values, context));
                     } else if (mode == 2) {
@@ -1042,7 +1042,7 @@ namespace Fission::ConstantPropagationDetail {
         std::unordered_set<int32_t> referenceCaptured;
         if (function.lpLiftedFunction)
             for (const auto &instruction : function.lpLiftedFunction->instructions)
-                if (instruction.operation == LiftedOperation::CAPTURE && instruction.operands.size() > 1 && instruction.operands[0].value.imm.n == 1)
+                if (instruction.operation == LiftedOperation::CAPTURE && instruction.operands.size() > 1 && EffectiveCaptureMode(instruction) == LCT_REF)
                     referenceCaptured.insert(instruction.operands[1].value.reg);
         // FORNLOOP/FORGLOOP update their registers implicitly. With a shuffled layout the SSA builder can
         // miss the phi for a body block that precedes the loop latch (the body is entered through the
@@ -1190,9 +1190,27 @@ namespace Fission::ConstantPropagationDetail {
             return stats;
         }
         std::unordered_map<SSARef, bool> memo;
+        // a FASTCALL runs its builtin on its own operands; the fallback CALL's argument setup has to keep matching them
+        auto &instructions = function.lpLiftedFunction->instructions;
+        std::vector<uint8_t> guarded(instructions.size(), 0);
+        for (size_t at = 0; at < instructions.size(); ++at) {
+            const auto operation = instructions[at].operation;
+            if (operation != LiftedOperation::FASTCALL && operation != LiftedOperation::FASTCALL1 && operation != LiftedOperation::FASTCALL2 &&
+                operation != LiftedOperation::FASTCALL2K && operation != LiftedOperation::FASTCALL3)
+                continue;
+            const size_t skip = operation == LiftedOperation::FASTCALL ? 1 : 2;
+            if (instructions[at].operands.size() <= skip)
+                continue;
+            const auto call = static_cast<int64_t>(at) + 1 + instructions[at].operands[skip].value.imm.n;
+            for (auto inside = static_cast<int64_t>(at) + 1; inside < call && inside < static_cast<int64_t>(instructions.size()); ++inside)
+                guarded[inside] = 1;
+        }
         for (auto &[instruction, refs] : definitions) {
             const auto block = instructionBlocks.find(instruction);
             if (refs.size() != 1 || block == instructionBlocks.end() || !executableBlocks.contains(block->second))
+                continue;
+            if (const auto index = static_cast<size_t>(instruction->instructionIndex);
+                index < guarded.size() && &instructions[index] == instruction && guarded[index])
                 continue;
             const auto value = values.find(refs.front());
             if (value == values.end() || value->second.state != LatticeState::Constant || !CanMaterialize(value->second.constant))

@@ -12,7 +12,8 @@ cmake --build cmake-build-release --target Fission.Fuzzing
 Flags: `--count N`, `--seed S`, `--out DIR` (default: this folder), `--max-corpus N`,
 `--threads N`, `--sugar-only`, `--check-sugar SOURCE OUTPUT`, `--minimize-file PATH`, `--replay-dir DIR`,
 `--minimize-budget N`, `--mutate`, `--deser`, `--file PATH`, `--sem-file PATH`, `--deser-file PATH`,
-`--roblox-file PATH`, `--roblox-recompile PATH`, `--roblox-compare PATH`, `--roblox-corpus DIR`, `--corpus-start N`, `--corpus-limit N`, and `--repro-mutate PATH SEED`. Exit code is nonzero when any crash,
+`--roblox-file PATH`, `--roblox-recompile PATH`, `--roblox-compare PATH`, `--roblox-corpus DIR`, `--corpus-start N`, `--corpus-limit N`,
+`--emit-seeds DIR`, and `--repro-mutate PATH SEED`. `--help` lists them all; an unknown option exits 2 instead of starting a campaign. Exit code is nonzero when any crash,
 invalid output, generator failure, or semantic divergence surfaces.
 
 `--ssa-oracle` checks SSA instead of execution: for every register read, Fission's phi-flattened
@@ -117,6 +118,31 @@ On Windows, an unhandled fault saves `_HARD_FAULT_<thread-id>.lua` with the curr
 its `front=`/`seed=`/`idx=` header. Recheck saved sources with `--sem-file PATH`; exit codes are
 0 for matching execution, 1 for divergence or invalid output, and 2 for unchecked execution or
 an oracle/input error.
+
+## Coverage-guided bytecode fuzzing (libFuzzer)
+
+`Fission.FuzzTarget` ([src/LibFuzzerTarget.cpp](src/LibFuzzerTarget.cpp)) feeds hostile bytecode to
+`DecompileVanillaBytecode`, the entry untrusted callers reach. Its custom mutator walks the bytecode
+format and edits fields in place: opcodes, register operands near `maxstacksize`, jump and constant
+offsets just past either end of the proto, instruction copies and swaps, proto header bytes, and proto
+references. One mutation in five falls back to libFuzzer's byte mutator. Each input selects one of four
+decompiler flag sets by hash, so a saved crash replays with the same options. At startup the target checks
+that its format scanner finds the same instructions as `Deserializer`; a bytecode format change aborts
+with a message instead of degrading the mutator to byte flips.
+
+Needs clang with the GNU front-end. Use a separate build directory: `BUILD_LIBFUZZER` instruments every
+target and, on Windows, links the static CRT to match the prebuilt libFuzzer runtime.
+```
+cmake -S . -B cmake-build-libfuzzer -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_LIBFUZZER=ON -DBUILD_TESTING=OFF
+cmake --build cmake-build-libfuzzer --target Fission.FuzzTarget
+cmake-build-fuzz/Fission.Fuzzing.exe --emit-seeds cmake-build-libfuzzer/corpus --count 2000
+cmake-build-libfuzzer/Fission.FuzzTarget.exe cmake-build-libfuzzer/corpus -timeout=30 -rss_limit_mb=4096 -max_len=65536 -artifact_prefix=cmake-build-libfuzzer/artifacts/
+```
+`--emit-seeds` compiles generator programs across optimization levels 0-2 and debug levels 0-2. Replay a
+finding with `Fission.FuzzTarget.exe <crash-file>`, or step through stages with `--deser-file`.
+Coverage omits `indirect-calls`: clang 22 deletes `std::function` destructor calls under it. On Windows a
+fault on the decompile thread can kill libFuzzer before it saves the input; set `FISSION_FUZZ_LAST` to a
+file path and the target writes each input there first.
 
 ### `--mutate` (opt-in, off by default)
 Feeds corrupted bytecode to the deserializer. The decompiler's safety boundary turns libassert

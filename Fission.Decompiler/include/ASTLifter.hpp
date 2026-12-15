@@ -126,6 +126,9 @@ struct ASTLifterFunctionState {
         if (span.count != users.size() || users.empty()) {
             span = {users.size(), std::numeric_limits<int32_t>::min(), false};
             for (const auto *user : users) {
+                // a merge nothing reads joins nothing
+                if (user->operation == LiftedOperation::PHI && !m_livePhis.contains(user))
+                    continue;
                 span.lastIndex = (std::max)(span.lastIndex, user->instructionIndex);
                 span.phi = span.phi || user->operation == LiftedOperation::PHI;
             }
@@ -411,6 +414,8 @@ struct ASTLifterFunctionState {
     std::vector<std::pair<uint32_t, std::string>> m_earlyForExits;
     // Blocks whose lifting is still in progress up the call chain; a shared tail must not re-enter them.
     std::vector<uint32_t> m_liftingBlocks;
+    // set while a shared tail a sibling arm lifted is copied: a latch back to the innermost loop's header ends the copy
+    bool m_latchByHeader = false;
     // Phi outputs of a condition's value term, read as the term's rebuilt expression while the condition is lifted.
     boost::unordered_flat_map<SSARef, std::shared_ptr<Expression>, std::hash<SSARef>> m_valueTermOverrides;
 
@@ -418,6 +423,7 @@ struct ASTLifterFunctionState {
     boost::unordered_flat_map<const LiftedInstruction *, bool> m_shouldInlineMemo;
     boost::unordered_flat_map<const LiftedInstruction *, uint8_t> m_inlineBinaryDepth;
     boost::unordered_flat_map<const LiftedInstruction *, bool> m_constructorElementMemo;
+    boost::unordered_flat_map<const LiftedInstruction *, boost::unordered_flat_set<int32_t>> m_unrolledStoreLines;
     boost::unordered_flat_set<const LiftedInstruction *> m_shouldInlineActive;
     // nesting of ShouldInline's worklists; past a small depth a nested query reports its dependency
     // instead of recursing, so a long SSA chain cannot exhaust the native stack
@@ -487,6 +493,10 @@ struct ASTLifterFunctionState {
     std::unordered_map<SSARef, SSARef> m_variableParent;
     // merges whose value something other than another dead merge reads
     std::unordered_set<const LiftedInstruction *> m_livePhis;
+    // values a correlated read reaches outside their definition's dominance: each is a variable of its own
+    boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_splitBindings;
+    boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_pinnedBindings;
+    bool m_registersShuffled = false;
 
     SSARef VariableOf(const SSARef &ref) {
         auto it = m_variableParent.find(ref);
@@ -532,7 +542,6 @@ class ASTLifter : private ASTLifterFunctionState {
     void DeferChildLift(AnalyzedFunction &function, const std::shared_ptr<BlockStatementNode> &body);
     void DeferChildParam(int32_t index, const std::shared_ptr<Identifier> &name);
     // child protos no closure instruction creates: the compiler kept a function defined in dead code
-    void HostOrphanProtos(std::vector<std::shared_ptr<Statement>> &statements);
     void FlushChildLifts(AnalyzedFunction &target);
     std::shared_ptr<Expression> LiftCondition(const LiftedInstruction *inst);
     void SetDebugNotes(FissionDebugNotes *debugNotes) { m_debugNotes = debugNotes; }
@@ -593,6 +602,9 @@ class ASTLifter : private ASTLifterFunctionState {
 
     // Reject malformed constant indices at the decompiler safety boundary.
     const LuauConstant &ConstantAt(long idx) const;
+    // `class Name` at statement level stores the class into the global Name
+    bool BindsClassGlobal(const LiftedInstruction &store) const;
+    bool ClassIsLocal(const SSARef &classRef) const;
 
     ControlFlowTask LiftControlFlow(uint32_t currentBlockId, uint32_t stopBlockId, boost::unordered_flat_set<uint32_t> &visited);
     std::string GetFunctionName(DeserializedFunction *lpDeserialized) {
@@ -678,6 +690,7 @@ class ASTLifter : private ASTLifterFunctionState {
     // True if nothing of `inst` renders at its own position: it inlines, peeks at fastcall arguments, or fills an inlined constructor.
     bool RendersInline(const LiftedInstruction *inst);
     bool StoreTargetsFreshTable(const LiftedInstruction *e);
+    bool UnrolledStore(const LiftedInstruction *store, const LiftedInstruction *table);
     bool IsConstructorElement(const LiftedInstruction *e);
     bool InliningReordersEffect(const LiftedInstruction *def, const LiftedInstruction *use);
     // True when a binding `def` reads is reassigned before `use`, so inlining would read the new value.
@@ -716,6 +729,8 @@ class ASTLifter : private ASTLifterFunctionState {
     // whether `object.key` names a builtin of a library alias that no FASTCALL in scope invokes, so the source indexed it with brackets
     bool UnresolvedBuiltinMember(const LiftedInstruction *object, const std::string &key) const;
     bool RegisterHeldAfterUse(int32_t reg, const LiftedInstruction *user, const std::function<bool(const LiftedInstruction *)> &inlined) const;
+    // whether every register above `reg` written after `user` feeds the next write of `reg`: an expression bound for it, not a local holding it
+    bool OperandsOfNextWrite(int32_t reg, const LiftedInstruction *user) const;
     // The one instruction reading `ref`, not counting a table's own population stores or a fastcall peeking at its arguments.
     const LiftedInstruction *ValueReader(const SSARef &ref) const;
     // Follows the inlined value `inst` defines through its single readers, entering an inlined constructor through its population
@@ -823,6 +838,7 @@ class ASTLifter : private ASTLifterFunctionState {
         uint32_t bodyIdx;                      // shared then-body block (the OR target)
         uint32_t elseIdx;                      // block reached when every term is false
         std::vector<uint32_t> chainBlocks;     // the header blocks subsumed into `condition`
+        std::vector<uint32_t> passedBlocks{};  // constant tests the else edge runs through to reach `elseIdx`
     };
     // Match consecutive headers ending in the inverted term that distinguishes OR from AND.
     // Lifting the condition marks its definitions processed; without `build` only the structure is returned.

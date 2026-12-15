@@ -23,9 +23,9 @@ class DeepChainSplitter : public ASTRewriter {
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &) override {}
 
   private:
-    void Walk(std::vector<std::shared_ptr<Statement>> &stmts, size_t visible) {
+    void Walk(std::vector<std::shared_ptr<Statement>> &stmts, size_t visible, std::span<const std::shared_ptr<Expression>> tail = {}) {
         for (size_t i = 0; i < stmts.size(); ++i) {
-            const size_t inserted = Split(stmts, i, visible);
+            const size_t inserted = Split(stmts, i, visible, tail);
             visible += inserted ? 1 : 0;
             i += inserted;
             const auto statement = stmts[i];
@@ -37,7 +37,9 @@ class DeepChainSplitter : public ASTRewriter {
                 loopRegisters = 3;
             else if (const auto generic = NodeCast<ForGeneralNode>(statement))
                 loopRegisters = 3 + generic->loopVariables.size();
-            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { Walk(body, visible + loopRegisters); });
+            const auto repeat = NodeCast<RepeatStatementNode>(statement);
+            const std::vector<std::shared_ptr<Expression>> until = repeat ? std::vector<std::shared_ptr<Expression>>{repeat->condition} : std::vector<std::shared_ptr<Expression>>{};
+            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { Walk(body, visible + loopRegisters, until); });
             visible += DeclaredCount(statement);
         }
     }
@@ -66,7 +68,7 @@ class DeepChainSplitter : public ASTRewriter {
     }
 
     // hoists the spine of statement `i` when it cannot compile in the registers left; returns the statements inserted
-    static size_t Split(std::vector<std::shared_ptr<Statement>> &stmts, size_t i, size_t visible) {
+    static size_t Split(std::vector<std::shared_ptr<Statement>> &stmts, size_t i, size_t visible, std::span<const std::shared_ptr<Expression>> tail) {
         std::shared_ptr<Expression> *slot = FirstEvaluated(stmts[i]);
         if (!slot || !*slot)
             return 0;
@@ -78,7 +80,7 @@ class DeepChainSplitter : public ASTRewriter {
 
         // the local lives to the end of the block, so no name read from here on may be captured by it
         std::unordered_set<std::string> names;
-        CollectNames(std::span(stmts).subspan(i), names);
+        CollectNames(std::span(stmts).subspan(i), tail, names);
         std::string name = "chain";
         for (int suffix = 1; names.contains(name); ++suffix)
             name = "chain" + std::to_string(suffix);
@@ -128,9 +130,9 @@ class DeepChainSplitter : public ASTRewriter {
     }
 
     // iterative: the chains this pass exists for are deeper than the native stack allows recursing
-    static void CollectNames(std::span<const std::shared_ptr<Statement>> statements, std::unordered_set<std::string> &names) {
+    static void CollectNames(std::span<const std::shared_ptr<Statement>> statements, std::span<const std::shared_ptr<Expression>> tail, std::unordered_set<std::string> &names) {
         std::vector<std::shared_ptr<Statement>> statementsLeft(statements.begin(), statements.end());
-        std::vector<std::shared_ptr<Expression>> expressionsLeft;
+        std::vector<std::shared_ptr<Expression>> expressionsLeft(tail.begin(), tail.end());
         const auto pushBody = [&](const std::shared_ptr<FunctionDeclarationNode> &function) {
             if (function->lpFunctionBody)
                 statementsLeft.insert(statementsLeft.end(), function->lpFunctionBody->body.begin(), function->lpFunctionBody->body.end());

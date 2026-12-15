@@ -98,9 +98,9 @@ class ConstLocalMarker {
         if (!expression)
             return nullptr;
         if (expression->nodeKind == ASTNodeKind::IndexExpression)
-            return std::static_pointer_cast<IndexExpressionNode>(expression)->left;
+            return static_cast<IndexExpressionNode *>(expression.get())->left;
         if (expression->nodeKind == ASTNodeKind::MemberExpression)
-            return std::static_pointer_cast<MemberExpressionNode>(expression)->table;
+            return static_cast<MemberExpressionNode *>(expression.get())->table;
         return nullptr;
     }
 
@@ -144,10 +144,10 @@ class ConstLocalMarker {
             return Numeric(choice->thenExpr, deps) && Numeric(choice->elseExpr, deps);
         const auto arithmetic = [](const std::string &op) { return op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%" || op == "^"; };
         if (expression->nodeKind == ASTNodeKind::CompoundAssignment) {
-            const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(expression);
+            auto *const compound = static_cast<CompoundBinaryExpressionNode *>(expression.get());
             return arithmetic(compound->op) && Numeric(compound->left, deps) && Numeric(compound->right, deps);
         }
-        const auto binary = expression->nodeKind == ASTNodeKind::BinaryExpression ? std::static_pointer_cast<BinaryExpressionNode>(expression) : nullptr;
+        auto *const binary = expression->nodeKind == ASTNodeKind::BinaryExpression ? static_cast<BinaryExpressionNode *>(expression.get()) : nullptr;
         return binary && arithmetic(binary->op) && Numeric(binary->left, deps) && Numeric(binary->right, deps);
     }
 
@@ -164,8 +164,8 @@ class ConstLocalMarker {
     }
 
     static const std::string *NameOf(const std::shared_ptr<Expression> &expression) {
-        const auto id =
-            expression && expression->nodeKind == ASTNodeKind::IdentifierExpression ? std::static_pointer_cast<IdentifierExpressionNode>(expression) : nullptr;
+        auto *const id =
+            expression && expression->nodeKind == ASTNodeKind::IdentifierExpression ? static_cast<IdentifierExpressionNode *>(expression.get()) : nullptr;
         return id && id->identifier && !id->identifier->bIsGlobal ? &id->identifier->name : nullptr;
     }
 
@@ -242,7 +242,7 @@ class ConstLocalMarker {
             return;
         }
         if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
+            auto *const function = static_cast<FunctionDeclarationNode *>(expression.get());
             WalkFunction(*function);
             return;
         }
@@ -289,12 +289,12 @@ class ConstLocalMarker {
     void WalkStatement(const std::shared_ptr<Statement> &statement) {
         if (!statement)
             return;
-        if (const auto wrapped =
-                statement->nodeKind == ASTNodeKind::ExpressionStatement ? std::static_pointer_cast<ExpressionStatementNode>(statement) : nullptr) {
+        if (auto *const wrapped =
+                statement->nodeKind == ASTNodeKind::ExpressionStatement ? static_cast<ExpressionStatementNode *>(statement.get()) : nullptr) {
             WalkStatement(wrapped->expression);
         } else if (
-            const auto declaration =
-                statement->nodeKind == ASTNodeKind::VariableDeclaration ? std::static_pointer_cast<VariableDeclarationNode>(statement) : nullptr
+            auto *const declaration =
+                statement->nodeKind == ASTNodeKind::VariableDeclaration ? static_cast<VariableDeclarationNode *>(statement.get()) : nullptr
         ) {
             WalkExpression(declaration->value);
             if (AsLiteral<TableLiteralNode>(declaration->value))
@@ -312,8 +312,8 @@ class ConstLocalMarker {
                 WriteTargets(declaration->identifier);
             }
         } else if (
-            const auto assignment =
-                statement->nodeKind == ASTNodeKind::AssignmentStatement ? std::static_pointer_cast<AssignmentStatementNode>(statement) : nullptr
+            auto *const assignment =
+                statement->nodeKind == ASTNodeKind::AssignmentStatement ? static_cast<AssignmentStatementNode *>(statement.get()) : nullptr
         ) {
             WalkExpression(assignment->right);
             WalkExpression(assignment->left);
@@ -334,8 +334,8 @@ class ConstLocalMarker {
             WriteTargets(compound->left);
             m_source = nullptr;
         } else if (
-            const auto function =
-                statement->nodeKind == ASTNodeKind::FunctionDeclarationNode ? std::static_pointer_cast<FunctionDeclarationNode>(statement) : nullptr
+            auto *const function =
+                statement->nodeKind == ASTNodeKind::FunctionDeclarationNode ? static_cast<FunctionDeclarationNode *>(statement.get()) : nullptr
         ) {
             // `local function f` sees itself; `function f` assigns an existing binding
             if (function->bIsLocalDeclaration)
@@ -348,15 +348,15 @@ class ConstLocalMarker {
                         m_escaped.insert(flag);
             }
             WalkFunction(*function);
-        } else if (const auto call = statement->nodeKind == ASTNodeKind::CallExpression ? std::static_pointer_cast<CallExpressionNode>(statement) : nullptr) {
+        } else if (auto *const call = statement->nodeKind == ASTNodeKind::CallExpression ? static_cast<CallExpressionNode *>(statement.get()) : nullptr) {
             WalkCallStatement(*call);
         } else if (
-            const auto nameCall =
-                statement->nodeKind == ASTNodeKind::MethodCallExpression ? std::static_pointer_cast<NameCallExpressionNode>(statement) : nullptr
+            auto *const nameCall =
+                statement->nodeKind == ASTNodeKind::MethodCallExpression ? static_cast<NameCallExpressionNode *>(statement.get()) : nullptr
         ) {
             WalkCallStatement(*nameCall);
         } else if (
-            const auto repeat = statement->nodeKind == ASTNodeKind::RepeatStatement ? std::static_pointer_cast<RepeatStatementNode>(statement) : nullptr
+            auto *const repeat = statement->nodeKind == ASTNodeKind::RepeatStatement ? static_cast<RepeatStatementNode *>(statement.get()) : nullptr
         ) {
             // the condition sees the body's locals
             m_scopes.emplace_back();
@@ -364,28 +364,28 @@ class ConstLocalMarker {
                 WalkBlock(repeat->body->body);
             WalkExpression(repeat->condition);
             m_scopes.pop_back();
-        } else if (const auto numeric = statement->nodeKind == ASTNodeKind::ForNumeric ? std::static_pointer_cast<ForNumericNode>(statement) : nullptr) {
+        } else if (auto *const numeric = statement->nodeKind == ASTNodeKind::ForNumeric ? static_cast<ForNumericNode *>(statement.get()) : nullptr) {
             WalkExpression(numeric->startVariable);
             WalkExpression(numeric->maxIncreased);
             WalkExpression(numeric->increaseBy);
             WalkScopedBlock(numeric->lpLoopBody, {numeric->loopVariable});
-        } else if (const auto generic = statement->nodeKind == ASTNodeKind::ForGeneral ? std::static_pointer_cast<ForGeneralNode>(statement) : nullptr) {
+        } else if (auto *const generic = statement->nodeKind == ASTNodeKind::ForGeneral ? static_cast<ForGeneralNode *>(statement.get()) : nullptr) {
             WalkExpression(generic->generator);
             WalkExpression(generic->state);
             WalkExpression(generic->index);
             WalkScopedBlock(generic->body, generic->loopVariables);
-        } else if (const auto branch = statement->nodeKind == ASTNodeKind::IfStatement ? std::static_pointer_cast<IfStatementNode>(statement) : nullptr) {
+        } else if (auto *const branch = statement->nodeKind == ASTNodeKind::IfStatement ? static_cast<IfStatementNode *>(statement.get()) : nullptr) {
             WalkExpression(branch->condition);
             WalkScopedBlock(branch->thenBranch);
             WalkScopedBlock(branch->elseBranch);
-        } else if (const auto loop = statement->nodeKind == ASTNodeKind::WhileStatement ? std::static_pointer_cast<WhileStatementNode>(statement) : nullptr) {
+        } else if (auto *const loop = statement->nodeKind == ASTNodeKind::WhileStatement ? static_cast<WhileStatementNode *>(statement.get()) : nullptr) {
             WalkExpression(loop->condition);
             WalkScopedBlock(loop->body);
         } else if (const auto block = statement->nodeKind == ASTNodeKind::BlockStatement ? std::static_pointer_cast<BlockStatementNode>(statement) : nullptr) {
             WalkScopedBlock(block);
         } else if (
-            const auto classDeclaration =
-                statement->nodeKind == ASTNodeKind::ClassDeclaration ? std::static_pointer_cast<ClassDeclarationNode>(statement) : nullptr
+            auto *const classDeclaration =
+                statement->nodeKind == ASTNodeKind::ClassDeclaration ? static_cast<ClassDeclarationNode *>(statement.get()) : nullptr
         ) {
             WalkExpression(classDeclaration->superclass);
             for (const auto &method : classDeclaration->methods)

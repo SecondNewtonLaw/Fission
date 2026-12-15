@@ -39,6 +39,8 @@ class DeadLocalEliminator : public ASTRewriter {
         NameIds tail;
         std::vector<bool> keep(stmts.size(), true);
         std::vector<std::string> notes(m_noteKept ? stmts.size() : 0);
+        // names a later statement stores on every path before anything reads them
+        NameIds overwritten;
         // a repeat's until-cond is in body scope; a read there is a real use
         if (m_tailScopeExpr)
             CollectExpression(m_tailScopeExpr, tail);
@@ -48,7 +50,10 @@ class DeadLocalEliminator : public ASTRewriter {
             std::string name;
             const bool namedLocal = decl && SimpleLocalName(decl, name);
             const uint32_t nameId = namedLocal ? Intern(name) : 0;
-            if (namedLocal && (m_noteKept || (!decl->bRetain && IsPure(decl->value)))) {
+            if (namedLocal && !m_noteKept && decl->value && overwritten.contains(nameId) && !tail.contains(nameId) && IsPure(decl->value)) {
+                decl->value = nullptr;
+                decl->bDroppedStore = true;
+            } else if (namedLocal && (m_noteKept || (!decl->bRetain && IsPure(decl->value)))) {
                 const auto next = later.find(nameId);
                 if (next == later.end() ? !tail.contains(nameId) : !next->second) {
                     if (!m_noteKept) {
@@ -60,16 +65,23 @@ class DeadLocalEliminator : public ASTRewriter {
                 }
             }
             const auto &references = CollectStatementReferences(stmts[i]);
-            for (const auto &mentioned : references.names)
+            for (const auto &mentioned : references.names) {
                 later[mentioned] = true;
+                overwritten.erase(mentioned);
+            }
             if (namedLocal)
                 later[nameId] = references.initializerReadsName;
             else if (auto es = NodeCast<ExpressionStatementNode>(stmts[i])) {
                 RecordCallShadows(NodeCast<CallExpressionNode>(es->expression), later);
                 RecordCallShadows(NodeCast<NameCallExpressionNode>(es->expression), later);
-            }
+            } else
+                for (const auto stored : FirstStores(stmts[i]))
+                    overwritten.insert(stored);
         }
         if (m_noteKept) {
+            for (size_t i = 0; i < stmts.size(); ++i)
+                if (const auto decl = NodeCast<VariableDeclarationNode>(stmts[i]); decl && decl->bDroppedStore && notes[i].empty())
+                    notes[i] = "Fission: INFO: the local below was first given a value that is overwritten before any read, so that store is optimized away";
             if (std::ranges::all_of(notes, [](const std::string &note) { return note.empty(); }))
                 return;
             std::vector<std::shared_ptr<Statement>> noted;
@@ -343,5 +355,47 @@ class DeadLocalEliminator : public ASTRewriter {
             for (const auto &child : body)
                 CollectStatement(child, out);
         });
+    }
+
+    // the locals `statement` stores into on every path through it before it reads them
+    NameIds FirstStores(const std::shared_ptr<Statement> &statement) {
+        NameIds stored;
+        if (const auto store = NodeCast<AssignmentStatementNode>(statement); store && store->nodeKind == ASTNodeKind::AssignmentStatement && store->extraLeft.empty()) {
+            const auto id = NodeCast<IdentifierExpressionNode>(store->left);
+            if (!id || !id->identifier || id->identifier->bIsGlobal)
+                return stored;
+            NameIds read;
+            CollectExpression(store->right, read);
+            if (const auto name = Intern(id->identifier->name); !read.contains(name))
+                stored.insert(name);
+            return stored;
+        }
+        const auto branch = NodeCast<IfStatementNode>(statement);
+        if (!branch || !branch->thenBranch || !branch->elseBranch)
+            return stored;
+        NameIds tested;
+        CollectExpression(branch->condition, tested);
+        const auto first = FirstStores(branch->thenBranch->body), second = FirstStores(branch->elseBranch->body);
+        for (const auto name : first)
+            if (second.contains(name) && !tested.contains(name))
+                stored.insert(name);
+        return stored;
+    }
+
+    NameIds FirstStores(const std::vector<std::shared_ptr<Statement>> &body) {
+        NameIds stored, seen;
+        for (const auto &statement : body) {
+            if (!statement || statement->nodeKind == ASTNodeKind::Comment)
+                continue;
+            if (statement->nodeKind == ASTNodeKind::ReturnExpression || statement->nodeKind == ASTNodeKind::BreakStatement ||
+                statement->nodeKind == ASTNodeKind::ContinueStatement)
+                break;
+            for (const auto name : FirstStores(statement))
+                if (!seen.contains(name))
+                    stored.insert(name);
+            const auto &mentioned = CollectStatement(statement);
+            seen.insert(mentioned.begin(), mentioned.end());
+        }
+        return stored;
     }
 };

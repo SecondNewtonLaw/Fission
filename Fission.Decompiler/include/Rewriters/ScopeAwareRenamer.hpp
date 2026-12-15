@@ -282,6 +282,26 @@ class ScopeAwareRenamer {
                         if (reads)
                             selfShadowing.insert(id->identifier->name);
                     }
+            for (const auto &s : scope)
+                if (const auto statement = NodeCast<ExpressionStatementNode>(s); statement && statement->expression) {
+                    std::unordered_map<std::string, int> bound;
+                    CountDeclExpr(statement->expression, bound);
+                    if (bound.empty())
+                        continue;
+                    auto check = [&](const std::shared_ptr<Identifier> &read) {
+                        if (read && bound.contains(read->name))
+                            selfShadowing.insert(read->name);
+                    };
+                    if (const auto call = NodeCast<CallExpressionNode>(statement->expression)) {
+                        WalkExpr(call->callee, check);
+                        for (const auto &argument : call->arguments)
+                            WalkExpr(argument, check);
+                    } else if (const auto method = NodeCast<NameCallExpressionNode>(statement->expression)) {
+                        WalkExpr(method->calledOn, check);
+                        for (const auto &argument : method->arguments)
+                            WalkExpr(argument, check);
+                    }
+                }
             // a mention before the binding's statement reads an outer binding of the same name
             {
                 std::unordered_set<std::string> pending;

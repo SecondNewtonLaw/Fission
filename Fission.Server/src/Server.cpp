@@ -239,6 +239,13 @@ namespace {
         if (flagsIt != obj.end() && flagsIt->value().is_object())
             flags = FlagsFromJson(flagsIt->value().as_object());
 
+        DecompilerSettings settings;
+        auto disabledIt = obj.find("disabledRewriters");
+        if (disabledIt != obj.end() && disabledIt->value().is_array())
+            for (const auto &name : disabledIt->value().as_array())
+                if (name.is_string())
+                    settings.disabledRewriters.emplace(name.as_string().c_str());
+
         // Remote requests may not write files or stdout. Concurrent requests would also race on fixed
         // artifact paths, so clients must request in-memory CFG or AST output instead.
         constexpr DecompilerFlags kServerUnsafeFlags = DecompilerFlags::PrintIR | DecompilerFlags::WriteIRToFile | DecompilerFlags::GenerateIRGraph |
@@ -284,12 +291,13 @@ namespace {
         // Roblox API names to derive from calls or `require` paths.
         if (mode == "vanilla")
             flags |= DecompilerFlags::VanillaEnvironment;
-        flags |= DecompilerFlags::RecoverInline;
+        flags |= DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
+        settings.flags = flags;
         DecompilationResult result;
         if (mode == "roblox")
-            result = g_Decompiler.DecompileRobloxBytecode(*decoded, flags);
+            result = g_Decompiler.DecompileRobloxBytecode(*decoded, settings);
         else
-            result = g_Decompiler.DecompileVanillaBytecode(*decoded, flags);
+            result = g_Decompiler.DecompileVanillaBytecode(*decoded, settings);
 
         if (result.resultCode == DecompileResult::Success)
             return {200, "application/json", ResultJson(std::move(result))};

@@ -407,8 +407,12 @@ namespace fuzz {
         SemVerdict v{};
         bool judgedAny = false;
         bool incomplete = false;
+        // a program that spun out its budget under one fixture almost always spins under the rest
+        std::chrono::milliseconds originalBudget{1000};
         for (size_t i = 0; i < preludeBcs.size(); ++i) {
-            SemTrace orig = RunLuauTrace(originalBc, preludeBcs[i]);
+            SemTrace orig = RunLuauTrace(originalBc, preludeBcs[i], originalBudget);
+            if (orig.status == SemTrace::Status::Timeout)
+                originalBudget = std::chrono::milliseconds(50);
             if (orig.status == SemTrace::Status::Timeout || orig.status == SemTrace::Status::LoadFailed) {
                 ++v.skipped;
                 incomplete = true;

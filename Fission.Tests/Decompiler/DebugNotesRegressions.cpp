@@ -105,3 +105,36 @@ TEST_CASE("Debug note budgets survive large requests and reset on reuse", "[Deco
     CHECK(disabled.debugNotes.empty());
     CHECK(run("print(17)", true).debugNotes == small.debugNotes);
 }
+
+TEST_CASE("DecompilerSettings default matches flags-only output and gates rewriters", "[Decompiler][Settings]") {
+    for (auto *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
+        if (std::strncmp(flag->name, "Luau", 4) == 0)
+            flag->value = true;
+    const auto bytecode = Luau::compile(
+        "local function f(a, b, c)\n    local x = a and b or c\n    if x then\n        return x + 1\n    end\n    return 0\nend\nprint(f(...))\n", Luau::CompileOptions{1, 0}
+    );
+    REQUIRE_FALSE(bytecode.empty());
+    REQUIRE(bytecode.front() != '\0');
+
+    const auto flags = DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
+    const auto run = [&](const DecompilerSettings &settings) {
+        Decompiler decompiler{};
+        auto result = decompiler.DecompileVanillaBytecode(bytecode, settings);
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        return result.decompilationOutput;
+    };
+
+    const auto baseline = run(flags);
+    CHECK(run(DecompilerSettings{}) == run(static_cast<DecompilerFlags>(0)));
+    CHECK(run(DecompilerSettings{flags}) == baseline);
+
+    DecompilerSettings optional{flags};
+    optional.disabledRewriters = {"If-Chain Simplifier"};
+    CHECK(run(optional) != baseline);
+
+    DecompilerSettings required{flags};
+    required.disabledRewriters = {"Declaration Hoister 1", "Declaration Hoister 2", "Declaration Hoister 3", "Shadow Renamer", "Shadow Renamer (late)"};
+    CHECK(run(required) == baseline);
+    CHECK(DecompilerSettings::IsRequiredRewriter("Shadow Renamer"));
+    CHECK_FALSE(DecompilerSettings::IsRequiredRewriter("Name Inference"));
+}

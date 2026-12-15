@@ -18,19 +18,20 @@
 class KindRenamer {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        std::vector<std::vector<std::shared_ptr<Statement>> *> roots;
+        std::vector<std::pair<std::vector<std::shared_ptr<Statement>> *, const Block *>> roots;
         std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> seen;
-        CollectScopes(statements, roots, seen);
+        CollectScopes(statements, &statements, roots, seen);
         // a scope without an auto-named declaration never gains one: renames only replace auto names
         std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> withoutKinds;
         ScopeAwareRenamer::ScopeMemo memo{[&](const std::vector<std::shared_ptr<Statement>> &scope) { return withoutKinds.contains(&scope); }, {}, {}};
         Sites sites;
-        for (auto *body : roots) {
+        std::unordered_map<const Block *, FunctionNames> functions;
+        for (auto [body, function] : roots) {
             // an `until` condition sees the repeat body's locals, so it renames with them
             const auto condition = m_repeatConditions.find(body);
             if (condition != m_repeatConditions.end())
                 body->push_back(Fission::MakeShared<ExpressionStatementNode>(condition->second));
-            RunRoot(*body, memo, withoutKinds, sites);
+            RunRoot(*body, *function, functions[function], memo, withoutKinds, sites);
             if (condition != m_repeatConditions.end())
                 body->pop_back();
         }
@@ -39,13 +40,15 @@ class KindRenamer {
   private:
     std::unordered_map<const std::vector<std::shared_ptr<Statement>> *, std::shared_ptr<Expression>> m_repeatConditions;
 
+    using Block = std::vector<std::shared_ptr<Statement>>;
+
     void CollectScopes(
-        const std::vector<std::shared_ptr<Statement>> &statements, std::vector<std::vector<std::shared_ptr<Statement>> *> &roots,
+        const Block &statements, const Block *function, std::vector<std::pair<Block *, const Block *>> &roots,
         std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> &seen
     ) {
         if (!seen.insert(&statements).second)
             return;
-        roots.push_back(const_cast<std::vector<std::shared_ptr<Statement>> *>(&statements));
+        roots.emplace_back(const_cast<Block *>(&statements), function);
 
         std::function<void(const std::shared_ptr<Expression> &)> collectExpression;
         collectExpression = [&](const std::shared_ptr<Expression> &expression) {
@@ -54,7 +57,7 @@ class KindRenamer {
             if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
                 const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
                 if (function->lpFunctionBody)
-                    CollectScopes(function->lpFunctionBody->body, roots, seen);
+                    CollectScopes(function->lpFunctionBody->body, &function->lpFunctionBody->body, roots, seen);
                 return;
             }
             ForEachSubExpression(expression, collectExpression);
@@ -66,18 +69,17 @@ class KindRenamer {
             if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
                 const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
                 if (function->lpFunctionBody)
-                    CollectScopes(function->lpFunctionBody->body, roots, seen);
+                    CollectScopes(function->lpFunctionBody->body, &function->lpFunctionBody->body, roots, seen);
                 continue;
             }
             if (statement->nodeKind == ASTNodeKind::RepeatStatement)
                 if (const auto repeat = std::static_pointer_cast<RepeatStatementNode>(statement); repeat->body && repeat->condition)
                     m_repeatConditions.emplace(&repeat->body->body, repeat->condition);
             ForEachStatementExpression(statement, collectExpression);
-            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectScopes(body, roots, seen); });
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectScopes(body, function, roots, seen); });
         }
     }
 
-    using Block = std::vector<std::shared_ptr<Statement>>;
     // per block, the statements below it that Collect reads (its own kinds, not a block), in walk order. Kept only while
     // a target was auto-named: renames turn auto names into leaves and never back, and Collect re-reads the names
     using Sites = boost::unordered_node_map<const Block *, std::vector<std::shared_ptr<Statement>>>;
@@ -121,18 +123,26 @@ class KindRenamer {
         return sites.emplace(&block, std::move(collected)).first->second;
     }
 
-    static void RunRoot(
-        std::vector<std::shared_ptr<Statement>> &body, ScopeAwareRenamer::ScopeMemo &memo,
-        std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> &withoutKinds, Sites &sites
-    ) {
-        // Names already present in this function body; sibling functions may reuse them. Collected on first need, only the
-        // leaf-shaped ones every lookup asks about. The renamer's own used-name set is this one: it would be collected at the
-        // same tree state, and every name it claims later is claimed here first.
+    // Names already present in a function body; sibling functions may reuse them. Shared by every block of the function, so a
+    // nested block never takes a name an enclosing one binds: the name-keyed passes after this one would merge the two locals.
+    // Collected on first need, only the leaf-shaped ones every lookup asks about. The renamer's own used-name set is this one:
+    // it would be collected at the same tree state, and every name it claims later is claimed here first.
+    struct FunctionNames {
         boost::unordered_flat_set<std::string> occupied;
         bool occupiedReady = false;
         std::unordered_set<std::string> claimed;
         // occupied and claimed only grow, so a leaf's first free suffix never moves back
         std::unordered_map<std::string, size_t> firstFreeSuffix;
+    };
+
+    static void RunRoot(
+        std::vector<std::shared_ptr<Statement>> &body, const Block &function, FunctionNames &names, ScopeAwareRenamer::ScopeMemo &memo,
+        std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> &withoutKinds, Sites &sites
+    ) {
+        auto &occupied = names.occupied;
+        auto &occupiedReady = names.occupiedReady;
+        auto &claimed = names.claimed;
+        auto &firstFreeSuffix = names.firstFreeSuffix;
         ScopeAwareRenamer::Run(body, [&](const std::vector<std::shared_ptr<Statement>> &scope) {
             std::unordered_map<std::string, std::string> kinds;
             std::unordered_map<std::string, int> sources;
@@ -151,7 +161,7 @@ class KindRenamer {
             std::vector<std::pair<std::string, std::string>> candidates;
             if (!kinds.empty() && !occupiedReady) {
                 LeafShaped shaped{occupied};
-                for (const auto &statement : body)
+                for (const auto &statement : function)
                     ScopeAwareRenamer::CollectIdentifierNames(statement, shaped);
                 occupiedReady = true;
             }

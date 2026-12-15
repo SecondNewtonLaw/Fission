@@ -523,7 +523,7 @@ TEST_CASE("Lift: FastWait keeps short-circuit duration separate from timer", "[D
     std::smatch duration;
     std::smatch timer;
     REQUIRE(std::regex_search(function, duration, std::regex(R"(const\s+(\w+)(?:: number)? = tonumber\(arg0\) or 0\.03333333333333333)")));
-    REQUIRE(std::regex_search(function, timer, std::regex(R"(const\s+(\w+) = tick\(\))")));
+    REQUIRE(std::regex_search(function, timer, std::regex(R"(const\s+(\w+)(?:: number)? = tick\(\))")));
     // the yield lands above the running thread's register and the difference above the yield: both are held locals
     std::smatch thread;
     std::smatch resumed;

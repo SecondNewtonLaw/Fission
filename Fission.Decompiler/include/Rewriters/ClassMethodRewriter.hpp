@@ -17,6 +17,42 @@
 #include <vector>
 
 class ClassMethodRewriter : public ASTRewriter {
+  public:
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) {
+        for (const auto &statement : statements)
+            CollectMethodCalls(statement);
+        ASTRewriter::Run(statements);
+    }
+
+  private:
+    // `table:key` pairs some call site invokes with `:`; `function T:m` and `function T.m(self)` compile alike, so the call sites pick the sugar
+    std::unordered_set<std::string> m_methodCalls;
+
+    void CollectMethodCallsIn(const std::shared_ptr<Expression> &expression) {
+        if (!expression)
+            return;
+        if (const auto call = NodeCast<NameCallExpressionNode>(expression))
+            if (const auto receiver = NodeCast<IdentifierExpressionNode>(call->calledOn); receiver && receiver->identifier)
+                if (const auto id = NodeCast<IdentifierExpressionNode>(call->callWhat); id && id->identifier)
+                    m_methodCalls.insert(receiver->identifier->name + ":" + id->identifier->name);
+        if (const auto function = NodeCast<FunctionDeclarationNode>(expression); function && function->lpFunctionBody)
+            for (const auto &statement : function->lpFunctionBody->body)
+                CollectMethodCalls(statement);
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectMethodCallsIn(child); });
+    }
+
+    void CollectMethodCalls(const std::shared_ptr<Statement> &statement) {
+        if (!statement)
+            return;
+        if (const auto expression = AsExpression(statement))
+            CollectMethodCallsIn(expression);
+        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CollectMethodCallsIn(expression); });
+        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &nested : body)
+                CollectMethodCalls(nested);
+        });
+    }
+
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         std::unordered_set<std::string> classes;
@@ -106,6 +142,9 @@ class ClassMethodRewriter : public ASTRewriter {
                 // captures it) -- splicing the decl away would leave it unbound.
                 if (IsIdentifierReadBetween(stmts, removed, mentionIndex, *sourceIndex, i, sourceName))
                     continue;
+                // An earlier closure that reads the name runs after the splice and would see the unassigned local.
+                if (IsIdentifierReadBefore(stmts, removed, *sourceIndex, sourceName))
+                    continue;
             } else {
                 continue;
             }
@@ -130,7 +169,10 @@ class ClassMethodRewriter : public ASTRewriter {
                     firstArgName = "self";
                 // on a class table an unread first parameter is a receiver the method ignores
                 const bool ignoredReceiver = isClass && !BlockReadsIdentifier(fn->lpFunctionBody, firstArgName);
-                if (!firstArgName.empty() && (ignoredReceiver || FirstParamIsReceiver(fn->lpFunctionBody, firstArgName)) && ColonConversionIsSafe(fn, firstArgName))
+                const bool receiver = firstArgName == "self" ||
+                                      (m_methodCalls.contains(tblId->identifier->name + ":" + keyStr->value) &&
+                                       (ignoredReceiver || FirstParamIsReceiver(fn->lpFunctionBody, firstArgName)));
+                if (!firstArgName.empty() && receiver && ColonConversionIsSafe(fn, firstArgName))
                     useColon = true;
             }
 
@@ -299,6 +341,31 @@ class ClassMethodRewriter : public ASTRewriter {
         const std::unordered_map<std::string, std::vector<size_t>> &mentions, size_t after, size_t before, const std::string &name
     ) {
         return ScanForRead(stmts, removed, mentions, after, std::min(before, stmts.size()), name);
+    }
+
+    // True if `name` is read in the statements before `before`, back to the nearest local declaration of it.
+    static bool IsIdentifierReadBefore(
+        const std::vector<std::shared_ptr<Statement>> &stmts, const std::vector<bool> &removed, size_t before, const std::string &name
+    ) {
+        for (size_t j = std::min(before, stmts.size()); j-- > 0;) {
+            if (removed[j])
+                continue;
+            if (StatementReadsIdentifier(stmts[j], name))
+                return true;
+            if (StatementDeclaresLocal(stmts[j], name))
+                return false;
+        }
+        return false;
+    }
+
+    static bool StatementDeclaresLocal(const std::shared_ptr<Statement> &stmt, const std::string &name) {
+        if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && fn->functionName == name)
+            return true;
+        if (const auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
+            const auto id = NodeCast<IdentifierExpressionNode>(decl->identifier);
+            return id && id->identifier && id->identifier->name == name;
+        }
+        return false;
     }
 
     static bool ScanForRead(

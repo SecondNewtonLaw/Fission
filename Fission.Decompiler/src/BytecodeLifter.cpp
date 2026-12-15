@@ -3,8 +3,11 @@
 #include "Deserializer.hpp"
 #include "LuauIdentifiers.hpp"
 #include "SafetyGuard.hpp"
+#include "SSABuilder.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bitset>
 #include <libassert/assert.hpp>
 #include <sstream>
 #include <unordered_map>
@@ -1551,13 +1554,15 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
         case LOP_NEWCLASSMEMBER: {
             // V10. A = class register, C = initial value register (currently always a function), AUX = constant string member name.
             auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::NEWCLASSMEMBER);
-            instr.operands.resize(3);
+            instr.operands.resize(4);
             instr.operands[0].type = LiftedOperandType::Register;
             instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
             instr.operands[1].type = LiftedOperandType::Register;
             instr.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::C);
             instr.operands[2].type = LiftedOperandType::ImmediateConstant;
             instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex);
+            instr.operands[3].type = LiftedOperandType::ImmediateBool;
+            instr.operands[3].value.imm.b = instruction.GetABCOperand(LuauInstruction::LuauOperand::B) == LCMV_PRIVATE;
 
             std::stringstream finalComment;
             auto &k0 = function->constants.at(instr.operands[2].value.imm.k);
@@ -1628,8 +1633,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
         }
         case LOP_GETPRIVATEFIELD:
         case LOP_SETPRIVATEFIELD:
-            // Private members are addressed by slot offset; their names are not serialized, so source
-            // reconstruction is not possible. Refuse instead of emitting an access with the wrong name.
+            // NamePrivateMembers rewrites these to named field accesses before lifting; one left here has no class.
             throw Fission::DecompilerError("unsupported opcode: private field access");
         case LOP_CALLFB: {
             // V11. Identical call semantics to LOP_CALL (A = callee register, B = arg count + 1, C = result
@@ -1898,7 +1902,202 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
         liftedFunction.instructions.at(currentIndex).instructionIndex = (int32_t)currentIndex;
     }
 
+    DemoteFrozenReferenceCaptures(function, liftedFunction);
     return liftedFunction;
+}
+
+bool BytecodeLifter::ChildWritesUpvalue(const DeserializedFunction *child, uint32_t upvalue, int depth) const {
+    if (!child || depth > 16)
+        return true;
+    const DeserializedFunction *capturing = nullptr;
+    uint32_t captureIndex = 0;
+    for (size_t pc = 0; pc < child->instructions.size();) {
+        const LuauInstruction raw{lpDecoder->DecodeInstruction(child->instructions[pc].instruction)};
+        const auto op = static_cast<LuauOpcode>(raw.GetOpCode());
+        if (op == LOP_SETUPVAL && raw.GetABCOperand(LuauInstruction::LuauOperand::B) == upvalue)
+            return true;
+        if (op == LOP_NEWCLOSURE || op == LOP_DUPCLOSURE) {
+            const auto d = raw.GetD();
+            capturing = nullptr;
+            captureIndex = 0;
+            if (op == LOP_NEWCLOSURE && d >= 0 && static_cast<size_t>(d) < child->subfunctions.size())
+                capturing = child->subfunctions[d];
+            else if (op == LOP_DUPCLOSURE && d >= 0 && static_cast<size_t>(d) < child->constants.size() &&
+                     std::holds_alternative<LuauProto>(child->constants[d].constantData))
+                capturing = std::get<LuauProto>(child->constants[d].constantData);
+        } else if (op == LOP_CAPTURE) {
+            if (raw.GetABCOperand(LuauInstruction::LuauOperand::A) == LCT_UPVAL && raw.GetABCOperand(LuauInstruction::LuauOperand::B) == upvalue &&
+                ChildWritesUpvalue(capturing, captureIndex, depth + 1))
+                return true;
+            ++captureIndex;
+        }
+        pc += std::max<size_t>(raw.GetOpCodeSize(), 1);
+    }
+    return false;
+}
+
+// a cell only its constant declaration writes, and no closure writes through, holds that constant whenever it is captured
+void BytecodeLifter::DemoteFrozenReferenceCaptures(const DeserializedFunction *function, LiftedFunction &lifted) const {
+    auto &instructions = lifted.instructions;
+    std::bitset<256> referenced;
+    for (const auto &instruction : instructions)
+        if (instruction.operation == LiftedOperation::CAPTURE && instruction.operands.size() > 1 && instruction.operands[0].value.imm.n == LCT_REF)
+            referenced.set(instruction.operands[1].value.reg);
+    if (referenced.none())
+        return;
+
+    std::array<int, 256> writes{};
+    std::bitset<256> constantWrite;
+    for (const auto &instruction : instructions) {
+        std::bitset<256> written;
+        for (size_t index = 0; index < instruction.operands.size(); ++index)
+            if (const AccessType access = SSABuilder::GetRegisterAccess(instruction, index);
+                instruction.operands[index].type == LiftedOperandType::Register && (access == AccessType::Write || access == AccessType::ReadWrite))
+                written.set(instruction.operands[index].value.reg);
+        for (const int reg : SSABuilder::GetImplicitDefinitions(instruction))
+            if (reg >= 0 && reg < 256)
+                written.set(reg);
+        const auto &ops = instruction.operands;
+        const bool multret = ((instruction.operation == LiftedOperation::CALL || instruction.operation == LiftedOperation::CALLFB) && ops.size() > 2 &&
+                              ops[2].value.imm.n == 0) ||
+                             (instruction.operation == LiftedOperation::GETVARARGS && ops.size() > 1 && ops[1].value.imm.n == 0);
+        if (multret && !ops.empty())
+            for (int reg = ops[0].value.reg; reg < 256; ++reg)
+                written.set(reg);
+        for (size_t reg = 0; reg < 256; ++reg)
+            if (written.test(reg) && referenced.test(reg)) {
+                ++writes[reg];
+                constantWrite.set(reg, instruction.operation == LiftedOperation::LOAD && ops.size() > 1 && ops[0].type == LiftedOperandType::Register);
+            }
+    }
+
+    std::bitset<256> frozen;
+    for (size_t reg = function->numparams; reg < 256; ++reg)
+        frozen.set(reg, referenced.test(reg) && writes[reg] == 1 && constantWrite.test(reg));
+    const DeserializedFunction *capturing = nullptr;
+    uint32_t captureIndex = 0;
+    for (const auto &instruction : instructions) {
+        if (instruction.operation == LiftedOperation::NEWCLOSURE || instruction.operation == LiftedOperation::DUPCLOSURE) {
+            const long k = instruction.operands.size() > 1 ? instruction.operands[1].value.imm.k : -1;
+            capturing = instruction.operation == LiftedOperation::NEWCLOSURE && k >= 0 && static_cast<size_t>(k) < function->subfunctions.size()
+                            ? function->subfunctions[k]
+                            : nullptr;
+            captureIndex = 0;
+        } else if (instruction.operation == LiftedOperation::CAPTURE && instruction.operands.size() > 1) {
+            if (instruction.operands[0].value.imm.n == LCT_REF && frozen.test(instruction.operands[1].value.reg) &&
+                ChildWritesUpvalue(capturing, captureIndex, 0))
+                frozen.reset(instruction.operands[1].value.reg);
+            ++captureIndex;
+        }
+    }
+    for (auto &instruction : instructions)
+        if (instruction.operation == LiftedOperation::CAPTURE && instruction.operands.size() > 1 && instruction.operands[0].value.imm.n == LCT_REF &&
+            frozen.test(instruction.operands[1].value.reg)) {
+            instruction.operands.resize(3);
+            instruction.operands[2].type = LiftedOperandType::ImmediateBool;
+            instruction.operands[2].value.imm.b = true;
+        }
+}
+
+// every closure of a proto that captures a frozen cell, or an upvalue already known frozen, holds the cell's constant there;
+// a proto closed over at several sites knows an upvalue only when all of them agree
+static void PropagateFrozenUpvalues(LiftedFunction &root) {
+    std::unordered_map<const DeserializedFunction *, LiftedFunction *> byProto;
+    std::vector<LiftedFunction *> order;
+    for (std::vector<LiftedFunction *> pending{&root}; !pending.empty();) {
+        auto *function = pending.back();
+        pending.pop_back();
+        order.push_back(function);
+        byProto.emplace(function->lpDeserialized, function);
+        for (auto &sub : function->subfunctions)
+            pending.push_back(&sub);
+    }
+    const auto constantOf = [](const LiftedFunction &function, const LiftedOperand &operand) -> std::optional<FrozenConstant> {
+        switch (operand.type) {
+        case LiftedOperandType::ImmediateNil:
+            return FrozenConstant{std::monostate{}};
+        case LiftedOperandType::ImmediateBool:
+            return FrozenConstant{operand.value.imm.b};
+        case LiftedOperandType::ImmediateInteger:
+            return FrozenConstant{static_cast<double>(operand.value.imm.n)};
+        case LiftedOperandType::ImmediateConstant: {
+            const auto &constants = function.lpDeserialized->constants;
+            if (operand.value.imm.k < 0 || static_cast<size_t>(operand.value.imm.k) >= constants.size())
+                return std::nullopt;
+            const auto &data = constants[operand.value.imm.k].constantData;
+            if (const auto *number = std::get_if<LuauNumber>(&data))
+                return FrozenConstant{static_cast<double>(*number)};
+            if (const auto *text = std::get_if<LuauString>(&data))
+                return FrozenConstant{*text};
+            return std::nullopt;
+        }
+        default:
+            return std::nullopt;
+        }
+    };
+    const auto same = [](const std::optional<FrozenConstant> &lhs, const std::optional<FrozenConstant> &rhs) {
+        if (!lhs || !rhs || lhs->index() != rhs->index())
+            return !lhs && !rhs;
+        return *lhs == *rhs;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        // per proto and upvalue: unset until a site is seen, then the value all sites agree on
+        std::unordered_map<const DeserializedFunction *, std::vector<std::optional<std::optional<FrozenConstant>>>> seen;
+        for (auto *function : order) {
+            std::array<const LiftedOperand *, 256> loads{};
+            for (const auto &instruction : function->instructions)
+                if (instruction.operation == LiftedOperation::LOAD && instruction.operands.size() > 1 && instruction.operands[0].type == LiftedOperandType::Register)
+                    loads[instruction.operands[0].value.reg] = &instruction.operands[1];
+            const auto *deserialized = function->lpDeserialized;
+            const DeserializedFunction *capturing = nullptr;
+            size_t captureIndex = 0;
+            for (const auto &instruction : function->instructions) {
+                const auto &ops = instruction.operands;
+                if (instruction.operation == LiftedOperation::NEWCLOSURE || instruction.operation == LiftedOperation::DUPCLOSURE) {
+                    const long k = ops.size() > 1 ? ops[1].value.imm.k : -1;
+                    capturing = nullptr;
+                    if (instruction.operation == LiftedOperation::NEWCLOSURE && k >= 0 && static_cast<size_t>(k) < deserialized->subfunctions.size())
+                        capturing = deserialized->subfunctions[k];
+                    else if (instruction.operation == LiftedOperation::DUPCLOSURE && k >= 0 && static_cast<size_t>(k) < deserialized->constants.size() &&
+                             std::holds_alternative<LuauProto>(deserialized->constants[k].constantData))
+                        capturing = std::get<LuauProto>(deserialized->constants[k].constantData);
+                    captureIndex = 0;
+                    continue;
+                }
+                if (instruction.operation != LiftedOperation::CAPTURE || ops.size() < 2 || !capturing)
+                    continue;
+                std::optional<FrozenConstant> value;
+                const uint8_t source = ops[1].value.reg;
+                if (EffectiveCaptureMode(instruction) == LCT_VAL && ops[0].value.imm.n == LCT_REF && loads[source])
+                    value = constantOf(*function, *loads[source]);
+                else if (ops[0].value.imm.n == LCT_UPVAL && source < function->frozenUpvalues.size())
+                    value = function->frozenUpvalues[source];
+                auto &slots = seen[capturing];
+                if (slots.size() <= captureIndex)
+                    slots.resize(captureIndex + 1);
+                if (auto &slot = slots[captureIndex]; !slot)
+                    slot = value;
+                else if (!same(*slot, value))
+                    *slot = std::nullopt;
+                ++captureIndex;
+            }
+        }
+        for (auto &[proto, slots] : seen) {
+            const auto found = byProto.find(proto);
+            if (found == byProto.end())
+                continue;
+            std::vector<std::optional<FrozenConstant>> known(slots.size());
+            for (size_t index = 0; index < slots.size(); ++index)
+                if (slots[index])
+                    known[index] = *slots[index];
+            auto &current = found->second->frozenUpvalues;
+            if (current.size() != known.size() || !std::ranges::equal(current, known, same)) {
+                current = std::move(known);
+                changed = true;
+            }
+        }
+    }
 }
 
 LiftedFunction BytecodeLifter::LiftDeserializedBytecode(const DeserializedBytecode &bytecode) {
@@ -1941,8 +2140,10 @@ LiftedFunction BytecodeLifter::LiftDeserializedBytecode(const DeserializedByteco
         LiftedFunction done = std::move(top.lifted);
         onPath.erase(done.lpDeserialized);
         stack.pop_back();
-        if (stack.empty())
+        if (stack.empty()) {
+            PropagateFrozenUpvalues(done);
             return done;
+        }
         stack.back().lifted.subfunctions.push_back(std::move(done));
     }
 }

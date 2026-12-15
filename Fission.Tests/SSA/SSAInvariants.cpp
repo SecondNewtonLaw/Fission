@@ -32,7 +32,9 @@
 #include "Luau/BytecodeBuilder.h"
 #include "Luau/Compiler.h"
 #pragma clang diagnostic pop
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <cstring>
 #include <set>
 #include <string>
@@ -635,4 +637,101 @@ TEST_CASE("CFG: coincident branch targets preserve execution", "[SSA][Invariant]
     const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode());
     REQUIRE(result.resultCode == DecompileResult::Success);
     integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2});
+}
+
+namespace {
+    LiftedInstruction MakeRegInst(LiftedOperation op, int32_t index, uint8_t reg, std::initializer_list<int32_t> imms = {}) {
+        LiftedInstruction inst{op, index, {}};
+        LiftedOperand dest{};
+        dest.type = LiftedOperandType::Register;
+        dest.value.reg = reg;
+        inst.operands.push_back(dest);
+        for (const int32_t n : imms) {
+            LiftedOperand imm{};
+            imm.type = LiftedOperandType::ImmediateInteger;
+            imm.value.imm.n = n;
+            inst.operands.push_back(imm);
+        }
+        return inst;
+    }
+
+    int ReferenceArgCount(const std::vector<LiftedInstruction> &instrs, const LiftedInstruction &inst) {
+        const int regFunc = inst.operands[0].value.reg;
+        int32_t idx = (std::min)(inst.instructionIndex - 1, static_cast<int32_t>(instrs.size()) - 1);
+        for (; idx >= 0; --idx) {
+            const auto &p = instrs[idx];
+            if (p.operation == LiftedOperation::NOP)
+                continue;
+            const bool callMulti = (p.operation == LiftedOperation::CALL || p.operation == LiftedOperation::CALLFB) && p.operands.size() > 2 &&
+                                   p.operands[2].value.imm.n == 0;
+            const bool varargMulti = p.operation == LiftedOperation::GETVARARGS && p.operands.size() > 1 && p.operands[1].value.imm.n == 0;
+            if ((callMulti || varargMulti) && !p.operands.empty() && p.operands[0].value.reg >= regFunc + 1)
+                return p.operands[0].value.reg - regFunc;
+            const bool writesInFrame = !p.operands.empty() && p.operands[0].type == LiftedOperandType::Register && p.operands[0].value.reg >= regFunc;
+            const bool noRegDest = p.operands.empty() || p.operands[0].type != LiftedOperandType::Register;
+            if (writesInFrame || noRegDest)
+                continue;
+            break;
+        }
+        return 0;
+    }
+} // namespace
+
+TEST_CASE("SSA: multret call frame index matches the backwards scan", "[SSA][Invariant][Multret]") {
+    uint32_t state = 12345;
+    auto next = [&](uint32_t mod) {
+        state = state * 1664525u + 1013904223u;
+        return (state >> 8) % mod;
+    };
+    for (int round = 0; round < 200; ++round) {
+        std::vector<LiftedInstruction> instrs;
+        const int n = 1 + static_cast<int>(next(40));
+        for (int i = 0; i < n; ++i) {
+            const uint8_t reg = static_cast<uint8_t>(next(6));
+            switch (next(6)) {
+            case 0:
+                instrs.push_back(MakeRegInst(LiftedOperation::GETVARARGS, i, reg, {0}));
+                break;
+            case 1:
+                instrs.push_back(MakeRegInst(LiftedOperation::CALL, i, reg, {0, 0}));
+                break;
+            case 2:
+                instrs.push_back(MakeRegInst(LiftedOperation::CALL, i, reg, {static_cast<int32_t>(next(3)), 1 + static_cast<int32_t>(next(2))}));
+                break;
+            case 3:
+                instrs.push_back(MakeRegInst(LiftedOperation::LOAD, i, reg));
+                break;
+            case 4:
+                instrs.push_back(LiftedInstruction{LiftedOperation::NOP, i, {}});
+                break;
+            default:
+                instrs.push_back(MakeRegInst(LiftedOperation::GETVARARGS, i, reg, {2}));
+                break;
+            }
+        }
+        MultretFrameIndex index;
+        index.Build(instrs);
+        for (const auto &inst : instrs)
+            if (inst.operation == LiftedOperation::CALL && inst.operands[1].value.imm.n == 0)
+                CHECK(index.ArgCount(inst) == ReferenceArgCount(instrs, inst));
+    }
+}
+
+TEST_CASE("SSA: multret call frame lookup stays fast without an adjacent producer", "[SSA][Invariant][Multret]") {
+    constexpr int kCalls = 60000;
+    std::vector<LiftedInstruction> instrs;
+    instrs.push_back(MakeRegInst(LiftedOperation::GETVARARGS, 0, 1, {0}));
+    for (int i = 0; i < kCalls; ++i) {
+        instrs.push_back(MakeRegInst(LiftedOperation::LOAD, static_cast<int32_t>(instrs.size()), 1));
+        instrs.push_back(MakeRegInst(LiftedOperation::CALL, static_cast<int32_t>(instrs.size()), 0, {0, 1}));
+    }
+    MultretFrameIndex index;
+    index.Build(instrs);
+    const auto start = std::chrono::steady_clock::now();
+    int total = 0;
+    for (const auto &inst : instrs)
+        if (inst.operation == LiftedOperation::CALL)
+            total += index.ArgCount(inst);
+    CHECK(total == kCalls);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
 }

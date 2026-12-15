@@ -152,3 +152,175 @@ TEST_CASE("Names: require of a WaitForChild is named after the module", "[Decomp
     INFO("decompile:\n" << out);
     CHECK(ContainsRegex(out, std::regex(R"(\bHelper\b\s*[:=])")));
 }
+
+TEST_CASE("Types: typed locals of one multiple declaration stay one statement", "[Decompiler][Types][Integration]") {
+    const auto out = DecompileTyped(R"(
+        local function value(x, y)
+            local xi, yi = math.floor(x), math.floor(y)
+            return xi * 2 + yi
+        end
+        print(value(1.5, 2.5))
+    )");
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"((local|const) \w+: number, \w+: number = math\.floor\(\w+\), math\.floor\(\w+\))")));
+}
+
+TEST_CASE("Types: no number annotation lets O2 swap a constant-led sum handed to a metamethod", "[Decompiler][Types][Integration]") {
+    const auto out = DecompileTyped(R"(
+        local log = {}
+        local mt = {}
+        mt.__add = function(a, b)
+            log[#log + 1] = type(a) .. "+" .. type(b)
+            return 1
+        end
+        mt.__mod = function(a, b)
+            return 2
+        end
+        local function f(amount, count)
+            local position = (count * 31 + amount) % 9973
+            return position, -3 + amount
+        end
+        local chained = {}
+        chained.__add = function(a, b)
+            log[#log + 1] = "chain " .. type(a) .. "+" .. type(b)
+            return setmetatable({}, chained)
+        end
+        chained.__sub = function(a, b)
+            return setmetatable({}, chained)
+        end
+        local M = {}
+        function M.g(value)
+            local first = 2 + value
+            local second = 13 - first
+            return 1 + second
+        end
+        print(f(4, 5))
+        print(f(setmetatable({}, mt), 5))
+        print(type(M.g(4)), type(M.g(setmetatable({}, chained))))
+        print(table.concat(log, ","))
+    )");
+    INFO("decompile:\n" << out);
+    std::smatch sum;
+    REQUIRE(std::regex_search(out, sum, std::regex(R"(-3 \+ (\w+))")));
+    CHECK_FALSE(ContainsRegex(out, std::regex("\\b" + sum[1].str() + ": number")));
+}
+
+TEST_CASE("Types: parameters take the types of the Roblox APIs and calls they flow into", "[Decompiler][Types][Integration]") {
+    const auto out = DecompileTyped(R"(
+        local function place(position, className)
+            local item = Instance.new(className)
+            item:PivotTo(CFrame.new(position))
+            return item
+        end
+        local function probe(origin, direction)
+            return workspace:Raycast(origin, direction)
+        end
+        local function decode(queue, allow)
+            local packet
+            if allow(queue[1]) then
+                packet = { queue[1] }
+            else
+                packet = { 0 }
+            end
+            return packet, #queue
+        end
+        local keep = function(value) return value ~= nil end
+        print(place ~= nil, probe ~= nil, #decode({ 1 }, keep))
+    )");
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"(function \w+\(\w+: Vector3, \w+: string\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(function \w+\(\w+: Vector3, \w+: Vector3\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(function \w+\(\w+: unknown, \w+: \(\(\.\.\.any\) -> \.\.\.any\)\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(local \w+: \{ any \}\n)")));
+}
+
+TEST_CASE("Types: with type info shipped, only annotated callees type an untyped parameter", "[Decompiler][Types][Integration]") {
+    const std::string source = R"(
+local Bank = {}
+function Bank.deposit(account: { balance: number }, amount: number)
+    account.balance += amount
+end
+function Bank.label(account: { balance: number }, currency: string): string
+    return tostring(account.balance) .. currency
+end
+function Bank.payday(account, salary, currency)
+    Bank.deposit(account, salary)
+    return Bank.label(account, currency)
+end
+function Bank.power(base, exponent)
+    return math.pow(base, exponent) + math.floor(base / 2)
+end
+print(Bank.payday({ balance = 5 }, 100, "USD"), Bank.power(2, 3))
+)";
+    fuzz::EnableLuauFlags();
+    for (const int optimization : {0, 1, 2}) {
+        Luau::CompileOptions options{optimization, 1};
+        options.typeInfoLevel = 1;
+        const auto bytecode = Luau::compile(source, options);
+        Decompiler decompiler{};
+        const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::InferTypes | DecompilerFlags::AutoNameVariables);
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        const auto &out = result.decompilationOutput;
+        INFO("O" << optimization << "\n" << out);
+        integration_test::CheckOutput(bytecode, out, options);
+        CHECK(ContainsRegex(out, std::regex(R"(\.payday\(\w+: \{ \[any\]: any \}, \w+: number, \w+: string\))")));
+        CHECK(ContainsRegex(out, std::regex(R"(\.power\(\w+, \w+\))")));
+    }
+}
+
+TEST_CASE("Types: a nil test makes a parameter optional, a plain use outranks passing it on to an optional one", "[Decompiler][Types][Integration]") {
+    const std::string source = R"(
+local function render(text: string, color: string?, size: number?)
+    print(text, color or "white", size or 12)
+end
+local function damage(amount: number)
+    print("damage", amount)
+end
+local function label(text, color)
+    render(text, color, nil)
+end
+local function styled(text, color, size)
+    label(text, color)
+    render(text, color, size)
+end
+local function maybeHit(amount)
+    if amount ~= nil then
+        damage(amount)
+    end
+end
+local function strictHit(amount)
+    render("hit", nil, amount)
+    damage(amount)
+end
+local function retry(times, action)
+    for attempt = 1, times do
+        if action(attempt) then
+            return true
+        end
+    end
+    return false
+end
+styled("hello", nil, 14)
+maybeHit(nil)
+strictHit(5)
+print(retry(3, function(attempt) return attempt > 1 end))
+)";
+    fuzz::EnableLuauFlags();
+    // O2 inlines the callees whose declared types are the evidence
+    for (const int optimization : {0, 1}) {
+        Luau::CompileOptions options{optimization, 1};
+        options.typeInfoLevel = 1;
+        const auto bytecode = Luau::compile(source, options);
+        Decompiler decompiler{};
+        const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::InferTypes | DecompilerFlags::AutoNameVariables);
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        const auto &out = result.decompilationOutput;
+        INFO("O" << optimization << "\n" << out);
+        integration_test::CheckOutput(bytecode, out, options);
+        CHECK(ContainsRegex(out, std::regex(R"(function label\(\w+: string, \w+: string\?\))")));
+        CHECK(ContainsRegex(out, std::regex(R"(function styled\(\w+: string, \w+: string\?, \w+: number\?\))")));
+        CHECK(ContainsRegex(out, std::regex(R"(function maybeHit\(\w+: number\?\))")));
+        CHECK(ContainsRegex(out, std::regex(R"(function strictHit\(\w+: number\))")));
+        CHECK(ContainsRegex(out, std::regex(R"(function retry\(\w+: number, \w+: \(\(\.\.\.any\) -> \.\.\.any\)\))")));
+    }
+}

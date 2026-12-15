@@ -100,6 +100,8 @@ struct LuauClassShape {
     // Private members are anonymous in the bytecode: they occupy slots but have no name ids.
     uint8_t numPrivateInstanceProps = 0;
     uint8_t numPrivateStaticProps = 0;
+    // names the decompiler gives the private instance slots, in slot order
+    std::vector<std::string> privatePropertyNames{};
 };
 
 struct LuauConstant {
@@ -133,8 +135,6 @@ struct DeserializedFunction {
     std::uint8_t nups{};
     bool isvararg{};
     bool bIsMain{};
-    // no proto lists it as a child: the compiler kept a function written in dead code
-    bool bOrphan{};
     std::uint8_t flags{};
 
     std::vector<uint8_t> typeinfo{};

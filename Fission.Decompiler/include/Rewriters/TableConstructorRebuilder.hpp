@@ -130,6 +130,23 @@ class TableConstructorRebuilder : public ASTRewriter {
         }
     }
 
+    // an unrolled loop's copies store integer keys from one body line, below the table and the loop header; LoopReroller folds them back
+    static bool UnrolledCopy(const std::vector<std::shared_ptr<Statement>> &stmts, size_t at, const Statement &table, const std::string &name) {
+        const auto storesKey = [&](const std::shared_ptr<Statement> &statement, int32_t line) {
+            const auto assignment = NodeCast<AssignmentStatementNode>(statement);
+            bool matches = false;
+            const auto key = assignment && !assignment->bListItem && statement->sourceLine == line ? FieldKey(assignment->left, name, matches) : nullptr;
+            return matches && AsLiteral<NumberLiteralNode>(key);
+        };
+        const int32_t line = stmts[at]->sourceLine;
+        if (line < 0 || table.sourceLine < 0 || line <= table.sourceLine + 1 || !storesKey(stmts[at], line))
+            return false;
+        for (size_t later = at + 1; later < stmts.size() && later <= at + 2; ++later)
+            if (storesKey(stmts[later], line))
+                return true;
+        return false;
+    }
+
     static void RebuildBlock(std::vector<std::shared_ptr<Statement>> &stmts) {
         FillTemplateSlots(stmts);
         // per name, the last statement mentioning it, by position at build time; only statements before a query are
@@ -277,6 +294,8 @@ class TableConstructorRebuilder : public ASTRewriter {
                         break;
                     // A self-reference would bind to the outer binding inside the constructor.
                     if (DeclarationHoister::ExpressionMentions(key, name) || DeclarationHoister::ExpressionMentions(assignment->right, name))
+                        break;
+                    if (UnrolledCopy(stmts, next, *declaration, name))
                         break;
                     // list items stored in order rebuild the list the compiler wrote with SETLIST
                     const auto position = AsLiteral<NumberLiteralNode>(key);

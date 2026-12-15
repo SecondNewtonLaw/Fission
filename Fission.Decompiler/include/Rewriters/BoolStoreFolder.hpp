@@ -30,7 +30,7 @@ class BoolStoreFolder : public ASTRewriter {
             const auto branch = NodeCast<IfStatementNode>(stmts[index]);
             if (!branch || !branch->condition || !branch->thenBranch)
                 continue;
-            if (Fold(stmts[index], *branch)) {
+            if (Fold(stmts[index], *branch, stmts, index)) {
                 m_rendered.clear(); // the fold replaced the statement
                 continue;
             }
@@ -138,7 +138,7 @@ class BoolStoreFolder : public ASTRewriter {
         joined->elseBranch = Fission::MakeShared<BlockStatementNode>();
         joined->elseBranch->body.assign(rest.begin(), rest.end() - static_cast<std::ptrdiff_t>(shared));
         std::shared_ptr<Statement> folded = joined;
-        if (!Fold(folded, *joined) && !Identical(*joined))
+        if (!Fold(folded, *joined, stmts, index) && !Identical(*joined))
             return false;
         std::vector<std::shared_ptr<Statement>> tail(rest.end() - static_cast<std::ptrdiff_t>(shared), rest.end());
         stmts.resize(index);
@@ -165,7 +165,7 @@ class BoolStoreFolder : public ASTRewriter {
         joined->elseBranch = Fission::MakeShared<BlockStatementNode>();
         joined->elseBranch->body.assign(b.begin(), b.end() - static_cast<std::ptrdiff_t>(shared));
         std::shared_ptr<Statement> folded = joined;
-        if (!Fold(folded, *joined) && !Identical(*joined))
+        if (!Fold(folded, *joined, stmts, index) && !Identical(*joined))
             return false;
         std::vector<std::shared_ptr<Statement>> tail(a.end() - static_cast<std::ptrdiff_t>(shared), a.end());
         stmts[index] = std::move(folded);
@@ -240,8 +240,85 @@ class BoolStoreFolder : public ASTRewriter {
         return nullptr;
     }
 
+    static bool Pure(const std::shared_ptr<Expression> &expression) {
+        if (const auto identifier = NodeCast<IdentifierExpressionNode>(expression))
+            return identifier->identifier && !identifier->identifier->bIsGlobal;
+        if (AsLiteral<BooleanLiteralNode>(expression) || AsLiteral<NumberLiteralNode>(expression) || AsLiteral<StringLiteralNode>(expression))
+            return true;
+        if (const auto unary = NodeCast<UnaryExpressionNode>(expression))
+            return unary->op == "not " && Pure(unary->operand);
+        const auto binary = NodeCast<BinaryExpressionNode>(expression);
+        return binary && binary->nodeKind == ASTNodeKind::BinaryExpression && (binary->op == "and" || binary->op == "or") && Pure(binary->left) &&
+               Pure(binary->right);
+    }
+
+    static bool ExpressionCaptures(const std::shared_ptr<Expression> &expression, const std::string &name) {
+        if (!expression)
+            return false;
+        if (const auto function = NodeCast<FunctionDeclarationNode>(expression))
+            return function->capturedNames.contains(name) || BlockCaptures(function->lpFunctionBody, name);
+        bool found = false;
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { found = found || ExpressionCaptures(child, name); });
+        return found;
+    }
+
+    static bool StatementCaptures(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        if (!statement)
+            return false;
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement))
+            return function->capturedNames.contains(name) || BlockCaptures(function->lpFunctionBody, name);
+        bool found = false;
+        if (const auto expression = AsExpression(statement))
+            found = ExpressionCaptures(expression, name);
+        else
+            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &child) { found = found || ExpressionCaptures(child, name); });
+        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                found = found || StatementCaptures(child, name);
+        });
+        return found;
+    }
+
+    static bool BlockCaptures(const std::shared_ptr<BlockStatementNode> &block, const std::string &name) {
+        return block && std::ranges::any_of(block->body, [&](const std::shared_ptr<Statement> &statement) { return StatementCaptures(statement, name); });
+    }
+
+    // a local declared in `scope` before `index` that no closure captures, so no call can write it
+    static bool UnwrittenLocal(const std::string &name, const std::vector<std::shared_ptr<Statement>> &scope, size_t index) {
+        for (size_t declared = index; declared-- > 0;) {
+            const auto declaration = NodeCast<VariableDeclarationNode>(scope[declared]);
+            const auto *declaredName = declaration ? NameOf(declaration->identifier) : nullptr;
+            if (!declaration || (declaredName && *declaredName != name))
+                continue;
+            if (!declaredName)
+                return false;
+            return std::ranges::none_of(scope.begin() + static_cast<std::ptrdiff_t>(declared) + 1, scope.end(),
+                                        [&](const std::shared_ptr<Statement> &later) { return StatementCaptures(later, name); });
+        }
+        return false;
+    }
+
+    // a member store on anything but a local evaluates its table before the test's calls run; a local's register is read at the store
+    bool StoreBaseSafe(const std::shared_ptr<Expression> &target, const std::shared_ptr<Expression> &condition, const std::vector<std::shared_ptr<Statement>> &scope,
+                              size_t index) {
+        if (Pure(condition))
+            return true;
+        const auto member = NodeCast<MemberExpressionNode>(target);
+        if (!member)
+            return true;
+        const auto base = NodeCast<IdentifierExpressionNode>(member->table);
+        if (!base || !base->identifier || base->identifier->bIsGlobal)
+            return false;
+        const auto *function = m_functionStack.empty() ? nullptr : m_functionStack.back();
+        return UnwrittenLocal(base->identifier->name, scope, index) ||
+               (function && std::ranges::any_of(function->argumentsNames, [&](const auto &argument) {
+                    const auto named = argument.second ? NodeCast<IdentifierExpressionNode>(argument.second->argumentName) : nullptr;
+                    return named && named->identifier && named->identifier->name == base->identifier->name;
+                }));
+    }
+
     // a diamond whose two arms store into one place, one of them a boolean literal
-    bool Fold(std::shared_ptr<Statement> &slot, const IfStatementNode &branch) {
+    bool Fold(std::shared_ptr<Statement> &slot, const IfStatementNode &branch, const std::vector<std::shared_ptr<Statement>> &scope, size_t index) {
         if (!branch.elseBranch || branch.thenBranch->body.size() != 1 || branch.elseBranch->body.size() != 1)
             return false;
         const auto yes = Store(branch.thenBranch), no = Store(branch.elseBranch);
@@ -249,7 +326,7 @@ class BoolStoreFolder : public ASTRewriter {
             Rendered(yes->left) != Rendered(no->left))
             return false;
         auto value = Choose(branch.condition, yes->right, no->right);
-        if (!value)
+        if (!value || !StoreBaseSafe(yes->left, branch.condition, scope, index))
             return false;
         slot = Fission::MakeShared<AssignmentStatementNode>(yes->left, std::move(value));
         return true;

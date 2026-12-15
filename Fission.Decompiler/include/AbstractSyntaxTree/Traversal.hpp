@@ -148,6 +148,17 @@ template <typename Visit> void ForEachStatementExpression(const std::shared_ptr<
         visit(generic->index);
         break;
     }
+    case ASTNodeKind::ClassDeclaration: {
+        auto *const declaration = static_cast<ClassDeclarationNode *>(statement.get());
+        visit(declaration->superclass);
+        for (auto &method : declaration->methods) {
+            std::shared_ptr<Expression> slot = method;
+            visit(slot);
+            if (auto replaced = NodeCast<FunctionDeclarationNode>(slot))
+                method = std::move(replaced);
+        }
+        break;
+    }
     default:
         break;
     }

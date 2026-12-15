@@ -10,6 +10,8 @@
 
 class RobloxTypeInferer : public Visitor {
   public:
+    // what `library.methodName(...)` returns, when the library fixes it
+    static std::optional<std::string> LibraryFunctionType(const std::string &library, const std::string &methodName);
     void Infer(ASTFunction &ast, bool inferTypes = true, bool autoNameVariables = false);
 
     void Visit(IntegerLiteralNode *lpNode) override;
@@ -74,7 +76,6 @@ class RobloxTypeInferer : public Visitor {
 
     static std::optional<std::string> GlobalFunctionType(const std::string &name, const std::vector<std::shared_ptr<Expression>> &args);
     static std::optional<std::string> LibraryReceiverMethodType(const std::string &receiverType, const std::string &methodName);
-    static std::optional<std::string> LibraryFunctionType(const std::string &library, const std::string &methodName);
     static std::optional<std::string> LiteralType(const std::shared_ptr<Expression> &expr);
 
     std::optional<std::string> ExpressionType(const std::shared_ptr<Expression> &expr, const TypeEnv &env);

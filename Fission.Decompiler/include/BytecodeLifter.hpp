@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <libassert/assert.hpp>
 #include <optional>
+#include <string>
+#include <variant>
 #include <vector>
 
 struct DeserializedFunction;
@@ -126,8 +128,21 @@ struct LiftedInstruction {
     std::optional<std::string> instructionRemarks = std::nullopt;
 };
 
+// CAPTURE carries the bytecode's mode in operands[0]; operands[2], when set, marks a by-reference cell nothing writes once captured,
+// which shares exactly what a by-value capture would
+inline int32_t EffectiveCaptureMode(const LiftedInstruction &capture) {
+    const int32_t mode = capture.operands.empty() ? LCT_VAL : capture.operands[0].value.imm.n;
+    return mode == LCT_REF && capture.operands.size() > 2 && capture.operands[2].type == LiftedOperandType::ImmediateBool && capture.operands[2].value.imm.b
+               ? LCT_VAL
+               : mode;
+}
+
+using FrozenConstant = std::variant<std::monostate, bool, double, std::string>;
+
 struct LiftedFunction {
     std::vector<LiftedInstruction> instructions;
+    // per upvalue: the constant every closure of this proto captured from a cell nothing writes past its constant declaration
+    std::vector<std::optional<FrozenConstant>> frozenUpvalues{};
     std::vector<LiftedFunction> subfunctions;
     std::string name;
     uint8_t numparams;
@@ -136,6 +151,8 @@ struct LiftedFunction {
     std::vector<std::pair<int32_t, uint8_t>> upvalueCloses{};
     // per instruction: the InlineSourceMap source whose body the compiler inlined there, or -1
     std::vector<int32_t> inlineOrigin{};
+    // the compiler inlined this function's body somewhere in the tree
+    bool inlinedElsewhere = false;
     // per instruction: its source line, or -1 for code rebuilt from an inlined body
     std::vector<int32_t> inlineLine{};
     // per instruction: index into recoveredCalls of the call rebuilt from an inlined body, or -1
@@ -152,6 +169,9 @@ class BytecodeLifter {
     // padded with a NOP in the lifted stream. Every read is bounds-checked so a truncated function is
     // rejected as malformed instead of throwing std::out_of_range.
     static uint32_t ReadAuxWord(const DeserializedFunction *function, size_t instructionIndex);
+
+    bool ChildWritesUpvalue(const DeserializedFunction *child, uint32_t upvalue, int depth) const;
+    void DemoteFrozenReferenceCaptures(const DeserializedFunction *function, LiftedFunction &lifted) const;
 
     Fission::InstructionDecoder *lpDecoder = nullptr;
 

@@ -14,8 +14,19 @@
 
 enum class AccessType { NoAccess, Read, Write, ReadWrite, Deferred /* calculated during second pass */ };
 
+struct MultretFrameIndex {
+    std::vector<int32_t> lowestDest;
+    std::vector<int32_t> producerDest;
+    size_t leaves = 0;
+
+    void Build(const std::vector<LiftedInstruction> &instrs);
+    // Argument count of the B==0 CALL `inst`: backwards-nearest multret producer above the call frame, 0 if a lower write intervenes.
+    [[nodiscard]] int ArgCount(const LiftedInstruction &inst) const;
+};
+
 class SSABuilder {
     FissionDebugNotes *m_debugNotes = nullptr;
+    MultretFrameIndex m_multretFrames;
     std::string m_debugFunction;
 
     template <typename... Args> void Explain(BasicBlock &block, std::format_string<Args...> format, Args &&...args) const {

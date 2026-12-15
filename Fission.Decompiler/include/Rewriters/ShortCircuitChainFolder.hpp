@@ -164,6 +164,9 @@ class ShortCircuitChainFolder : public ASTRewriter {
         for (size_t i = 0; i < stmts.size(); ++i)
             if (auto ifStmt = NodeCast<IfStatementNode>(stmts[i]))
                 if (auto rewritten = TryRewriteShortCircuitAssignment(ifStmt)) {
+                    // `v = f(); v = v or X` has no assignment form to merge with; leaving the guard lets ShortCircuitFolder fold the whole chain
+                    if (i && PublishesCallResult(stmts[i - 1], *ExtractIdentifierName(std::static_pointer_cast<AssignmentStatementNode>(rewritten)->left)))
+                        continue;
                     if (CompilesToOperandSelect(stmts, i, std::static_pointer_cast<AssignmentStatementNode>(rewritten)) &&
                         !ContinuesShortCircuitChain(stmts, *ExtractIdentifierName(std::static_pointer_cast<AssignmentStatementNode>(rewritten)->left)))
                         continue;
@@ -179,6 +182,19 @@ class ShortCircuitChainFolder : public ASTRewriter {
     }
 
   private:
+    // `v = f(...)` / `local v = f(...)` kept as a call statement with one result
+    static bool PublishesCallResult(const std::shared_ptr<Statement> &stmt, const std::string &name) {
+        const auto statement = NodeCast<ExpressionStatementNode>(stmt);
+        if (!statement)
+            return false;
+        const std::vector<std::shared_ptr<Expression>> *rets = nullptr;
+        if (const auto call = NodeCast<CallExpressionNode>(statement->expression))
+            rets = &call->rets;
+        else if (const auto method = NodeCast<NameCallExpressionNode>(statement->expression))
+            rets = &method->rets;
+        return rets && rets->size() == 1 && ExtractIdentifierName(rets->front()) == name;
+    }
+
     // Extract the identifier name from an Expression if it is a simple identifier reference.
     static std::optional<std::string> ExtractIdentifierName(const std::shared_ptr<Expression> &expr) {
         if (!expr)

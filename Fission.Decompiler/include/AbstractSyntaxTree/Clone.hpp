@@ -166,6 +166,9 @@ inline std::shared_ptr<Statement> CloneStatement(const std::shared_ptr<Statement
             identifier = CloneExpression(identifier);
         for (auto &value : copy->extraValues)
             value = CloneExpression(value);
+        for (auto &type : copy->extraTypes)
+            if (type)
+                type = CloneExpression(type);
         return copy;
     }
     if (const auto node = NodeCast<AssignmentStatementNode>(statement)) {

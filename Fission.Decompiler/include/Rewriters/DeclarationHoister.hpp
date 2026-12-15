@@ -514,7 +514,7 @@ class DeclarationHoister {
     }
 
     void RecordScopedBinding(const std::string &name, int scopeId) {
-        if (!m_discovering && IsTrackedBinding(name))
+        if (!m_discovering && IsTrackedBinding(name, true))
             m_scopedBindings[name].insert(scopeId);
     }
 
@@ -881,6 +881,14 @@ class DeclarationHoister {
                 if (!m_discovering)
                     m_nestedFunctions.push_back({&fdn->lpFunctionBody->body, BoundOutsideBody(*fdn), fdn->functionName.find(':') != std::string::npos});
             }
+            return;
+        }
+        case ASTNodeKind::ClassDeclaration: {
+            const auto cls = std::static_pointer_cast<ClassDeclarationNode>(s);
+            CollectExpr(cls->superclass, scopeId);
+            for (const auto &method : cls->methods)
+                if (method)
+                    CollectExpr(method, scopeId);
             return;
         }
         case ASTNodeKind::BlockStatement: {

@@ -61,8 +61,14 @@ static std::optional<DecompilerFlags> OutputFlagFor(const std::string_view arg) 
         return DecompilerFlags::WriteIRToFile;
     if (arg == "--recover-inline")
         return DecompilerFlags::RecoverInline;
+    if (arg == "--reroll-loops")
+        return DecompilerFlags::RerollLoops;
     if (arg == "--auto-name")
         return DecompilerFlags::AutoNameVariables;
+    if (arg == "--infer-types")
+        return DecompilerFlags::InferTypes;
+    if (arg == "--infer-roblox-types")
+        return DecompilerFlags::InferRobloxTypes;
     return std::nullopt;
 }
 
@@ -90,10 +96,14 @@ static void PrintUsage(const char *program) {
         "  --debug <0-2>                Compiler debug level for source modes (default 2)\n"
         "  --auto-name                  Name variables from usage\n"
         "  --recover-inline             Recover calls the compiler inlined\n"
+        "  --reroll-loops               Fold loops the compiler unrolled back into a for\n"
+        "  --infer-types                Annotate types inferred from how values are used\n"
+        "  --infer-roblox-types         Annotate Roblox class types of services, instances and constructors\n"
         "  --optimize-ir                Run IR optimizations\n"
         "  --omit-comments              Drop the Fission header and notes from the output\n"
         "  --debug-notes                Print decompiler debug notes to stderr\n"
         "  --write-ir                   Write the lifted IR to ir_out.txt\n"
+        "  --disable-rewriter <name>    Skip an AST rewriter by its pipeline name (repeatable; required passes still run)\n"
         "  -o, --output <file>          Write the decompiled source (or AST JSON) to <file> instead of stdout\n"
         "  -h, --help                   Show this help\n"
         "\n"
@@ -157,6 +167,12 @@ int main(int argc, char **argv) {
     auto outputFlags = static_cast<DecompilerFlags>(0);
     int testOptimizationLevel = 1, testDebugLevel = 2;
     std::string outputPath;
+    std::set<std::string, std::less<>> disabledRewriters;
+    const auto with = [&](DecompilerFlags flags) {
+        DecompilerSettings settings{flags};
+        settings.disabledRewriters = disabledRewriters;
+        return settings;
+    };
     const auto fail = [](const std::string &message) {
         std::fprintf(stderr, "error: %s\nRun with --help for usage.\n", message.c_str());
         return 2;
@@ -174,6 +190,11 @@ int main(int argc, char **argv) {
             if (level != "0" && level != "1" && level != "2")
                 return fail(arg + " expects 0, 1 or 2");
             (arg == "--opt" ? testOptimizationLevel : testDebugLevel) = level[0] - '0';
+        } else if (arg == "--disable-rewriter") {
+            const char *name = value();
+            if (!name)
+                return fail(arg + " expects a rewriter name");
+            disabledRewriters.emplace(name);
         } else if (arg == "-o" || arg == "--output") {
             const char *path = value();
             if (!path)
@@ -232,7 +253,7 @@ int main(int argc, char **argv) {
             sss << sin.rdbuf();
             const std::string ssrc = sss.str();
             for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
-                if (strncmp(flag->name, "Luau", 4) == 0)
+                if (strncmp(flag->name, "Luau", 4) == 0 || strncmp(flag->name, "DebugLuauUserDefinedClasses", 27) == 0)
                     flag->value = true;
             Luau::CompileOptions sopts{};
             sopts.optimizationLevel = testOptimizationLevel;
@@ -409,7 +430,7 @@ int main(int argc, char **argv) {
             pss << pin.rdbuf();
             const std::string psrc = pss.str();
             for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
-                if (strncmp(flag->name, "Luau", 4) == 0)
+                if (strncmp(flag->name, "Luau", 4) == 0 || strncmp(flag->name, "DebugLuauUserDefinedClasses", 27) == 0)
                     flag->value = true;
             Luau::Allocator allocator;
             Luau::AstNameTable names(allocator);
@@ -438,10 +459,10 @@ int main(int argc, char **argv) {
             const std::string p(path);
             const std::string bytecode = DecodeBase64FileToBinary(std::wstring(p.begin(), p.end()));
             for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
-                if (strncmp(flag->name, "Luau", 4) == 0)
+                if (strncmp(flag->name, "Luau", 4) == 0 || strncmp(flag->name, "DebugLuauUserDefinedClasses", 27) == 0)
                     flag->value = true;
             decompiler.SetDecompileBudget(std::chrono::seconds(120));
-            const auto r = decompiler.DecompileRobloxBytecode(bytecode, DecompilerFlags::CaptureAST | outputFlags);
+            const auto r = decompiler.DecompileRobloxBytecode(bytecode, with(DecompilerFlags::CaptureAST | outputFlags));
             std::fprintf(stderr, "[roblox-ast] %s: code=%d\n", path, static_cast<int>(r.resultCode));
             PrintDecompileError(r);
             if (!r.debugNotes.empty())
@@ -460,13 +481,13 @@ int main(int argc, char **argv) {
             dss << din.rdbuf();
             const std::string dsrc = dss.str();
             for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
-                if (strncmp(flag->name, "Luau", 4) == 0)
+                if (strncmp(flag->name, "Luau", 4) == 0 || strncmp(flag->name, "DebugLuauUserDefinedClasses", 27) == 0)
                     flag->value = true;
             decompiler.SetDecompileBudget(std::chrono::seconds(120));
             Luau::CompileOptions dopts{};
             dopts.optimizationLevel = testOptimizationLevel;
             dopts.debugLevel = testDebugLevel;
-            const auto dr = decompiler.DecompileTestCode(dsrc, DecompilerFlags::AutoNameVariables | DecompilerFlags::CaptureAST | outputFlags, dopts);
+            const auto dr = decompiler.DecompileTestCode(dsrc, with(DecompilerFlags::AutoNameVariables | DecompilerFlags::CaptureAST | outputFlags), dopts);
             std::fprintf(stderr, "[decompile-test-ast] %s: code=%d\n", path, static_cast<int>(dr.resultCode));
             PrintDecompileError(dr);
             if (!dr.debugNotes.empty())
@@ -484,7 +505,7 @@ int main(int argc, char **argv) {
             std::stringstream css;
             css << cin_.rdbuf();
             for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
-                if (strncmp(flag->name, "Luau", 4) == 0)
+                if (strncmp(flag->name, "Luau", 4) == 0 || strncmp(flag->name, "DebugLuauUserDefinedClasses", 27) == 0)
                     flag->value = true;
             Luau::CompileOptions copts{};
             copts.optimizationLevel = testOptimizationLevel;
@@ -509,13 +530,13 @@ int main(int argc, char **argv) {
             dss << din.rdbuf();
             const std::string dsrc = dss.str();
             for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
-                if (strncmp(flag->name, "Luau", 4) == 0)
+                if (strncmp(flag->name, "Luau", 4) == 0 || strncmp(flag->name, "DebugLuauUserDefinedClasses", 27) == 0)
                     flag->value = true;
             decompiler.SetDecompileBudget(std::chrono::seconds(120));
             Luau::CompileOptions dopts{};
             dopts.optimizationLevel = testOptimizationLevel;
             dopts.debugLevel = testDebugLevel;
-            const auto dr = decompiler.DecompileTestCode(dsrc, DecompilerFlags::AutoNameVariables | DecompilerFlags::WriteIRToFile | outputFlags, dopts);
+            const auto dr = decompiler.DecompileTestCode(dsrc, with(DecompilerFlags::AutoNameVariables | DecompilerFlags::WriteIRToFile | outputFlags), dopts);
             std::fprintf(stderr, "[decompile-test] %s: code=%d (IR -> ir_out.txt)\n", path, static_cast<int>(dr.resultCode));
             PrintDecompileError(dr);
             if (!dr.debugNotes.empty())
@@ -543,12 +564,13 @@ int main(int argc, char **argv) {
             bytecode = DecodeBase64FileToBinary(std::wstring(p.begin(), p.end()));
         }
         for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
-            if (strncmp(flag->name, "Luau", 4) == 0)
+            if (strncmp(flag->name, "Luau", 4) == 0 || strcmp(flag->name, "DebugLuauUserDefinedClasses") == 0 ||
+                strcmp(flag->name, "DebugLuauUserDefinedClassesRuntime") == 0)
                 flag->value = true;
         decompiler.SetDecompileBudget(std::chrono::seconds(120));
         const auto t0 = std::chrono::steady_clock::now();
-        const auto r = isVanilla ? decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::PrintTimingBreakdown | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitIR | outputFlags)
-                                 : decompiler.DecompileRobloxBytecode(bytecode, DecompilerFlags::PrintTimingBreakdown | DecompilerFlags::OmitIR | outputFlags);
+        const auto r = isVanilla ? decompiler.DecompileVanillaBytecode(bytecode, with(DecompilerFlags::PrintTimingBreakdown | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitIR | outputFlags))
+                                 : decompiler.DecompileRobloxBytecode(bytecode, with(DecompilerFlags::PrintTimingBreakdown | DecompilerFlags::OmitIR | outputFlags));
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         const size_t lines = static_cast<size_t>(std::count(r.decompilationOutput.begin(), r.decompilationOutput.end(), '\n'));
         std::fprintf(
@@ -572,7 +594,7 @@ int main(int argc, char **argv) {
         return inputExitCode;
 
     for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
-        if (strncmp(flag->name, "Luau", 4) == 0)
+        if (strncmp(flag->name, "Luau", 4) == 0 || strncmp(flag->name, "DebugLuauUserDefinedClasses", 27) == 0)
             flag->value = true; // enable all fflags, because integer is experimental.
 
     Luau::CompileOptions tmpOpts{};

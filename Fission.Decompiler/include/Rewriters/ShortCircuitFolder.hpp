@@ -261,10 +261,6 @@ class ShortCircuitFolder : public ASTRewriter {
         const auto second = AsAssignToVar(guard->thenBranch->body.front(), *name);
         if (!first || !second || ValueReads(second, *name))
             return false;
-        // over a plain value Luau compiles `X or local` / `X or K` to OR/ORK, never this test-and-copy
-        if (!ConditionFast(first) && ((m_constantOperands && FoldedConstant(second) != ConstantKind::None) || IsRegisterLocal(second)) && !GuardsName(i + 2 < stmts.size() ? stmts[i + 2] : nullptr, *name) &&
-            !ContinuesShortCircuitChain(stmts, *name))
-            return false;
         const bool declares = decl || [&] {
             const auto statement = NodeCast<ExpressionStatementNode>(stmts[i]);
             const auto call = statement ? NodeCast<CallExpressionNode>(statement->expression) : nullptr;
