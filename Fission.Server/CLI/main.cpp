@@ -1,3 +1,4 @@
+#include "CrashTrace.hpp"
 #include "FissionVersion.hpp"
 #include "Server.hpp"
 
@@ -9,7 +10,28 @@
 #include <limits>
 #include <optional>
 
+#include <Luau/Common.h>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <crtdbg.h>
+#endif
+
 namespace {
+    void SuppressCrashDialogs() {
+#ifdef _WIN32
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        for ([[maybe_unused]] int report : {_CRT_ASSERT, _CRT_ERROR, _CRT_WARN}) {
+            _CrtSetReportMode(report, _CRTDBG_MODE_FILE);
+            _CrtSetReportFile(report, _CRTDBG_FILE_STDERR);
+        }
+        _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+    }
+
     std::optional<long long> ParseInteger(const char *value) {
         if (value == nullptr || *value == '\0')
             return std::nullopt;
@@ -23,6 +45,12 @@ namespace {
 } // namespace
 
 int main(int argc, char *argv[]) {
+    SuppressCrashDialogs();
+    Fission::InstallCrashTraceHandler();
+    for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
+        if (std::strncmp(flag->name, "Luau", 4) == 0 || std::strcmp(flag->name, "DebugLuauUserDefinedClasses") == 0 ||
+            std::strcmp(flag->name, "DebugLuauUserDefinedClassesRuntime") == 0)
+            flag->value = true;
     Fission::Server::ServerConfig config{};
 
     for (int i = 1; i < argc; ++i) {

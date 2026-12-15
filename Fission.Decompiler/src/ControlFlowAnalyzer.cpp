@@ -6331,6 +6331,9 @@ static bool RunsAlike(const std::vector<LiftedInstruction> &code, int32_t a, int
                 ++y;
                 continue;
             }
+            // p is a jump; a non-jump q cannot match it, and dereferencing an empty jump operand below would abort.
+            if (!ControlFlowAnalyzer::JumpOperand(q.operation))
+                return false;
             if (p.operation == LiftedOperation::LOADNJUMP) {
                 if (!SameInstruction(p, q))
                     return false;

@@ -18,6 +18,7 @@
 #include <cmath>
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -760,7 +761,7 @@ class LibraryIdiomFolder {
             const auto start = RangeOf(loop->startVariable, binding->path), limit = RangeOf(loop->maxIncreased, binding->path);
             if (!start)
                 return std::nullopt;
-            return Checked(start->lo, limit ? std::max(start->hi, limit->hi) : HUGE_VAL, start->integer);
+            return Checked(start->lo, limit ? std::max(start->hi, limit->hi) : std::numeric_limits<double>::max(), start->integer);
         }
         if (!binding->value || !Steady(*name, binding->path))
             return std::nullopt;

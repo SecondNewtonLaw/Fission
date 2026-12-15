@@ -29,12 +29,24 @@
 #include <string_view>
 #include <vector>
 
+#include "CrashTrace.hpp"
+
 static void CliFailureHandler(const libassert::assertion_info &info) {
     libassert::enable_virtual_terminal_processing_if_needed();
     auto msg = info.to_string(0, libassert::color_scheme::blank);
     std::fprintf(stderr, "\n*** LIBASSERT ASSERTION FAILED ***\n%s\n", msg.c_str());
     std::fflush(stderr);
     std::_Exit(1);
+}
+
+// Debug-CRT and MSVC STL checks otherwise block headless runs on a modal dialog.
+static void SuppressCrashDialogs() {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    for ([[maybe_unused]] int report : {_CRT_ASSERT, _CRT_ERROR, _CRT_WARN}) {
+        _CrtSetReportMode(report, _CRTDBG_MODE_FILE);
+        _CrtSetReportFile(report, _CRTDBG_FILE_STDERR);
+    }
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 }
 
 struct InitCliHandler {
@@ -163,6 +175,8 @@ std::string DecodeBase64FileToBinary(const std::wstring &filepath) {
 }
 
 int main(int argc, char **argv) {
+    SuppressCrashDialogs();
+    Fission::InstallCrashTraceHandler();
     std::vector<CliJob> jobs;
     auto outputFlags = static_cast<DecompilerFlags>(0);
     int testOptimizationLevel = 1, testDebugLevel = 2;

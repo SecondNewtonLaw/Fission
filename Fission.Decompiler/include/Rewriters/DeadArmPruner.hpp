@@ -3777,8 +3777,17 @@ class DeadArmPruner {
         const bool inValue = std::exchange(m_inValue, false);
         const auto *straight = std::exchange(m_straight, nullptr);
         const auto *block = m_block;
-        if (function.lpFunctionBody)
-            WalkBlock(function.lpFunctionBody->body);
+        if (function.lpFunctionBody) {
+            try {
+                WalkBlock(function.lpFunctionBody->body);
+            } catch (...) {
+                // The enclosing WalkBlock's Resume guard pops these on unwind; restore the moved-out stacks
+                // first so the destructor does not pop an empty vector when a deadline exception aborts.
+                m_continuation = std::move(continuation);
+                m_containers = std::move(containers);
+                throw;
+            }
+        }
         m_straight = straight;
         Decides(block);
         m_inValue = inValue;
