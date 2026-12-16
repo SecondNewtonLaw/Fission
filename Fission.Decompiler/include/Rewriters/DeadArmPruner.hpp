@@ -813,7 +813,7 @@ class DeadArmPruner {
                 return table;
         if (binding && binding->table)
             return binding->table;
-        if (m_tables || !m_straight)
+        if (!m_straight)
             return nullptr;
         if (auto table = StraightTable(name))
             return table;
