@@ -3444,8 +3444,18 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
             if (visited.contains(currentBlockId)) {
 
                 // every path into a shared break block runs its statements and leaves
-                if (m_currentFunction->basicBlocks[currentBlockId].bType == BlockType::Break && appendLiftedWalk())
+                if (m_currentFunction->basicBlocks[currentBlockId].bType == BlockType::Break) {
+                    if (appendLiftedWalk())
+                        break;
+                    // A visited shared break tail was not cached: lift a fresh copy for this path so
+                    // its statements and early-exit marker still run before the break.
+                    auto breakStmts = LiftBlockInstructions(m_currentFunction->basicBlocks[currentBlockId]);
+                    nodes.insert(nodes.end(), breakStmts.begin(), breakStmts.end());
+                    if (!m_currentFunction->basicBlocks[currentBlockId].successors.empty())
+                        markEarlyForExit(m_currentFunction->basicBlocks[currentBlockId].successors.front());
+                    nodes.push_back(Fission::MakeShared<BreakStatementNode>());
                     break;
+                }
                 if (const auto repeated = m_repeatedTails.find(currentBlockId); repeated != m_repeatedTails.end()) {
 
                     if (appendLiftedWalk())
