@@ -945,6 +945,17 @@ TEST_CASE("An inlined body whose folded test chose one arm is not recovered from
     INFO(DecompileWith(source, 2, 1, flags));
     CheckTraceWith(source, 2, 1, flags);
 }
+TEST_CASE("An inlined body whose lines all belong to nested inlined calls is recovered", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = "local function get_or(t, key, default)\n    local v = t[key]\n    if v == nil then\n        return default\n    end\n"
+                               "    return v\nend\nlocal function read(cfg)\n    return get_or(cfg, \"width\", 80) + get_or(cfg, \"height\", 24)\nend\n"
+                               "print(read({ width = 120 }), read({}))";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(read\(\{ width = 120 \}\))")));
+    CHECK(std::regex_search(output, std::regex(R"(read\(\{\}\))")));
+    CheckTraceWith(source, 2, 1, flags);
+}
 TEST_CASE("A bracketed string index keeps its own object register", "[Decompiler][CheckPending][Roundtrip]") {
     const std::string bracketed = "local state, api = { on = true }, { fill = function(a, b, c) print(a, b, c) end }\n"
                                   "local function step()\n    if state[\"on\"] then\n        api[\"fill\"](state[\"on\"], 0, 0)\n    end\nend\nlocal function reset() state = { on = false } end\nstep()\nreset()\nstep()";

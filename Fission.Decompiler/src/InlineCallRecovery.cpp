@@ -2809,7 +2809,56 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
     bool rest = false;
     int32_t restEnclosing = -1;
     std::optional<RecoveryCache> cache;
+    std::vector<uint8_t> prepassed(static_cast<size_t>(size), 0);
+    // An inlined body whose own lines were all overwritten by nested inlined calls leaves no source origin behind.
+    // Once those nested calls are rebuilt, match an enclosing callee that names one of them in its recovered calls.
+    if (std::ranges::any_of(function.recoveredCallAt, [](int32_t call) { return call >= 0; })) {
+        auto &built = cache ? *cache : cache.emplace(BuildRecoveryCache(analyzed));
+        for (int32_t pc = 0; pc < size;) {
+            const int32_t call = pc < static_cast<int32_t>(function.recoveredCallAt.size()) ? function.recoveredCallAt[pc] : -1;
+            if (call < 0 || (pc > 0 && function.recoveredCallAt[pc - 1] == call)) {
+                ++pc;
+                continue;
+            }
+            const int32_t inner = call < static_cast<int32_t>(function.recoveredCalls.size()) ? function.recoveredCalls[call] : -1;
+            bool found = false;
+            for (int32_t source = 0; inner >= 0 && source < static_cast<int32_t>(map.sources.size()) && !found; ++source) {
+                if (source == inner || map.sources[source].function == function.lpDeserialized)
+                    continue;
+                const auto &span = map.sources[source];
+                if (!(span.lastLine < span.firstLine || (span.lastLine == span.firstLine && !span.oneLine)))
+                    continue;
+                const auto lifted = map.lifted.find(span.function);
+                if (lifted == map.lifted.end() || !std::ranges::contains(lifted->second->recoveredCalls, inner))
+                    continue;
+                const auto work = static_cast<int32_t>(std::ranges::count_if(lifted->second->instructions, [](const LiftedInstruction &instruction) {
+                    return instruction.operation != LiftedOperation::NOP;
+                }));
+                const int32_t limit = (std::min)(size - 1, pc + 4 * work + 16);
+                for (int32_t hi = pc; hi <= limit; ++hi) {
+                    if (function.instructions[hi].operation == LiftedOperation::RETURN)
+                        break;
+                    if (auto recovery = RecoverRegion(analyzed, built, chain, map, state, source, pc, hi, frame)) {
+                        if (std::ranges::any_of(std::views::iota(pc, recovery->hi + 1),
+                                                [&](int32_t at) { return at < size && origin[at] >= 0; }))
+                            break;
+                        std::fill(prepassed.begin() + pc, prepassed.begin() + recovery->hi + 1, uint8_t{1});
+                        pc = recovery->hi + 1;
+                        recoveries.push_back(std::move(*recovery));
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found)
+                ++pc;
+        }
+    }
     for (int32_t pc = 0; pc < size;) {
+        if (prepassed[pc]) {
+            ++pc;
+            continue;
+        }
         if (origin[pc] < 0) {
             ++pc;
             continue;
@@ -2958,6 +3007,7 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
         std::ranges::stable_sort(recoveries, [](const Recovery &a, const Recovery &b) { return a.lo != b.lo ? a.lo<b.lo : (a.hi < a.lo)>(b.hi < b.lo); });
     }
     if (!recoveries.empty()) {
+        std::ranges::stable_sort(recoveries, [](const Recovery &a, const Recovery &b) { return a.lo < b.lo; });
         Splice(function, recoveries);
         ++state.generation;
         changed = true;
