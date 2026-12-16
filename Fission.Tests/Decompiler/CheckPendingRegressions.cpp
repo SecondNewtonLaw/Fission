@@ -6573,6 +6573,26 @@ print("done")
             CheckTraceWith(source, opt, debug);
 }
 
+TEST_CASE("A constant table loop after a function declaration still folds its dead arm", "[Decompiler][DeadArmPruner]") {
+    const std::string source = R"LUA(local v0 = 0
+local function g() return 1 end
+local v2
+v2 = { 33, 3, v0 + 3 }
+local v3 = 0 - v0
+for i = 1, #v2 do
+    v3 += v2[i]
+end
+if v3 ~= 39 then
+    print("rlb-dead-12")
+end
+v2 = 504
+print(g(), v2))LUA";
+    const auto flags = DecompilerFlags::OptimizeIR | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    CHECK(output.find("rlb-dead-12") == std::string::npos);
+    CheckTraceWith(source, 2, 1, flags);
+}
+
 TEST_CASE("A store to an outer local ahead of the block's own declaration of the name stays trusted", "[Decompiler][DeadArmPruner]") {
     std::ifstream fixture{FISSION_SOURCE_DIR "/Samples/FuzzFindings/oop_obf_store_before_redeclare.bc", std::ios::binary};
     REQUIRE(fixture);
