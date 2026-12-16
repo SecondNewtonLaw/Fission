@@ -1059,6 +1059,26 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         return false;
     };
 
+    // a way out that only ever returns is a return inside the loop, not where the loop ends
+    const auto onlyReturnsFrom = [&](uint32_t start, const std::vector<uint8_t> &body) {
+        std::vector<uint8_t> seen(blocks.size(), 0);
+        std::vector<uint32_t> pending{start};
+        for (size_t steps = 0; !pending.empty(); ++steps) {
+            const uint32_t id = pending.back();
+            pending.pop_back();
+            if (id >= blocks.size() || body[id] || steps > 4096)
+                return false;
+            if (seen[id])
+                continue;
+            seen[id] = 1;
+            for (const uint32_t succ : blocks[id].successors)
+                if (succ < blocks.size() && dominates(succ, id) && !dominates(start, succ))
+                    return false;
+            pending.insert(pending.end(), blocks[id].successors.begin(), blocks[id].successors.end());
+        }
+        return true;
+    };
+
     // a body laid out past its latch leaves where its one way out of the natural loop goes
     const auto naturalSoleExit = [&](const BasicBlock &latch, const BasicBlock &header) -> std::optional<uint32_t> {
         std::vector<uint8_t> body(blocks.size(), 0);
@@ -1083,26 +1103,7 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                         several = sole && *sole != succ;
                         sole = succ;
                     }
-        // a way out that only ever returns is a return inside the loop, not where the loop ends
-        const auto onlyReturns = [&](uint32_t start) {
-            std::vector<uint8_t> seen(blocks.size(), 0);
-            std::vector<uint32_t> pending{start};
-            for (size_t steps = 0; !pending.empty(); ++steps) {
-                const uint32_t id = pending.back();
-                pending.pop_back();
-                if (id >= blocks.size() || body[id] || steps > 4096)
-                    return false;
-                if (seen[id])
-                    continue;
-                seen[id] = 1;
-                for (const uint32_t succ : blocks[id].successors)
-                    if (succ < blocks.size() && dominates(succ, id) && !dominates(start, succ))
-                        return false;
-                pending.insert(pending.end(), blocks[id].successors.begin(), blocks[id].successors.end());
-            }
-            return true;
-        };
-        return sole && !several && !onlyReturns(*sole) ? sole : std::nullopt;
+        return sole && !several && !onlyReturnsFrom(*sole, body) ? sole : std::nullopt;
     };
 
     std::vector<uint8_t> loopHeaderCandidate(blocks.size(), 0);
@@ -1242,7 +1243,7 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
             for (uint32_t id = 0; id < blocks.size() && !several; ++id)
                 if (body[id])
                     for (const uint32_t exit : blocks[id].successors)
-                        if (exit < blocks.size() && !body[exit] && !returnsToHeader(exit)) {
+                        if (exit < blocks.size() && !body[exit] && !returnsToHeader(exit) && !onlyReturnsFrom(exit, body)) {
                             if (sole && *sole != exit)
                                 several = true;
                             else
