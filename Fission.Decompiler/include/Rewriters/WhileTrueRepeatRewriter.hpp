@@ -62,17 +62,6 @@ class WhileTrueRepeatRewriter : public ASTRewriter {
     }
 
     static void SimplifyRepeatBody(std::vector<std::shared_ptr<Statement>> &stmts) {
-        for (auto &stmt : stmts) {
-            if (const auto branch = NodeCast<IfStatementNode>(stmt)) {
-                if (branch->thenBranch)
-                    SimplifyRepeatBody(branch->thenBranch->body);
-                if (branch->elseBranch)
-                    SimplifyRepeatBody(branch->elseBranch->body);
-                continue;
-            }
-            if (const auto block = NodeCast<BlockStatementNode>(stmt))
-                SimplifyRepeatBody(block->body);
-        }
         for (size_t i = 0; i + 1 < stmts.size(); ++i) {
             const auto branch = NodeCast<IfStatementNode>(stmts[i]);
             if (!branch)
@@ -96,6 +85,17 @@ class WhileTrueRepeatRewriter : public ASTRewriter {
             stmts.resize(i + 1);
             break;
         }
+        // A continue inside a trailing branch skips only the rest of that arm, so folding is
+        // local there; a non-trailing branch's continue also skips the outer loop remainder.
+        if (stmts.empty())
+            return;
+        if (const auto branch = NodeCast<IfStatementNode>(stmts.back())) {
+            if (branch->thenBranch)
+                SimplifyRepeatBody(branch->thenBranch->body);
+            if (branch->elseBranch)
+                SimplifyRepeatBody(branch->elseBranch->body);
+        } else if (const auto block = NodeCast<BlockStatementNode>(stmts.back()))
+            SimplifyRepeatBody(block->body);
     }
 
     static bool HasOwnContinue(const std::vector<std::shared_ptr<Statement>> &stmts) {
