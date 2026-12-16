@@ -359,11 +359,11 @@ ASTLifter::SharedTailRegion(uint32_t start, uint32_t stop, size_t maxInstruction
     while (!pending.empty()) {
         const uint32_t id = pending.back();
         pending.pop_back();
-        // the enclosing loop's latch leaves the body: it bounds a copied tail like the loop exit does
-        if (id == stop || id == loopExit || IsInnermostLoopLatch(id))
-            continue;
         if (id >= blocks.size())
             return std::nullopt;
+        // The enclosing loop's latch, header or exit bounds a copied tail.
+        if (id == stop || id == loopExit || IsInnermostLoopLatch(id) || (id != start && blocks[id].bType == BlockType::LoopHeader))
+            continue;
         // a shared `return` is copied wherever it is reached, so it bounds the tail like the stop does
         if (id != start && blocks[id].bType == BlockType::Return && blocks[id].predecessors.size() > 1)
             continue;
@@ -391,12 +391,15 @@ ASTLifter::SharedTailRegion(uint32_t start, uint32_t stop, size_t maxInstruction
         return region;
     // a block that rejoins the stop (or leaves the loop) must be entered only through the region; one whose every path ends in a
     // return is copied wherever it is reached, as a shared return is
+    const auto boundary = [&](uint32_t id) {
+        return id == stop || id == loopExit || IsInnermostLoopLatch(id) || (id < blocks.size() && blocks[id].bType == BlockType::LoopHeader);
+    };
     boost::unordered_flat_set<uint32_t> rejoins;
     for (bool grew = true; grew;) {
         grew = false;
         for (const uint32_t id : region)
             if (!rejoins.contains(id) && std::ranges::any_of(blocks[id].successors, [&](uint32_t successor) {
-                    return successor == stop || successor == loopExit || IsInnermostLoopLatch(successor) || rejoins.contains(successor);
+                    return boundary(successor) || rejoins.contains(successor);
                 }))
                 grew = rejoins.insert(id).second || grew;
     }
