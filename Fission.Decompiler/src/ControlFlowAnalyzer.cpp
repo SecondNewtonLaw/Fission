@@ -1365,6 +1365,75 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                 const bool innermostLatch = !successor.loopLatch || block.lpTail->instructionIndex < blocks[*successor.loopLatch].lpTail->instructionIndex;
                 // A separate back-edge into a for header belongs to an enclosing infinite while loop.
                 if ((successor.dwBlockFlags & kForLoopMask) != 0) {
+                    uint32_t enclosing = UINT32_MAX;
+                    for (const uint32_t predId : successor.predecessors) {
+                        if (predId != block.dwBlockId && predId < blocks.size() && blocks[predId].bType == BlockType::LoopHeader &&
+                            blocks[predId].loopLatch.has_value() && dominates(predId, block.dwBlockId)) {
+                            enclosing = predId;
+                            break;
+                        }
+                    }
+                    if (enclosing != UINT32_MAX && block.lpTail && block.lpTail->operation == LiftedOperation::JUMP) {
+                        // A peeled header copy may be chained into the edge block; once the back-edge
+                        // targets the real header again, strip the duplicate suffix so the header runs once.
+                        if (block.predecessors.size() == 1 && block.predecessors.front() < blocks.size()) {
+                            auto &pred = blocks[block.predecessors.front()];
+                            const auto &target = blocks[enclosing];
+                            if (pred.lpHead && pred.lpTail && target.lpHead && target.lpTail &&
+                                pred.successors.size() == 1 && pred.bTerminator == BlockTerminator::Fallthrough) {
+                                std::vector<LiftedInstruction *> predOps, targetOps;
+                                for (auto *inst = pred.lpHead; inst <= pred.lpTail; ++inst)
+                                    if (inst->operation != LiftedOperation::NOP)
+                                        predOps.push_back(inst);
+                                for (auto *inst = target.lpHead; inst <= target.lpTail; ++inst)
+                                    if (inst->operation != LiftedOperation::NOP)
+                                        targetOps.push_back(inst);
+                                const auto same = [](const LiftedInstruction &a, const LiftedInstruction &b) {
+                                    if (a.operation != b.operation || a.operands.size() != b.operands.size())
+                                        return false;
+                                    for (size_t k = 0; k < a.operands.size(); ++k) {
+                                        const auto &x = a.operands[k], &y = b.operands[k];
+                                        if (x.type != y.type)
+                                            return false;
+                                        if (x.type == LiftedOperandType::Register) {
+                                            if (x.value.reg != y.value.reg)
+                                                return false;
+                                        } else if (x.type == LiftedOperandType::ImmediateBool) {
+                                            if (x.value.imm.b != y.value.imm.b)
+                                                return false;
+                                        } else if (x.type != LiftedOperandType::ImmediateNil) {
+                                            if (x.value.imm.u != y.value.imm.u)
+                                                return false;
+                                        }
+                                    }
+                                    return true;
+                                };
+                                bool copiedHeader = !targetOps.empty() && predOps.size() >= targetOps.size();
+                                if (copiedHeader) {
+                                    const size_t offset = predOps.size() - targetOps.size();
+                                    for (size_t k = 0; k < targetOps.size() && copiedHeader; ++k)
+                                        copiedHeader = same(*predOps[offset + k], *targetOps[k]);
+                                }
+                                if (copiedHeader) {
+                                    for (size_t k = predOps.size() - targetOps.size(); k < predOps.size(); ++k) {
+                                        predOps[k]->operation = LiftedOperation::NOP;
+                                        predOps[k]->operands.clear();
+                                    }
+                                }
+                            }
+                        }
+                        const auto pc = static_cast<int32_t>(block.lpTail - func.lpLiftedFunction->instructions.data());
+                        const auto targetPc = static_cast<int32_t>(blocks[enclosing].lpHead - func.lpLiftedFunction->instructions.data());
+                        const auto jump = *JumpOperand(block.lpTail->operation);
+                        block.lpTail->operands[jump.first].value.imm.n = targetPc - pc - jump.second;
+                        std::erase(successor.predecessors, block.dwBlockId);
+                        if (std::ranges::find(blocks[enclosing].predecessors, block.dwBlockId) == blocks[enclosing].predecessors.end())
+                            blocks[enclosing].predecessors.push_back(block.dwBlockId);
+                        if (!block.successors.empty())
+                            block.successors.front() = enclosing;
+                        Explain(block, "structure: back-edge to for header B{} redirected to enclosing header B{}", successor.dwBlockId, enclosing);
+                        continue;
+                    }
                     Explain(block, "structure: back-edge to for header B{} belongs to enclosing loop; do not replace for metadata", successor.dwBlockId);
                     continue;
                 }
