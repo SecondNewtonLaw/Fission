@@ -1342,14 +1342,35 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
     }
     static_cast<ASTLifterFunctionState &>(*this) = {};
     this->m_currentFunction = &analyzedFunction;
-    // An adversarial allocator routes every value through copies: MOVE instructions dominate functions
-    // without debug locals. The compiler's own allocation keeps copy density far below a quarter.
+    // An adversarial allocator routes values through scratch registers: definitions are followed by relay
+    // copies (`MOVE` whose source the previous definition just wrote), making copy relays a large share of
+    // the moves in a dense copy stream. Ordinary compiler loops and assignments move values between locals,
+    // but hardly ever immediately relay a definition through `MOVE` chains at this density.
     if (analyzedFunction.lpLiftedFunction->lpDeserialized->locvars.empty()) {
-        size_t moves = 0;
-        for (const auto &inst : analyzedFunction.lpLiftedFunction->instructions)
-            if (inst.operation == LiftedOperation::MOVE && inst.operands.size() >= 2 && inst.operands[1].type == LiftedOperandType::Register)
+        const auto &all = analyzedFunction.lpLiftedFunction->instructions;
+        size_t moves = 0, relays = 0;
+        int32_t previous = -1;
+        std::array<int32_t, 256> previousDestination{};
+        previousDestination.fill(-1);
+        for (size_t idx = 0; idx < all.size(); ++idx) {
+            const auto &inst = all[idx];
+            if (inst.operation == LiftedOperation::MOVE && inst.operands.size() >= 2 && inst.operands[0].type == LiftedOperandType::Register &&
+                inst.operands[1].type == LiftedOperandType::Register) {
                 ++moves;
-        if (moves >= 2 && moves * 4 >= analyzedFunction.lpLiftedFunction->instructions.size()) {
+                const int32_t source = inst.operands[1].value.reg;
+                if (previous >= 0 && previousDestination[source] == previous)
+                    ++relays;
+                previousDestination[inst.operands[0].value.reg] = static_cast<int32_t>(idx);
+            } else if (!inst.operands.empty() && inst.operands[0].type == LiftedOperandType::Register &&
+                       SSABuilder::GetRegisterAccess(inst, 0) == AccessType::Write) {
+                previousDestination[inst.operands[0].value.reg] = static_cast<int32_t>(idx);
+            }
+            if (inst.operation != LiftedOperation::NOP)
+                previous = static_cast<int32_t>(idx);
+        }
+        const bool denseRelays = relays >= 2 && moves * 20 >= all.size() * 7 && relays * 2 >= moves;
+        const bool tinyRelays = all.size() <= 12 && moves >= 2 && relays >= 2 && relays == moves;
+        if (denseRelays || tinyRelays) {
             m_registersShuffled = true;
             m_hadShuffledRegisters = true;
         }

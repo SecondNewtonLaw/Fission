@@ -165,9 +165,13 @@ const LiftedInstruction *ASTLifter::SoleUser(const SSARef &ref) const {
     const auto users = m_currentFunction->users.find(ref);
     if (users == m_currentFunction->users.end() || users->second.empty())
         return nullptr;
+    if (!m_registersShuffled)
+        return std::ranges::all_of(users->second, [&](const LiftedInstruction *user) { return user == users->second.front(); })
+                   ? users->second.front()
+                   : nullptr;
     const LiftedInstruction *sole = nullptr;
     for (const LiftedInstruction *user : users->second) {
-        if (!user || (m_registersShuffled && user->operation == LiftedOperation::PHI && !m_livePhis.contains(user)))
+        if (!user || (user->operation == LiftedOperation::PHI && !m_livePhis.contains(user)))
             continue;
         if (sole && sole != user)
             return nullptr;
@@ -954,23 +958,27 @@ bool ASTLifter::ShouldInlineImpl(const LiftedInstruction *inst) {
 bool ASTLifter::SingleUse(const LiftedInstruction *inst) const {
     if (inst->operands[0].type != LiftedOperandType::Register)
         return false;
+    const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
+    if ((!m_registersShuffled && m_currentFunction->IsSingleUse(inst->operands[0])) || (user && user->operation == LiftedOperation::SETLIST))
+        return true;
     // a merge nothing reads is allocator bookkeeping, not a consumer
     const auto users = m_currentFunction->users.find({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
     if (users == m_currentFunction->users.end() || users->second.empty())
         return false;
-    const LiftedInstruction *only = nullptr;
-    size_t live = 0;
-    for (const auto *candidate : users->second) {
-        if (!candidate || (m_registersShuffled && candidate->operation == LiftedOperation::PHI && !m_livePhis.contains(candidate)))
-            continue;
-        ++live;
-        if (!only)
-            only = candidate;
+    if (m_registersShuffled) {
+        const LiftedInstruction *only = nullptr;
+        bool multiple = false;
+        for (const auto *candidate : users->second) {
+            if (!candidate || (candidate->operation == LiftedOperation::PHI && !m_livePhis.contains(candidate)))
+                continue;
+            if (!only)
+                only = candidate;
+            else if (only != candidate)
+                multiple = true;
+        }
+        if (only && !multiple)
+            return true;
     }
-    if (live == 0)
-        return false;
-    if (live == 1 || (only && only->operation == LiftedOperation::SETLIST))
-        return true;
     // a for-in header value is read by its prep; the latch only reuses the prep's register
     const LiftedInstruction *prep = nullptr, *latch = nullptr;
     for (const auto *candidate : users->second) {
