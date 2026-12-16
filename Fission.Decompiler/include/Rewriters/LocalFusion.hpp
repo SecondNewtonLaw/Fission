@@ -20,6 +20,8 @@
 
 class LocalFusion : public ASTRewriter {
   public:
+    explicit LocalFusion(bool allowShuffledTemporaries = false) : m_allowShuffledTemporaries(allowShuffledTemporaries) {}
+
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         m_root = &statements;
         m_settled.clear();
@@ -71,6 +73,7 @@ class LocalFusion : public ASTRewriter {
     }
 
   private:
+    bool m_allowShuffledTemporaries = false;
     const std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
     // the block being fused: per statement every name it may mention and a stable id (ids ascend in block order);
     // per name the ids of statements that mentioned it (erased and stale ids are filtered on visit) and its declaration count
@@ -615,7 +618,7 @@ class LocalFusion : public ASTRewriter {
         }
     }
 
-    static bool ReplaceReadInStatement(const std::shared_ptr<Statement> &statement, const std::string &name, const std::shared_ptr<Expression> &value) {
+    bool ReplaceReadInStatement(const std::shared_ptr<Statement> &statement, const std::string &name, const std::shared_ptr<Expression> &value) {
         if (!statement)
             return false;
         if (statement->nodeKind == ASTNodeKind::VariableDeclaration) {
@@ -624,7 +627,9 @@ class LocalFusion : public ASTRewriter {
         }
         if (statement->nodeKind == ASTNodeKind::AssignmentStatement) {
             auto assignment = std::static_pointer_cast<AssignmentStatementNode>(statement);
-            return ReplaceReadInExpression(assignment->right, name, value);
+            if (ReplaceReadInExpression(assignment->right, name, value))
+                return true;
+            return m_allowShuffledTemporaries && ReplaceReadInExpression(assignment->left, name, value);
         }
         if (statement->nodeKind == ASTNodeKind::ReturnExpression) {
             auto ret = std::static_pointer_cast<ReturnStatementNode>(statement);
@@ -1006,14 +1011,35 @@ class LocalFusion : public ASTRewriter {
         if (const auto ret = NodeCast<ReturnStatementNode>(statement))
             return !ret->returnValues.empty() && ExprFirstEvaluatesName(ret->returnValues.front(), name);
         if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
+            if (!m_allowShuffledTemporaries) {
+                // a store into a local's field evaluates nothing before its value
+                bool plainTarget = !IdentifierName(assignment->left).empty();
+                if (const auto member = NodeCast<MemberExpressionNode>(assignment->left))
+                    plainTarget = IsEffectFreeValue(member->table) && !ContainsName(member->table, name);
+                else if (const auto index = NodeCast<IndexExpressionNode>(assignment->left))
+                    plainTarget = IsEffectFreeValue(index->left) && IsEffectFreeValue(index->right) && !ContainsName(index->left, name) &&
+                                  !ContainsName(index->right, name);
+                return plainTarget && ExprFirstEvaluatesName(assignment->right, name);
+            }
             // a store into a local's field evaluates nothing before its value
-            bool plainTarget = !IdentifierName(assignment->left).empty();
-            if (const auto member = NodeCast<MemberExpressionNode>(assignment->left))
-                plainTarget = IsEffectFreeValue(member->table) && !ContainsName(member->table, name);
-            else if (const auto index = NodeCast<IndexExpressionNode>(assignment->left))
-                plainTarget = IsEffectFreeValue(index->left) && IsEffectFreeValue(index->right) && !ContainsName(index->left, name) &&
-                              !ContainsName(index->right, name);
-            return plainTarget && ExprFirstEvaluatesName(assignment->right, name);
+            if (const auto member = NodeCast<MemberExpressionNode>(assignment->left)) {
+                if (ContainsName(member->table, name))
+                    return ExprFirstEvaluatesName(member->table, name);
+                if (!IsEffectFreeValue(member->table))
+                    return false;
+            } else if (const auto index = NodeCast<IndexExpressionNode>(assignment->left)) {
+                if (ContainsName(index->left, name))
+                    return ExprFirstEvaluatesName(index->left, name);
+                if (ContainsName(index->right, name))
+                    return IsEffectFreeValue(index->left) && ExprFirstEvaluatesName(index->right, name);
+                if (!IsEffectFreeValue(index->left) || !IsEffectFreeValue(index->right))
+                    return false;
+            } else if (!IdentifierName(assignment->left).empty()) {
+                // identifier target evaluates nothing
+            } else {
+                return false;
+            }
+            return ExprFirstEvaluatesName(assignment->right, name);
         }
         if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
             return ExprFirstEvaluatesName(declaration->value, name);
@@ -1079,24 +1105,45 @@ class LocalFusion : public ASTRewriter {
             if (!sourceValue)
                 return false;
         } else if (const auto expression = NodeCast<ExpressionStatementNode>(stmts[index]);
-                   expression && stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric) {
-            // `local n = f()` read once by the bounds of the loop that follows
-            const auto call = NodeCast<CallExpressionNode>(expression->expression);
-            if (!call || !call->bIsLocalDeclaration || call->rets.size() != 1)
+                   expression && (m_allowShuffledTemporaries || stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric)) {
+            // `local x = f()` is an ExpressionStatement carrying the call's result binding
+            if (const auto call = NodeCast<CallExpressionNode>(expression->expression);
+                (m_allowShuffledTemporaries || stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric) && call && call->bIsLocalDeclaration &&
+                call->rets.size() == 1 && !call->bSpreadsVarArgs) {
+                if (const auto result = NodeCast<IdentifierExpressionNode>(call->rets.front());
+                    result && result->identifier && result->identifier->bHeldRegister)
+                    return false;
+                name = IdentifierName(call->rets.front());
+                auto value = Fission::MakeShared<CallExpressionNode>(*call);
+                value->rets.clear();
+                value->bIsLocalDeclaration = false;
+                value->bConst = false;
+                value->inlineCall = true;
+                sourceValue = value;
+            } else if (m_allowShuffledTemporaries && [&] {
+                           const auto method = NodeCast<NameCallExpressionNode>(expression->expression);
+                           if (!method || !method->bIsLocalDeclaration || method->rets.size() != 1)
+                               return false;
+                           if (const auto result = NodeCast<IdentifierExpressionNode>(method->rets.front());
+                               result && result->identifier && result->identifier->bHeldRegister)
+                               return false;
+                           name = IdentifierName(method->rets.front());
+                           auto value = Fission::MakeShared<NameCallExpressionNode>(*method);
+                           value->rets.clear();
+                           value->bIsLocalDeclaration = false;
+                           value->bConst = false;
+                           value->inlineCall = true;
+                           sourceValue = value;
+                           return true;
+                       }()) {
+            } else {
                 return false;
-            if (const auto result = NodeCast<IdentifierExpressionNode>(call->rets.front());
-                result && result->identifier && result->identifier->bHeldRegister)
-                return false;
-            name = IdentifierName(call->rets.front());
-            auto value = Fission::MakeShared<CallExpressionNode>(*call);
-            value->rets.clear();
-            value->bIsLocalDeclaration = false;
-            value->bConst = false;
-            value->inlineCall = true;
-            sourceValue = value;
+            }
         } else {
             return false;
         }
+        if (name.empty() || !sourceValue)
+            return false;
         const auto declared = NodeCast<VariableDeclarationNode>(stmts[index]);
         const auto declaredIdentifier = declared ? NodeCast<IdentifierExpressionNode>(declared->identifier) : nullptr;
         if (!IsGeneratedTemp(name) && !(declaredIdentifier && declaredIdentifier->identifier && declaredIdentifier->identifier->bSynthetic))

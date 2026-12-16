@@ -1383,6 +1383,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     astLifter.SetInlineSources(inlineSources);
     astLifter.SetKeepUnreadLocals(!controlFlowAnalyzer.Flattened() && (flags & DecompilerFlags::OptimizeIR) != DecompilerFlags::OptimizeIR);
     auto liftedAST = astLifter.Lift(controlFlowAnalyzedFunction);
+    const bool shuffledAllocator = astLifter.HadShuffledRegisters();
     if (auto impls = TakeHoistedClosureImpls(); !impls.empty())
         liftedAST.statements.insert(liftedAST.statements.begin(), impls.begin(), impls.end());
     AddDecompilerOptionsToHeader(liftedAST, flags);
@@ -1425,7 +1426,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Pcall Result Renamer", [&] { PcallResultRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 1", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
     // Fuse single-use generated temporaries before the short-circuit passes look for value diamonds.
-    timeRewriter("Local Fusion", [&] { LocalFusion{}.Run(liftedAST.statements); });
+    timeRewriter("Local Fusion", [&] { LocalFusion{shuffledAllocator}.Run(liftedAST.statements); });
 
     timeRewriter("Short-Circuit Folder", [&] { ShortCircuitFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
     // Conditions feed the loop and branch shape decisions below, so normalize them first.
@@ -1436,7 +1437,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Declaration Hoister 2", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
     // Hoister 2 promotes a reused register's first assignment back into a declaration; fuse that
     // binding into its immediate consumer so register recycling does not leave `v = expr` steps.
-    timeRewriter("Local Fusion 2", [&] { LocalFusion{}.Run(liftedAST.statements); });
+    timeRewriter("Local Fusion 2", [&] { LocalFusion{shuffledAllocator}.Run(liftedAST.statements); });
     timeRewriter("Dead Local Eliminator 1", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("Self-Assignment Eliminator", [&] { SelfAssignmentEliminator{}.Run(liftedAST.statements); });
     timeRewriter("If-Chain Simplifier", [&] { IfChainSimplifier{}.Run(liftedAST.statements); });
@@ -1504,7 +1505,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Declaration Hoister 3", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
     // Hoister 3 promotes loop/branch writes into declarations; fuse those bindings into the
     // expression that consumes them before the block structure is finalized.
-    timeRewriter("Local Fusion 3", [&] { LocalFusion{}.Run(liftedAST.statements); });
+    timeRewriter("Local Fusion 3", [&] { LocalFusion{shuffledAllocator}.Run(liftedAST.statements); });
     timeRewriter("Scope Block Flattener", [&] {
         ScopeBlockFlattener{}.Run(
             liftedAST.statements, (flags & DecompilerFlags::OmitFissionComments) == static_cast<DecompilerFlags>(0) || !vanillaEnvironment
@@ -1519,7 +1520,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // expression and fusing it removes a temporary the reference source never had. Several passes
     // are needed because one fuse makes the next declaration adjacent to its reader.
     for (int pass = 0; pass < 2; ++pass)
-        timeRewriter("Local Fusion 4", [&] { LocalFusion{}.Run(liftedAST.statements); });
+        timeRewriter("Local Fusion 4", [&] { LocalFusion{shuffledAllocator}.Run(liftedAST.statements); });
+    // fusing a split binding's reads leaves the hoisted declaration unread
+    if (shuffledAllocator)
+        timeRewriter("Dead Local Eliminator 3", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
     if (vanillaEnvironment) {
         // After declaration sinking, a remaining value-shaped if in assignment position is a real
         // assignment (not a declaration to merge). Convert it to a balanced if so the depth metric
@@ -1578,6 +1582,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Local Declaration Splitter (late)", [&] { LocalDeclarationSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Shadow Renamer (late)", [&] { ShadowRenamer{}.Run(liftedAST.statements); });
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
+    if (shuffledAllocator)
+        timeRewriter("Dead Local Eliminator 4", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
     ConstLocalMarker{}.Run(liftedAST.statements);
     timeRewriter("Multiple Assignment Folder", [&] { MultipleAssignmentFolder{}.Run(liftedAST.statements); });
     timeRewriter("Commuted Number Guard", [&] { CommutedNumberGuard{}.Run(liftedAST.statements); });
