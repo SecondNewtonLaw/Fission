@@ -492,11 +492,18 @@ bool ASTLifter::IsDuplicablePureRegion(uint32_t startId, uint32_t stopBlockId) c
 }
 
 bool ASTLifter::IsInnermostLoopLatch(uint32_t blockId) const {
-    if (m_loopExitStack.empty() || !m_currentFunction || blockId >= m_currentFunction->basicBlocks.size())
+    if (!m_currentFunction || blockId >= m_currentFunction->basicBlocks.size())
         return false;
     const auto &blocks = m_currentFunction->basicBlocks;
     const auto &latch = blocks[blockId];
     if (latch.bType != BlockType::LoopLatch)
+        return false;
+    // A latch whose header is still being lifted above the current block belongs to an enclosing
+    // loop; a nested body branch to it leaves the nested loop for that outer back-edge.
+    if (latch.loopHeader.has_value() && std::ranges::find(m_liftingBlocks, *latch.loopHeader) != m_liftingBlocks.end() &&
+        !m_liftingBlocks.empty() && m_liftingBlocks.back() != *latch.loopHeader)
+        return true;
+    if (m_loopExitStack.empty())
         return false;
     const uint32_t loopExit = m_loopExitStack.back();
     // An unrolled loop's latch jumps straight to the exit.
