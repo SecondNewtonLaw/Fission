@@ -1816,6 +1816,25 @@ print(pcall(flattenGuard2, 0, 2)))LUA";
         CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
 }
 
+TEST_CASE("A while loop without a closeupvals keeps one shared captured cell", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local fns, s = {}, 0
+local i = 0
+local v
+while i < 3 do
+    i += 1
+    v = i * 10
+    if i > 1 then
+        s += fns[i - 1]()
+    end
+    fns[i] = function()
+        return v
+    end
+    v += 1
+end
+return s)LUA";
+    for (const int opt : {0, 1, 2})
+        CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+}
 TEST_CASE("A captured outer local written in an inner for loop stays one binding", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local function pick(...)
     local n = select("#", ...)

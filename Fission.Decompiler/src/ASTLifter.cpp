@@ -8259,7 +8259,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             if (def == &inst) {
                 const auto write = ClassifyRegisterWrite(inst);
                 auto isDefined = write.defined;
-                const bool freshLocal = write.fresh, fillsDeclaration = write.fills;
+                auto freshLocal = write.fresh;
+                const bool fillsDeclaration = write.fills;
                 const int32_t parameters = m_currentFunction->lpLiftedFunction->lpDeserialized->numparams;
                 const SSARef currentRef{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
                 if (!isDefined && m_registersShuffled && !m_phiConsumers.contains(currentRef) &&
@@ -8300,6 +8301,11 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     val = Fission::MakeShared<VarArgExpression>();
 
                 const bool isParameterWrite = inst.operands[0].value.reg < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams;
+                if (!isDefined && m_hoistedRegisters.contains(inst.operands[0].value.reg) &&
+                    (m_referenceCaptureStarts.contains(currentRef) || m_capturedVariableWrites.contains(currentRef))) {
+                    isDefined = true;
+                    freshLocal = false;
+                }
                 if ((inst.operands[0].ssaVersion <= 1 && !isParameterWrite && !m_hoistedRegisters.contains(inst.operands[0].value.reg)) ||
                     (!isDefined && (freshLocal || !AssignsCapturedOrphan(inst) || UnreadNilDeclaration(&inst))) || DeclaresLocal(inst, inst.operands[0])) {
                     const auto users = m_currentFunction->users.find({inst.operands[0].value.reg, inst.operands[0].ssaVersion});
