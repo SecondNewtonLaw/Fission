@@ -1105,6 +1105,11 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         return sole && !several && !onlyReturns(*sole) ? sole : std::nullopt;
     };
 
+    std::vector<uint8_t> loopHeaderCandidate(blocks.size(), 0);
+    for (const BasicBlock &block : blocks)
+        for (const uint32_t succ : block.successors)
+            if (succ < blocks.size() && dominates(succ, block.dwBlockId))
+                loopHeaderCandidate[succ] = 1;
     // A break can bypass an otherwise predecessor-free back-edge in `while true`.
     for (BasicBlock &blk : blocks) {
         if (blk.bType != BlockType::Continue)
@@ -1185,7 +1190,34 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
             if (const auto sole = naturalSoleExit(blk, header))
                 loopExit = joinedExit(*sole, blk, header);
         const auto returnsToHeader = [&](uint32_t exit) {
-            return exit < blocks.size() && reachesBefore(exit, header.dwBlockId, static_cast<uint32_t>(blocks.size()));
+            if (exit >= blocks.size())
+                return false;
+            if (exit == header.dwBlockId)
+                return true;
+            const auto outerHeader = [&](uint32_t id) {
+                return id != header.dwBlockId && loopHeaderCandidate[id] && dominates(id, header.dwBlockId);
+            };
+            if (outerHeader(exit))
+                return true;
+            std::vector<uint8_t> seen(blocks.size(), 0);
+            std::queue<uint32_t> pending;
+            pending.push(exit);
+            seen[exit] = 1;
+            while (!pending.empty()) {
+                Fission::CheckDecompileDeadline();
+                const uint32_t current = pending.front();
+                pending.pop();
+                if (current == header.dwBlockId)
+                    return true;
+                if (outerHeader(current))
+                    continue;
+                for (const uint32_t next : blocks[current].successors)
+                    if (next < blocks.size() && !seen[next]) {
+                        seen[next] = 1;
+                        pending.push(next);
+                    }
+            }
+            return false;
         };
         if (loopExit && returnsToHeader(*loopExit)) {
             Explain(header, "structure: rejected loop exit B{} because it returns to this header", *loopExit);
