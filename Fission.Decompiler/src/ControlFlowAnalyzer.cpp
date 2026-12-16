@@ -6553,6 +6553,172 @@ static bool ThreadFlagLatches(AnalyzedFunction &func) {
     return changed;
 }
 
+// A conditional branch often materialises its condition into a boolean register that a later block tests:
+// `test -> arm sets flag true/false -> test flag`. Thread known flag values through those test blocks so
+// the surrounding loops and branches see the original condition directly.
+static bool ThreadConstantFlagTests(AnalyzedFunction &func) {
+    auto &code = func.lpLiftedFunction->instructions;
+    auto &blocks = func.basicBlocks;
+    if (blocks.empty())
+        return false;
+    const auto pcOf = [&](const LiftedInstruction *instruction) { return static_cast<int32_t>(instruction - code.data()); };
+    std::vector<int32_t> blockAt(code.size() + 1, -1);
+    for (const auto &block : blocks)
+        if (block.lpHead && block.bType != BlockType::Dead)
+            blockAt[static_cast<size_t>(pcOf(block.lpHead))] = static_cast<int32_t>(block.dwBlockId);
+
+    const auto writesRegister = [](const LiftedInstruction &instruction, uint8_t reg) {
+        const auto &operands = instruction.operands;
+        if (((instruction.operation == LiftedOperation::CALL || instruction.operation == LiftedOperation::CALLFB) && operands.size() > 2 &&
+             operands[2].value.imm.n == 0) ||
+            (instruction.operation == LiftedOperation::GETVARARGS && operands.size() > 1 && operands[1].value.imm.n == 0))
+            return operands[0].value.reg <= reg;
+        for (size_t index = 0; index < operands.size(); ++index)
+            if (operands[index].type == LiftedOperandType::Register && operands[index].value.reg == reg) {
+                const auto access = SSABuilder::GetRegisterAccess(instruction, index);
+                if (access == AccessType::Write || access == AccessType::ReadWrite)
+                    return true;
+            }
+        return std::ranges::contains(SSABuilder::GetImplicitDefinitions(instruction), static_cast<int>(reg));
+    };
+    const auto constantBoolWrite = [](const LiftedInstruction &instruction, uint8_t reg) -> std::optional<bool> {
+        if ((instruction.operation != LiftedOperation::LOAD && instruction.operation != LiftedOperation::LOADNJUMP) || instruction.operands.size() < 2 ||
+            instruction.operands[0].type != LiftedOperandType::Register || instruction.operands[0].value.reg != reg ||
+            instruction.operands[1].type != LiftedOperandType::ImmediateBool)
+            return std::nullopt;
+        return instruction.operands[1].value.imm.b;
+    };
+    // Value of `reg` just before control leaves `predId`: scan its block, then walk a unique-predecessor chain
+    // through blocks that do not write it.
+    const auto valueAtPred = [&](uint32_t predId, uint8_t reg) -> std::optional<bool> {
+        uint32_t currentId = predId;
+        for (int hops = 0; hops < 16; ++hops) {
+            if (currentId >= blocks.size())
+                return std::nullopt;
+            const auto &block = blocks[currentId];
+            if (!block.lpHead || !block.lpTail)
+                return std::nullopt;
+            for (const LiftedInstruction *inst = block.lpTail; inst >= block.lpHead; --inst)
+                if (writesRegister(*inst, reg))
+                    return constantBoolWrite(*inst, reg);
+            if (block.predecessors.size() != 1)
+                return std::nullopt;
+            const uint32_t next = block.predecessors.front();
+            if (next >= blocks.size() || next == currentId)
+                return std::nullopt;
+            currentId = next;
+        }
+        return std::nullopt;
+    };
+
+    std::array<size_t, 256> registerReads{};
+    for (const auto &instruction : code)
+        for (size_t index = 0; index < instruction.operands.size(); ++index) {
+            const auto &operand = instruction.operands[index];
+            if (operand.type != LiftedOperandType::Register)
+                continue;
+            const auto access = SSABuilder::GetRegisterAccess(instruction, index);
+            if (access == AccessType::Read || access == AccessType::ReadWrite)
+                ++registerReads[operand.value.reg];
+        }
+    const auto harmlessPrefix = [&](const LiftedInstruction &instruction) {
+        switch (instruction.operation) {
+        case LiftedOperation::NOP:
+            return true;
+        case LiftedOperation::LOAD:
+        case LiftedOperation::MOVE:
+        case LiftedOperation::NOT:
+        case LiftedOperation::ADD:
+        case LiftedOperation::SUB:
+        case LiftedOperation::MUL:
+        case LiftedOperation::ADDK:
+        case LiftedOperation::SUBK:
+        case LiftedOperation::MULK:
+        case LiftedOperation::LENGTH:
+            return !instruction.operands.empty() && instruction.operands[0].type == LiftedOperandType::Register &&
+                   registerReads[instruction.operands[0].value.reg] == 0;
+        default:
+            return false;
+        }
+    };
+
+    for (const auto &test : blocks) {
+        if (!test.lpHead || !test.lpTail || test.bType == BlockType::Dead || test.bTerminator != BlockTerminator::Conditional)
+            continue;
+        auto *branch = test.lpTail;
+        if ((branch->operation != LiftedOperation::JUMPIF && branch->operation != LiftedOperation::JUMPIFNOT) || branch->operands.empty() ||
+            branch->operands[0].type != LiftedOperandType::Register)
+            continue;
+        bool pure = true;
+        for (const LiftedInstruction *inst = test.lpHead; inst < branch; ++inst)
+            if (!harmlessPrefix(*inst)) {
+                pure = false;
+                break;
+            }
+        if (!pure || test.predecessors.empty())
+            continue;
+        const uint8_t reg = branch->operands[0].value.reg;
+        const int32_t branchPc = pcOf(branch);
+        const int32_t targetPc = JumpTargetOf(*branch, branchPc);
+        if (branchPc < 0 || targetPc < 0 || targetPc >= static_cast<int32_t>(code.size()) || branchPc + 1 >= static_cast<int32_t>(code.size()))
+            continue;
+        const int32_t truePc = branch->operation == LiftedOperation::JUMPIF ? targetPc : branchPc + 1;
+        const int32_t falsePc = branch->operation == LiftedOperation::JUMPIF ? branchPc + 1 : targetPc;
+        if (blockAt[static_cast<size_t>(truePc)] < 0 || blockAt[static_cast<size_t>(falsePc)] < 0)
+            continue;
+        const uint32_t trueBlock = static_cast<uint32_t>(blockAt[static_cast<size_t>(truePc)]);
+        const uint32_t falseBlock = static_cast<uint32_t>(blockAt[static_cast<size_t>(falsePc)]);
+        const uint32_t testHeadPc = static_cast<uint32_t>(pcOf(test.lpHead));
+
+        // A predecessor that ends in an unconditional jump to the test can jump straight to the arm its flag
+        // value selects; the test block has no effects of its own.
+        bool redirected = false;
+        for (const uint32_t predId : test.predecessors) {
+            if (predId >= blocks.size())
+                continue;
+            const auto &pred = blocks[predId];
+            if (!pred.lpTail || pred.lpTail->operation != LiftedOperation::JUMP)
+                continue;
+            const int32_t predPc = pcOf(pred.lpTail);
+            if (predPc < 0 || JumpTargetOf(*pred.lpTail, predPc) != static_cast<int32_t>(testHeadPc))
+                continue;
+            const auto value = valueAtPred(predId, reg);
+            if (!value)
+                continue;
+            const uint32_t destination = *value ? trueBlock : falseBlock;
+            if (destination == test.dwBlockId || destination >= blocks.size() || !blocks[destination].lpHead)
+                continue;
+            PointJumpAt(*pred.lpTail, predPc, pcOf(blocks[destination].lpHead));
+            redirected = true;
+        }
+        if (redirected)
+            return true;
+
+        // When every way into the test has the same constant flag value the test itself is an unconditional
+        // jump to that arm.
+        std::optional<bool> known;
+        bool uniform = true;
+        for (const uint32_t predId : test.predecessors) {
+            const auto value = valueAtPred(predId, reg);
+            if (!value || (known && *known != *value)) {
+                uniform = false;
+                continue;
+            }
+            known = value;
+        }
+        if (!uniform || !known)
+            continue;
+        const uint32_t destination = *known ? trueBlock : falseBlock;
+        if (destination == test.dwBlockId || destination >= blocks.size() || !blocks[destination].lpHead)
+            continue;
+        branch->operation = LiftedOperation::JUMP;
+        branch->operands.assign(1, LiftedOperand{LiftedOperandType::ImmediateInteger, {}});
+        PointJumpAt(*branch, branchPc, pcOf(blocks[destination].lpHead));
+        return true;
+    }
+    return false;
+}
+
 bool ControlFlowAnalyzer::SplitIrreducibleEntries(AnalyzedFunction &func) {
     auto *lifted = func.lpLiftedFunction;
     const size_t budget = std::max<size_t>(lifted->instructions.size() * 4, 4096);
@@ -7280,25 +7446,73 @@ void ControlFlowAnalyzer::PruneUnreachable(AnalyzedFunction &func) {
 
 void ControlFlowAnalyzer::IdentifyStructures(AnalyzedFunction &func) {
     SetDebugFunction(func.lpLiftedFunction);
-    if (SplitIrreducibleEntries(func)) {
+    const auto threadFlagTests = [&] {
+        bool any = false;
+        for (int round = 0; round < 32 && ThreadConstantFlagTests(func); ++round) {
+            any = true;
+            func.basicBlocks = PartitionBlocks(func.lpLiftedFunction);
+            LinkBasicBlocks(func.basicBlocks);
+            OptimiseGraphInternal(func.basicBlocks);
+            PruneUnreachableBlocks(func.basicBlocks);
+        }
+        return any;
+    };
+    const auto hasLayoutEdge = [&] {
+        const auto dominators = ImmediateDominators(func);
+        const DominatorIntervals intervals(dominators);
+        for (const auto &block : func.basicBlocks) {
+            if (!block.lpHead || block.bType == BlockType::Dead)
+                continue;
+            for (const uint32_t successor : block.successors)
+                if (successor < block.dwBlockId && !intervals.Dominates(static_cast<int32_t>(successor), static_cast<int32_t>(block.dwBlockId)))
+                    return true;
+        }
+        return false;
+    };
+    const auto runFlagThreadTests = [&] {
+        const auto saved = func.lpLiftedFunction->instructions;
+        const bool hadLayoutEdge = hasLayoutEdge();
+        if (!threadFlagTests())
+            return false;
+        if (!hadLayoutEdge && hasLayoutEdge()) {
+            func.lpLiftedFunction->instructions = saved;
+            func.basicBlocks = PartitionBlocks(func.lpLiftedFunction);
+            LinkBasicBlocks(func.basicBlocks);
+            OptimiseGraphInternal(func.basicBlocks);
+            PruneUnreachableBlocks(func.basicBlocks);
+            return false;
+        }
+        return true;
+    };
+    const auto relayout = [&] {
         if (NormalizeLayout(func)) {
             func.basicBlocks = PartitionBlocks(func.lpLiftedFunction);
             LinkBasicBlocks(func.basicBlocks);
+            OptimiseGraphInternal(func.basicBlocks);
+            PruneUnreachableBlocks(func.basicBlocks);
         }
-        OptimiseGraphInternal(func.basicBlocks);
-        PruneUnreachableBlocks(func.basicBlocks);
+    };
+    runFlagThreadTests();
+    if (SplitIrreducibleEntries(func)) {
+        relayout();
+        runFlagThreadTests();
+        relayout();
+    } else {
+        relayout();
     }
     if (ThreadFlagLatches(func)) {
         func.basicBlocks = PartitionBlocks(func.lpLiftedFunction);
         LinkBasicBlocks(func.basicBlocks);
         OptimiseGraphInternal(func.basicBlocks);
         PruneUnreachableBlocks(func.basicBlocks);
+        threadFlagTests();
     }
     if (RouteConditionalLatches(func)) {
         func.basicBlocks = PartitionBlocks(func.lpLiftedFunction);
         LinkBasicBlocks(func.basicBlocks);
         OptimiseGraphInternal(func.basicBlocks);
         PruneUnreachableBlocks(func.basicBlocks);
+        threadFlagTests();
     }
     this->IdentifyStructuresInternal(func);
 
