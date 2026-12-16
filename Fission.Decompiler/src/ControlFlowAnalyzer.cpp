@@ -1393,11 +1393,19 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                                   : (block.lpTail->operation == LiftedOperation::FORGPREP)      ? LoopBlockFlags::ForGeneralLoop
                                                                                                 : LoopBlockFlags::ForNumericLoop;
             BasicBlock *latch = nullptr;
+            BasicBlock *deadLatch = nullptr;
             for (BasicBlock &cand : blocks) {
                 if (!cand.lpTail || cand.lpTail->operation != wantLoop || cand.lpTail->operands.empty())
                     continue;
                 if (cand.lpTail->operands[0].value.reg != baseReg)
                     continue;
+                if (cand.bType == BlockType::Dead || cand.bType == BlockType::Error) {
+                    // A loop whose body always breaks leaves its FOR*LOOP unreachable and pruned,
+                    // but the prep still has a body and exit; pair it so the loop keeps its body.
+                    if (block.successors.size() == 2 && cand.lpTail + GetJumpOffset(cand.lpTail) == block.lpTail)
+                        deadLatch = &cand;
+                    continue;
+                }
                 // the link pass already paired a shuffled latch that sits before its prep
                 if (cand.loopHeader == block.dwBlockId) {
                     latch = &cand;
@@ -1405,9 +1413,26 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                 }
                 if (cand.lpTail->instructionIndex <= headerIdx)
                     continue;
+                // A closer FOR*PREP whose back-edge lands on this latch owns it; do not steal
+                // another numeric loop's latch when this prep's own latch was pruned or moved.
+                const bool ownedByAnotherPrep = std::ranges::any_of(blocks, [&](const BasicBlock &other) {
+                    if (other.dwBlockId == block.dwBlockId || !other.lpTail || other.lpTail->operands.empty() ||
+                        other.lpTail->operands[0].value.reg != baseReg || other.lpTail->instructionIndex <= headerIdx ||
+                        other.lpTail->instructionIndex >= cand.lpTail->instructionIndex)
+                        return false;
+                    const bool prep = wantLoop == LiftedOperation::FORNLOOP ? other.lpTail->operation == LiftedOperation::FORNPREP
+                                                                             : other.lpTail->operation == LiftedOperation::FORGPREP ||
+                                                                                   other.lpTail->operation == LiftedOperation::FORGPREP_NEXT ||
+                                                                                   other.lpTail->operation == LiftedOperation::FORGPREP_INEXT;
+                    return prep && std::ranges::contains(cand.successors, other.dwBlockId);
+                });
+                if (ownedByAnotherPrep)
+                    continue;
                 if (!latch || cand.lpTail->instructionIndex < latch->lpTail->instructionIndex)
                     latch = &cand; // nearest FOR*LOOP after this prep with matching base register
             }
+            if (!latch)
+                latch = deadLatch;
             if (latch) {
                 latch->loopHeader = block.dwBlockId;
                 block.loopLatch = latch->dwBlockId;
