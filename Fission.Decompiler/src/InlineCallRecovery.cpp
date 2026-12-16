@@ -2812,7 +2812,7 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
     std::vector<uint8_t> prepassed(static_cast<size_t>(size), 0);
     // An inlined body whose own lines were all overwritten by nested inlined calls leaves no source origin behind.
     // Once those nested calls are rebuilt, match an enclosing callee that names one of them in its recovered calls.
-    if (std::ranges::any_of(function.recoveredCallAt, [](int32_t call) { return call >= 0; })) {
+    if (map.hasLineInfo && std::ranges::any_of(function.recoveredCallAt, [](int32_t call) { return call >= 0; })) {
         auto &built = cache ? *cache : cache.emplace(BuildRecoveryCache(analyzed));
         for (int32_t pc = 0; pc < size;) {
             const int32_t call = pc < static_cast<int32_t>(function.recoveredCallAt.size()) ? function.recoveredCallAt[pc] : -1;
