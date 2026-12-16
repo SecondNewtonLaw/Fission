@@ -1100,9 +1100,9 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
             for (auto &inner : function->innerFunctions)
                 stack.emplace_back(&inner, depth + 1);
         }
-        if (deepest >= 100)
-            throw Fission::DecompilerError("the decompiled source nests deeper than the Luau parser accepts: closure nesting depth exceeds the parser limit");
-        if (deepest > 24)
+        // Only chains the sharing retry can lift are refused here; deeper non-capturing chains stay on
+        // the linear worklist path so the parser-limit check can decide whether the output is usable.
+        if (deepest > 24 && deepest <= 96)
             throw Fission::DecompilerError("malformed bytecode: closure nesting is too deep");
     }
     t_lambdaImpl.clear();
