@@ -163,16 +163,59 @@ inline ControlFlowTask::FinalAwaiter ControlFlowTask::promise_type::final_suspen
 // one, so any instruction reading it, directly or through a merge with an unwritten arm, refuses the chunk.
 static void RefuseUndefinedReads(const AnalyzedFunction &function) {
     const int32_t parameters = function.lpLiftedFunction->lpDeserialized->numparams;
+    const auto &instructions = function.lpLiftedFunction->instructions;
     // a multret producer writes a run-time count of registers from its base up
-    int32_t spreadBase = 256;
-    for (const auto &inst : function.lpLiftedFunction->instructions)
-        if (!inst.operands.empty() && inst.operands[0].type == LiftedOperandType::Register &&
-            (((inst.operation == LiftedOperation::CALL || inst.operation == LiftedOperation::CALLFB) && inst.operands.size() > 2 && inst.operands[2].value.imm.n == 0) ||
-             (inst.operation == LiftedOperation::GETVARARGS && inst.operands.size() > 1 && inst.operands[1].value.imm.n == 0)))
-            spreadBase = std::min<int32_t>(spreadBase, inst.operands[0].value.reg);
+    struct Producer {
+        int32_t block, pc, base;
+    };
+    std::vector<Producer> producers;
+    std::vector<int32_t> blockOf(instructions.size(), -1);
+    for (const auto &block : function.basicBlocks) {
+        if (!block.lpHead || !block.lpTail)
+            continue;
+        for (const auto *inst = block.lpHead; inst <= block.lpTail; ++inst)
+            if (inst->instructionIndex >= 0 && static_cast<size_t>(inst->instructionIndex) < blockOf.size()) {
+                blockOf[static_cast<size_t>(inst->instructionIndex)] = static_cast<int32_t>(block.dwBlockId);
+                const bool multret = !inst->operands.empty() && inst->operands[0].type == LiftedOperandType::Register &&
+                                     (((inst->operation == LiftedOperation::CALL || inst->operation == LiftedOperation::CALLFB) && inst->operands.size() > 2 &&
+                                       inst->operands[2].value.imm.n == 0) ||
+                                      (inst->operation == LiftedOperation::GETVARARGS && inst->operands.size() > 1 && inst->operands[1].value.imm.n == 0));
+                if (multret)
+                    producers.push_back({static_cast<int32_t>(block.dwBlockId), inst->instructionIndex, inst->operands[0].value.reg});
+            }
+    }
+    const auto dominates = [&](const Producer &producer, const LiftedInstruction *user) {
+        const int32_t userBlock = user->instructionIndex >= 0 && static_cast<size_t>(user->instructionIndex) < blockOf.size()
+                                      ? blockOf[static_cast<size_t>(user->instructionIndex)]
+                                      : -1;
+        if (producer.block < 0 || userBlock < 0)
+            return false;
+        if (producer.block == userBlock)
+            return producer.pc <= user->instructionIndex;
+        if (producer.block == 0)
+            return true;
+        const auto &blocks = function.basicBlocks;
+        std::vector<uint8_t> seen(blocks.size(), 0);
+        std::vector<uint32_t> pending{0};
+        seen[0] = 1;
+        while (!pending.empty()) {
+            const uint32_t at = pending.back();
+            pending.pop_back();
+            if (static_cast<int32_t>(at) == userBlock)
+                return false;
+            if (at >= blocks.size())
+                continue;
+            for (const uint32_t next : blocks[at].successors)
+                if (next < blocks.size() && static_cast<int32_t>(next) != producer.block && !seen[next]) {
+                    seen[next] = 1;
+                    pending.push_back(next);
+                }
+        }
+        return true;
+    };
     std::vector<SSARef> work;
     for (const auto &[ref, _] : function.users)
-        if (ref.regIndex >= parameters && ref.regIndex < spreadBase && !function.definitionMap.contains(ref))
+        if (ref.regIndex >= parameters && !function.definitionMap.contains(ref))
             work.push_back(ref);
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> undefined;
     while (!work.empty()) {
@@ -184,9 +227,27 @@ static void RefuseUndefinedReads(const AnalyzedFunction &function) {
         if (users == function.users.end())
             continue;
         for (const auto *user : users->second) {
-            if (user->operation != LiftedOperation::PHI)
+            if (user->operation == LiftedOperation::PHI) {
+                work.push_back({user->operands[0].value.reg, user->operands[0].ssaVersion});
+                continue;
+            }
+            int32_t start = -1;
+            if ((user->operation == LiftedOperation::CALL || user->operation == LiftedOperation::CALLFB) && user->operands.size() > 2)
+                start = user->operands[0].value.reg + 1;
+            else if (user->operation == LiftedOperation::RETURN && user->operands.size() > 1)
+                start = user->operands[0].value.reg;
+            else if (user->operation == LiftedOperation::SETLIST && user->operands.size() > 2)
+                start = user->operands[1].value.reg;
+            const auto implicit = start >= 0 ? function.implicitUses.find(user) : function.implicitUses.end();
+            const bool consumed =
+                start >= 0 && implicit != function.implicitUses.end() && ref.regIndex >= start &&
+                static_cast<size_t>(ref.regIndex - start) < implicit->second.size() &&
+                implicit->second[static_cast<size_t>(ref.regIndex - start)] == ref.version;
+            const bool produced = consumed && std::ranges::any_of(producers, [&](const Producer &producer) {
+                return producer.base <= ref.regIndex && dominates(producer, user);
+            });
+            if (!produced)
                 throw Fission::DecompilerError(std::format("malformed bytecode: instruction {} reads R{} before any write", user->instructionIndex, ref.regIndex));
-            work.push_back({user->operands[0].value.reg, user->operands[0].ssaVersion});
         }
     }
 }

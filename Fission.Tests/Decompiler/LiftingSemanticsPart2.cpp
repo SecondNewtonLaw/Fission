@@ -402,6 +402,14 @@ TEST_CASE("Lift: a read of a slot no instruction writes is refused", "[Decompile
     CHECK(decompiler.DecompileVanillaBytecode(bb.getBytecode()).resultCode != DecompileResult::Success);
 }
 
+TEST_CASE("Lift: an undefined read above a multret producer is refused", "[Decompiler][UndefinedSlot]") {
+    std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/multret_undefined_read.luauc", std::ios::binary);
+    REQUIRE(input);
+    const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    Decompiler decompiler;
+    CHECK(decompiler.DecompileVanillaBytecode(bytecode).resultCode != DecompileResult::Success);
+}
+
 TEST_CASE("Lift: userdata field opcodes preserve source semantics", "[Decompiler][Userdata]") {
     EnableLuauFFlagsOnce();
     const std::string field = "value";
