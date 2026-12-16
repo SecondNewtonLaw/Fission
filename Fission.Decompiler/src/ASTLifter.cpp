@@ -4815,6 +4815,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
         case BlockType::LoopHeader: {
             struct SharedRepeat {
                 uint32_t condition, latch, exit;
+                bool compound = false;
+                std::vector<uint32_t> tree;
             };
             // enclosing repeats whose bodies open with this one share its header, innermost first
             std::vector<SharedRepeat> sharedOuterRepeats;
@@ -4840,7 +4842,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     const uint32_t exit = conditionBlock.successors.front() == predId ? conditionBlock.successors.back() : conditionBlock.successors.front();
                     if (exit == currentBlockId || exit == *block.loopLatch)
                         continue;
-                    candidates.push_back({conditionId, predId, exit});
+                    candidates.push_back(SharedRepeat{conditionId, predId, exit, false, {}});
                 }
                 std::ranges::sort(candidates, {}, &SharedRepeat::condition);
                 uint32_t from = *block.loopExit;
@@ -4861,6 +4863,137 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     from = candidate.exit;
                     Explain(block, "reconstruct outer repeat: B{} tests exit B{} and reaches this shared header through latch B{}", candidate.condition,
                             candidate.exit, candidate.latch);
+                }
+                // A compound until condition (`if a then false else b`) splits its back-edge
+                // across several predecessors; recover it from the inner loop's exit through the
+                // acyclic boolean tree to one enclosing latch and one exit.
+                if (sharedOuterRepeats.empty() && block.loopExit) {
+                    for (const uint32_t predId : block.predecessors) {
+                        if (predId == *block.loopLatch || predId == currentBlockId || predId >= m_currentFunction->basicBlocks.size())
+                            continue;
+                        const auto &latch = m_currentFunction->basicBlocks[predId];
+                        if (latch.bType != BlockType::LoopLatch || latch.bTerminator != BlockTerminator::Unconditional ||
+                            latch.successors.size() != 1 || latch.successors.front() != currentBlockId ||
+                            (latch.loopHeader && *latch.loopHeader != currentBlockId))
+                            continue;
+                        const uint32_t root = *block.loopExit;
+                        if (root == predId || root == currentBlockId || root >= m_currentFunction->basicBlocks.size())
+                            continue;
+                        boost::unordered_flat_map<uint32_t, uint8_t> state;
+                        std::vector<uint32_t> reachable;
+                        std::vector<uint32_t> stack{root};
+                        bool valid = true;
+                        while (!stack.empty() && valid && reachable.size() < 64) {
+                            const uint32_t id = stack.back();
+                            stack.pop_back();
+                            if (id == predId)
+                                continue;
+                            if (id == currentBlockId || id >= m_currentFunction->basicBlocks.size()) {
+                                valid = false;
+                                break;
+                            }
+                            if (state.emplace(id, 1).second) {
+                                reachable.push_back(id);
+                                const auto &candidate = m_currentFunction->basicBlocks[id];
+                                if (candidate.bTerminator == BlockTerminator::Conditional) {
+                                    if (candidate.successors.size() != 2 || !candidate.ifStatementTrue || !candidate.ifStatementFalse) {
+                                        valid = false;
+                                        break;
+                                    }
+                                    stack.push_back(*candidate.ifStatementTrue);
+                                    stack.push_back(*candidate.ifStatementFalse);
+                                } else if (candidate.successors.size() == 1) {
+                                    stack.push_back(candidate.successors.front());
+                                } else if (candidate.bType != BlockType::Return) {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!valid || reachable.empty())
+                            continue;
+                        uint32_t exit = InvalidBlockId;
+                        bool ambiguous = false;
+                        for (const uint32_t id : reachable) {
+                            const auto &candidate = m_currentFunction->basicBlocks[id];
+                            if (candidate.bType == BlockType::Return) {
+                                if (exit != InvalidBlockId && exit != id)
+                                    ambiguous = true;
+                                exit = id;
+                            }
+                            for (const uint32_t succ : candidate.successors)
+                                if (succ != predId && succ != currentBlockId && std::ranges::find(reachable, succ) == reachable.end())
+                                    if (succ < m_currentFunction->basicBlocks.size() &&
+                                        m_currentFunction->basicBlocks[succ].bType != BlockType::Return)
+                                        valid = false;
+                        }
+                        if (!valid || ambiguous || exit == InvalidBlockId)
+                            continue;
+                        const auto conditionBlockClean = [&](const BasicBlock &b, bool conditional) {
+                            std::set<std::pair<int, int>> needed;
+                            const auto addOperands = [&](const LiftedInstruction *inst) {
+                                for (const auto &op : inst->operands)
+                                    if (op.type == LiftedOperandType::Register)
+                                        needed.emplace(op.value.reg, op.ssaVersion);
+                            };
+                            if (conditional)
+                                addOperands(b.lpTail);
+                            for (const LiftedInstruction *inst = b.lpTail; inst && inst >= b.lpHead; --inst) {
+                                if (conditional && inst == b.lpTail)
+                                    continue;
+                                bool used = false;
+                                if (const auto defs = m_defsByInstruction.find(inst); defs != m_defsByInstruction.end())
+                                    for (const auto &def : defs->second)
+                                        if (needed.contains({def.regIndex, def.version})) {
+                                            used = true;
+                                            break;
+                                        }
+                                const bool observable = [&] {
+                                    switch (inst->operation) {
+                                    case LiftedOperation::CALL:
+                                    case LiftedOperation::CALLFB:
+                                    case LiftedOperation::NAMECALL:
+                                    case LiftedOperation::NAMECALLUDATA:
+                                    case LiftedOperation::SETTABLE:
+                                    case LiftedOperation::SETTABLEKS:
+                                    case LiftedOperation::SETTABLEN:
+                                    case LiftedOperation::SETGLOBAL:
+                                    case LiftedOperation::SETUPVAL:
+                                    case LiftedOperation::SETLIST:
+                                        return true;
+                                    default:
+                                        return CanOperationRaise(inst->operation) || StaysAsStatement(inst);
+                                    }
+                                }();
+                                if (observable && !used)
+                                    return false;
+                                if (used) {
+                                    addOperands(inst);
+                                    if (inst->operation == LiftedOperation::CALL || inst->operation == LiftedOperation::CALLFB ||
+                                        inst->operation == LiftedOperation::NAMECALL || inst->operation == LiftedOperation::NAMECALLUDATA)
+                                        for (const LiftedInstruction *arg = b.lpHead; arg && arg <= inst; ++arg)
+                                            addOperands(arg);
+                                }
+                            }
+                            return true;
+                        };
+                        bool cleanTree = true;
+                        for (const uint32_t id : reachable) {
+                            if (id == root || id == predId || id == exit)
+                                continue;
+                            const auto &treeBlock = m_currentFunction->basicBlocks[id];
+                            if (!conditionBlockClean(treeBlock, treeBlock.bTerminator == BlockTerminator::Conditional)) {
+                                cleanTree = false;
+                                break;
+                            }
+                        }
+                        if (!cleanTree)
+                            continue;
+                        SharedRepeat candidate{root, predId, exit, true, reachable};
+                        sharedOuterRepeats.push_back(candidate);
+                        Explain(block, "reconstruct outer repeat: B{} tests exit B{} and reaches this shared header through latch B{}", root, exit,
+                                predId);
+                    }
                 }
             }
 
@@ -6578,9 +6711,51 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 auto &conditionBlock = m_currentFunction->basicBlocks[outer.condition];
                 auto conditionStatements = LiftBlockInstructions(conditionBlock);
                 loopBody.insert(loopBody.end(), conditionStatements.begin(), conditionStatements.end());
-                auto condition = LiftCondition(conditionBlock.lpTail);
-                if (!conditionBlock.ifStatementTrue || *conditionBlock.ifStatementTrue != outer.exit)
-                    condition = InvertCondition(condition);
+                std::shared_ptr<Expression> condition;
+                if (!outer.compound) {
+                    condition = LiftCondition(conditionBlock.lpTail);
+                    if (!conditionBlock.ifStatementTrue || *conditionBlock.ifStatementTrue != outer.exit)
+                        condition = InvertCondition(condition);
+                } else {
+                    std::function<std::shared_ptr<Expression>(uint32_t)> buildCondition = [&](uint32_t id) -> std::shared_ptr<Expression> {
+                        if (id == outer.latch)
+                            return Fission::MakeShared<BooleanLiteralNode>(false);
+                        if (id == outer.exit)
+                            return Fission::MakeShared<BooleanLiteralNode>(true);
+                        const auto &candidate = m_currentFunction->basicBlocks[id];
+                        if (candidate.bTerminator != BlockTerminator::Conditional || candidate.successors.size() != 2 ||
+                            !candidate.ifStatementTrue || !candidate.ifStatementFalse) {
+                            if (candidate.successors.size() == 1)
+                                return buildCondition(candidate.successors.front());
+                            return Fission::MakeShared<BooleanLiteralNode>(false);
+                        }
+                        auto cond = LiftCondition(candidate.lpTail);
+                        auto onTrue = buildCondition(*candidate.ifStatementTrue);
+                        auto onFalse = buildCondition(*candidate.ifStatementFalse);
+                        const auto isBool = [](const std::shared_ptr<Expression> &e, bool value) {
+                            const auto lit = AsLiteral<BooleanLiteralNode>(e);
+                            return lit && lit->value == value;
+                        };
+                        if (isBool(onTrue, true) && isBool(onFalse, false))
+                            return cond;
+                        if (isBool(onTrue, false) && isBool(onFalse, true))
+                            return InvertCondition(cond);
+                        if (isBool(onFalse, false))
+                            return Fission::MakeShared<BinaryExpressionNode>("and", cond, onTrue);
+                        if (isBool(onFalse, true))
+                            return Fission::MakeShared<BinaryExpressionNode>("or", cond, onTrue);
+                        if (isBool(onTrue, false))
+                            return Fission::MakeShared<BinaryExpressionNode>(
+                                "and", InvertCondition(cond), onFalse
+                            );
+                        if (isBool(onTrue, true))
+                            return Fission::MakeShared<BinaryExpressionNode>(
+                                "or", InvertCondition(cond), onFalse
+                            );
+                        return Fission::MakeShared<IfExpressionNode>(cond, onTrue, onFalse);
+                    };
+                    condition = buildCondition(outer.condition);
+                }
 
                 nodes.erase(nodes.begin() + static_cast<std::ptrdiff_t>(loopNodesStart), nodes.end());
                 auto repeatNode = Fission::MakeShared<RepeatStatementNode>();
@@ -6589,6 +6764,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 nodes.push_back(repeatNode);
                 visited.insert(outer.condition);
                 visited.insert(outer.latch);
+                for (const uint32_t id : outer.tree)
+                    if (id != outer.exit && id != outer.latch)
+                        visited.insert(id);
                 nextBlockId = outer.exit;
             }
 
