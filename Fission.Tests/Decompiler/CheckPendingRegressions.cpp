@@ -1816,6 +1816,41 @@ print(pcall(flattenGuard2, 0, 2)))LUA";
         CheckTraceWith(source, opt, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
 }
 
+TEST_CASE("A nested repeat keeps the captured update after its inner loop", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source = R"LUA(local function run(limit)
+    local makers = {}
+    local round = 0
+    repeat
+        round += 1
+        local budget = round * 2
+        local function make(scale)
+            return function()
+                budget = budget + scale
+                return budget
+            end
+        end
+        makers[#makers + 1] = make(round)
+        local inner = 0
+        while true do
+            inner += 1
+            if inner > round then
+                break
+            end
+        end
+        budget = budget + inner
+    until budget > limit
+    return round, makers
+end
+local rounds, makers = run(30)
+for _, maker in ipairs(makers) do
+    print(maker())
+end
+print(rounds))LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments |
+                       DecompilerFlags::RecoverInline;
+    for (const int optimization : {0, 1, 2})
+        CheckTraceWith(source, optimization, 1, flags);
+}
 TEST_CASE("A while loop without a closeupvals keeps one shared captured cell", "[Decompiler][CheckPending][Semantics]") {
     const std::string source = R"LUA(local fns, s = {}, 0
 local i = 0

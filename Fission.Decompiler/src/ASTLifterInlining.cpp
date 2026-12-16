@@ -2096,6 +2096,9 @@ void ASTLifter::DeferIntoCondition(
     const LiftedInstruction &def, const SSARef &value, const LiftedInstruction *reader,
     std::vector<std::pair<LiftedOperand, const LiftedInstruction *>> &pending
 ) {
+    // a write to a by-reference captured local is an assignment to the shared cell, not a value to fold into the test
+    if (def.operands.empty() || def.operands[0].type != LiftedOperandType::Register || m_referenceCapturedValues.contains(value))
+        return;
     const auto users = m_currentFunction->users.find(value);
     // a constructor that inlines renders with its population stores at its one reader
     const bool constructor = (def.operation == LiftedOperation::NEWTABLE || def.operation == LiftedOperation::DUPTABLE) && ShouldInline(&def);
