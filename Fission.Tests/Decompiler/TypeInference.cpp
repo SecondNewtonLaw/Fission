@@ -268,6 +268,39 @@ print(Bank.payday({ balance = 5 }, 100, "USD"), Bank.power(2, 3))
     }
 }
 
+TEST_CASE("Types: local annotations reach variables inside function expressions", "[Decompiler][Types][Integration]") {
+    const std::string source = R"(
+local function read(values, count)
+    local total = 0
+    for index = 1, count do
+        total += values[index]
+    end
+    return total
+end
+local api = {
+    run = function(values, count)
+        local first = read(values, count)
+        local last = 0
+        local copy = last
+        return first, last, copy
+    end,
+}
+print(api.run({ 3, 4, 5 }, 3))
+)";
+    fuzz::EnableLuauFlags();
+    const Luau::CompileOptions options{1, 1};
+    const auto bytecode = Luau::compile(source, options);
+    REQUIRE_FALSE(bytecode.empty());
+    REQUIRE(bytecode.front() != '\0');
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::InferTypes | DecompilerFlags::AutoNameVariables);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    const auto &out = result.decompilationOutput;
+    INFO("decompile:\n" << out);
+    integration_test::CheckOutput(bytecode, out, options);
+    CHECK(ContainsRegex(out, std::regex(R"((?:local|const) \w+: number = \w+\(.*\))")));
+}
+
 TEST_CASE("Types: a nil test makes a parameter optional, a plain use outranks passing it on to an optional one", "[Decompiler][Types][Integration]") {
     const std::string source = R"(
 local function render(text: string, color: string?, size: number?)

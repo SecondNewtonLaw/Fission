@@ -600,27 +600,41 @@ static std::optional<std::string> DeclaredCalleeName(const std::shared_ptr<Expre
 }
 
 
-static std::optional<std::string> CallResultType(const CallExpressionNode &call) {
+using VariableTypes = std::unordered_map<std::string, std::string>;
+using FunctionReturnTypes = std::unordered_map<std::string, std::optional<std::string>>;
+
+static std::optional<std::string> CallResultType(const CallExpressionNode &call, const FunctionReturnTypes *returns = nullptr) {
     std::optional<std::string> type;
-    if (const auto callee = LibraryCallee(call.callee))
-        type = RobloxTypeInferer::LibraryFunctionType(callee->first, callee->second);
-    else if (const auto name = GetSimpleIdentifierName(call.callee); name && (*name == "tostring" || *name == "typeof" || *name == "type"))
-        type = "string";
-    else if (name && *name == "tonumber")
-        type = "number?";
-    else if (const auto count = !call.arguments.empty() ? AsLiteral<StringLiteralNode>(call.arguments.front()) : nullptr;
-             name && *name == "select" && count && count->value == "#")
-        type = "number";
+    if (const auto name = GetSimpleIdentifierName(call.callee); name && returns) {
+        if (const auto found = returns->find(*name); found != returns->end())
+            type = found->second;
+    }
+    if (!type) {
+        if (const auto callee = LibraryCallee(call.callee))
+            type = RobloxTypeInferer::LibraryFunctionType(callee->first, callee->second);
+        else if (const auto name = GetSimpleIdentifierName(call.callee); name && (*name == "tostring" || *name == "typeof" || *name == "type"))
+            type = "string";
+        else if (name && *name == "tonumber")
+            type = "number?";
+        else if (const auto count = !call.arguments.empty() ? AsLiteral<StringLiteralNode>(call.arguments.front()) : nullptr;
+                 name && *name == "select" && count && count->value == "#")
+            type = "number";
+    }
     if (type && *type != "number" && *type != "number?" && *type != "string" && *type != "boolean" && *type != "buffer" && *type != "thread")
         return std::nullopt;
     return type;
 }
 
-static std::optional<std::string> InferExpressionType(const std::shared_ptr<Expression> &expr) {
+static std::optional<std::string> InferExpressionType(
+    const std::shared_ptr<Expression> &expr, const VariableTypes *scope = nullptr, const FunctionReturnTypes *returns = nullptr
+) {
     if (!expr)
         return std::nullopt;
     if (const auto call = NodeCast<CallExpressionNode>(expr))
-        return CallResultType(*call);
+        return CallResultType(*call, returns);
+    if (const auto name = GetSimpleIdentifierName(expr); name && scope)
+        if (const auto found = scope->find(*name); found != scope->end())
+            return found->second;
     if (AsLiteral<NilLiteralNode>(expr))
         return "nil";
     if (AsLiteral<BooleanLiteralNode>(expr))
@@ -1031,30 +1045,106 @@ static bool OnlyTablesStored(const std::vector<std::shared_ptr<Statement>> &stmt
     return stored && !other;
 }
 
-static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &stmts) {
+static VariableTypes EnterLocalScope(const FunctionDeclarationNode &fn, const VariableTypes &outer) {
+    auto scope = outer;
+    for (const auto &[_, argument] : fn.argumentsNames) {
+        const auto name = argument ? GetSimpleIdentifierName(argument->argumentName) : std::nullopt;
+        if (!name)
+            continue;
+        scope.erase(*name);
+        if (argument->type)
+            if (const auto type = GetSimpleIdentifierName(*argument->type); type && *type != "unknown" && *type != "any")
+                scope.emplace(*name, *type);
+    }
+    return scope;
+}
+
+static std::optional<std::string> InferFunctionReturnType(const FunctionDeclarationNode &fn, const FunctionReturnTypes &returns) {
+    std::optional<std::string> result;
+    bool mismatch = false;
+    const std::function<void(const std::vector<std::shared_ptr<Statement>> &, VariableTypes &)> walk =
+        [&](const std::vector<std::shared_ptr<Statement>> &body, VariableTypes &scope) {
+            for (const auto &stmt : body) {
+                if (NodeCast<FunctionDeclarationNode>(stmt))
+                    continue;
+                if (const auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
+                    auto type = decl->type ? GetSimpleIdentifierName(*decl->type) : InferExpressionType(decl->value, &scope, &returns);
+                    if (type && *type != "nil" && *type != "table" && *type != "unknown" && *type != "any")
+                        if (const auto name = GetSimpleIdentifierName(decl->identifier))
+                            scope[*name] = *type;
+                } else if (const auto ret = NodeCast<ReturnStatementNode>(stmt)) {
+                    if (ret->returnValues.empty()) {
+                        mismatch = true;
+                        continue;
+                    }
+                    const auto type = InferExpressionType(ret->returnValues.front(), &scope, &returns);
+                    if (!type || *type == "nil" || *type == "table" || *type == "unknown" || *type == "any")
+                        mismatch = true;
+                    else if (!result)
+                        result = type;
+                    else if (*result != *type)
+                        mismatch = true;
+                }
+                ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &child) {
+                    auto childScope = scope;
+                    walk(child, childScope);
+                });
+            }
+        };
+    if (fn.lpFunctionBody) {
+        auto scope = EnterLocalScope(fn, {});
+        walk(fn.lpFunctionBody->body, scope);
+    }
+    if (mismatch)
+        return std::nullopt;
+    return result;
+}
+
+static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &stmts, const FunctionReturnTypes &returns, VariableTypes scope);
+
+static void AnnotateFunctionExpressions(const std::shared_ptr<Expression> &expr, const FunctionReturnTypes &returns, const VariableTypes &scope) {
+    if (!expr)
+        return;
+    if (const auto fn = NodeCast<FunctionDeclarationNode>(expr)) {
+        if (fn->lpFunctionBody)
+            AnnotateLocalDeclarations(fn->lpFunctionBody->body, returns, EnterLocalScope(*fn, scope));
+        return;
+    }
+    ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { AnnotateFunctionExpressions(child, returns, scope); });
+}
+
+static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &stmts, const FunctionReturnTypes &returns, VariableTypes scope) {
     for (size_t at = 0; at < stmts.size(); ++at) {
         auto &stmt = stmts[at];
+        if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
+            if (fn->lpFunctionBody)
+                AnnotateLocalDeclarations(fn->lpFunctionBody->body, returns, EnterLocalScope(*fn, scope));
+            continue;
+        }
         if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
-            auto type = decl->type ? std::nullopt : InferExpressionType(decl->value);
+            auto type = decl->type ? std::nullopt : InferExpressionType(decl->value, &scope, &returns);
             if (const auto name = GetSimpleIdentifierName(decl->identifier); !decl->type && (!decl->value || AsLiteral<NilLiteralNode>(decl->value)) && name &&
                 OnlyTablesStored({stmts.begin() + static_cast<std::ptrdiff_t>(at) + 1, stmts.end()}, *name))
                 type = "{ any }";
             if (type && *type != "nil" && *type != "table")
                 decl->type = MakeTypeAnnotation(*type);
-            if (const auto function = NodeCast<FunctionDeclarationNode>(decl->value); function && function->lpFunctionBody)
-                AnnotateLocalDeclarations(function->lpFunctionBody->body);
-        } else if (auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->lpFunctionBody) {
-            AnnotateLocalDeclarations(fn->lpFunctionBody->body);
+            if (const auto name = GetSimpleIdentifierName(decl->identifier); name && decl->type)
+                if (const auto declared = GetSimpleIdentifierName(*decl->type); declared && *declared != "nil" && *declared != "table" && *declared != "unknown" &&
+                                                                             *declared != "any")
+                    scope[*name] = *declared;
         } else if (const auto wrapped = NodeCast<ExpressionStatementNode>(stmt);
                    const auto call = NodeCast<CallExpressionNode>(wrapped ? wrapped->expression : AsExpression(stmt))) {
             if (call->bIsLocalDeclaration && !call->rets.empty() && (call->retTypes.empty() || !call->retTypes.front()))
-                if (const auto type = CallResultType(*call)) {
+                if (const auto type = CallResultType(*call, &returns)) {
                     call->retTypes.resize(call->rets.size());
                     call->retTypes.front() = MakeTypeAnnotation(*type);
                 }
-        } else {
-            ForEachChildBlock(stmt, AnnotateLocalDeclarations);
         }
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { AnnotateFunctionExpressions(expr, returns, scope); });
+        ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
+            auto childScope = scope;
+            AnnotateLocalDeclarations(body, returns, std::move(childScope));
+        });
     }
 }
 
@@ -1170,8 +1260,26 @@ static void InferTypes(ASTFunction &ast, const bool sourceTyped) {
     CollectFunctionsFromStatements(ast.statements, functions);
 
     ApplyFunctionArgumentFacts(ast.statements, functions, sourceTyped);
-    if (!sourceTyped)
-        AnnotateLocalDeclarations(ast.statements);
+    if (!sourceTyped) {
+        FunctionReturnTypes returns;
+        for (int round = 0; round < 4; ++round) {
+            bool changed = false;
+            for (const auto &[name, overloads] : functions) {
+                if (overloads.size() != 1)
+                    continue;
+                const auto type = InferFunctionReturnType(*overloads.front(), returns);
+                if (!type)
+                    continue;
+                if (const auto found = returns.find(name); found == returns.end() || found->second != type) {
+                    returns[name] = type;
+                    changed = true;
+                }
+            }
+            if (!changed)
+                break;
+        }
+        AnnotateLocalDeclarations(ast.statements, returns, {});
+    }
 }
 
 static void OptimizeAST(ASTFunction &ast) { OptimizeStatements(ast.statements); }
