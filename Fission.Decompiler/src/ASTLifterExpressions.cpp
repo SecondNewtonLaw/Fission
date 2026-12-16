@@ -888,6 +888,8 @@ std::shared_ptr<Expression> ASTLifter::LiftStoreTarget(const LiftedInstruction &
 }
 
 std::shared_ptr<TableLiteralNode> ASTLifter::LiftTableLiteral(const LiftedInstruction &inst) {
+    if (const auto cached = m_renderedTables.find(&inst); cached != m_renderedTables.end())
+        return std::static_pointer_cast<TableLiteralNode>(CloneExpression(cached->second));
     if (inst.operation == LiftedOperation::NEWTABLE) {
         std::vector<std::pair<const LiftedInstruction *, const LiftedInstruction *>> chain;
         const LiftedInstruction *current = &inst;
@@ -961,6 +963,7 @@ std::shared_ptr<TableLiteralNode> ASTLifter::LiftTableLiteral(const LiftedInstru
     auto table = plan ? RenderTableLiteral(inst, *plan) : Fission::MakeShared<TableLiteralNode>();
     if (inst.operation == LiftedOperation::NEWTABLE && inst.operands.size() > 2 && inst.operands[2].value.imm.n == 0)
         table->newTableHashSize = inst.operands[1].value.imm.n;
+    m_renderedTables.emplace(&inst, table);
     return table;
 }
 

@@ -266,6 +266,8 @@ struct ASTLifterFunctionState {
     // Closures already rendered at their use site; a duplicated lift of the same block clones the
     // parked node instead of emitting an unbound name.
     std::unordered_map<SSARef, std::shared_ptr<FunctionDeclarationNode>> m_renderedInlineClosures;
+    // A constructor block walked again reuses its first literal instead of re-reading consumed element defs.
+    std::unordered_map<const LiftedInstruction *, std::shared_ptr<TableLiteralNode>> m_renderedTables;
     struct SharedClosure {
         size_t count = 0;
         bool sameCaptures = true;
