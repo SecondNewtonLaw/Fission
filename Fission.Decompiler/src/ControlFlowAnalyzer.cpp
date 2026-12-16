@@ -1184,6 +1184,43 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         if (!loopExit)
             if (const auto sole = naturalSoleExit(blk, header))
                 loopExit = joinedExit(*sole, blk, header);
+        const auto returnsToHeader = [&](uint32_t exit) {
+            return exit < blocks.size() && reachesBefore(exit, header.dwBlockId, static_cast<uint32_t>(blocks.size()));
+        };
+        if (loopExit && returnsToHeader(*loopExit)) {
+            Explain(header, "structure: rejected loop exit B{} because it returns to this header", *loopExit);
+            loopExit.reset();
+        }
+        if (!loopExit) {
+            std::vector<uint8_t> body(blocks.size(), 0);
+            std::vector<uint32_t> pending{blk.dwBlockId};
+            body[header.dwBlockId] = 1;
+            body[blk.dwBlockId] = 1;
+            while (!pending.empty()) {
+                const uint32_t id = pending.back();
+                pending.pop_back();
+                for (const uint32_t pred : blocks[id].predecessors)
+                    if (pred < blocks.size() && !body[pred] && dominates(header.dwBlockId, pred)) {
+                        body[pred] = 1;
+                        pending.push_back(pred);
+                    }
+            }
+            std::optional<uint32_t> sole;
+            bool several = false;
+            for (uint32_t id = 0; id < blocks.size() && !several; ++id)
+                if (body[id])
+                    for (const uint32_t exit : blocks[id].successors)
+                        if (exit < blocks.size() && !body[exit] && !returnsToHeader(exit)) {
+                            if (sole && *sole != exit)
+                                several = true;
+                            else
+                                sole = exit;
+                        }
+            if (sole && !several) {
+                loopExit = joinedExit(*sole, blk, header);
+                Explain(header, "structure: recovered real exit B{} leaving this loop", *sole);
+            }
+        }
         if (loopExit.has_value()) {
             blk.loopExit = loopExit.value();
             header.loopExit = loopExit.value();
