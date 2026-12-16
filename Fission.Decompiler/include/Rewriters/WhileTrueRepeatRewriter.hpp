@@ -16,6 +16,8 @@ class WhileTrueRepeatRewriter : public ASTRewriter {
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         for (auto &stmt : stmts) {
+            if (const auto repeat = NodeCast<RepeatStatementNode>(stmt); repeat && repeat->body)
+                SimplifyRepeatBody(repeat->body->body);
             auto w = NodeCast<WhileStatementNode>(stmt);
             if (!w || !w->body || w->body->body.empty())
                 continue;
@@ -39,6 +41,63 @@ class WhileTrueRepeatRewriter : public ASTRewriter {
     }
 
   private:
+    static bool HasDeclarations(const std::vector<std::shared_ptr<Statement>> &stmts) {
+        for (const auto &stmt : stmts) {
+            if (NodeCast<VariableDeclarationNode>(stmt))
+                return true;
+            if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration)
+                return true;
+            if (const auto block = NodeCast<BlockStatementNode>(stmt); block && HasDeclarations(block->body))
+                return true;
+            if (const auto branch = NodeCast<IfStatementNode>(stmt);
+                branch && ((branch->thenBranch && HasDeclarations(branch->thenBranch->body)) ||
+                           (branch->elseBranch && HasDeclarations(branch->elseBranch->body))))
+                return true;
+        }
+        return false;
+    }
+
+    static bool OnlyContinue(const std::shared_ptr<BlockStatementNode> &arm) {
+        return arm && arm->body.size() == 1 && NodeCast<ContinueStatementNode>(arm->body.front());
+    }
+
+    static void SimplifyRepeatBody(std::vector<std::shared_ptr<Statement>> &stmts) {
+        for (auto &stmt : stmts) {
+            if (const auto branch = NodeCast<IfStatementNode>(stmt)) {
+                if (branch->thenBranch)
+                    SimplifyRepeatBody(branch->thenBranch->body);
+                if (branch->elseBranch)
+                    SimplifyRepeatBody(branch->elseBranch->body);
+                continue;
+            }
+            if (const auto block = NodeCast<BlockStatementNode>(stmt))
+                SimplifyRepeatBody(block->body);
+        }
+        for (size_t i = 0; i + 1 < stmts.size(); ++i) {
+            const auto branch = NodeCast<IfStatementNode>(stmts[i]);
+            if (!branch)
+                continue;
+            const bool thenContinue = OnlyContinue(branch->thenBranch), elseContinue = OnlyContinue(branch->elseBranch);
+            if (thenContinue == elseContinue || HasDeclarations({stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end()}))
+                continue;
+            std::vector<std::shared_ptr<Statement>> trailing(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
+            if (elseContinue) {
+                branch->elseBranch.reset();
+                branch->thenBranch->body.insert(branch->thenBranch->body.end(), trailing.begin(), trailing.end());
+            } else {
+                branch->condition = Fission::MakeShared<UnaryExpressionNode>("not ", branch->condition);
+                if (branch->elseBranch)
+                    branch->thenBranch = std::move(branch->elseBranch);
+                else
+                    branch->thenBranch = Fission::MakeShared<BlockStatementNode>();
+                branch->elseBranch.reset();
+                branch->thenBranch->body.insert(branch->thenBranch->body.end(), trailing.begin(), trailing.end());
+            }
+            stmts.resize(i + 1);
+            break;
+        }
+    }
+
     static bool HasOwnContinue(const std::vector<std::shared_ptr<Statement>> &stmts) {
         for (const auto &stmt : stmts) {
             if (NodeCast<ContinueStatementNode>(stmt))
