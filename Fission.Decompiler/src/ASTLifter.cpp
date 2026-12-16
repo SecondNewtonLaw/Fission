@@ -487,6 +487,7 @@ struct PendingChildLift {
     std::vector<std::pair<int32_t, std::shared_ptr<Identifier>>> params;
     std::shared_ptr<Statement> prologue = nullptr;
     bool keepUnreadLocals = true;
+    bool shuffled = false;
     bool done = false;
 };
 static thread_local std::vector<PendingChildLift> *t_pendingChildLifts = nullptr;
@@ -855,6 +856,7 @@ static void RunPendingChildLift(size_t index) {
     if (rewrite != t_lambdaBoxRewrite.end())
         t_currentBoxNames = rewrite->second;
     item.body->body = child.LiftBody(*item.function).statements;
+    pending[index].shuffled = child.HadShuffledRegisters();
     if (item.prologue)
         item.body->body.insert(item.body->body.begin(), item.prologue);
     if (rewrite != t_lambdaBoxRewrite.end()) {
@@ -1052,6 +1054,7 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
         ~ReleaseState() { lifter->ReleaseRetainedState(); }
     } releaseState{this};
     m_reassignedGlobals.clear();
+    m_hadShuffledRegisters = false;
     for (const auto &[_, function] : liftedFunctions)
         for (const auto &inst : function->lpLiftedFunction->instructions)
             if (inst.operation == LiftedOperation::SETGLOBAL && inst.operands.size() > 1)
@@ -1062,6 +1065,8 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
         if (!pending[i].done)
             RunPendingChildLift(i);
     }
+    for (const auto &item : pending)
+        m_hadShuffledRegisters = m_hadShuffledRegisters || item.shuffled;
     for (const auto &name : t_authoritativeBoxNames)
         if (!BoxCapturedLocalInBlock(result.statements, name))
             throw Fission::DecompilerError("malformed bytecode: captured local has no declaration");
@@ -1337,7 +1342,26 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
     }
     static_cast<ASTLifterFunctionState &>(*this) = {};
     this->m_currentFunction = &analyzedFunction;
-    const auto specialized = Fission::SpecializeCorrelatedReads(analyzedFunction);
+    // An adversarial allocator routes every value through copies: MOVE instructions dominate functions
+    // without debug locals. The compiler's own allocation keeps copy density far below a quarter.
+    if (analyzedFunction.lpLiftedFunction->lpDeserialized->locvars.empty()) {
+        size_t moves = 0;
+        for (const auto &inst : analyzedFunction.lpLiftedFunction->instructions)
+            if (inst.operation == LiftedOperation::MOVE && inst.operands.size() >= 2 && inst.operands[1].type == LiftedOperandType::Register)
+                ++moves;
+        if (moves >= 2 && moves * 4 >= analyzedFunction.lpLiftedFunction->instructions.size()) {
+            m_registersShuffled = true;
+            m_hadShuffledRegisters = true;
+        }
+    }
+    std::vector<SSARef> specialized;
+    if (m_registersShuffled)
+        for (int round = 0; round < 8; ++round) {
+            auto batch = Fission::SpecializeCorrelatedReads(analyzedFunction);
+            if (batch.empty())
+                break;
+            specialized.insert(specialized.end(), batch.begin(), batch.end());
+        }
     // A shared value tail is legitimately lifted more than once, and each copy deep-clones the
     // tail's AST. In an irreducible CFG the copies nest, so the cost doubles per level; stop
     // duplicating once the copies outweigh the function instead of exhausting memory.
@@ -1420,17 +1444,6 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 this->m_blockOfInstruction[inst - instructions.data()] = static_cast<int32_t>(block.dwBlockId);
     ComputeLoopBodies();
     CollectCompoundAssignments();
-
-    for (const auto &block : analyzedFunction.basicBlocks) {
-        for (const auto &phi : block.phiNodes) {
-            for (size_t i = 1; i < phi.operands.size(); ++i) {
-                const auto &op = phi.operands[i];
-                if (op.type == LiftedOperandType::Register) {
-                    m_phiConsumers.insert({op.value.reg, op.ssaVersion});
-                }
-            }
-        }
-    }
 
     // pre-pass: a loop condition re-evaluates every iteration. A side-effectful def (CALL family)
     // defined OUTSIDE the condition's block must not inline into it; that would move the call
@@ -1586,20 +1599,17 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     m_variableParent[VariableOf({static_cast<uint8_t>(phi.operands[i].value.reg), phi.operands[i].ssaVersion})] =
                         VariableOf({static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion});
 
-    // the compiler never copies a value out of a register and back; an allocator that does may reuse a parameter's register for any local
-    for (const auto &inst : analyzedFunction.lpLiftedFunction->instructions) {
-        if (inst.operation != LiftedOperation::MOVE || inst.operands.size() < 2 || inst.operands[1].type != LiftedOperandType::Register)
-            continue;
-        const auto *source = analyzedFunction.GetDefinition(inst.operands[1]);
-        if (!source || source->operation != LiftedOperation::MOVE || source->operands.size() < 2 || source->operands[1].type != LiftedOperandType::Register ||
-            source->operands[0].value.reg == inst.operands[0].value.reg)
-            continue;
-        if (source->operands[1].value.reg == inst.operands[0].value.reg) {
-            m_registersShuffled = true;
-            break;
+    // A shuffled allocator's unread merges are bookkeeping and must not consume their inputs; the
+    // compiler's allocation keeps the historical conservative merge-consumer set for other functions.
+    m_phiConsumers.clear();
+    for (const auto &block : analyzedFunction.basicBlocks)
+        for (const auto &phi : block.phiNodes) {
+            if (m_registersShuffled && !m_livePhis.contains(&phi))
+                continue;
+            for (size_t i = 1; i < phi.operands.size(); ++i)
+                if (phi.operands[i].type == LiftedOperandType::Register)
+                    m_phiConsumers.insert({phi.operands[i].value.reg, phi.operands[i].ssaVersion});
         }
-    }
-
     for (const auto &ref : specialized) {
         if (m_splitBindings.contains(ref))
             continue;
@@ -1630,6 +1640,45 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         m_pinnedBindings.erase(ref);
         m_splitBindings.insert(ref);
         analyzedFunction.ssaOverrides.Set(ref, std::format("v{}_{}", ref.regIndex, ref.version));
+    }
+
+    // A shuffled allocator reuses one register for unrelated lifetimes; a live merge joins versions of
+    // one variable, so give each merge component its own binding instead of the base register's name.
+    // Components touching a parameter's entry value keep the parameter as the merged variable.
+    if (m_registersShuffled) {
+        boost::unordered_flat_map<SSARef, std::vector<SSARef>, std::hash<SSARef>> components;
+        const auto addRef = [&](std::vector<SSARef> &refs, const SSARef &ref) {
+            if (std::ranges::find(refs, ref) == refs.end())
+                refs.push_back(ref);
+        };
+        for (const auto &block : analyzedFunction.basicBlocks)
+            for (const auto &phi : block.phiNodes) {
+                if (!m_livePhis.contains(&phi) || phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register)
+                    continue;
+                const SSARef output{static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion};
+                const SSARef root = VariableOf(output);
+                auto &refs = components[root];
+                addRef(refs, root);
+                addRef(refs, output);
+                for (size_t k = 1; k < phi.operands.size(); ++k)
+                    if (phi.operands[k].type == LiftedOperandType::Register && phi.operands[k].ssaVersion >= 0)
+                        addRef(refs, SSARef{static_cast<uint8_t>(phi.operands[k].value.reg), phi.operands[k].ssaVersion});
+            }
+        for (const auto &[root, refs] : components) {
+            const int32_t parameters = analyzedFunction.lpLiftedFunction->lpDeserialized->numparams;
+            bool sharesEntryParameter = false, split = false, renamed = false;
+            for (const auto &member : refs) {
+                if (member.version == 0 && member.regIndex < parameters)
+                    sharesEntryParameter = true;
+                split = split || m_splitBindings.contains(member);
+                renamed = renamed || analyzedFunction.ssaOverrides.contains(member);
+            }
+            if (sharesEntryParameter || split || renamed)
+                continue;
+            const std::string name = std::format("v{}_{}", root.regIndex, root.version);
+            for (const auto &member : refs)
+                analyzedFunction.ssaOverrides.Emplace(member, name);
+        }
     }
 
     // pre-pass: a VAL/REF closure capture aliases an upvalue to its source local's name. Set that
@@ -8088,12 +8137,23 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
         }
 
         case LiftedOperation::MOVE: {
+            if (m_registersShuffled && m_currentFunction->UseCount({inst.operands[0].value.reg, inst.operands[0].ssaVersion}) == 0) {
+                m_emission.MarkEmitted(inst.instructionIndex);
+                break;
+            }
             bool isNewDef = (!m_definedRegisters.contains(inst.operands[0].value.reg) && !AssignsCapturedOrphan(inst)) ||
                             DeclaresLocal(inst, inst.operands[0]) ||
                             (OnlyBoundsNumericFor(inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg));
+            bool freshLocalWrite = false;
             if (!isNewDef && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty())
-                if (const auto write = ClassifyRegisterWrite(inst); !write.defined && write.fresh)
+                if (const auto write = ClassifyRegisterWrite(inst); !write.defined && write.fresh) {
                     isNewDef = true;
+                    freshLocalWrite = true;
+                }
+            if (freshLocalWrite && m_registersShuffled && !m_phiConsumers.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}) &&
+                !m_currentFunction->ssaOverrides.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
+                m_currentFunction->ssaOverrides.Emplace({inst.operands[0].value.reg, inst.operands[0].ssaVersion},
+                                                        std::format("v{}_{}", inst.operands[0].value.reg, inst.operands[0].ssaVersion));
             m_definedRegisters.insert(inst.operands[0].value.reg);
 
             auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(inst.operands[0])));
@@ -8167,6 +8227,12 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 const auto write = ClassifyRegisterWrite(inst);
                 auto isDefined = write.defined;
                 const bool freshLocal = write.fresh, fillsDeclaration = write.fills;
+                const int32_t parameters = m_currentFunction->lpLiftedFunction->lpDeserialized->numparams;
+                const SSARef currentRef{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
+                if (!isDefined && m_registersShuffled && !m_phiConsumers.contains(currentRef) &&
+                    (freshLocal || inst.operands[0].value.reg < parameters) && !m_currentFunction->ssaOverrides.contains(currentRef))
+                    m_currentFunction->ssaOverrides.Emplace(currentRef,
+                                                            std::format("v{}_{}", inst.operands[0].value.reg, inst.operands[0].ssaVersion));
                 // `x = x op y` over one register whose old value stands as its own statement updates that local
                 if (const char *symbol = BinaryOperatorSymbol(inst.operation);
                     symbol && std::string_view(symbol) != "and" && std::string_view(symbol) != "or" && isDefined && inst.operands.size() > 2 &&
@@ -8323,8 +8389,9 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
             read.erase(std::unique(read.begin(), read.end()), read.end());
             return written.size() > 1 && written == read;
         };
-        bool startsNewBinding = constructor || (!readsOld && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() &&
-                                                (current.regIndex >= parameters || (m_registersShuffled && !copiesVariable())));
+        const bool shuffledReuse = m_registersShuffled && !copiesVariable();
+        bool startsNewBinding = constructor || (m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() &&
+                                                ((!readsOld && (current.regIndex >= parameters || shuffledReuse)) || shuffledReuse));
         bool scopeEnded = constructor;
         // O1+ hands a dead, uncaptured local's register to the next single `local` of its block whose
         // statement starts after the last read; a write that post-dominates every older value is that local
@@ -8391,7 +8458,7 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
             }
             return *spans;
         };
-        bool reusedDeadLocal = !constructor && here >= 0 && !readsOld;
+        bool reusedDeadLocal = !constructor && here >= 0 && (!readsOld || shuffledReuse);
         if (reusedDeadLocal && olderCount > 0) {
             reusedDeadLocal = !history.prefix[olderCount - 1].captured;
             for (const auto &[first, there] : history.blocks) {
@@ -8411,6 +8478,24 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
                 const auto &blocks = m_currentFunction->basicBlocks;
                 if (here < 0 || blocks.size() > 4096)
                     return true;
+                if (shuffledReuse) {
+                    // a shuffle reuses a register after its old value is dead here; a later read on a sibling arm
+                    // is outside this declaration's scope and does not keep the old binding live
+                    for (size_t k = 0; k < olderCount; ++k) {
+                        const SSARef older{current.regIndex, history.versions[k]};
+                        const auto users = m_currentFunction->users.find(older);
+                        if (users == m_currentFunction->users.end())
+                            continue;
+                        for (const auto *user : users->second) {
+                            if (user->instructionIndex <= inst.instructionIndex || (user->operation == LiftedOperation::PHI && !m_livePhis.contains(user)))
+                                continue;
+                            const int32_t there = user->operation == LiftedOperation::PHI ? DefinitionBlock(user) : BlockOf(user);
+                            if (there == here || (there >= 0 && BlockDominates(here, there)))
+                                return true;
+                        }
+                    }
+                    return false;
+                }
                 for (size_t k = 0; k < olderCount; ++k) {
                     const SSARef older{current.regIndex, history.versions[k]};
                     const auto users = m_currentFunction->users.find(older);
@@ -8458,7 +8543,12 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
                 }
             }
         }
-        if (startsNewBinding && scopeEnded && !constructor)
+        if (shuffledReuse && current.regIndex < parameters && !mergesAcross()) {
+            startsNewBinding = true;
+            reusedDeadLocal = true;
+            scopeEnded = true;
+        }
+        if (startsNewBinding && scopeEnded && !constructor && !shuffledReuse)
             if (const auto users = m_currentFunction->users.find(current); users != m_currentFunction->users.end())
                 startsNewBinding = std::ranges::none_of(users->second, [&](const LiftedInstruction *user) {
                     if (user->operation != LiftedOperation::PHI || !m_livePhis.contains(user))

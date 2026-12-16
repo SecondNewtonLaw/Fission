@@ -4,6 +4,7 @@
 #include "Analysis/CorrelatedReads.hpp"
 
 #include "ControlFlowAnalyzer.hpp"
+#include "DenominatorAnalysis.hpp"
 #include "SSABuilder.hpp"
 
 #include <algorithm>
@@ -35,6 +36,56 @@ namespace Fission {
             return hash;
         }
     };
+
+    struct CanonicalExpression {
+        LiftedOperation operation = LiftedOperation::NOP;
+        std::vector<ValueKey> operands;
+        bool operator==(const CanonicalExpression &) const = default;
+    };
+
+    struct CanonicalExpressionHash {
+        size_t operator()(const CanonicalExpression &expression) const {
+            size_t hash = static_cast<size_t>(expression.operation);
+            for (const auto &key : expression.operands)
+                hash = hash * 1000003u ^ (static_cast<size_t>(key.kind) << 48 ^ static_cast<size_t>(static_cast<uint32_t>(key.first)) << 20 ^
+                                          static_cast<size_t>(static_cast<uint32_t>(key.second)));
+            return hash;
+        }
+    };
+
+    static bool IsCanonicalPureOperation(LiftedOperation operation) {
+        switch (operation) {
+        case LiftedOperation::ADD:
+        case LiftedOperation::SUB:
+        case LiftedOperation::MUL:
+        case LiftedOperation::DIV:
+        case LiftedOperation::IDIV:
+        case LiftedOperation::MOD:
+        case LiftedOperation::POW:
+        case LiftedOperation::ADDK:
+        case LiftedOperation::SUBK:
+        case LiftedOperation::MULK:
+        case LiftedOperation::DIVK:
+        case LiftedOperation::IDIVK:
+        case LiftedOperation::MODK:
+        case LiftedOperation::POWK:
+        case LiftedOperation::SUBRK:
+        case LiftedOperation::DIVRK:
+        case LiftedOperation::AND:
+        case LiftedOperation::OR:
+        case LiftedOperation::ANDK:
+        case LiftedOperation::ORK:
+        case LiftedOperation::NOT:
+        case LiftedOperation::MINUS:
+        case LiftedOperation::LENGTH:
+        case LiftedOperation::GETTABLE:
+        case LiftedOperation::GETTABLEN:
+        case LiftedOperation::GETTABLEKS:
+            return true;
+        default:
+            return false;
+        }
+    }
 
     static std::optional<ValueKey> ConstantKey(const LiftedOperand &operand) {
         switch (operand.type) {
@@ -132,9 +183,12 @@ namespace Fission {
             }
         }
 
-        // A value defined once per call is the same value through every copy of it. One defined on a cycle is a new
-        // value each pass, and a copy of it may hold an older pass's, so it stands for itself and is renewed where defined.
-        const auto canonical = [&](LiftedOperand operand, std::vector<uint32_t> &renewed) -> std::optional<ValueKey> {
+        // A value defined once per call is the same value through every copy of it, and pure expressions built from the
+        // same values have the same canonical key wherever they are recomputed. One defined on a cycle is a new value
+        // each pass, and a copy of it may hold an older pass's, so it stands for itself and is renewed where defined.
+        boost::unordered_flat_map<CanonicalExpression, int32_t, CanonicalExpressionHash> canonicalExpressions;
+        int32_t nextCanonicalExpression = 0;
+        const auto canonical = [&](const auto &self, LiftedOperand operand, std::vector<uint32_t> &renewed, int depth) -> std::optional<ValueKey> {
             if (operand.type != LiftedOperandType::Register)
                 return ConstantKey(operand);
             const auto *definition = function.GetDefinition(operand);
@@ -145,30 +199,37 @@ namespace Fission {
             const int32_t tested = blockOf(definition);
             if (tested < 0)
                 return std::nullopt;
-            if (cyclic[static_cast<size_t>(tested)]) {
-                renewed.push_back(static_cast<uint32_t>(tested));
+            if (depth >= 48)
                 return ValueKey{1, operand.value.reg, operand.ssaVersion};
-            }
-            for (int hops = 0; hops < 64; ++hops) {
-                if (definition->operation == LiftedOperation::LOAD && definition->operands.size() > 1)
-                    if (const auto constant = ConstantKey(definition->operands[1]))
-                        return constant;
-                if (definition->operation != LiftedOperation::MOVE || definition->operands.size() < 2 ||
-                    definition->operands[1].type != LiftedOperandType::Register)
-                    break;
-                const auto *source = function.GetDefinition(definition->operands[1]);
-                if (!source) {
-                    const auto &entry = definition->operands[1];
-                    return entry.ssaVersion == 0 && entry.value.reg < function.lpLiftedFunction->lpDeserialized->numparams
-                               ? std::optional{ValueKey{1, entry.value.reg, 0}}
-                               : std::nullopt;
+            if (definition->operation == LiftedOperation::LOAD && definition->operands.size() > 1)
+                if (const auto constant = ConstantKey(definition->operands[1]))
+                    return constant;
+            if (definition->operation == LiftedOperation::MOVE && definition->operands.size() > 1 &&
+                definition->operands[1].type == LiftedOperandType::Register)
+                if (const auto key = self(self, definition->operands[1], renewed, depth + 1))
+                    return key;
+            if (IsCanonicalPureOperation(definition->operation) && definition->operands.size() > 1) {
+                CanonicalExpression expression;
+                expression.operation = definition->operation;
+                bool complete = true;
+                for (size_t i = 1; i < definition->operands.size(); ++i) {
+                    const auto &input = definition->operands[i];
+                    const auto key = input.type == LiftedOperandType::Register ? self(self, input, renewed, depth + 1) : ConstantKey(input);
+                    if (!key) {
+                        complete = false;
+                        break;
+                    }
+                    expression.operands.push_back(*key);
                 }
-                const int32_t sourceBlock = blockOf(source);
-                if (sourceBlock < 0 || cyclic[static_cast<size_t>(sourceBlock)])
-                    break;
-                operand = definition->operands[1];
-                definition = source;
+                if (complete) {
+                    const auto [found, inserted] = canonicalExpressions.emplace(std::move(expression), nextCanonicalExpression);
+                    if (inserted)
+                        ++nextCanonicalExpression;
+                    return ValueKey{3, found->second, 0};
+                }
             }
+            if (cyclic[static_cast<size_t>(tested)])
+                renewed.push_back(static_cast<uint32_t>(tested));
             return ValueKey{1, operand.value.reg, operand.ssaVersion};
         };
 
@@ -200,33 +261,45 @@ namespace Fission {
             case LiftedOperation::JUMPIFNOT:
                 atom.relation = LiftedOperation::JUMPIF;
                 takenHolds = tail->operation == LiftedOperation::JUMPIF;
-                left = canonical(tail->operands[0], renewed);
+                left = canonical(canonical, tail->operands[0], renewed, 0);
                 break;
             case LiftedOperation::JUMPIFEQ:
             case LiftedOperation::JUMPIFNOTEQ:
             case LiftedOperation::JUMPIFLT:
             case LiftedOperation::JUMPIFNOTLT:
             case LiftedOperation::JUMPIFLE:
-            case LiftedOperation::JUMPIFNOTLE:
+            case LiftedOperation::JUMPIFNOTLE: {
                 if (tail->operands.size() < 3)
                     continue;
-                atom.relation = tail->operation == LiftedOperation::JUMPIFEQ || tail->operation == LiftedOperation::JUMPIFNOTEQ ? LiftedOperation::JUMPIFEQ
-                                : tail->operation == LiftedOperation::JUMPIFLT || tail->operation == LiftedOperation::JUMPIFNOTLT
-                                    ? LiftedOperation::JUMPIFLT
-                                    : LiftedOperation::JUMPIFLE;
-                takenHolds = tail->operation == LiftedOperation::JUMPIFEQ || tail->operation == LiftedOperation::JUMPIFLT ||
-                             tail->operation == LiftedOperation::JUMPIFLE;
-                left = canonical(tail->operands[0], renewed);
-                right = canonical(tail->operands[2], renewed);
+                left = canonical(canonical, tail->operands[0], renewed, 0);
+                right = canonical(canonical, tail->operands[2], renewed, 0);
                 // against a constant no metamethod runs, so the same operands always compare alike
                 trusted = left && right && left->kind != 2 && right->kind != 2;
+                const bool takenWhenConditionTrue = tail->operation == LiftedOperation::JUMPIFEQ || tail->operation == LiftedOperation::JUMPIFLT ||
+                                                    tail->operation == LiftedOperation::JUMPIFLE;
+                if (tail->operation == LiftedOperation::JUMPIFEQ || tail->operation == LiftedOperation::JUMPIFNOTEQ) {
+                    atom.relation = LiftedOperation::JUMPIFEQ;
+                    takenHolds = takenWhenConditionTrue;
+                    break;
+                }
+                // order predicates are canonicalized to `<`/`<=` with a constant on the right; flipping a
+                // constant-left comparison complements it, carried into whether the branch edge holds the atom.
+                const bool strict = tail->operation == LiftedOperation::JUMPIFLT || tail->operation == LiftedOperation::JUMPIFNOTLT;
+                bool complemented = false;
+                if (left && right && left->kind == 2 && right->kind != 2) {
+                    std::swap(*left, *right);
+                    complemented = true;
+                }
+                atom.relation = strict != complemented ? LiftedOperation::JUMPIFLT : LiftedOperation::JUMPIFLE;
+                takenHolds = takenWhenConditionTrue != complemented;
                 break;
+            }
             case LiftedOperation::JUMPXEQK:
                 if (tail->operands.size() < 4)
                     continue;
                 atom.relation = LiftedOperation::JUMPXEQK;
                 takenHolds = !tail->operands[3].value.imm.b;
-                left = canonical(tail->operands[0], renewed);
+                left = canonical(canonical, tail->operands[0], renewed, 0);
                 right = ConstantKey(tail->operands[2]);
                 break;
             default:
@@ -262,6 +335,78 @@ namespace Fission {
                 repeated.push_back(static_cast<int32_t>(id));
         if (repeated.empty())
             return specialized;
+
+        // path-local branch context: loop-carried atoms renew across iterations, so a reader in a
+        // contradictory arm gets no entering bits; its branch polarity still identifies the arm
+        const auto idom = ImmediateDominators(function);
+        const DominatorIntervals dominance{idom};
+        std::vector<int32_t> dominatorDepth(count, 0);
+        for (uint32_t b = 0; b < count; ++b)
+            for (int32_t x = static_cast<int32_t>(b), steps = 0; x >= 0 && x < static_cast<int32_t>(count) && idom[static_cast<size_t>(x)] >= 0 && steps < 512; ++steps) {
+                ++dominatorDepth[b];
+                x = idom[static_cast<size_t>(x)];
+            }
+        struct SignatureEntry {
+            int32_t site = -1, atom = -1;
+            uint8_t outcome = 0;
+        };
+        std::vector<std::vector<SignatureEntry>> signatures(count);
+        std::vector<uint8_t> signatureBuilt(count, 0);
+        const auto signatureOf = [&](int32_t target) -> const std::vector<SignatureEntry> & {
+            static const std::vector<SignatureEntry> none;
+            if (target < 0 || static_cast<size_t>(target) >= count)
+                return none;
+            auto &signature = signatures[static_cast<size_t>(target)];
+            if (signatureBuilt[static_cast<size_t>(target)])
+                return signature;
+            signatureBuilt[static_cast<size_t>(target)] = 1;
+            for (uint32_t s = 0; s < count; ++s) {
+                const auto &site = siteOf[s];
+                if (site.atom < 0 || s == static_cast<uint32_t>(target) || !dominance.Dominates(s, target))
+                    continue;
+                int32_t chosenSucc = -1;
+                int choices = 0;
+                for (const uint32_t succ : blocks[s].successors)
+                    if (succ < count && dominance.Dominates(succ, target)) {
+                        chosenSucc = static_cast<int32_t>(succ);
+                        ++choices;
+                    }
+                if (choices != 1)
+                    continue;
+                const uint8_t outcome = ((static_cast<uint32_t>(chosenSucc) == site.taken) == site.takenHolds) ? kHolds : kFails;
+                signature.push_back({static_cast<int32_t>(s), site.atom, outcome});
+            }
+            std::ranges::sort(signature, [&](const SignatureEntry &l, const SignatureEntry &r) {
+                const int32_t dl = dominatorDepth[static_cast<size_t>(l.site)];
+                const int32_t dr = dominatorDepth[static_cast<size_t>(r.site)];
+                return dl != dr ? dl < dr : l.site < r.site;
+            });
+            return signature;
+        };
+        const auto structuralMatch = [&](int32_t originBlock, int32_t readBlock, int32_t &matches) -> bool {
+            const auto &originSig = signatureOf(originBlock);
+            const auto &readSig = signatureOf(readBlock);
+            if (originSig.empty() || readSig.empty())
+                return false;
+            std::vector<std::vector<uint8_t>> readOutcomes(atoms.size());
+            for (const auto &entry : readSig)
+                if (entry.atom >= 0 && static_cast<size_t>(entry.atom) < readOutcomes.size())
+                    readOutcomes[static_cast<size_t>(entry.atom)].push_back(entry.outcome);
+            std::vector<size_t> consumed(atoms.size(), 0);
+            matches = 0;
+            for (const auto &entry : originSig) {
+                if (entry.atom < 0 || static_cast<size_t>(entry.atom) >= readOutcomes.size())
+                    continue;
+                const auto &outcomes = readOutcomes[static_cast<size_t>(entry.atom)];
+                if (outcomes.empty())
+                    continue;
+                const size_t at = consumed[static_cast<size_t>(entry.atom)]++;
+                if (at >= outcomes.size() || outcomes[at] != entry.outcome)
+                    return false;
+                ++matches;
+            }
+            return matches > 0;
+        };
 
         std::vector<uint8_t> mutates(count, 0);
         if (std::ranges::any_of(trustsMetamethods, [](uint8_t trusted) { return trusted != 0; }))
@@ -390,13 +535,13 @@ namespace Fission {
         };
 
         // the guards' operands are not listed among a value's users
-        boost::unordered_flat_set<SSARef, std::hash<SSARef>> guarded;
-        for (const auto &inst : function.lpLiftedFunction->instructions)
+        boost::unordered_flat_map<SSARef, std::vector<std::pair<LiftedInstruction *, size_t>>, std::hash<SSARef>> guardUses;
+        for (auto &inst : function.lpLiftedFunction->instructions)
             if (inst.operation == LiftedOperation::FASTCALL1 || inst.operation == LiftedOperation::FASTCALL2 || inst.operation == LiftedOperation::FASTCALL2K ||
                 inst.operation == LiftedOperation::FASTCALL3)
                 for (size_t i = 1; i < inst.operands.size(); ++i)
                     if (inst.operands[i].type == LiftedOperandType::Register)
-                        guarded.insert({inst.operands[i].value.reg, inst.operands[i].ssaVersion});
+                        guardUses[SSARef{inst.operands[i].value.reg, inst.operands[i].ssaVersion}].emplace_back(&inst, i);
         size_t budget = 4'000'000;
         boost::unordered_flat_set<const LiftedInstruction *> emptied;
         for (auto &block : blocks) {
@@ -420,9 +565,11 @@ namespace Fission {
                 std::vector<LiftedInstruction *> readers(listed->second.begin(), listed->second.end());
                 std::ranges::sort(readers);
                 readers.erase(std::unique(readers.begin(), readers.end()), readers.end());
-                // a FASTCALL guard and its fallback CALL must read one value
-                if (guarded.contains(merged))
-                    continue;
+                const auto guardList = guardUses.find(merged);
+                std::vector<int32_t> guardChoices;
+                if (guardList != guardUses.end()) {
+                    guardChoices.assign(guardList->second.size(), -1);
+                }
                 std::vector<std::vector<uint8_t>> feasible(readers.size(), std::vector<uint8_t>(origins, 1));
                 std::vector<std::vector<std::vector<uint8_t>>> feasibleSlots(readers.size());
                 for (size_t r = 0; r < readers.size(); ++r)
@@ -499,6 +646,50 @@ namespace Fission {
                     }
                     return version && *version >= 0 && *version != merged.version ? version : std::nullopt;
                 };
+                // values carried through merges on a cycle may still be split by the condition context of their
+                // defining arm: a read dominated by one outcome takes the leaf defined under that outcome.
+                std::vector<SSARef> leafVersions;
+                if (guardList != guardUses.end()) {
+                    boost::unordered_flat_set<SSARef, std::hash<SSARef>> seen;
+                    const auto collectLeaves = [&](const auto &self, SSARef ref, int depth) -> void {
+                        if (depth > 16 || !seen.insert(ref).second)
+                            return;
+                        LiftedOperand operand{};
+                        operand.type = LiftedOperandType::Register;
+                        operand.value.reg = static_cast<uint8_t>(ref.regIndex);
+                        operand.ssaVersion = ref.version;
+                        const auto *definition = function.GetDefinition(operand);
+                        if (!definition)
+                            return;
+                        if (definition->operation == LiftedOperation::PHI) {
+                            for (size_t p = 1; p < definition->operands.size(); ++p)
+                                if (definition->operands[p].type == LiftedOperandType::Register)
+                                    self(self, SSARef{definition->operands[p].value.reg, definition->operands[p].ssaVersion}, depth + 1);
+                            return;
+                        }
+                        leafVersions.push_back(ref);
+                    };
+                    for (size_t p = 1; p < phi.operands.size(); ++p)
+                        if (phi.operands[p].type == LiftedOperandType::Register)
+                            collectLeaves(collectLeaves, SSARef{phi.operands[p].value.reg, phi.operands[p].ssaVersion}, 0);
+                }
+                const auto syncGuards = [&](const LiftedInstruction *reader, int32_t version) -> bool {
+                    if (guardList == guardUses.end())
+                        return true;
+                    const int32_t block = blockOf(reader);
+                    if (block < 0)
+                        return true;
+                    std::vector<size_t> matching;
+                    for (size_t g = 0; g < guardList->second.size(); ++g)
+                        if (blockOf(guardList->second[g].first) == block) {
+                            if (guardChoices[g] >= 0 && guardChoices[g] != version)
+                                return false;
+                            matching.push_back(g);
+                        }
+                    for (const size_t g : matching)
+                        guardChoices[g] = version;
+                    return true;
+                };
                 for (size_t r = 0; r < readers.size(); ++r) {
                     auto *reader = readers[r];
                     if (reader == &phi)
@@ -508,6 +699,8 @@ namespace Fission {
                             if (reader->operands[0].value.reg != merged.regIndex || reader->operands[p].ssaVersion != merged.version)
                                 continue;
                             if (const auto version = single(feasibleSlots[r][p])) {
+                                if (!syncGuards(reader, *version))
+                                    continue;
                                 reader->operands[p].ssaVersion = *version;
                                 move(reader, merged, {merged.regIndex, *version}, 1);
                                 specialized.emplace_back(merged.regIndex, *version);
@@ -515,17 +708,117 @@ namespace Fission {
                         }
                         continue;
                     }
-                    const auto version = single(feasible[r]);
+                    std::optional<int32_t> version = single(feasible[r]);
+                    if (!version && std::ranges::none_of(feasible[r], [](uint8_t allowed) { return allowed != 0; })) {
+                        const int32_t at = blockOf(reader);
+                        if (at >= 0) {
+                            std::optional<int32_t> chosen;
+                            int bestMatches = 0;
+                            bool tied = false;
+                            for (size_t i = 0; i < origins; ++i) {
+                                const auto &input = phi.operands[i + 1];
+                                if (input.type != LiftedOperandType::Register || input.value.reg != merged.regIndex || input.ssaVersion < 0 ||
+                                    input.ssaVersion == merged.version)
+                                    continue;
+                                LiftedOperand originOperand{};
+                                originOperand.type = LiftedOperandType::Register;
+                                originOperand.value.reg = input.value.reg;
+                                originOperand.ssaVersion = input.ssaVersion;
+                                const auto *originDefinition = function.GetDefinition(originOperand);
+                                const int32_t originBlock = originDefinition ? blockOf(originDefinition) : -1;
+                                if (!originDefinition || originBlock < 0)
+                                    continue;
+                                bool compatible = true;
+                                int matches = 0;
+                                for (const int32_t atom : repeated) {
+                                    const uint8_t readBits = entering[static_cast<size_t>(atom)][static_cast<size_t>(at)];
+                                    if (readBits != kHolds && readBits != kFails)
+                                        continue;
+                                    const uint8_t originBits = entering[static_cast<size_t>(atom)][static_cast<size_t>(originBlock)];
+                                    if (originBits == kHolds || originBits == kFails) {
+                                        if (originBits != readBits) {
+                                            compatible = false;
+                                            break;
+                                        }
+                                        ++matches;
+                                    }
+                                }
+                                if (compatible && matches == 0)
+                                    compatible = structuralMatch(originBlock, at, matches);
+                                if (!compatible || matches == 0)
+                                    continue;
+                                if (matches > bestMatches) {
+                                    chosen = input.ssaVersion;
+                                    bestMatches = matches;
+                                    tied = false;
+                                } else if (matches == bestMatches && chosen && *chosen != input.ssaVersion)
+                                    tied = true;
+                            }
+                            if (chosen && !tied)
+                                version = *chosen;
+                        }
+                    }
+                    if (!version && !leafVersions.empty()) {
+                        const int32_t at = blockOf(reader);
+                        if (at >= 0) {
+                            std::optional<int32_t> chosen;
+                            int bestMatches = 0;
+                            bool tied = false;
+                            for (const SSARef &leaf : leafVersions) {
+                                LiftedOperand leafOperand{};
+                                leafOperand.type = LiftedOperandType::Register;
+                                leafOperand.value.reg = static_cast<uint8_t>(leaf.regIndex);
+                                leafOperand.ssaVersion = leaf.version;
+                                const auto *definition = function.GetDefinition(leafOperand);
+                                const int32_t definitionBlock = definition ? blockOf(definition) : -1;
+                                if (!definition || definitionBlock < 0)
+                                    continue;
+                                bool compatible = true;
+                                int matches = 0;
+                                for (const int32_t atom : repeated) {
+                                    if (!renewedAt[static_cast<size_t>(atom)].empty())
+                                        continue;
+                                    const uint8_t readBits = entering[static_cast<size_t>(atom)][static_cast<size_t>(at)];
+                                    if (readBits != kHolds && readBits != kFails)
+                                        continue;
+                                    const uint8_t definitionBits = entering[static_cast<size_t>(atom)][static_cast<size_t>(definitionBlock)];
+                                    if (definitionBits == kHolds || definitionBits == kFails) {
+                                        if (definitionBits != readBits) {
+                                            compatible = false;
+                                            break;
+                                        }
+                                        ++matches;
+                                    }
+                                }
+                                if (!compatible || matches == 0)
+                                    continue;
+                                if (matches > bestMatches) {
+                                    chosen = leaf.version;
+                                    bestMatches = matches;
+                                    tied = false;
+                                } else if (matches == bestMatches && chosen && *chosen != leaf.version)
+                                    tied = true;
+                            }
+                            if (chosen && !tied)
+                                version = *chosen;
+                        }
+                    }
                     if (!version)
                         continue;
                     const int32_t reads = readsOf(*reader, merged, false, 0);
                     // a read the instruction does not carry where this pass can find it stays on the merge
                     if (reads == 0 || reads != static_cast<int32_t>(std::ranges::count(function.users[merged], reader)))
                         continue;
+                    if (!syncGuards(reader, *version))
+                        continue;
                     readsOf(*reader, merged, true, *version);
                     move(reader, merged, {merged.regIndex, *version}, reads);
                     specialized.emplace_back(merged.regIndex, *version);
                 }
+                if (guardList != guardUses.end())
+                    for (size_t g = 0; g < guardList->second.size(); ++g)
+                        if (guardChoices[g] >= 0)
+                            guardList->second[g].first->operands[guardList->second[g].second].ssaVersion = guardChoices[g];
                 if (!function.users.contains(merged))
                     emptied.insert(&phi);
             }

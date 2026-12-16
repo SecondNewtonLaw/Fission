@@ -549,6 +549,7 @@ class ASTLifter : private ASTLifterFunctionState {
     // off once the graph was rewritten: a store whose reader was folded away is no source `local`
     void SetKeepUnreadLocals(bool keep) { m_keepUnreadLocals = keep; }
     void ReleaseRetainedState();
+    bool HadShuffledRegisters() const { return m_hadShuffledRegisters; }
 
     struct PinnedRegisterScope {
         ASTLifter *m_lpLifter;
@@ -575,6 +576,7 @@ class ASTLifter : private ASTLifterFunctionState {
 
   private:
     FissionDebugNotes *m_debugNotes = nullptr;
+    bool m_hadShuffledRegisters = false;
     bool m_keepUnreadLocals = true;
     std::shared_ptr<const InlineSourceMap> m_inlineSources;
     // GETIMPORT resolves at load time, so an import of a global the program reassigns reads a prologue local
