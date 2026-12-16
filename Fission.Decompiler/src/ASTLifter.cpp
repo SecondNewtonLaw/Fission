@@ -1090,6 +1090,21 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
         for (auto &inner : function->innerFunctions)
             pendingFunctions.push_back(&inner);
     }
+    if (!t_forcedLambdaLift) {
+        int deepest = 0;
+        std::vector<std::pair<AnalyzedFunction *, int>> stack{{&analyzedFunction, 1}};
+        while (!stack.empty()) {
+            const auto [function, depth] = stack.back();
+            stack.pop_back();
+            deepest = std::max(deepest, depth);
+            for (auto &inner : function->innerFunctions)
+                stack.emplace_back(&inner, depth + 1);
+        }
+        if (deepest >= 100)
+            throw Fission::DecompilerError("the decompiled source nests deeper than the Luau parser accepts: closure nesting depth exceeds the parser limit");
+        if (deepest > 24)
+            throw Fission::DecompilerError("malformed bytecode: closure nesting is too deep");
+    }
     t_lambdaImpl.clear();
     t_lambdaImplNames.clear();
     t_lambdaImplDecls.clear();
