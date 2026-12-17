@@ -280,6 +280,16 @@ class DeadArmPruner {
     };
     mutable std::vector<Enclosing> m_enclosing;
     mutable const std::vector<std::shared_ptr<Statement>> *m_walking = nullptr;
+    // locals written by the loop whose condition is being tested: a loop test sees their value change between passes
+    mutable const boost::unordered_flat_set<std::string> *m_testWrites = nullptr;
+    struct ScopedTestWrites {
+        const boost::unordered_flat_set<std::string> *&slot;
+        const boost::unordered_flat_set<std::string> *saved;
+        ScopedTestWrites(const boost::unordered_flat_set<std::string> *&slot, const boost::unordered_flat_set<std::string> *writes) : slot(slot), saved(slot) {
+            slot = writes;
+        }
+        ~ScopedTestWrites() { slot = saved; }
+    };
     struct EnterArm {
         std::vector<Enclosing> &enclosing;
         EnterArm(std::vector<Enclosing> &stack, Enclosing entry) : enclosing(stack) { enclosing.push_back(entry); }
@@ -290,7 +300,8 @@ class DeadArmPruner {
     std::optional<Constant> Current(const std::string &name) const {
         if (auto forward = Forward(*m_straight, name))
             return forward;
-        if (m_deep && m_walking && !m_enclosing.empty() && m_enclosing.back().arm == m_walking) {
+        if (m_deep && m_walking && !m_enclosing.empty() && m_enclosing.back().arm == m_walking &&
+            !(m_testWrites && m_testWrites->contains(name))) {
             const auto enclosing = m_enclosing.back();
             bool writes = false;
             for (auto it = m_straight->rbegin(); it != m_straight->rend() && !writes; ++it) {
@@ -841,7 +852,8 @@ class DeadArmPruner {
         std::shared_ptr<TableLiteralNode> table;
         if (m_deep)
             Forward(*m_straight, name, &table);
-        if (!table && m_deep && m_walking && !m_enclosing.empty() && m_enclosing.back().arm == m_walking) {
+        if (!table && m_deep && m_walking && !m_enclosing.empty() && m_enclosing.back().arm == m_walking &&
+            !(m_testWrites && m_testWrites->contains(name))) {
             const auto enclosing = m_enclosing.back();
             if (!enclosing.loopWrites || !enclosing.loopWrites->contains(name)) {
                 std::vector<std::shared_ptr<Statement>> combined(enclosing.straight.begin(), enclosing.straight.end());
@@ -4160,6 +4172,10 @@ class DeadArmPruner {
             }
             case ASTNodeKind::WhileStatement: {
                 const auto loop = std::static_pointer_cast<WhileStatementNode>(subject);
+                boost::unordered_flat_set<std::string> testWrites;
+                if (m_deep)
+                    AllWrites(statement, testWrites);
+                const ScopedTestWrites testScope{m_testWrites, m_deep ? &testWrites : nullptr};
                 Simplify(loop->condition);
                 std::shared_ptr<Expression> residue;
                 BindEntryValues(kept);
@@ -4236,6 +4252,10 @@ class DeadArmPruner {
             case ASTNodeKind::RepeatStatement: {
                 // the condition sees the body's locals
                 const auto loop = std::static_pointer_cast<RepeatStatementNode>(subject);
+                boost::unordered_flat_set<std::string> testWrites;
+                if (m_deep)
+                    AllWrites(statement, testWrites);
+                const ScopedTestWrites testScope{m_testWrites, m_deep ? &testWrites : nullptr};
                 // an `until` the body cannot change, already true on entry: the body runs once, as a block
                 if (m_deep && loop->body && loop->condition && !LeavesLoop(loop->body->body)) {
                     const auto names = DeclarationHoister::MentionedNames(Fission::MakeShared<ExpressionStatementNode>(loop->condition));
