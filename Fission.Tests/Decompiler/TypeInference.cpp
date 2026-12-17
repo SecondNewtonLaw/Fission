@@ -222,7 +222,7 @@ TEST_CASE("Types: parameters take the types of the Roblox APIs and calls they fl
             else
                 packet = { 0 }
             end
-            return packet, #queue
+            return packet, packet[1], #queue
         end
         local keep = function(value) return value ~= nil end
         print(place ~= nil, probe ~= nil, #decode({ 1 }, keep))
@@ -230,8 +230,9 @@ TEST_CASE("Types: parameters take the types of the Roblox APIs and calls they fl
     INFO("decompile:\n" << out);
     CHECK(ContainsRegex(out, std::regex(R"(function \w+\(\w+: Vector3, \w+: string\))")));
     CHECK(ContainsRegex(out, std::regex(R"(function \w+\(\w+: Vector3, \w+: Vector3\))")));
-    CHECK(ContainsRegex(out, std::regex(R"(function \w+\(\w+: unknown, \w+: \(\(\.\.\.any\) -> \.\.\.any\)\))")));
-    CHECK(ContainsRegex(out, std::regex(R"(local \w+: \{ any \}\n)")));
+    CHECK(ContainsRegex(out, std::regex(R"(function \w+\(\w+, \w+: \(\(\.\.\.any\) -> \.\.\.any\)\))")));
+    CHECK(out.find(": unknown") == std::string::npos);
+    CHECK(ContainsRegex(out, std::regex(R"((?:local|const) \w+: \{ any \})")));
 }
 
 TEST_CASE("Types: with type info shipped, only annotated callees type an untyped parameter", "[Decompiler][Types][Integration]") {

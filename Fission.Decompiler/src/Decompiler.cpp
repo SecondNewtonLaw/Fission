@@ -661,6 +661,14 @@ static std::optional<std::string> InferExpressionType(
         if (binary->op == "+" || binary->op == "-" || binary->op == "*" || binary->op == "/" || binary->op == "//" || binary->op == "%" || binary->op == "^")
             return "number";
     }
+    if (const auto choice = NodeCast<IfExpressionNode>(expr)) {
+        const auto thenType = InferExpressionType(choice->thenExpr, scope, returns);
+        const auto elseType = InferExpressionType(choice->elseExpr, scope, returns);
+        if (!thenType || !elseType)
+            return std::nullopt;
+        if (*thenType == *elseType)
+            return *thenType == "table" ? std::optional<std::string>{"{ any }"} : thenType;
+    }
     return std::nullopt;
 }
 
@@ -1248,11 +1256,6 @@ static void ApplyFunctionArgumentFacts(const std::vector<std::shared_ptr<Stateme
                         changed = true;
                     }
     }
-    for (const auto &[_, overloads] : functions)
-        for (const auto &fn : overloads)
-            for (int32_t i = 0; i < fn->argumentCount; ++i)
-                if (fn->argumentsNames.contains(i) && !fn->argumentsNames.at(i)->type)
-                    fn->argumentsNames.at(i)->type = MakeTypeAnnotation("unknown");
 }
 
 static void InferTypes(ASTFunction &ast, const bool sourceTyped) {
