@@ -1486,8 +1486,8 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
             // Every link jumps to `body`: an `and` guard, read as `not a or not b`. Only when `body` is a real
             // arm that joins `elseIdx` later; if `body` is itself the join, this is a folded `x = a and b` value.
             const int32_t join = FindMergeBlock(body, elseIdx);
-            if (join < 0 || static_cast<uint32_t>(join) == body || static_cast<uint32_t>(join) == elseIdx ||
-                CanReach(elseIdx, body, static_cast<uint32_t>(join), {headerId}))
+            if (join >= 0 && (static_cast<uint32_t>(join) == body || static_cast<uint32_t>(join) == elseIdx ||
+                CanReach(elseIdx, body, static_cast<uint32_t>(join), {headerId})))
                 return true;
         }
         return false;
@@ -1889,7 +1889,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         return term;
     };
 
-    std::set<uint32_t> headers, leaves, termBlocks;
+    std::set<uint32_t> headers, leaves, termBlocks, transparent;
     std::map<uint32_t, ValueTerm> valueTerms; // by entry
     std::map<uint32_t, uint32_t> termEntryOf; // test -> entry
     const auto detectTerm = [&](uint32_t entryId) { return detectValueTerm(entryId); };
@@ -1900,6 +1900,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         headers.clear();
         leaves.clear();
         termBlocks.clear();
+        transparent.clear();
         valueTerms.clear();
         termEntryOf.clear();
         std::vector<uint32_t> pending{headerId};
@@ -1936,6 +1937,19 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                 }
             }
             const auto &block = blocks[id];
+            if (block.bType == BlockType::Standard && block.successors.size() == 1 && block.phiNodes.empty() && block.lpHead && block.lpTail) {
+                bool inlineOnly = true;
+                for (const LiftedInstruction *inst = block.lpHead; inst && inst <= block.lpTail; ++inst)
+                    if (inst->operation != LiftedOperation::NOP && inst->operation != LiftedOperation::PHI && !RendersInline(inst)) {
+                        inlineOnly = false;
+                        break;
+                    }
+                if (inlineOnly) {
+                    transparent.insert(id);
+                    pending.push_back(block.successors.front());
+                    continue;
+                }
+            }
             // the header's own merges join the code before the `if` (a loop it heads included), not a condition term
             bool conditionOnly = block.bType == BlockType::IfHeader && block.ifStatementTrue && block.ifStatementFalse && (block.phiNodes.empty() || (id == headerId && std::ranges::all_of(block.predecessors, [&](uint32_t p) { return p < id || BlockDominates(id, p); })));
             if (conditionOnly && id != headerId)
@@ -1956,6 +1970,11 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         return leaves.size() > 2 ? Walk::TooManyExits : Walk::Complete;
     };
     // the then-body may open with its own test; every condition term is emitted before it, so retreat the latest term to an exit
+    const auto resolveArm = [&](uint32_t target) {
+        for (int hops = 0; hops < 16 && transparent.contains(target) && target < blocks.size() && blocks[target].successors.size() == 1; ++hops)
+            target = blocks[target].successors.front();
+        return target;
+    };
     for (uint32_t lastTerm = InvalidBlockId;;) {
         const auto result = walk(lastTerm);
         if (result == Walk::Rejected)
@@ -1972,7 +1991,8 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                     const auto at = stack.back();
                     stack.pop_back();
                     for (const auto next : {*blocks[at].ifStatementTrue, *blocks[at].ifStatementFalse}) {
-                        const auto step = valueTerms.contains(next) ? valueTerms.at(next).test : next;
+                        const uint32_t raw = valueTerms.contains(next) ? valueTerms.at(next).test : next;
+                        const uint32_t step = resolveArm(raw);
                         if (leaves.contains(step))
                             reached.insert(step);
                         else if (headers.contains(step) && seen.insert(step).second)
@@ -2015,14 +2035,28 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                    return inst.operation == LiftedOperation::NOP || inst.operation == LiftedOperation::RETURN;
                });
     };
+    std::vector<uint8_t> reachable(blocks.size(), 0);
+    if (!blocks.empty()) {
+        std::vector<uint32_t> stack{blocks.front().dwBlockId};
+        reachable[stack.front()] = 1;
+        while (!stack.empty()) {
+            const uint32_t id = stack.back();
+            stack.pop_back();
+            for (const uint32_t succ : blocks[id].successors)
+                if (succ < blocks.size() && !reachable[succ]) {
+                    reachable[succ] = 1;
+                    stack.push_back(succ);
+                }
+        }
+    }
     for (const auto id : headers)
         if (id != headerId && !termEntryOf.contains(id))
             for (const auto pred : blocks[id].predecessors)
-                if (!headers.contains(pred))
+                if (!headers.contains(pred) && !transparent.contains(pred) && (pred >= blocks.size() || (reachable[pred] && blocks[pred].bType != BlockType::Dead)))
                     return std::nullopt;
     for (const auto &[entry, term] : valueTerms)
         for (const auto pred : blocks[entry].predecessors)
-            if (!headers.contains(pred))
+            if (!headers.contains(pred) && !transparent.contains(pred) && (pred >= blocks.size() || (reachable[pred] && blocks[pred].bType != BlockType::Dead)))
                 return std::nullopt;
     // a def folded into the condition no longer reaches a phi that reads it on the path out of its test
     for (const auto leaf : leaves)
@@ -2044,8 +2078,9 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         return oneSided.contains(id) || (blocks[id].bType == BlockType::IfHeader && blocks[id].bTerminator == BlockTerminator::Conditional);
     };
     const auto &lastTest = blocks[*headers.rbegin()];
-    const uint32_t succeedsInto =
-        !NegatedJump(*lastTest.lpTail) && leaves.contains(*lastTest.ifStatementTrue) ? *lastTest.ifStatementTrue : *lastTest.ifStatementFalse;
+    const uint32_t lastYes = resolveArm(*lastTest.ifStatementTrue);
+    const uint32_t lastNo = resolveArm(*lastTest.ifStatementFalse);
+    const uint32_t succeedsInto = !NegatedJump(*lastTest.lpTail) && leaves.contains(lastYes) ? lastYes : lastNo;
     const bool elseContinues = !bodiless && LeavesEmptyArm(lastTest) && leaves.contains(succeedsInto) && opensTest(succeedsInto == body ? exit : body);
     if (elseContinues && succeedsInto != body)
         std::swap(body, exit);
@@ -2062,6 +2097,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
 
     std::vector<uint32_t> chainBlocks(headers.begin(), headers.end());
     chainBlocks.insert(chainBlocks.end(), termBlocks.begin(), termBlocks.end());
+    chainBlocks.insert(chainBlocks.end(), transparent.begin(), transparent.end());
     if (!build)
         return OrChainInfo{nullptr, body, exit, std::move(chainBlocks)};
     const auto binary = [](const char *op, const Expr &lhs, const Expr &rhs) -> Expr { return Fission::MakeShared<BinaryExpressionNode>(op, lhs, rhs); };
@@ -2094,6 +2130,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             lifted = Fission::MakeShared<BinaryExpressionNode>(*compare);
         // the last test always jumps to the else side
         const auto side = [&](uint32_t target, bool jump) {
+            target = resolveArm(target);
             if (!bodiless || target != body)
                 return target;
             return !jump ? thenSide : NegatedJump(*block.lpTail) || *block.ifStatementTrue == *block.ifStatementFalse ? elseSide : thenSide;
@@ -2122,7 +2159,10 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             result = Fission::MakeShared<IfExpressionNode>(condition, yes, no);
             duplicated = true;
         }
-        const auto node = [&](uint32_t target) { return valueTerms.contains(target) ? valueTerms.at(target).test : target; };
+        const auto node = [&](uint32_t target) {
+            target = resolveArm(target);
+            return valueTerms.contains(target) ? valueTerms.at(target).test : target;
+        };
         tests[*it] = Test{lifted, node(yesTarget), node(noTarget)};
         conditions[*it] = result;
         if (termEntry != termEntryOf.end())

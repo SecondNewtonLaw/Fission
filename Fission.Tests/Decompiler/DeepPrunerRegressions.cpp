@@ -570,3 +570,100 @@ TEST_CASE("CFA: a peeled outer loop body re-enters through its condition", "[Dec
     CHECK(result.decompilationOutput.find("while true") == std::string::npos);
     integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "", "print(__integration_subject())");
 }
+TEST_CASE("AST: an inline condition chain through split setup blocks keeps its else arm", "[Decompiler][AST][Regression]") {
+    fuzz::EnableLuauFlags();
+    Luau::BytecodeBuilder builder;
+    const auto child = builder.beginFunction(1, false);
+    builder.emitAD(LOP_LOADN, 1, 0);
+    builder.emitAD(LOP_LOADN, 2, 5);
+    builder.emitABC(LOP_MOD, 3, 0, 2);
+    builder.emitAD(LOP_LOADN, 2, 1);
+    const size_t firstJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFEQ, 3, 0);
+    builder.emitAux(2);
+    builder.emitAD(LOP_LOADN, 2, 2);
+    builder.emitABC(LOP_MOD, 3, 0, 2);
+    builder.emitAD(LOP_LOADN, 2, 1);
+    const size_t secondJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFNOTEQ, 3, 0);
+    builder.emitAux(2);
+    builder.emitAD(LOP_LOADN, 2, 4);
+    builder.emitABC(LOP_MOD, 3, 0, 2);
+    const size_t compare = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 2, 0);
+    const size_t thirdJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFEQ, 3, 0);
+    builder.emitAux(2);
+    const size_t elseLabel = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 1, 2);
+    const size_t toEnd = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t bodyLabel = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 1, 1);
+    const size_t endLabel = builder.emitLabel();
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+    const size_t deadJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    REQUIRE(builder.patchJumpD(firstJump, bodyLabel));
+    REQUIRE(builder.patchJumpD(secondJump, elseLabel));
+    REQUIRE(builder.patchJumpD(thirdJump, bodyLabel));
+    REQUIRE(builder.patchJumpD(toEnd, endLabel));
+    REQUIRE(builder.patchJumpD(deadJump, compare));
+    builder.endFunction(8, 0);
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_NEWCLOSURE, 0, static_cast<int16_t>(builder.addChildFunction(child)));
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(1, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), DecompilerFlags::OmitFissionComments | DecompilerFlags::AutoNameVariables);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    integration_test::CheckOutput(
+        builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "",
+        "local f = __integration_subject(); print(f(1), f(2), f(6), f(7), f(12))"
+    );
+}
+
+TEST_CASE("CFA: a loop with chained conditional back-edges keeps its exit", "[Decompiler][CFA][Regression]") {
+    fuzz::EnableLuauFlags();
+    Luau::BytecodeBuilder builder;
+    const auto child = builder.beginFunction(1, false);
+    builder.emitAD(LOP_LOADN, 1, 0);
+    builder.emitAD(LOP_LOADN, 2, 0);
+    builder.emitAD(LOP_LOADN, 3, 1);
+    const size_t entryJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t header = builder.emitLabel();
+    builder.emitABC(LOP_ADD, 1, 1, 3);
+    builder.emitABC(LOP_ADD, 2, 2, 1);
+    const size_t firstLatch = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 4, 2);
+    const size_t firstBack = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFLT, 1, 0);
+    builder.emitAux(4);
+    builder.emitAD(LOP_LOADN, 4, 4);
+    const size_t secondBack = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFLT, 1, 0);
+    builder.emitAux(4);
+    builder.emitABC(LOP_RETURN, 2, 2, 0);
+    const size_t deadJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    REQUIRE(builder.patchJumpD(entryJump, header));
+    REQUIRE(builder.patchJumpD(firstBack, header));
+    REQUIRE(builder.patchJumpD(secondBack, header));
+    REQUIRE(builder.patchJumpD(deadJump, firstLatch));
+    builder.endFunction(8, 0);
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_NEWCLOSURE, 0, static_cast<int16_t>(builder.addChildFunction(child)));
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(1, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), DecompilerFlags::OmitFissionComments | DecompilerFlags::AutoNameVariables);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    integration_test::CheckOutput(
+        builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "", "local f = __integration_subject(); print(f(0))"
+    );
+}
