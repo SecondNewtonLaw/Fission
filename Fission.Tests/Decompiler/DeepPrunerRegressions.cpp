@@ -316,3 +316,32 @@ print("alive")
     INFO(out);
     CHECK(out.find("dead call local") == std::string::npos);
 }
+
+TEST_CASE("Deep pruning constructs local classes from table locals", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local amount = 0
+local class Box
+    public x
+end
+local class Sum
+    public x
+    function __add(self, other)
+        return self.x + other.x
+    end
+end
+local point = { x = 29 }
+do
+    const box = Box(point)
+    box.x = 37 - amount
+    if box.x ~= 37 then print("dead field") end
+end
+do
+    local point2 = { x = 29 }
+    if Sum({ x = 70 }) + Sum(point2) ~= 99 then print("dead meta") end
+end
+print("alive")
+)");
+    INFO(out);
+    CHECK(out.find("dead field") == std::string::npos);
+    CHECK(out.find("dead meta") == std::string::npos);
+}

@@ -2028,7 +2028,42 @@ class DeadArmPruner {
         return ClassValue{Constant{}};
     }
 
-    std::optional<ClassValue> Construct(const ClassDeclarationNode *cls, const std::vector<std::shared_ptr<Expression>> &arguments, ClassFrame &frame, int &steps) const {
+    static bool HoldsExpression(const std::shared_ptr<Statement> &statement, const Expression *target) {
+        bool found = false;
+        const std::function<void(const std::shared_ptr<Expression> &)> visit = [&](const std::shared_ptr<Expression> &expression) {
+            if (!expression || found)
+                return;
+            if (expression.get() == target) {
+                found = true;
+                return;
+            }
+            ForEachSubExpression(expression, visit);
+        };
+        if (statement) {
+            ForEachStatementExpression(statement, visit);
+            if (const auto expression = AsExpression(statement))
+                visit(expression);
+        }
+        return found;
+    }
+
+    // a table a local held before the call currently evaluating its argument, ignoring that call's own mention
+    std::shared_ptr<TableLiteralNode> ArgumentTable(const std::string &name, const Expression *origin) const {
+        if (!m_straight)
+            return nullptr;
+        for (auto it = m_straight->rbegin(); it != m_straight->rend(); ++it) {
+            const auto &statement = *it;
+            if (!statement || !DeclarationHoister::Mentions(statement, name))
+                continue;
+            if (origin && HoldsExpression(statement, origin))
+                continue;
+            return StoredTable(statement, name);
+        }
+        return nullptr;
+    }
+
+    std::optional<ClassValue> Construct(const ClassDeclarationNode *cls, const std::vector<std::shared_ptr<Expression>> &arguments, ClassFrame &frame, int &steps,
+                                        const Expression *origin = nullptr) const {
         auto instance = std::make_shared<ClassInstance>(ClassInstance{cls, {}});
         if (const auto *init = MethodOf(cls, "__init")) {
             std::vector<ClassValue> values{instance};
@@ -2044,7 +2079,13 @@ class DeadArmPruner {
         }
         if (arguments.empty())
             return ClassValue{instance};
-        const auto table = arguments.size() == 1 ? AsLiteral<TableLiteralNode>(arguments.front()) : nullptr;
+        auto table = arguments.size() == 1 ? AsLiteral<TableLiteralNode>(arguments.front()) : nullptr;
+        if (!table && arguments.size() == 1)
+            if (const auto *name = NameOf(arguments.front()); name && !m_classNames.contains(*name)) {
+                table = TableOf(*name, Find(*name));
+                if (!table)
+                    table = ArgumentTable(*name, origin);
+            }
         if (!table)
             return std::nullopt;
         bool known = true;
@@ -2247,7 +2288,7 @@ class DeadArmPruner {
         }
         if (const auto call = NodeCast<CallExpressionNode>(expression); call && call->nodeKind == ASTNodeKind::CallExpression) {
             if (const auto *cls = ClassNamed(call->callee, frame))
-                return Construct(cls, call->arguments, frame, steps);
+                return Construct(cls, call->arguments, frame, steps, call.get());
             const auto member = NodeCast<MemberExpressionNode>(call->callee);
             const auto key = member && member->table ? AsLiteral<StringLiteralNode>(member->key) : nullptr;
             const auto *cls = key ? ClassNamed(member->table, frame) : nullptr;
