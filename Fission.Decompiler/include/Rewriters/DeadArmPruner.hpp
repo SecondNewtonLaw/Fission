@@ -3900,9 +3900,13 @@ class DeadArmPruner {
     }
 
     template <typename Call> void BindCallResults(Call &call) {
-        if (call.bIsLocalDeclaration)
-            for (const auto &ret : call.rets)
-                Bind(ret, std::nullopt, m_unwritten.contains(&call.bConst));
+        if (!call.bIsLocalDeclaration)
+            return;
+        for (const auto &ret : call.rets) {
+            Bind(ret, std::nullopt, m_unwritten.contains(&call.bConst));
+            if (const auto *name = NameOf(ret))
+                m_scopes.back().at(*name).open = !m_captured.contains(&call.bConst);
+        }
     }
 
     // `t.k = a` right before `t.k = b`, where `t = {}` was built here and only had fields stored since: with no

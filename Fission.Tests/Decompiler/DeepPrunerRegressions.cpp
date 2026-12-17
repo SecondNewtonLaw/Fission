@@ -293,3 +293,26 @@ print(set.k, total)
     CHECK(out.find("dead field") == std::string::npos);
     CHECK(out.find("dead sum") == std::string::npos);
 }
+
+TEST_CASE("Deep pruning follows plain stores to a local a call declared", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local class Box
+    public x
+end
+local acc = Box({ x = 32 })
+acc.x = 36
+do
+    local items = { 95, 67, 69 }
+    acc = 0
+    for i = 1, #items do
+        acc += items[i]
+    end
+    if acc ~= 231 then
+        print("dead call local")
+    end
+end
+print("alive")
+)");
+    INFO(out);
+    CHECK(out.find("dead call local") == std::string::npos);
+}
