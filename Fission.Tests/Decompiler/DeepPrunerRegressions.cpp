@@ -5,6 +5,8 @@
 #include "../../Fission.Fuzzing/include/FuzzOracle.hpp"
 #include "../../Fission.Fuzzing/include/SemanticOracle.hpp"
 #include "Decompiler.hpp"
+#include "IntegrationTestSupport.hpp"
+#include <Luau/BytecodeBuilder.h>
 #include <Luau/Compiler.h>
 #include <catch2/catch_test_macros.hpp>
 #include <regex>
@@ -344,4 +346,31 @@ print("alive")
     INFO(out);
     CHECK(out.find("dead field") == std::string::npos);
     CHECK(out.find("dead meta") == std::string::npos);
+}
+
+TEST_CASE("Decompiler: an unread dead write after a jump does not clobber a live local", "[Decompiler][Regression]") {
+    fuzz::EnableLuauFlags();
+    Luau::BytecodeBuilder builder;
+    const auto child = builder.beginFunction(1, false);
+    builder.emitAD(LOP_LOADN, 1, 20);
+    builder.emitAD(LOP_LOADN, 2, 3);
+    builder.emitAD(LOP_LOADN, 3, 4);
+    builder.emitAD(LOP_JUMPIFNOT, 0, 3);
+    builder.emitABC(LOP_ADD, 1, 2, 3);
+    builder.emitAD(LOP_LOADN, 4, 0);
+    builder.emitABC(LOP_RETURN, 4, 2, 0);
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+    builder.endFunction(5, 0);
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_NEWCLOSURE, 0, static_cast<int16_t>(builder.addChildFunction(child)));
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(1, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), DecompilerFlags::OmitFissionComments);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK(result.decompilationOutput.find("v1 = ") == std::string::npos);
+    integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "", "local f=__integration_subject(); print(f(true), f(false))");
 }

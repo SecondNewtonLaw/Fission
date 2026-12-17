@@ -2805,6 +2805,21 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             if (overlaps)
                 analyzedFunction.ssaOverrides.Set(ref, temporaryName(reg, ref.version));
         }
+        // an unread definition kept as a statement (for a possible metamethod) must not overwrite a live variable of
+        // the same register: give it a name of its own, the way overlapping temporaries get one
+        for (const auto &[ref, definition] : definitions) {
+            if (analyzedFunction.UseCount(ref) != 0 || analyzedFunction.ssaOverrides.contains(ref) || analyzedFunction.variableNames.contains(ref))
+                continue;
+            if (!definition || definition->operation == LiftedOperation::PHI || definition->operands.empty() ||
+                definition->operands[0].type != LiftedOperandType::Register || definition->operands[0].value.reg != reg)
+                continue;
+            const bool liveOther = std::ranges::any_of(definitions, [&](const auto &entry) {
+                return entry.first != ref && (analyzedFunction.UseCount(entry.first) > 0 ||
+                                              (entry.second && !entry.second->operands.empty() && analyzedFunction.IsConsumedByPhi(entry.second->operands[0])));
+            });
+            if (liveOther)
+                analyzedFunction.ssaOverrides.Set(ref, temporaryName(reg, ref.version));
+        }
     }
 
     if (!analyzedFunction.basicBlocks.empty()) {
