@@ -267,3 +267,29 @@ print(f({1, 2, 3, 4}))
     INFO(out);
     CHECK(out.find("c = 0") == std::string::npos);
 }
+
+TEST_CASE("Deep pruning carries outer fields and loop totals into scoped arms and blocks", "[Decompiler][DeadArmPruner]") {
+    const auto out = DeepPruned(R"(
+local amount = 0
+local set = {}
+set.k = amount + 59
+if amount == 0 then
+    local marker = 1
+    set.k = 80
+    if set.k ~= 80 then print("dead field") end
+end
+local items = { amount * 3 + 1, 2, 3 }
+local total = 0
+do
+    for i = 1, #items do
+        total += items[i]
+    end
+    local result = total or false
+    if result ~= 6 then print("dead sum") end
+end
+print(set.k, total)
+)");
+    INFO(out);
+    CHECK(out.find("dead field") == std::string::npos);
+    CHECK(out.find("dead sum") == std::string::npos);
+}

@@ -290,6 +290,27 @@ class DeadArmPruner {
     std::optional<Constant> Current(const std::string &name) const {
         if (auto forward = Forward(*m_straight, name))
             return forward;
+        if (m_deep && m_walking && !m_enclosing.empty() && m_enclosing.back().arm == m_walking) {
+            const auto enclosing = m_enclosing.back();
+            bool writes = false;
+            for (auto it = m_straight->rbegin(); it != m_straight->rend() && !writes; ++it) {
+                const auto declaration = NodeCast<VariableDeclarationNode>(*it);
+                const auto write = NodeCast<AssignmentStatementNode>(*it);
+                writes = (declaration && NameOf(declaration->identifier) && *NameOf(declaration->identifier) == name) ||
+                         (write && NameOf(write->left) && *NameOf(write->left) == name);
+            }
+            if (writes || !enclosing.loopWrites || !enclosing.loopWrites->contains(name)) {
+                std::vector<std::shared_ptr<Statement>> combined(enclosing.straight.begin(), enclosing.straight.end());
+                combined.insert(combined.end(), m_straight->begin(), m_straight->end());
+                m_enclosing.pop_back();
+                const auto *walking = std::exchange(m_walking, enclosing.body);
+                const auto forwardOuter = Forward(Statements(combined), name);
+                m_walking = walking;
+                m_enclosing.push_back(enclosing);
+                if (forwardOuter)
+                    return forwardOuter;
+            }
+        }
         // a stored value is read where it was stored, not here
         const auto *straight = std::exchange(m_straight, nullptr);
         const auto restore = [&](std::optional<Constant> value) {
@@ -820,6 +841,18 @@ class DeadArmPruner {
         std::shared_ptr<TableLiteralNode> table;
         if (m_deep)
             Forward(*m_straight, name, &table);
+        if (!table && m_deep && m_walking && !m_enclosing.empty() && m_enclosing.back().arm == m_walking) {
+            const auto enclosing = m_enclosing.back();
+            if (!enclosing.loopWrites || !enclosing.loopWrites->contains(name)) {
+                std::vector<std::shared_ptr<Statement>> combined(enclosing.straight.begin(), enclosing.straight.end());
+                combined.insert(combined.end(), m_straight->begin(), m_straight->end());
+                m_enclosing.pop_back();
+                const auto *walking = std::exchange(m_walking, enclosing.body);
+                Forward(Statements(combined), name, &table);
+                m_walking = walking;
+                m_enclosing.push_back(enclosing);
+            }
+        }
         return table;
     }
 
@@ -4246,8 +4279,12 @@ class DeadArmPruner {
                         control.high = from ? std::optional{*from} : std::nullopt;
                     }
                 }
-                if (loop->lpLoopBody)
+                if (loop->lpLoopBody) {
+                    auto loopWrites = std::make_shared<boost::unordered_flat_set<std::string>>();
+                    AllWrites(statement, *loopWrites);
+                    const EnterArm arm{m_enclosing, {&loop->lpLoopBody->body, Statements{kept}, &body, std::move(loopWrites)}};
                     WalkBlock(loop->lpLoopBody->body);
+                }
                 PopScope();
                 TrimContinue(loop->lpLoopBody);
                 if (const auto only = SingleIteration(start, limit, step); only && loop->lpLoopBody) {
@@ -4278,7 +4315,12 @@ class DeadArmPruner {
                 SimplifyValue(loop->generator);
                 SimplifyValue(loop->state);
                 SimplifyValue(loop->index);
-                WalkScoped(loop->body, loop->loopVariables);
+                {
+                    auto loopWrites = std::make_shared<boost::unordered_flat_set<std::string>>();
+                    AllWrites(statement, *loopWrites);
+                    const EnterArm arm{m_enclosing, {loop->body ? &loop->body->body : nullptr, Statements{kept}, &body, std::move(loopWrites)}};
+                    WalkScoped(loop->body, loop->loopVariables);
+                }
                 TrimContinue(loop->body);
                 break;
             }
@@ -4291,7 +4333,12 @@ class DeadArmPruner {
             }
             case ASTNodeKind::VariableDeclaration: {
                 const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(subject);
-                SimplifyValue(declaration->value);
+                {
+                    const Statements prefix{kept};
+                    const auto *outerStraight = std::exchange(m_straight, m_deep ? &prefix : nullptr);
+                    SimplifyValue(declaration->value);
+                    m_straight = outerStraight;
+                }
                 std::optional<Constant> value;
                 const bool fixed = declaration->value && m_unwritten.contains(&declaration->bConst);
                 if (fixed)
@@ -4313,7 +4360,10 @@ class DeadArmPruner {
                     edited();
                     continue;
                 }
-                WalkScoped(block);
+                {
+                    const EnterArm arm{m_enclosing, {&block->body, Statements{kept}, &body}};
+                    WalkScoped(block);
+                }
                 break;
             }
             case ASTNodeKind::CallExpression:
@@ -4321,10 +4371,15 @@ class DeadArmPruner {
                 const auto expression = std::static_pointer_cast<Expression>(subject);
                 const bool plain = subject->nodeKind == ASTNodeKind::CallExpression;
                 const auto &rets = plain ? std::static_pointer_cast<CallExpressionNode>(expression)->rets : std::static_pointer_cast<NameCallExpressionNode>(expression)->rets;
-                ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
-                    if (!std::ranges::contains(rets, child))
-                        SimplifyValue(const_cast<std::shared_ptr<Expression> &>(child));
-                });
+                {
+                    const Statements prefix{kept};
+                    const auto *outerStraight = std::exchange(m_straight, m_deep ? &prefix : nullptr);
+                    ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
+                        if (!std::ranges::contains(rets, child))
+                            SimplifyValue(const_cast<std::shared_ptr<Expression> &>(child));
+                    });
+                    m_straight = outerStraight;
+                }
                 if (const auto inlined = rets.size() == 1 ? Outlined(expression, true) : nullptr) {
                     const auto call = std::static_pointer_cast<CallExpressionNode>(expression);
                     if (call->bIsLocalDeclaration) {
@@ -4350,7 +4405,12 @@ class DeadArmPruner {
                     binding.cls = cls.get();
                     Declare(cls->className, binding);
                 }
-                ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { SimplifyValue(const_cast<std::shared_ptr<Expression> &>(slot)); });
+                {
+                    const Statements prefix{kept};
+                    const auto *outerStraight = std::exchange(m_straight, m_deep ? &prefix : nullptr);
+                    ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { SimplifyValue(const_cast<std::shared_ptr<Expression> &>(slot)); });
+                    m_straight = outerStraight;
+                }
                 ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &nested) {
                     m_scopes.emplace_back();
                     WalkBlock(nested);
