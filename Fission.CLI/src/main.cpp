@@ -178,7 +178,7 @@ int main(int argc, char **argv) {
     SuppressCrashDialogs();
     Fission::InstallCrashTraceHandler();
     std::vector<CliJob> jobs;
-    auto outputFlags = static_cast<DecompilerFlags>(0);
+    auto outputFlags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes;
     int testOptimizationLevel = 1, testDebugLevel = 2;
     std::string outputPath;
     std::set<std::string, std::less<>> disabledRewriters;

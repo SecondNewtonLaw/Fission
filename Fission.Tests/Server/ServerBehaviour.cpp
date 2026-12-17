@@ -205,6 +205,21 @@ TEST_CASE("Server: valid vanilla bytecode decompiles successfully", "[Server][De
     }
 }
 
+TEST_CASE("Server: type inference is enabled by default", "[Server][Decompile][Integration]") {
+    const char *source = "local function add(a, b)\n"
+                         "    if a > b then\n"
+                         "        return a + b\n"
+                         "    end\n"
+                         "    return b\n"
+                         "end\n"
+                         "print(add(1, 2), add(4, 3))\n";
+    const auto bytecode = CompileVanilla(source);
+    const auto res = Handle("POST", "/decompile", DecompileBody(Base64Encode(bytecode)));
+    CheckResponse(res, bytecode);
+    CHECK(Contains(res.body, "a: number"));
+    CHECK(Contains(res.body, "b: number"));
+}
+
 // A remote client must not be able to make the server touch its filesystem: the flags that write
 // ir_out.txt / cfg.dot (WriteIRToFile / GenerateIRGraph / GenerateSSAIRGraph) and the stdout-noise
 // flags are stripped server-side. Requesting writeIRToFile must still decompile but leave no file.

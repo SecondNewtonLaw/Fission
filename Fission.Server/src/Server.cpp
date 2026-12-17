@@ -234,7 +234,7 @@ namespace {
         if (!decoded)
             return {400, "application/json", ErrorJson("Invalid base64 encoding")};
 
-        DecompilerFlags flags = static_cast<DecompilerFlags>(0);
+        DecompilerFlags flags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes;
         auto flagsIt = obj.find("flags");
         if (flagsIt != obj.end() && flagsIt->value().is_object())
             flags = FlagsFromJson(flagsIt->value().as_object());
