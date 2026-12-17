@@ -402,6 +402,24 @@ TEST_CASE("Lift: a read of a slot no instruction writes is refused", "[Decompile
     CHECK(decompiler.DecompileVanillaBytecode(bb.getBytecode()).resultCode != DecompileResult::Success);
 }
 
+TEST_CASE("Lift: an undefined read behind a constant branch is ignored", "[Decompiler][UndefinedSlot]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder bb{};
+    const uint32_t main = bb.beginFunction(1, false);
+    bb.emitABC(LOP_LOADB, 1, 0, 0);         // R1 = false
+    bb.emitAD(LOP_JUMPIF, 1, 1);            // never jumps to the junk arm
+    bb.emitABC(LOP_RETURN, 0, 2, 0);        // return the argument
+    bb.emitABC(LOP_CONCAT, 2, 0, 3);        // dead arm reads unwritten R3
+    bb.emitABC(LOP_RETURN, 2, 2, 0);
+    bb.endFunction(4, 0);
+    bb.setMainFunction(main);
+    bb.finalize();
+
+    const auto out = DecompileVanillaOrFail(bb.getBytecode());
+    INFO("decompile:\n" << out);
+    CHECK(CompilesOk(out));
+}
+
 TEST_CASE("Lift: an undefined read above a multret producer is refused", "[Decompiler][UndefinedSlot]") {
     std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/multret_undefined_read.luauc", std::ios::binary);
     REQUIRE(input);

@@ -213,6 +213,98 @@ static void RefuseUndefinedReads(const AnalyzedFunction &function) {
         }
         return true;
     };
+    // Only paths reachable under constant branch decisions matter: a junk arm behind a constant
+    // guard may read a slot no instruction writes, while the live program never enters it.
+    std::vector<uint8_t> reachable(function.basicBlocks.size(), 0);
+    boost::unordered_flat_map<const LiftedInstruction *, uint32_t> phiOwner;
+    if (!function.basicBlocks.empty()) {
+        auto truthy = [&](this const auto &self, const LiftedOperand &operand, int depth) -> std::optional<bool> {
+            if (depth > 32)
+                return std::nullopt;
+            if (operand.type == LiftedOperandType::ImmediateNil)
+                return false;
+            if (operand.type == LiftedOperandType::ImmediateBool)
+                return operand.value.imm.b;
+            if (operand.type == LiftedOperandType::ImmediateInteger || operand.type == LiftedOperandType::ImmediateConstant) {
+                if (operand.type == LiftedOperandType::ImmediateInteger)
+                    return true;
+                const auto &constant = function.lpLiftedFunction->lpDeserialized->constants[
+                    static_cast<size_t>(operand.value.imm.k)
+                ];
+                if (constant.kType == LUA_TNIL)
+                    return false;
+                if (constant.kType == LUA_TBOOLEAN)
+                    return std::get<bool>(constant.constantData);
+                if (constant.kType == LUA_TNUMBER || constant.kType == LUA_TSTRING)
+                    return true;
+                return std::nullopt;
+            }
+            if (operand.type != LiftedOperandType::Register)
+                return std::nullopt;
+            const auto *definition = function.GetDefinition(operand);
+            if (!definition || definition->operands.size() < 2)
+                return std::nullopt;
+            switch (definition->operation) {
+            case LiftedOperation::LOAD:
+            case LiftedOperation::LOADNJUMP:
+            case LiftedOperation::MOVE:
+                return self(definition->operands[1], depth + 1);
+            case LiftedOperation::NOT:
+                if (const auto value = self(definition->operands[1], depth + 1))
+                    return !*value;
+                return std::nullopt;
+            default:
+                return std::nullopt;
+            }
+        };
+        const auto branchTaken = [&](const BasicBlock &block) -> std::optional<bool> {
+            const auto *tail = block.lpTail;
+            if (!tail || (tail->operation != LiftedOperation::JUMPIF && tail->operation != LiftedOperation::JUMPIFNOT) || tail->operands.empty())
+                return std::nullopt;
+            const auto value = truthy(tail->operands[0], 0);
+            if (!value)
+                return std::nullopt;
+            return tail->operation == LiftedOperation::JUMPIF ? *value : !*value;
+        };
+        std::vector<uint32_t> pending{0};
+        reachable[0] = 1;
+        while (!pending.empty()) {
+            const uint32_t id = pending.back();
+            pending.pop_back();
+            if (id >= function.basicBlocks.size())
+                continue;
+            const auto &block = function.basicBlocks[id];
+            if (const auto taken = branchTaken(block); taken && block.successors.size() == 2 && block.lpTail && block.lpTail->operands.size() > 1) {
+                const auto *target = block.lpTail + static_cast<int32_t>(block.lpTail->operands[1].value.imm.n) + 1;
+                uint32_t takenId = UINT32_MAX, fallId = UINT32_MAX;
+                for (const uint32_t succ : block.successors) {
+                    if (succ >= function.basicBlocks.size())
+                        continue;
+                    if (function.basicBlocks[succ].lpHead == target)
+                        takenId = succ;
+                    if (function.basicBlocks[succ].lpHead == block.lpTail + 1)
+                        fallId = succ;
+                }
+                if (takenId != UINT32_MAX && fallId != UINT32_MAX) {
+                    const uint32_t next = *taken ? takenId : fallId;
+                    if (!reachable[next]) {
+                        reachable[next] = 1;
+                        pending.push_back(next);
+                    }
+                    continue;
+                }
+            }
+            for (const uint32_t succ : block.successors)
+                if (succ < reachable.size() && !reachable[succ]) {
+                    reachable[succ] = 1;
+                    pending.push_back(succ);
+                }
+        }
+        for (const auto &block : function.basicBlocks)
+            for (const auto &phi : block.phiNodes)
+                phiOwner.try_emplace(&phi, block.dwBlockId);
+    }
+
     std::vector<SSARef> work;
     for (const auto &[ref, _] : function.users)
         if (ref.regIndex >= parameters && !function.definitionMap.contains(ref))
@@ -228,9 +320,30 @@ static void RefuseUndefinedReads(const AnalyzedFunction &function) {
             continue;
         for (const auto *user : users->second) {
             if (user->operation == LiftedOperation::PHI) {
-                work.push_back({user->operands[0].value.reg, user->operands[0].ssaVersion});
+                bool liveInput = true;
+                if (const auto owner = phiOwner.find(user); owner != phiOwner.end() && owner->second < function.basicBlocks.size()) {
+                    const auto &block = function.basicBlocks[owner->second];
+                    liveInput = false;
+                    for (size_t input = 1; input < user->operands.size() && input - 1 < block.predecessors.size(); ++input) {
+                        const auto &operand = user->operands[input];
+                        if (operand.type != LiftedOperandType::Register || operand.value.reg != ref.regIndex || operand.ssaVersion != ref.version)
+                            continue;
+                        const uint32_t pred = block.predecessors[input - 1];
+                        if (pred < reachable.size() && reachable[pred]) {
+                            liveInput = true;
+                            break;
+                        }
+                    }
+                }
+                if (liveInput)
+                    work.push_back({user->operands[0].value.reg, user->operands[0].ssaVersion});
                 continue;
             }
+            const int32_t userBlock = user->instructionIndex >= 0 && static_cast<size_t>(user->instructionIndex) < blockOf.size()
+                                          ? blockOf[static_cast<size_t>(user->instructionIndex)]
+                                          : -1;
+            if (userBlock >= 0 && static_cast<size_t>(userBlock) < reachable.size() && !reachable[userBlock])
+                continue;
             int32_t start = -1;
             if ((user->operation == LiftedOperation::CALL || user->operation == LiftedOperation::CALLFB) && user->operands.size() > 2)
                 start = user->operands[0].value.reg + 1;
