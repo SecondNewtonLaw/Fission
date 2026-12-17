@@ -159,6 +159,44 @@ class ControlFlowTask {
 
 inline ControlFlowTask::FinalAwaiter ControlFlowTask::promise_type::final_suspend() const noexcept { return {}; }
 
+static std::optional<bool> ConstantOperandTruthy(const AnalyzedFunction &function, const LiftedOperand &operand, int depth) {
+    if (depth > 32)
+        return std::nullopt;
+    if (operand.type == LiftedOperandType::ImmediateNil)
+        return false;
+    if (operand.type == LiftedOperandType::ImmediateBool)
+        return operand.value.imm.b;
+    if (operand.type == LiftedOperandType::ImmediateInteger || operand.type == LiftedOperandType::ImmediateConstant) {
+        if (operand.type == LiftedOperandType::ImmediateInteger)
+            return true;
+        const auto &constant = function.lpLiftedFunction->lpDeserialized->constants[static_cast<size_t>(operand.value.imm.k)];
+        if (constant.kType == LUA_TNIL)
+            return false;
+        if (constant.kType == LUA_TBOOLEAN)
+            return std::get<bool>(constant.constantData);
+        if (constant.kType == LUA_TNUMBER || constant.kType == LUA_TSTRING)
+            return true;
+        return std::nullopt;
+    }
+    if (operand.type != LiftedOperandType::Register)
+        return std::nullopt;
+    const auto *definition = function.GetDefinition(operand);
+    if (!definition || definition->operands.size() < 2)
+        return std::nullopt;
+    switch (definition->operation) {
+    case LiftedOperation::LOAD:
+    case LiftedOperation::LOADNJUMP:
+    case LiftedOperation::MOVE:
+        return ConstantOperandTruthy(function, definition->operands[1], depth + 1);
+    case LiftedOperation::NOT:
+        if (const auto value = ConstantOperandTruthy(function, definition->operands[1], depth + 1))
+            return !*value;
+        return std::nullopt;
+    default:
+        return std::nullopt;
+    }
+}
+
 // A register above the parameters read with no reaching write holds whatever the stack held; the compiler never emits
 // one, so any instruction reading it, directly or through a merge with an unwritten arm, refuses the chunk.
 static void RefuseUndefinedReads(const AnalyzedFunction &function) {
@@ -218,50 +256,11 @@ static void RefuseUndefinedReads(const AnalyzedFunction &function) {
     std::vector<uint8_t> reachable(function.basicBlocks.size(), 0);
     boost::unordered_flat_map<const LiftedInstruction *, uint32_t> phiOwner;
     if (!function.basicBlocks.empty()) {
-        auto truthy = [&](this const auto &self, const LiftedOperand &operand, int depth) -> std::optional<bool> {
-            if (depth > 32)
-                return std::nullopt;
-            if (operand.type == LiftedOperandType::ImmediateNil)
-                return false;
-            if (operand.type == LiftedOperandType::ImmediateBool)
-                return operand.value.imm.b;
-            if (operand.type == LiftedOperandType::ImmediateInteger || operand.type == LiftedOperandType::ImmediateConstant) {
-                if (operand.type == LiftedOperandType::ImmediateInteger)
-                    return true;
-                const auto &constant = function.lpLiftedFunction->lpDeserialized->constants[
-                    static_cast<size_t>(operand.value.imm.k)
-                ];
-                if (constant.kType == LUA_TNIL)
-                    return false;
-                if (constant.kType == LUA_TBOOLEAN)
-                    return std::get<bool>(constant.constantData);
-                if (constant.kType == LUA_TNUMBER || constant.kType == LUA_TSTRING)
-                    return true;
-                return std::nullopt;
-            }
-            if (operand.type != LiftedOperandType::Register)
-                return std::nullopt;
-            const auto *definition = function.GetDefinition(operand);
-            if (!definition || definition->operands.size() < 2)
-                return std::nullopt;
-            switch (definition->operation) {
-            case LiftedOperation::LOAD:
-            case LiftedOperation::LOADNJUMP:
-            case LiftedOperation::MOVE:
-                return self(definition->operands[1], depth + 1);
-            case LiftedOperation::NOT:
-                if (const auto value = self(definition->operands[1], depth + 1))
-                    return !*value;
-                return std::nullopt;
-            default:
-                return std::nullopt;
-            }
-        };
         const auto branchTaken = [&](const BasicBlock &block) -> std::optional<bool> {
             const auto *tail = block.lpTail;
             if (!tail || (tail->operation != LiftedOperation::JUMPIF && tail->operation != LiftedOperation::JUMPIFNOT) || tail->operands.empty())
                 return std::nullopt;
-            const auto value = truthy(tail->operands[0], 0);
+            const auto value = ConstantOperandTruthy(function, tail->operands[0], 0);
             if (!value)
                 return std::nullopt;
             return tail->operation == LiftedOperation::JUMPIF ? *value : !*value;
