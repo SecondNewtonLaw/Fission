@@ -741,6 +741,22 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         if (!latch.lpTail || !header.lpHead || latch.lpTail < header.lpHead)
             return std::nullopt;
         const auto &instructions = func.lpLiftedFunction->instructions;
+        // A scrambled layout can put an inverted header test ahead of its exit, so the physical block after an
+        // unconditional latch is unrelated to the loop's continuation. A header test's arm that cannot reach the
+        // latch without re-entering the header is the real exit regardless of where the blocks were emitted.
+        if (header.bType == BlockType::LoopHeader && header.bTerminator == BlockTerminator::Conditional && header.successors.size() == 2) {
+            std::optional<uint32_t> candidate;
+            for (const uint32_t successor : header.successors) {
+                if (successor == latch.dwBlockId || successor == header.dwBlockId || reachesBefore(successor, latch.dwBlockId, header.dwBlockId))
+                    continue;
+                if (candidate && *candidate != successor)
+                    candidate.reset();
+                else if (!candidate)
+                    candidate = successor;
+            }
+            if (candidate)
+                return candidate;
+        }
         auto afterIndex = static_cast<size_t>(latch.lpTail - firstInstruction) + 1;
         // Luau threads a jump to the loop end through the forward JUMPs that follow it (the skip over an enclosing else)
         const auto exitAt = [&](size_t index) -> std::optional<uint32_t> {

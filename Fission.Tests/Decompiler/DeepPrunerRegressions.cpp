@@ -453,3 +453,57 @@ TEST_CASE("CFA: nested loops sharing a latch and header keep their outer repeat"
     REQUIRE(result.resultCode == DecompileResult::Success);
     integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "", "print(__integration_subject())");
 }
+
+
+TEST_CASE("CFA: inverted loop test before its exit keeps the real exit", "[Decompiler][CFA][Regression]") {
+    fuzz::EnableLuauFlags();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_LOADN, 1, 0);
+    builder.emitAD(LOP_LOADN, 2, 0);
+    builder.emitAD(LOP_LOADN, 5, 2);
+    const size_t entryJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t innerHeader = builder.emitLabel();
+    const size_t innerBodyJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFLT, 2, 0);
+    builder.emitAux(5);
+    const size_t innerExit = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 7, 10);
+    builder.emitABC(LOP_ADD, 2, 2, 7);
+    const size_t innerExitJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t outerHeader = builder.emitLabel();
+    const size_t outerBodyJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFLT, 1, 0);
+    builder.emitAux(5);
+    const size_t outerExitJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t outerBody = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 7, 1);
+    builder.emitABC(LOP_ADD, 1, 1, 7);
+    builder.emitAD(LOP_LOADN, 2, 0);
+    const size_t outerBodyJumpInner = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t innerBody = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 7, 1);
+    builder.emitABC(LOP_ADD, 2, 2, 7);
+    const size_t innerLatchJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t outerExit = builder.emitLabel();
+    builder.emitABC(LOP_RETURN, 2, 2, 0);
+    REQUIRE(builder.patchJumpD(entryJump, outerHeader));
+    REQUIRE(builder.patchJumpD(innerBodyJump, innerBody));
+    REQUIRE(builder.patchJumpD(innerExitJump, outerHeader));
+    REQUIRE(builder.patchJumpD(outerBodyJump, outerBody));
+    REQUIRE(builder.patchJumpD(outerExitJump, outerExit));
+    REQUIRE(builder.patchJumpD(outerBodyJumpInner, innerHeader));
+    REQUIRE(builder.patchJumpD(innerLatchJump, innerHeader));
+    builder.endFunction(8, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), DecompilerFlags::OmitFissionComments | DecompilerFlags::AutoNameVariables);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "", "print(__integration_subject())");
+}
