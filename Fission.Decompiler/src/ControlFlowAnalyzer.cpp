@@ -7837,6 +7837,232 @@ void ControlFlowAnalyzer::PruneUnreachable(AnalyzedFunction &func) {
         this->PruneUnreachable(f);
 }
 
+// Inserts an unconditional jump after `tailIndex`, shifting later instructions and every jump target that crosses it.
+static bool InsertJumpAfter(LiftedFunction &lifted, int32_t tailIndex, int32_t targetIndex) {
+    auto &instructions = lifted.instructions;
+    const int32_t oldSize = static_cast<int32_t>(instructions.size());
+    if (tailIndex < 0 || tailIndex >= oldSize || targetIndex < 0 || targetIndex >= oldSize)
+        return false;
+    struct JumpSite {
+        int32_t pc;
+        int32_t target;
+    };
+    std::vector<JumpSite> sites;
+    for (int32_t pc = 0; pc < oldSize; ++pc) {
+        const auto &instruction = instructions[pc];
+        const auto jump = ControlFlowAnalyzer::JumpOperand(instruction.operation);
+        if (!jump || instruction.operands.size() <= jump->first)
+            continue;
+        const int32_t target = JumpTargetOf(instruction, pc);
+        if (target >= 0 && target < oldSize)
+            sites.push_back({pc, target});
+    }
+    const int32_t at = tailIndex + 1;
+    const int32_t newTarget = targetIndex + (targetIndex >= at ? 1 : 0);
+    std::vector<int32_t> origin(static_cast<size_t>(oldSize) + 1);
+    for (int32_t i = 0; i <= oldSize; ++i)
+        origin[i] = i < at ? i : (i == at ? -1 : i - 1);
+    LiftedInstruction jump{};
+    jump.operation = LiftedOperation::JUMP;
+    jump.instructionIndex = at;
+    LiftedOperand offset{};
+    offset.type = LiftedOperandType::ImmediateInteger;
+    jump.operands.push_back(offset);
+    instructions.insert(instructions.begin() + at, std::move(jump));
+    for (const auto &site : sites) {
+        const int32_t pc = site.pc + (site.pc >= at ? 1 : 0);
+        const int32_t target = site.target + (site.target >= at ? 1 : 0);
+        PointJumpAt(instructions[pc], pc, target);
+    }
+    PointJumpAt(instructions[at], at, newTarget);
+    for (int32_t i = 0; i < oldSize + 1; ++i)
+        instructions[i].instructionIndex = i;
+    const auto insertMeta = [&](std::vector<int32_t> &table) {
+        if (table.size() == static_cast<size_t>(oldSize))
+            table.insert(table.begin() + at, -1);
+    };
+    insertMeta(lifted.inlineOrigin);
+    insertMeta(lifted.recoveredCallAt);
+    for (auto &[pc, reg] : lifted.upvalueCloses)
+        if (pc >= at)
+            ++pc;
+    if (lifted.lpDeserialized)
+        ReencodeLines(*lifted.lpDeserialized, origin, oldSize);
+    return true;
+}
+
+static bool RedirectBlockEdge(AnalyzedFunction &func, uint32_t fromId, uint32_t toId, uint32_t headerId) {
+    auto &blocks = func.basicBlocks;
+    if (fromId >= blocks.size() || toId >= blocks.size() || headerId >= blocks.size())
+        return false;
+    auto &from = blocks[fromId];
+    const auto &to = blocks[toId];
+    const auto &header = blocks[headerId];
+    if (!from.lpHead || !from.lpTail || !to.lpHead || !header.lpHead)
+        return false;
+    auto &instructions = func.lpLiftedFunction->instructions;
+    const int32_t tailPc = static_cast<int32_t>(from.lpTail - instructions.data());
+    const int32_t headerPc = static_cast<int32_t>(header.lpHead - instructions.data());
+    const auto jump = ControlFlowAnalyzer::JumpOperand(from.lpTail->operation);
+    if (jump && from.successors.size() >= 2) {
+        const int32_t targetPc = JumpTargetOf(*from.lpTail, tailPc);
+        if (targetPc == static_cast<int32_t>(to.lpHead - instructions.data())) {
+            PointJumpAt(*from.lpTail, tailPc, headerPc);
+            return true;
+        }
+        return InsertJumpAfter(*func.lpLiftedFunction, tailPc, headerPc);
+    }
+    if (from.lpTail->operation == LiftedOperation::JUMP) {
+        PointJumpAt(*from.lpTail, tailPc, headerPc);
+        return true;
+    }
+    return InsertJumpAfter(*func.lpLiftedFunction, tailPc, headerPc);
+}
+
+// A peeled loop copy can leave a duplicate body block outside the loop after its copied test folds
+// away. Redirect the copy's entry through the original loop header instead.
+static bool UnpeelCopiedLoopEntries(AnalyzedFunction &func) {
+    auto &blocks = func.basicBlocks;
+    if (blocks.empty())
+        return false;
+    const auto dominators = ImmediateDominators(func);
+    const DominatorIntervals intervals(dominators);
+    const auto dominates = [&](uint32_t ancestor, uint32_t block) { return intervals.Dominates(static_cast<int32_t>(ancestor), static_cast<int32_t>(block)); };
+    const auto same = [](const LiftedInstruction &a, const LiftedInstruction &b) {
+        if (a.operation != b.operation || a.operands.size() != b.operands.size())
+            return false;
+        for (size_t i = 0; i < a.operands.size(); ++i) {
+            const auto &x = a.operands[i], &y = b.operands[i];
+            if (x.type != y.type)
+                return false;
+            if (x.type == LiftedOperandType::Register) {
+                if (x.value.reg != y.value.reg)
+                    return false;
+            } else if (x.type == LiftedOperandType::ImmediateBool) {
+                if (x.value.imm.b != y.value.imm.b)
+                    return false;
+            } else if (x.type != LiftedOperandType::ImmediateNil && x.value.imm.u != y.value.imm.u)
+                return false;
+        }
+        return true;
+    };
+    const auto meaningful = [](const LiftedInstruction &instruction) {
+        return instruction.operation != LiftedOperation::NOP && instruction.operation != LiftedOperation::PHI;
+    };
+    const auto pureTail = [](const LiftedInstruction &instruction) {
+        return instruction.operation == LiftedOperation::NOP || instruction.operation == LiftedOperation::PHI || instruction.operation == LiftedOperation::LOAD ||
+               instruction.operation == LiftedOperation::MOVE;
+    };
+    const auto livePredecessors = [&](uint32_t id) {
+        std::vector<uint32_t> preds;
+        for (const uint32_t pred : blocks[id].predecessors)
+            if (pred < blocks.size() && pred != id && blocks[pred].bType != BlockType::Dead && blocks[pred].lpTail)
+                preds.push_back(pred);
+        return preds;
+    };
+    for (const auto &real : blocks) {
+        if (real.bType == BlockType::Dead || !real.lpHead || !real.lpTail || real.lpTail->operation == LiftedOperation::JUMP || real.lpTail->operation == LiftedOperation::LOADNJUMP ||
+            real.lpTail->operation == LiftedOperation::RETURN)
+            continue;
+        const auto realPreds = livePredecessors(real.dwBlockId);
+        if (realPreds.size() != 1)
+            continue;
+        const uint32_t headerId = realPreds.front();
+        auto &header = blocks[headerId];
+        if (header.bType == BlockType::Dead || !header.lpTail || header.bTerminator != BlockTerminator::Conditional || header.successors.size() != 2 ||
+            std::ranges::find(header.successors, real.dwBlockId) == header.successors.end())
+            continue;
+        // the header lies on a loop even when a peeled entry reaches its back edge before the header
+        bool headerOnCycle = false;
+        {
+            std::vector<uint8_t> seen(blocks.size(), 0);
+            std::vector<uint32_t> pending;
+            for (const uint32_t succ : header.successors)
+                if (succ < blocks.size() && succ != headerId && !seen[succ]) {
+                    seen[succ] = 1;
+                    pending.push_back(succ);
+                }
+            while (!pending.empty() && !headerOnCycle) {
+                const uint32_t current = pending.back();
+                pending.pop_back();
+                for (const uint32_t pred : livePredecessors(current))
+                    if (pred == headerId) {
+                        headerOnCycle = true;
+                        break;
+                    }
+                if (headerOnCycle)
+                    break;
+                for (const uint32_t next : blocks[current].successors)
+                    if (next < blocks.size() && next != headerId && !seen[next]) {
+                        seen[next] = 1;
+                        pending.push_back(next);
+                    }
+            }
+        }
+        if (!headerOnCycle)
+            continue;
+        for (const auto &copy : blocks) {
+            if (copy.dwBlockId == real.dwBlockId || copy.bType != BlockType::Standard || real.bType != BlockType::Standard || !copy.lpHead || !copy.lpTail ||
+                dominates(headerId, copy.dwBlockId))
+                continue;
+            const auto copyPreds = livePredecessors(copy.dwBlockId);
+            if (copyPreds.empty() || std::ranges::any_of(copyPreds, [&](uint32_t pred) { return dominates(headerId, pred); }))
+                continue;
+            // the peeled path must reach the real loop after its copied body runs once
+            {
+                std::vector<uint8_t> seen(blocks.size(), 0);
+                std::vector<uint32_t> pending{copy.dwBlockId};
+                seen[copy.dwBlockId] = 1;
+                bool reachesHeader = false;
+                while (!pending.empty() && !reachesHeader) {
+                    const uint32_t current = pending.back();
+                    pending.pop_back();
+                    for (const uint32_t next : blocks[current].successors) {
+                        if (next >= blocks.size())
+                            continue;
+                        if (next == headerId) {
+                            reachesHeader = true;
+                            break;
+                        }
+                        if (next != real.dwBlockId && next != copy.dwBlockId && !seen[next]) {
+                            seen[next] = 1;
+                            pending.push_back(next);
+                        }
+                    }
+                }
+                if (!reachesHeader)
+                    continue;
+            }
+            std::vector<const LiftedInstruction *> left, right;
+            for (const auto *i = copy.lpHead; i <= copy.lpTail; ++i)
+                if (meaningful(*i))
+                    left.push_back(i);
+            for (const auto *i = real.lpHead; i <= real.lpTail; ++i)
+                if (meaningful(*i))
+                    right.push_back(i);
+            const size_t common = std::min(left.size(), right.size());
+            if (common < 8)
+                continue;
+            bool equal = true;
+            for (size_t i = 0; i < common && equal; ++i)
+                equal = same(*left[i], *right[i]);
+            if (!equal)
+                continue;
+            const auto &longer = left.size() > right.size() ? left : right;
+            bool pureExtra = true;
+            for (size_t i = common; i < longer.size() && pureExtra; ++i)
+                pureExtra = pureTail(*longer[i]);
+            if (!pureExtra)
+                continue;
+            for (const uint32_t pred : copyPreds) {
+                if (RedirectBlockEdge(func, pred, copy.dwBlockId, headerId))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
 void ControlFlowAnalyzer::IdentifyStructures(AnalyzedFunction &func) {
     SetDebugFunction(func.lpLiftedFunction);
     const auto threadFlagTests = [&] {
@@ -7862,6 +8088,17 @@ void ControlFlowAnalyzer::IdentifyStructures(AnalyzedFunction &func) {
         }
         return false;
     };
+    const auto normalizePeeledAndEntries = [&] {
+        for (int round = 0; round < 64; ++round) {
+            if (!UnpeelCopiedLoopEntries(func))
+                break;
+            func.basicBlocks = PartitionBlocks(func.lpLiftedFunction);
+            LinkBasicBlocks(func.basicBlocks);
+            OptimiseGraphInternal(func.basicBlocks);
+            PruneUnreachableBlocks(func.basicBlocks);
+        }
+    };
+    normalizePeeledAndEntries();
     const auto runFlagThreadTests = [&] {
         const auto saved = func.lpLiftedFunction->instructions;
         const bool hadLayoutEdge = hasLayoutEdge();
