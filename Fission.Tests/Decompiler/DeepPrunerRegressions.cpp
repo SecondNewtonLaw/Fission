@@ -374,3 +374,82 @@ TEST_CASE("Decompiler: an unread dead write after a jump does not clobber a live
     CHECK(result.decompilationOutput.find("v1 = ") == std::string::npos);
     integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "", "local f=__integration_subject(); print(f(true), f(false))");
 }
+
+TEST_CASE("CFA: constant scratch guards and direct loop continues keep the loop", "[Decompiler][CFA][Regression]") {
+    fuzz::EnableLuauFlags();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitABC(LOP_LOADB, 5, 0, 0); // R5 = false
+    builder.emitABC(LOP_NOT, 6, 5, 0);   // R6 = true
+    builder.emitABC(LOP_NOT, 7, 6, 0);   // R7 = false, a guard branch on it is junk
+    builder.emitAD(LOP_LOADN, 1, 0);
+    builder.emitAD(LOP_LOADN, 2, 0);
+    builder.emitAD(LOP_LOADN, 3, 4);
+    const size_t loop = builder.emitLabel();
+    const size_t headerJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFNOTLT, 1, 0);
+    builder.emitAux(3);
+    builder.emitAD(LOP_LOADN, 4, 1);
+    builder.emitABC(LOP_ADD, 1, 1, 4);
+    const size_t guardJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIF, 7, 0);
+    builder.emitAD(LOP_LOADN, 4, 2);
+    const size_t continueJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFEQ, 1, 0);
+    builder.emitAux(4);
+    builder.emitABC(LOP_ADD, 2, 2, 1);
+    const size_t latchJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t exit = builder.emitLabel();
+    builder.emitABC(LOP_RETURN, 2, 2, 0);
+    REQUIRE(builder.patchJumpD(headerJump, exit));
+    REQUIRE(builder.patchJumpD(guardJump, loop));
+    REQUIRE(builder.patchJumpD(continueJump, loop));
+    REQUIRE(builder.patchJumpD(latchJump, loop));
+    builder.endFunction(8, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), DecompilerFlags::OmitFissionComments | DecompilerFlags::AutoNameVariables);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "", "print(__integration_subject())");
+}
+
+TEST_CASE("CFA: nested loops sharing a latch and header keep their outer repeat", "[Decompiler][CFA][Regression]") {
+    fuzz::EnableLuauFlags();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_LOADN, 1, 0);
+    builder.emitAD(LOP_LOADN, 2, 0);
+    builder.emitAD(LOP_LOADN, 3, 0);
+    const size_t outerHeader = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 4, 3);
+    const size_t outerExitJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFNOTLT, 1, 0);
+    builder.emitAux(4);
+    builder.emitAD(LOP_LOADN, 5, 1);
+    builder.emitABC(LOP_ADD, 1, 1, 5);
+    builder.emitAD(LOP_LOADN, 2, 0);
+    const size_t innerHeader = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 4, 3);
+    const size_t innerExitJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFNOTLT, 2, 0);
+    builder.emitAux(4);
+    builder.emitAD(LOP_LOADN, 5, 1);
+    builder.emitABC(LOP_ADD, 2, 2, 5);
+    builder.emitABC(LOP_ADD, 3, 3, 1);
+    const size_t innerLatchJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t exit = builder.emitLabel();
+    builder.emitABC(LOP_RETURN, 3, 2, 0);
+    REQUIRE(builder.patchJumpD(outerExitJump, exit));
+    REQUIRE(builder.patchJumpD(innerExitJump, outerHeader));
+    REQUIRE(builder.patchJumpD(innerLatchJump, innerHeader));
+    builder.endFunction(8, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), DecompilerFlags::OmitFissionComments | DecompilerFlags::AutoNameVariables);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "", "print(__integration_subject())");
+}
