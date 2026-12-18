@@ -4433,7 +4433,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
     };
     std::bitset<256> fixedRegisters;
     for (size_t reg = 0; reg < fixed.size(); ++reg)
-        if (fixed[reg])
+        if (fixed[reg] && !fixed[reg]->Lossy())
             fixedRegisters.set(reg);
     const auto testsFixed = [&](const BasicBlock &block) { return testsAmong(block, fixedRegisters); };
     const auto testsConstants = [&](const BasicBlock &block) {
