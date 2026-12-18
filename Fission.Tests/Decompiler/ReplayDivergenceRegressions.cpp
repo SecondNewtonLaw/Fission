@@ -660,7 +660,7 @@ TEST_CASE("Replay: a nested loop that never ends is not the exit of a shared-hea
     const auto result = fuzz::FullDecompile(source);
     REQUIRE(result.code == DecompileResult::Success);
     INFO(result.output);
-    CHECK(result.output.ends_with("        return 1\n    end\nend\n"));
+    CHECK(result.output.ends_with("until type(v0) ~= \"table\" or v0.x\n\nreturn 1\n"));
 }
 
 TEST_CASE("Replay: varargs and repeat-header arguments keep declarations in place", "[Decompiler][ReplayRegress][Semantics]") {

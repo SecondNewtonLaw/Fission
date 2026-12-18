@@ -3698,6 +3698,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 return unrendered;
             };
             if (visited.contains(currentBlockId)) {
+                // another arm already closed this loop; entering its header runs another iteration of the loop it heads
+                if (m_currentFunction->basicBlocks[currentBlockId].bType == BlockType::LoopHeader && appendLiftedWalk())
+                    break;
 
                 // every path into a shared break block runs its statements and leaves
                 if (m_currentFunction->basicBlocks[currentBlockId].bType == BlockType::Break) {
@@ -5006,7 +5009,16 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
             };
             // enclosing repeats whose bodies open with this one share its header, innermost first
             std::vector<SharedRepeat> sharedOuterRepeats;
-            if (isRepeatHeader && block.loopLatch && block.loopExit) {
+            std::optional<uint32_t> sharedInnerExit;
+            if (block.bTerminator == BlockTerminator::Conditional && block.loopLatch) {
+                for (const uint32_t successor : block.successors) {
+                    if (successor == currentBlockId || CanReach(successor, *block.loopLatch, currentBlockId, {currentBlockId}))
+                        continue;
+                    sharedInnerExit = successor;
+                    break;
+                }
+            }
+            if (block.loopLatch && block.loopExit) {
                 std::vector<SharedRepeat> candidates;
                 for (uint32_t predId : block.predecessors) {
                     if (predId == *block.loopLatch || predId >= m_currentFunction->basicBlocks.size())
@@ -5031,7 +5043,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     candidates.push_back(SharedRepeat{conditionId, predId, exit, false, {}});
                 }
                 std::ranges::sort(candidates, {}, &SharedRepeat::condition);
-                uint32_t from = *block.loopExit;
+                uint32_t from = sharedInnerExit.value_or(*block.loopExit);
                 for (size_t i = 0; i < candidates.size(); ++i) {
                     const auto &candidate = candidates[i];
                     if (!CanReach(from, candidate.condition, currentBlockId, {currentBlockId}))
@@ -5064,6 +5076,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             continue;
                         const uint32_t root = *block.loopExit;
                         if (root == predId || root == currentBlockId || root >= m_currentFunction->basicBlocks.size())
+                            continue;
+                        if (m_currentFunction->basicBlocks[root].bType == BlockType::Return)
                             continue;
                         boost::unordered_flat_map<uint32_t, uint8_t> state;
                         std::vector<uint32_t> reachable;
@@ -6224,6 +6238,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
 
                     if (block.loopExit.has_value())
                         exitIdx = block.loopExit.value();
+                    if (!sharedOuterRepeats.empty() && sharedInnerExit)
+                        exitIdx = *sharedInnerExit;
                     if (infiniteWhile) {
                         // A header with no test of its own still has a real exit when its body breaks out
                         // of it: the analyzer records that block as the loop exit, and the body's jumps to
@@ -6364,6 +6380,12 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         ++m_cfGraphEpoch;
                         whileNode->body = CreateBlock(bodyStmts);
                         nodes.push_back(whileNode);
+                        // the recursive body lift cached this header as a plain block; shared entries need the loop itself
+                        auto loopLift = Fission::MakeShared<BlockLift>();
+                        loopLift->block = currentBlockId;
+                        loopLift->next = InvalidBlockId;
+                        loopLift->statements.push_back(whileNode);
+                        m_blockLifts[currentBlockId] = std::move(loopLift);
                         compoundHandled = true;
                     } else if (block.bTerminator == BlockTerminator::Conditional && block.successors.size() == 2) {
                         const uint32_t armA = block.successors[0];
