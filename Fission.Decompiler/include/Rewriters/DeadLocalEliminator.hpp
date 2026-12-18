@@ -27,6 +27,7 @@ class DeadLocalEliminator : public ASTRewriter {
 
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         m_collected.clear();
+        m_firstStores.clear();
         m_nameIds.clear();
         ASTRewriter::Run(statements);
     }
@@ -113,6 +114,7 @@ class DeadLocalEliminator : public ASTRewriter {
         bool initializerReadsName = false;
     };
     boost::unordered_node_map<const Statement *, References> m_collected;
+    boost::unordered_node_map<const Statement *, NameIds> m_firstStores;
     // `local a, b = f(...)` redeclares its results; each stays read only if the call itself reads it
     template <typename Call> void RecordCallShadows(const std::shared_ptr<Call> &call, boost::unordered_flat_map<uint32_t, bool> &later) {
         if (!call || call->inlineCall || !call->bIsLocalDeclaration || call->rets.empty())
@@ -359,27 +361,35 @@ class DeadLocalEliminator : public ASTRewriter {
 
     // the locals `statement` stores into on every path through it before it reads them
     NameIds FirstStores(const std::shared_ptr<Statement> &statement) {
+        if (!statement)
+            return {};
+        if (const auto known = m_firstStores.find(statement.get()); known != m_firstStores.end())
+            return known->second;
+        const auto remember = [&](NameIds stored) {
+            m_firstStores.emplace(statement.get(), stored);
+            return stored;
+        };
         NameIds stored;
         if (const auto store = NodeCast<AssignmentStatementNode>(statement); store && store->nodeKind == ASTNodeKind::AssignmentStatement && store->extraLeft.empty()) {
             const auto id = NodeCast<IdentifierExpressionNode>(store->left);
             if (!id || !id->identifier || id->identifier->bIsGlobal)
-                return stored;
+                return remember(std::move(stored));
             NameIds read;
             CollectExpression(store->right, read);
             if (const auto name = Intern(id->identifier->name); !read.contains(name))
                 stored.insert(name);
-            return stored;
+            return remember(std::move(stored));
         }
         const auto branch = NodeCast<IfStatementNode>(statement);
         if (!branch || !branch->thenBranch || !branch->elseBranch)
-            return stored;
+            return remember(std::move(stored));
         NameIds tested;
         CollectExpression(branch->condition, tested);
         const auto first = FirstStores(branch->thenBranch->body), second = FirstStores(branch->elseBranch->body);
         for (const auto name : first)
             if (second.contains(name) && !tested.contains(name))
                 stored.insert(name);
-        return stored;
+        return remember(std::move(stored));
     }
 
     NameIds FirstStores(const std::vector<std::shared_ptr<Statement>> &body) {
