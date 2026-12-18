@@ -2073,8 +2073,13 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         const bool whileOnly = (header.dwBlockFlags & static_cast<uint32_t>(LoopBlockFlags::WhileLoop)) != 0 &&
                                (header.dwBlockFlags & static_cast<uint32_t>(LoopBlockFlags::RepeatUntilLoop | LoopBlockFlags::ForNumericLoop |
                                    LoopBlockFlags::ForGeneralLoop | LoopBlockFlags::ForGeneralLoop_Pairs | LoopBlockFlags::ForGeneralLoop_Indexed)) == 0;
+        const bool exitSharedByHeaderArm =
+            header.loopExit.has_value() && *header.loopExit < blocks.size() &&
+            std::ranges::any_of(
+                header.successors, [&](uint32_t succ) { return succ != *header.loopExit && std::ranges::contains(blocks[*header.loopExit].predecessors, succ); }
+            );
         const bool oldExitInside = header.loopExit.has_value() && *header.loopExit < blocks.size() && dominates(headerId, *header.loopExit) &&
-                                   reachesBefore(*header.loopExit, *header.loopLatch, headerId);
+                                   (reachesBefore(*header.loopExit, *header.loopLatch, headerId) || (!exitSharedByHeaderArm && inLoop(*header.loopExit)));
         const bool oldExitReturns = header.loopExit.has_value() && *header.loopExit < blocks.size() && blocks[*header.loopExit].bType == BlockType::Return;
         const bool oldExitLatch = header.loopExit.has_value() && *header.loopExit < blocks.size() && blocks[*header.loopExit].bType == BlockType::LoopLatch;
         if (header.loopExit.has_value() && *header.loopExit < blocks.size()) {
@@ -8456,7 +8461,8 @@ static bool UnpeelCopiedLoopEntries(AnalyzedFunction &func) {
             continue;
         const uint32_t headerId = livePreds[realId].front();
         auto &header = blocks[headerId];
-        if (header.bType != BlockType::LoopHeader || !header.lpTail || header.bTerminator != BlockTerminator::Conditional || header.successors.size() != 2 ||
+        if ((header.bType != BlockType::LoopHeader && header.bType != BlockType::IfHeader) || !header.lpTail ||
+            header.bTerminator != BlockTerminator::Conditional || header.successors.size() != 2 ||
             std::ranges::find(header.successors, realId) == header.successors.end() || !onCycle[headerId])
             continue;
         for (auto copyIt = std::lower_bound(copies.begin(), copies.end(), std::pair{*signatures[realId], uint32_t{0}});
