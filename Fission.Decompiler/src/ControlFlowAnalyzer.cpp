@@ -3761,8 +3761,11 @@ struct FoldValue {
     const std::string *text = nullptr;
     std::shared_ptr<const FoldTableShape> table{};
     double upper = 0;
+    enum class Special : uint8_t { None, NaN, PosInf, NegInf } special = Special::None;
     bool Truthy() const { return kind != Kind::Nil && kind != Kind::Falsy && (kind != Kind::Bool || boolean); }
     bool Lossy() const { return kind == Kind::Falsy || kind == Kind::Truthy || kind == Kind::Range; }
+    bool IsNaN() const { return kind == Kind::Number && (special == Special::NaN || Fission::IsNaNDouble(number)); }
+    bool IsFinite() const { return kind != Kind::Number || (special == Special::None && Fission::IsFiniteDouble(number)); }
     bool operator==(const FoldValue &other) const;
 };
 // a fresh table's whole contents: its array part with no holes, and its string-keyed fields
@@ -3783,13 +3786,177 @@ bool FoldValue::operator==(const FoldValue &other) const {
     case Kind::Bool:
         return boolean == other.boolean;
     case Kind::Number:
-        return number == other.number;
+        if (IsNaN() || other.IsNaN() || special != other.special)
+            return false;
+        return special == Special::None ? number == other.number : true;
     case Kind::String:
         return *text == *other.text;
     case Kind::Table:
         return table == other.table || (table && other.table && table->array == other.table->array && table->fields == other.table->fields);
     }
     return false;
+}
+
+static FoldValue MakeNaN() {
+    FoldValue out{FoldValue::Kind::Number, false, 0};
+    out.special = FoldValue::Special::NaN;
+    return out;
+}
+
+static FoldValue MakeInfinity(bool negative) {
+    FoldValue out{FoldValue::Kind::Number, false, 0};
+    out.special = negative ? FoldValue::Special::NegInf : FoldValue::Special::PosInf;
+    out.number = negative ? -Fission::InfinityDouble : Fission::InfinityDouble;
+    return out;
+}
+
+static FoldValue MakeNumber(double value) {
+    if (Fission::IsNaNDouble(value))
+        return MakeNaN();
+    if (!Fission::IsFiniteDouble(value))
+        return MakeInfinity((std::bit_cast<uint64_t>(value) >> 63) != 0);
+    FoldValue out{FoldValue::Kind::Number, false, value};
+    return out;
+}
+
+static bool IsInfinity(const FoldValue &value) {
+    return value.kind == FoldValue::Kind::Number && (value.special == FoldValue::Special::PosInf || value.special == FoldValue::Special::NegInf);
+}
+
+static bool IsNegative(const FoldValue &value) {
+    return value.special == FoldValue::Special::NegInf || ((std::bit_cast<uint64_t>(value.number) >> 63) != 0);
+}
+
+static std::optional<FoldValue> FoldArithmetic(LiftedOperation operation, const FoldValue &lhs, const FoldValue &rhs) {
+    if (lhs.kind != FoldValue::Kind::Number || rhs.kind != FoldValue::Kind::Number)
+        return std::nullopt;
+    const bool lhsNaN = lhs.IsNaN(), rhsNaN = rhs.IsNaN();
+    const bool lhsInf = IsInfinity(lhs), rhsInf = IsInfinity(rhs);
+    const auto add = [&]() -> FoldValue {
+        if (lhsNaN || rhsNaN)
+            return MakeNaN();
+        if (lhsInf && rhsInf)
+            return IsNegative(lhs) == IsNegative(rhs) ? MakeInfinity(IsNegative(lhs)) : MakeNaN();
+        if (lhsInf)
+            return lhs;
+        if (rhsInf)
+            return rhs;
+        return MakeNumber(lhs.number + rhs.number);
+    };
+    const auto sub = [&]() -> FoldValue {
+        if (lhsNaN || rhsNaN)
+            return MakeNaN();
+        if (lhsInf && rhsInf)
+            return IsNegative(lhs) != IsNegative(rhs) ? lhs : MakeNaN();
+        if (lhsInf)
+            return lhs;
+        if (rhsInf)
+            return MakeInfinity(!IsNegative(rhs));
+        return MakeNumber(lhs.number - rhs.number);
+    };
+    const auto mul = [&]() -> FoldValue {
+        if (lhsNaN || rhsNaN)
+            return MakeNaN();
+        if (lhsInf || rhsInf) {
+            if ((!lhsInf && lhs.number == 0) || (!rhsInf && rhs.number == 0))
+                return MakeNaN();
+            const bool negative = IsNegative(lhs) != IsNegative(rhs);
+            return MakeInfinity(negative);
+        }
+        return MakeNumber(lhs.number * rhs.number);
+    };
+    const auto div = [&]() -> FoldValue {
+        if (lhsNaN || rhsNaN)
+            return MakeNaN();
+        if (lhsInf && rhsInf)
+            return MakeNaN();
+        if (lhsInf)
+            return MakeInfinity(IsNegative(lhs) != IsNegative(rhs));
+        if (rhsInf) {
+            const double zero = IsNegative(lhs) != IsNegative(rhs) ? -0.0 : 0.0;
+            return MakeNumber(zero);
+        }
+        if (rhs.number == 0) {
+            if (lhs.number == 0)
+                return MakeNaN();
+            return MakeInfinity(IsNegative(lhs) != IsNegative(rhs));
+        }
+        return MakeNumber(lhs.number / rhs.number);
+    };
+    switch (operation) {
+    case LiftedOperation::ADD:
+    case LiftedOperation::ADDK:
+        return add();
+    case LiftedOperation::SUB:
+    case LiftedOperation::SUBK:
+    case LiftedOperation::SUBRK:
+        return sub();
+    case LiftedOperation::MUL:
+    case LiftedOperation::MULK:
+        return mul();
+    case LiftedOperation::DIV:
+    case LiftedOperation::DIVK:
+    case LiftedOperation::DIVRK:
+        return div();
+    case LiftedOperation::MOD:
+    case LiftedOperation::MODK: {
+        if (lhsNaN || rhsNaN || lhsInf || rhsInf || rhs.number == 0)
+            return MakeNaN();
+        return MakeNumber(lhs.number - std::floor(lhs.number / rhs.number) * rhs.number);
+    }
+    case LiftedOperation::IDIV:
+    case LiftedOperation::IDIVK: {
+        const auto quotient = div();
+        if (quotient.IsNaN() || IsInfinity(quotient))
+            return quotient;
+        return MakeNumber(std::floor(quotient.number));
+    }
+    case LiftedOperation::POW:
+    case LiftedOperation::POWK: {
+        if (rhsNaN || rhs.number == 0)
+            return MakeNumber(1.0);
+        if (lhsNaN)
+            return MakeNaN();
+        if (!lhsInf && lhs.number == 1.0)
+            return MakeNumber(1.0);
+        if (!rhsInf && rhs.number == 0.0)
+            return MakeNumber(1.0);
+        if (lhsInf || rhsInf) {
+            if (!lhsInf && lhs.number == -1.0)
+                return MakeNumber(1.0);
+            if (!lhsInf) {
+                const double magnitude = std::abs(lhs.number);
+                const bool reciprocal = rhs.special == FoldValue::Special::NegInf || (!rhsInf && rhs.number < 0);
+                if (magnitude > 1.0)
+                    return reciprocal ? MakeNumber(0.0) : MakeInfinity(false);
+                if (magnitude < 1.0)
+                    return reciprocal ? MakeInfinity(false) : MakeNumber(0.0);
+                return MakeNaN();
+            }
+            if (lhsInf && !rhsInf) {
+                const bool reciprocal = rhs.number < 0;
+                if (reciprocal)
+                    return MakeNumber(0.0);
+                const bool odd = std::floor(rhs.number) == rhs.number && std::fmod(rhs.number, 2.0) != 0.0;
+                return MakeInfinity(odd && IsNegative(lhs));
+            }
+            return MakeNaN();
+        }
+        return MakeNumber(std::pow(lhs.number, rhs.number));
+    }
+    default:
+        return std::nullopt;
+    }
+}
+
+static FoldValue FoldNegate(const FoldValue &value) {
+    if (value.IsNaN())
+        return MakeNaN();
+    if (value.special == FoldValue::Special::PosInf)
+        return MakeInfinity(true);
+    if (value.special == FoldValue::Special::NegInf)
+        return MakeInfinity(false);
+    return MakeNumber(-value.number);
 }
 
 
@@ -4109,13 +4276,13 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         case LiftedOperandType::ImmediateBool:
             return Value{Value::Kind::Bool, operand.value.imm.b};
         case LiftedOperandType::ImmediateInteger:
-            return Value{Value::Kind::Number, false, static_cast<double>(operand.value.imm.n)};
+            return MakeNumber(static_cast<double>(operand.value.imm.n));
         case LiftedOperandType::ImmediateConstant:
             if (operand.value.imm.k >= 0 && static_cast<size_t>(operand.value.imm.k) < constants.size())
             {
                 const auto &data = constants[operand.value.imm.k].constantData;
                 if (const auto *number = std::get_if<LuauNumber>(&data))
-                    return Value{Value::Kind::Number, false, *number};
+                    return MakeNumber(*number);
                 if (const auto *text = std::get_if<LuauString>(&data))
                     return Value{Value::Kind::String, false, 0, text};
                 const auto &constant = constants[operand.value.imm.k];
@@ -4136,7 +4303,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         if (const auto *flag = std::get_if<bool>(&*frozen[index]))
             return Value{Value::Kind::Bool, *flag};
         if (const auto *number = std::get_if<double>(&*frozen[index]))
-            return Value{Value::Kind::Number, false, *number};
+            return MakeNumber(*number);
         if (const auto *text = std::get_if<std::string>(&*frozen[index]))
             return Value{Value::Kind::String, false, 0, text};
         return Value{Value::Kind::Nil};
@@ -4236,7 +4403,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             return fixed[operand.value.reg];
         };
         const auto numberSpan = [](const Value &value) -> std::optional<std::pair<double, double>> {
-            if (value.kind == Value::Kind::Number)
+            if (value.kind == Value::Kind::Number && value.IsFinite())
                 return std::pair{value.number, value.number};
             if (value.kind == Value::Kind::Range)
                 return std::pair{value.number, value.upper};
@@ -4416,15 +4583,12 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             case LiftedOperation::MULK:
             case LiftedOperation::SUBRK: {
                 const auto lhs = operand(1), rhs = operand(2);
-                if (!lhs || !rhs || lhs->kind != Value::Kind::Number || rhs->kind != Value::Kind::Number)
+                if (!lhs || !rhs)
                     return std::nullopt;
-                const auto operation = inst->operation;
-                const double value = operation == LiftedOperation::ADD || operation == LiftedOperation::ADDK ? lhs->number + rhs->number
-                                     : operation == LiftedOperation::MUL || operation == LiftedOperation::MULK ? lhs->number * rhs->number
-                                                                                                                : lhs->number - rhs->number;
-                if (!Fission::IsFiniteDouble(value))
+                const auto result = FoldArithmetic(inst->operation, *lhs, *rhs);
+                if (!result || !result->IsFinite())
                     return std::nullopt;
-                return Value{Value::Kind::Number, false, value};
+                return *result;
             }
             default:
                 return std::nullopt;
@@ -4637,7 +4801,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         if (!a.Truthy() || !b.Truthy())
             return std::nullopt;
         const auto span = [](const Value &v) -> std::optional<std::pair<double, double>> {
-            if (v.kind == Value::Kind::Number && !std::isnan(v.number))
+            if (v.kind == Value::Kind::Number && !v.IsNaN())
                 return std::pair{v.number, v.number};
             if (v.kind == Value::Kind::Range)
                 return std::pair{v.number, v.upper};
@@ -4674,7 +4838,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             const auto &value = found->second;
             if (value.kind == Value::Kind::String && value.text)
                 text += *value.text;
-            else if (value.kind == Value::Kind::Number && std::abs(value.number) < 1e14 && value.number == std::trunc(value.number) &&
+            else if (value.kind == Value::Kind::Number && value.IsFinite() && std::abs(value.number) < 1e14 && value.number == std::trunc(value.number) &&
                      !(value.number == 0 && std::signbit(value.number)))
                 text += std::to_string(static_cast<int64_t>(value.number));
             else
@@ -4821,15 +4985,6 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         case LiftedOperation::ADDK:
         case LiftedOperation::SUBK:
         case LiftedOperation::MULK:
-            if (ops.size() >= 3) {
-                const auto lhs = read(state, ops[1]), rhs = read(state, ops[2]);
-                if (lhs && rhs && lhs->kind == Value::Kind::Number && rhs->kind == Value::Kind::Number) {
-                    const bool add = operation == LiftedOperation::ADD || operation == LiftedOperation::ADDK;
-                    const bool sub = operation == LiftedOperation::SUB || operation == LiftedOperation::SUBK;
-                    result = Value{Value::Kind::Number, false, add ? lhs->number + rhs->number : sub ? lhs->number - rhs->number : lhs->number * rhs->number};
-                }
-            }
-            break;
         case LiftedOperation::DIV:
         case LiftedOperation::MOD:
         case LiftedOperation::POW:
@@ -4842,45 +4997,13 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         case LiftedOperation::DIVRK:
             if (ops.size() >= 3) {
                 const auto lhs = read(state, ops[1]), rhs = read(state, ops[2]);
-                if (!lhs || !rhs || lhs->kind != Value::Kind::Number || rhs->kind != Value::Kind::Number)
-                    break;
-                const double a = lhs->number, b = rhs->number;
-                double value = 0;
-                switch (operation) {
-                case LiftedOperation::DIV:
-                case LiftedOperation::DIVK:
-                case LiftedOperation::DIVRK:
-                    value = a / b;
-                    break;
-                case LiftedOperation::MOD:
-                case LiftedOperation::MODK:
-                    value = a - std::floor(a / b) * b;
-                    break;
-                case LiftedOperation::IDIV:
-                case LiftedOperation::IDIVK:
-                    value = std::floor(a / b);
-                    break;
-                case LiftedOperation::SUBRK:
-                    value = a - b;
-                    break;
-                default:
-                    value = std::pow(a, b);
-                    break;
-                }
-#ifdef __FAST_MATH__
-                const bool divides = operation != LiftedOperation::POW && operation != LiftedOperation::POWK && operation != LiftedOperation::SUBRK;
-                // what the VM does past infinities and NaN a fast-math build cannot model
-                if ((!divides || b != 0) && Fission::IsFiniteDouble(a) && Fission::IsFiniteDouble(b) && Fission::IsFiniteDouble(value))
-                    result = Value{Value::Kind::Number, false, value};
-#else
-                result = Value{Value::Kind::Number, false, value};
-#endif
+                if (lhs && rhs)
+                    result = FoldArithmetic(operation, *lhs, *rhs);
             }
             break;
         case LiftedOperation::MINUS:
-            if (const auto value = ops.size() >= 2 ? read(state, ops[1]) : std::nullopt;
-                value && value->kind == Value::Kind::Number && Fission::IsFiniteDouble(value->number))
-                result = Value{Value::Kind::Number, false, -value->number};
+            if (const auto value = ops.size() >= 2 ? read(state, ops[1]) : std::nullopt; value && value->kind == Value::Kind::Number)
+                result = FoldNegate(*value);
             break;
         case LiftedOperation::NEWTABLE:
             result = Value{Value::Kind::Table, false, 0, nullptr, std::make_shared<FoldTableShape>()};
@@ -5055,7 +5178,8 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             if (ops.size() < 4 || ops[3].type != LiftedOperandType::ImmediateBool)
                 return std::nullopt;
             const auto lhs = loose(state, ops[0]), rhs = immediate(ops[2]);
-            if (lhs && rhs && lhs->kind == Value::Kind::Range && rhs->kind == Value::Kind::Number && (rhs->number < lhs->number || rhs->number > lhs->upper))
+            if (lhs && rhs && lhs->kind == Value::Kind::Range && rhs->kind == Value::Kind::Number && !rhs->IsNaN() &&
+                (rhs->number < lhs->number || rhs->number > lhs->upper))
                 return ops[3].value.imm.b;
             return lhs && rhs && !lhs->Lossy() ? std::optional{(*lhs == *rhs) != ops[3].value.imm.b} : std::nullopt;
         }
@@ -5066,7 +5190,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
             return std::nullopt;
         if (lhs->Lossy() || rhs->Lossy()) {
             const auto span = [](const Value &v) -> std::optional<std::pair<double, double>> {
-                if (v.kind == Value::Kind::Number && !std::isnan(v.number))
+                if (v.kind == Value::Kind::Number && !v.IsNaN())
                     return std::pair{v.number, v.number};
                 if (v.kind == Value::Kind::Range)
                     return std::pair{v.number, v.upper};
@@ -5110,9 +5234,10 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         }
         if (lhs->kind != Value::Kind::Number || rhs->kind != Value::Kind::Number)
             return std::nullopt;
+        const bool unordered = lhs->IsNaN() || rhs->IsNaN();
         if (branch->operation == LiftedOperation::JUMPIFLT || branch->operation == LiftedOperation::JUMPIFNOTLT)
-            return (lhs->number < rhs->number) == (branch->operation == LiftedOperation::JUMPIFLT);
-        return (lhs->number <= rhs->number) == (branch->operation == LiftedOperation::JUMPIFLE);
+            return (!unordered && lhs->number < rhs->number) == (branch->operation == LiftedOperation::JUMPIFLT);
+        return (!unordered && lhs->number <= rhs->number) == (branch->operation == LiftedOperation::JUMPIFLE);
     };
 
     // `reg == K` holds along one edge of an equality test against a constant: numbers, strings, booleans and nil compare raw
@@ -5368,7 +5493,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
                     const uint8_t base = ops[0].value.reg;
                     const auto counter = [&](uint8_t reg) -> std::optional<double> {
                         const auto found = frame.find(reg);
-                        return found != frame.end() && found->second.kind == Value::Kind::Number && !std::isnan(found->second.number)
+                        return found != frame.end() && found->second.kind == Value::Kind::Number && !found->second.IsNaN()
                                    ? std::optional{found->second.number}
                                    : std::nullopt;
                     };
@@ -5393,7 +5518,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
                         return std::nullopt;
                     const auto value = read(frame, ops[0]);
                     if (!value || value->Lossy() || value->kind == Value::Kind::Table ||
-                        (value->kind == Value::Kind::Number && !Fission::IsFiniteDouble(value->number)))
+                        (value->kind == Value::Kind::Number && !value->IsFinite()))
                         return std::nullopt;
                     return value;
                 }
@@ -5441,7 +5566,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         const uint8_t base = tail->operands[0].value.reg;
         const auto number = [&](uint8_t reg) -> std::optional<double> {
             const auto found = state.find(reg);
-            return found != state.end() && found->second.kind == Value::Kind::Number && !std::isnan(found->second.number) ? std::optional{found->second.number}
+            return found != state.end() && found->second.kind == Value::Kind::Number && !found->second.IsNaN() ? std::optional{found->second.number}
                                                                                                                        : std::nullopt;
         };
         const auto limit = number(base), increment = number(base + 1);
@@ -5648,7 +5773,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
                 const auto exact = [&](const LiftedOperand &operand) -> std::optional<Value> {
                     const auto found = operand.type == LiftedOperandType::Register ? out.find(operand.value.reg) : out.end();
                     if (found == out.end() || found->second.Lossy() || found->second.kind == Value::Kind::Table ||
-                        (found->second.kind == Value::Kind::Number && std::isnan(found->second.number)))
+                        (found->second.kind == Value::Kind::Number && found->second.IsNaN()))
                         return std::nullopt;
                     return found->second;
                 };
@@ -5971,7 +6096,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
                     const uint8_t base = tail->operands[0].value.reg;
                     const auto number = [&](uint8_t reg) -> std::optional<double> {
                         const auto found = out.find(reg);
-                        return found != out.end() && found->second.kind == Value::Kind::Number && !std::isnan(found->second.number) ? std::optional{found->second.number}
+                        return found != out.end() && found->second.kind == Value::Kind::Number && !found->second.IsNaN() ? std::optional{found->second.number}
                                                                                                                                  : std::nullopt;
                     };
                     const auto limit = number(base), increment = number(base + 1);

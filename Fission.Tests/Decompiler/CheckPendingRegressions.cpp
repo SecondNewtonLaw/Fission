@@ -8256,3 +8256,39 @@ TEST_CASE("An arithmetic loop carried value tested after the loop is not a survi
     }
     CHECK(result.decompilationOutput.find("while true") == std::string::npos);
 }
+
+
+TEST_CASE("A non-finite arithmetic test is decided instead of left as a branch", "[Decompiler][CFA][Semantics]") {
+    fuzz::EnableLuauFlags();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_LOADN, 1, 0);
+    builder.emitAD(LOP_LOADN, 2, 5);
+    builder.emitABC(LOP_DIV, 3, 2, 1);
+    builder.emitABC(LOP_MOD, 4, 2, 3);
+    const size_t equalJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFEQ, 4, 0);
+    builder.emitAux(4);
+    builder.emitABC(LOP_RETURN, 2, 2, 0);
+    const size_t notEqualArm = builder.emitLabel();
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+    REQUIRE(builder.patchJumpD(equalJump, notEqualArm));
+    builder.endFunction(5, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+
+    const auto flags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes | DecompilerFlags::OmitFissionComments;
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), DecompilerSettings{flags});
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    const Luau::CompileOptions options{2, 1};
+    const auto decompiled = Luau::compile(result.decompilationOutput, options);
+    const auto prelude = Luau::compile("", options);
+    const auto original = fuzz::RunLuauTrace(builder.getBytecode(), prelude);
+    const auto actual = fuzz::RunLuauTrace(decompiled, prelude);
+    REQUIRE(original.status == fuzz::SemTrace::Status::Ok);
+    CHECK(actual.status == original.status);
+    CHECK(actual.trace == original.trace);
+    CHECK(result.decompilationOutput.find("if ") == std::string::npos);
+}
