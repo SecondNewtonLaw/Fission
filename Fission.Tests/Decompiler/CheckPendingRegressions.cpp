@@ -8017,3 +8017,13 @@ TEST_CASE("A numeric-for control local shadows an enclosing same-named local", "
     CHECK(decompiled.status == original.status);
     CHECK(decompiled.trace == original.trace);
 }
+
+TEST_CASE("Duplicate inlined helper bodies are not peeled loop entries", "[Decompiler][CFA][Semantics]") {
+    const std::string source = "local function helper(x, y)\n    if x > y then\n        return x - y, y + 1\n    end\n    return x + y, y - 1\nend\n"
+                               "local function run(a, b)\n    a = (a + helper(b, 2)) % 97\n    for i = 1, 3 do\n        b = (b * 3 + helper(a, i)) % 97\n    end\n"
+                               "    for i = 1, 2 do\n        a = (a * 5 + helper(b, i)) % 97\n    end\n    return a, b\nend\n"
+                               "print(run(1, 2), run(7, 9))";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::OmitFissionComments;
+    INFO(DecompileWith(source, 2, 1, flags));
+    CheckTraceWith(source, 2, 1, flags);
+}

@@ -8175,7 +8175,7 @@ static bool UnpeelCopiedLoopEntries(AnalyzedFunction &func) {
                             reachesHeader = true;
                             break;
                         }
-                        if (next != real.dwBlockId && next != copy.dwBlockId && !dominates(headerId, next) && !seen[next]) {
+                        if (next != real.dwBlockId && next != copy.dwBlockId && !dominates(headerId, next) && dominates(copy.dwBlockId, next) && !seen[next]) {
                             seen[next] = 1;
                             pending.push_back(next);
                         }
