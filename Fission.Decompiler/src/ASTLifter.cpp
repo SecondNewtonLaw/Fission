@@ -8198,9 +8198,25 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             for (const auto &capture : captureActions)
                 fnDecl->capturedNames.insert(capture.upName);
             auto &shared = m_sharedClosures[constantIndex];
+            const auto sharedClosureName = [&](const std::string &base) {
+                if (!m_definedRegisters.contains(inst.operands[0].value.reg))
+                    return base;
+                std::string name = std::format("{}_2", base);
+                const auto occupied = [&](const std::string &candidate) {
+                    return m_currentFunction->enclosingNames.contains(candidate) || m_globalNames.contains(candidate) ||
+                           std::ranges::any_of(m_currentFunction->variableNames, [&](const auto &entry) { return entry.second == candidate; }) ||
+                           std::ranges::any_of(m_currentFunction->ssaOverrides, [&](const auto &entry) { return entry.second == candidate; }) ||
+                           std::ranges::any_of(m_currentFunction->globalRegNames, [&](const auto &entry) { return entry.second == candidate; }) ||
+                           std::ranges::any_of(m_currentFunction->upvalueNames, [&](const auto &entry) { return entry.second == candidate; });
+                };
+                for (size_t suffix = 2; occupied(name); ++suffix)
+                    name = std::format("{}_{}", base, suffix);
+                return name;
+            };
             if (duplicatedFunction->nups == 0 && shared.count > 1) {
                 if (!shared.declaration) {
-                    shared.name = funcName;
+                    shared.name = sharedClosureName(funcName);
+                    fnDecl->functionName = shared.name;
                     shared.declaration = fnDecl;
                 }
                 const auto &output = inst.operands[0];
@@ -8218,7 +8234,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             }
             if (duplicatedFunction->nups > 0 && shared.count > 1 && shared.sameCaptures) {
                 if (shared.name.empty())
-                    shared.name = funcName;
+                    shared.name = sharedClosureName(funcName);
                 fnDecl->bAnonymousInline = true;
                 fnDecl->bIsLocalDeclaration = false;
                 const auto cache = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(shared.name));
