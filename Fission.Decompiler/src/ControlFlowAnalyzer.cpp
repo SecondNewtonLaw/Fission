@@ -8160,14 +8160,17 @@ static bool UnpeelCopiedLoopEntries(AnalyzedFunction &func) {
                 while (!pending.empty() && !reachesHeader) {
                     const uint32_t current = pending.back();
                     pending.pop_back();
+                    // exiting another loop's latch is not a peeled entry into this loop
+                    if (std::ranges::any_of(blocks[current].successors, [&](uint32_t next) { return next < blocks.size() && dominates(next, current); }))
+                        continue;
                     for (const uint32_t next : blocks[current].successors) {
-                        if (next >= blocks.size())
+                        if (next >= blocks.size() || dominates(next, current))
                             continue;
                         if (next == headerId) {
                             reachesHeader = true;
                             break;
                         }
-                        if (next != real.dwBlockId && next != copy.dwBlockId && !seen[next]) {
+                        if (next != real.dwBlockId && next != copy.dwBlockId && !dominates(headerId, next) && !seen[next]) {
                             seen[next] = 1;
                             pending.push_back(next);
                         }

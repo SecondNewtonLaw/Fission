@@ -667,3 +667,24 @@ TEST_CASE("CFA: a loop with chained conditional back-edges keeps its exit", "[De
         builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "", "local f = __integration_subject(); print(f(0))"
     );
 }
+
+TEST_CASE("CFA: sequential identical loops keep their own entries", "[Decompiler][CFA][Regression]") {
+    fuzz::EnableLuauFlags();
+    const auto source = R"LUAU(
+local out = {}
+for i = 0, 31 do
+    out[i] = string.char(i) .. string.format("%03d", i)
+end
+for i = 127, 255 do
+    out[i] = string.char(i) .. string.format("%03d", i)
+end
+return #out .. ":" .. out[0] .. ":" .. out[127]
+)LUAU";
+    const Luau::CompileOptions options{1, 2};
+    const auto bytecode = Luau::compile(source, options);
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OmitFissionComments | DecompilerFlags::AutoNameVariables);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    integration_test::CheckOutput(bytecode, result.decompilationOutput, options, "", "print(__integration_subject())");
+}
