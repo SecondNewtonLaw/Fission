@@ -793,7 +793,7 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                 else if (!candidate)
                     candidate = successor;
             }
-            if (candidate && (!layoutExit || reachesBefore(*candidate, *layoutExit, header.dwBlockId)))
+            if (candidate && layoutExit && reachesBefore(*candidate, *layoutExit, header.dwBlockId))
                 return candidate;
         }
         return layoutExit;
