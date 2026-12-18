@@ -2813,6 +2813,12 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
     // An inlined body whose own lines were all overwritten by nested inlined calls leaves no source origin behind.
     // Once those nested calls are rebuilt, match an enclosing callee that names one of them in its recovered calls.
     if (map.hasLineInfo && std::ranges::any_of(function.recoveredCallAt, [](int32_t call) { return call >= 0; })) {
+        int32_t currentSource = -1;
+        for (int32_t index = 0; index < static_cast<int32_t>(map.sources.size()); ++index)
+            if (map.sources[index].function == function.lpDeserialized) {
+                currentSource = index;
+                break;
+            }
         auto &built = cache ? *cache : cache.emplace(BuildRecoveryCache(analyzed));
         for (int32_t pc = 0; pc < size;) {
             const int32_t call = pc < static_cast<int32_t>(function.recoveredCallAt.size()) ? function.recoveredCallAt[pc] : -1;
@@ -2823,10 +2829,14 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
             const int32_t inner = call < static_cast<int32_t>(function.recoveredCalls.size()) ? function.recoveredCalls[call] : -1;
             bool found = false;
             for (int32_t source = 0; inner >= 0 && source < static_cast<int32_t>(map.sources.size()) && !found; ++source) {
-                if (source == inner || map.sources[source].function == function.lpDeserialized)
+                if (source == inner || map.sources[source].function == function.lpDeserialized || currentSource < 0)
                     continue;
                 const auto &span = map.sources[source];
-                if (!(span.lastLine < span.firstLine || (span.lastLine == span.firstLine && !span.oneLine)))
+                const auto &currentSpan = map.sources[currentSource];
+                const bool lexicallyInside = span.parent == currentSource ||
+                                             (currentSpan.firstLine >= 0 && currentSpan.lastLine >= currentSpan.firstLine &&
+                                              currentSpan.firstLine <= span.firstLine && span.lastLine <= currentSpan.lastLine);
+                if (!lexicallyInside || !(span.lastLine < span.firstLine || (span.lastLine == span.firstLine && !span.oneLine)))
                     continue;
                 const auto lifted = map.lifted.find(span.function);
                 if (lifted == map.lifted.end() || !std::ranges::contains(lifted->second->recoveredCalls, inner))

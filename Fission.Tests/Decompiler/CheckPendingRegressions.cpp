@@ -956,6 +956,17 @@ TEST_CASE("An inlined body whose lines all belong to nested inlined calls is rec
     CHECK(std::regex_search(output, std::regex(R"(read\(\{\}\))")));
     CheckTraceWith(source, 2, 1, flags);
 }
+TEST_CASE("Inlined helpers in sibling functions do not recover the sibling body", "[Decompiler][CheckPending][Semantics]") {
+    const std::string source =
+        "local Expr = {}\nlocal function wrap(v)\n    if type(v) == \"table\" then return v end\n    return setmetatable({ value = v }, Expr)\nend\n"
+        "local function node(kind, a, b)\n    return setmetatable({ kind = kind, a = a, b = b }, Expr)\nend\n"
+        "function Expr.__add(x, y) return node(\"add\", wrap(x), wrap(y)) end\n"
+        "function Expr.__sub(x, y) return node(\"sub\", wrap(x), wrap(y)) end\n"
+        "local r = Expr.__sub(2, 3)\nprint(r.kind, r.a.value, r.b.value)\n";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    INFO(DecompileWith(source, 2, 1, flags));
+    CheckTraceWith(source, 2, 1, flags);
+}
 TEST_CASE("A bracketed string index keeps its own object register", "[Decompiler][CheckPending][Roundtrip]") {
     const std::string bracketed = "local state, api = { on = true }, { fill = function(a, b, c) print(a, b, c) end }\n"
                                   "local function step()\n    if state[\"on\"] then\n        api[\"fill\"](state[\"on\"], 0, 0)\n    end\nend\nlocal function reset() state = { on = false } end\nstep()\nreset()\nstep()";
