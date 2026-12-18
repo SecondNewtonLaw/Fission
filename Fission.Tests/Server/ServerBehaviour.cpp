@@ -218,6 +218,13 @@ TEST_CASE("Server: type inference is enabled by default", "[Server][Decompile][I
     CheckResponse(res, bytecode);
     CHECK(Contains(res.body, "a: number"));
     CHECK(Contains(res.body, "b: number"));
+    const auto flagged = Handle(
+        "POST", "/decompile",
+        DecompileBody(Base64Encode(bytecode), ",\"flags\":{\"omitFissionComments\":true,\"autoNameVariables\":true}")
+    );
+    CheckResponse(flagged, bytecode);
+    CHECK(Contains(flagged.body, "a: number"));
+    CHECK(Contains(flagged.body, "b: number"));
 }
 
 // A remote client must not be able to make the server touch its filesystem: the flags that write

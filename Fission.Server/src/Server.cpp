@@ -185,11 +185,15 @@ namespace {
     }
 
     DecompilerFlags FlagsFromJson(const json::object &flags) {
-        DecompilerFlags result = static_cast<DecompilerFlags>(0);
+        DecompilerFlags result = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes;
         auto setFlag = [&](const char *key, DecompilerFlags flag) {
             auto it = flags.find(key);
-            if (it != flags.end() && it->value().is_bool() && it->value().as_bool())
+            if (it == flags.end() || !it->value().is_bool())
+                return;
+            if (it->value().as_bool())
                 result |= flag;
+            else
+                result &= ~flag;
         };
         setFlag("printIR", DecompilerFlags::PrintIR);
         setFlag("writeIRToFile", DecompilerFlags::WriteIRToFile);
