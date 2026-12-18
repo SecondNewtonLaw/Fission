@@ -8129,3 +8129,130 @@ TEST_CASE("A dispatcher arm whose body was already lifted as a threaded continua
         CHECK(actual.trace == original.trace);
     }
 }
+
+TEST_CASE("An arithmetic loop carried value tested after the loop is not a surviving dispatcher", "[Decompiler][CFA][Semantics]") {
+    fuzz::EnableLuauFlags();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    const int k0 = builder.addConstantNumber(0);
+    const int k1 = builder.addConstantNumber(1);
+    const int k2 = builder.addConstantNumber(2);
+    const int k3 = builder.addConstantNumber(3);
+    const int k8 = builder.addConstantNumber(8);
+    const int kf = builder.addConstantString({"flag", 4});
+
+    auto emitEqJump = [&](int reg, int constant) {
+        const size_t at = builder.emitLabel();
+        builder.emitAD(LOP_JUMPXEQKN, reg, 0);
+        builder.emitAux(static_cast<uint32_t>(constant));
+        return at;
+    };
+
+    builder.emitAD(LOP_LOADN, 1, 1);
+    builder.emitABC(LOP_GETGLOBAL, 2, 0, 0);
+    builder.emitAux(static_cast<uint32_t>(kf));
+    const size_t limitJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIF, 2, 0);
+    builder.emitAD(LOP_LOADN, 3, 4);
+    const size_t loopInit = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t limitEight = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 3, 8);
+    const size_t loopStart = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 0, 1);
+    const size_t loopHeader = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIFEQ, 0, 0);
+    builder.emitAux(3);
+    builder.emitABC(LOP_ADD, 0, 0, 0);
+    const size_t loopBack = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t valueTest = emitEqJump(0, k8);
+    const size_t afterValueTest = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 2, 5);
+    builder.emitABC(LOP_ADD, 1, 1, 2);
+    const size_t restore = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 0, 1);
+    const size_t enterDispatch = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+
+    const size_t dispatch = builder.emitLabel();
+    const size_t test0 = emitEqJump(0, k0);
+    const size_t test1 = emitEqJump(0, k1);
+    const size_t test2 = emitEqJump(0, k2);
+    const size_t test3 = emitEqJump(0, k3);
+    const size_t fallthrough = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 1, 99);
+    const size_t defaultExit = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+
+    const size_t body1 = builder.emitLabel();
+    builder.emitABC(LOP_GETGLOBAL, 2, 0, 0);
+    builder.emitAux(static_cast<uint32_t>(kf));
+    const size_t body1Flag = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIF, 2, 0);
+    builder.emitAD(LOP_LOADN, 2, 1);
+    builder.emitABC(LOP_ADD, 1, 1, 2);
+    builder.emitAD(LOP_LOADN, 0, 2);
+    const size_t body1FalseJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t body1True = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 2, 10);
+    builder.emitABC(LOP_ADD, 1, 1, 2);
+    builder.emitAD(LOP_LOADN, 0, 3);
+    const size_t body1TrueJump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+
+    const size_t body2 = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 2, 3);
+    builder.emitABC(LOP_MUL, 1, 1, 2);
+    builder.emitAD(LOP_LOADN, 0, 0);
+    const size_t body2Jump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+
+    const size_t body3 = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 2, 100);
+    builder.emitABC(LOP_ADD, 1, 1, 2);
+    builder.emitAD(LOP_LOADN, 0, 0);
+    const size_t body3Jump = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+
+    const size_t exit = builder.emitLabel();
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+
+    REQUIRE(builder.patchJumpD(limitJump, limitEight));
+    REQUIRE(builder.patchJumpD(loopInit, loopStart));
+    REQUIRE(builder.patchJumpD(loopHeader, valueTest));
+    REQUIRE(builder.patchJumpD(loopBack, loopHeader));
+    REQUIRE(builder.patchJumpD(valueTest, restore));
+    REQUIRE(builder.patchJumpD(enterDispatch, dispatch));
+    REQUIRE(builder.patchJumpD(test0, exit));
+    REQUIRE(builder.patchJumpD(test1, body1));
+    REQUIRE(builder.patchJumpD(test2, body2));
+    REQUIRE(builder.patchJumpD(test3, body3));
+    REQUIRE(builder.patchJumpD(defaultExit, exit));
+    REQUIRE(builder.patchJumpD(body1Flag, body1True));
+    REQUIRE(builder.patchJumpD(body1FalseJump, dispatch));
+    REQUIRE(builder.patchJumpD(body1TrueJump, dispatch));
+    REQUIRE(builder.patchJumpD(body2Jump, dispatch));
+    REQUIRE(builder.patchJumpD(body3Jump, dispatch));
+    builder.endFunction(4, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+
+    const auto flags = DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes |
+                       DecompilerFlags::OmitFissionComments;
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), DecompilerSettings{flags});
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    const Luau::CompileOptions options{2, 1};
+    const auto decompiled = Luau::compile(result.decompilationOutput, options);
+    for (const auto &prelude : {Luau::compile("", options), Luau::compile("flag = true", options)}) {
+        const auto original = fuzz::RunLuauTrace(builder.getBytecode(), prelude);
+        const auto actual = fuzz::RunLuauTrace(decompiled, prelude);
+        REQUIRE(original.status == fuzz::SemTrace::Status::Ok);
+        CHECK(actual.status == original.status);
+        CHECK(actual.trace == original.trace);
+    }
+    CHECK(result.decompilationOutput.find("while true") == std::string::npos);
+}

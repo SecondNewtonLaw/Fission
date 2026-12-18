@@ -3134,13 +3134,77 @@ static bool LoopWrites(const AnalyzedFunction &func, uint32_t header, uint32_t l
     return false;
 }
 
-// `reg` as `at` reads it is computed by arithmetic from constants, on every way there that does not carry it around a loop
+// every write the loop makes to `reg` is arithmetic, never a state-store load
+static bool LoopUpdatesArithmetic(const AnalyzedFunction &func, uint32_t header, uint32_t latch, uint8_t reg) {
+    std::vector<uint8_t> seen(func.basicBlocks.size(), 0);
+    std::vector<uint32_t> pending{header};
+    seen[header] = 1;
+    bool writes = false;
+    while (!pending.empty()) {
+        const auto &block = func.basicBlocks[pending.back()];
+        pending.pop_back();
+        for (const auto *inst = block.lpHead; inst && inst <= block.lpTail; ++inst) {
+            if (ControlFlowAnalyzer::JumpOperand(inst->operation) || inst->operation == LiftedOperation::RETURN)
+                continue;
+            if (inst->operands.empty() || inst->operands[0].type != LiftedOperandType::Register || inst->operands[0].value.reg != reg)
+                continue;
+            if (!Arithmetic(inst->operation))
+                return false;
+            writes = true;
+        }
+        if (block.dwBlockId == header) {
+            if (!seen[latch]) {
+                seen[latch] = 1;
+                pending.push_back(latch);
+            }
+            continue;
+        }
+        for (const uint32_t pred : block.predecessors)
+            if (pred < seen.size() && !seen[pred]) {
+                seen[pred] = 1;
+                pending.push_back(pred);
+            }
+    }
+    return writes;
+}
+
+// an enclosing loop that updates `reg` only by arithmetic, never a state-store load
+static std::optional<uint32_t> EnclosingArithmeticLoop(
+    const AnalyzedFunction &func, const DominatorIntervals &dominance, const BasicBlock &block, uint8_t reg
+) {
+    std::optional<uint32_t> best;
+    for (uint32_t id = 0; id < func.basicBlocks.size(); ++id) {
+        if (id == block.dwBlockId || !dominance.Dominates(static_cast<int32_t>(id), static_cast<int32_t>(block.dwBlockId)))
+            continue;
+        bool loop = false, writes = false, arithmetic = true;
+        for (const uint32_t pred : func.basicBlocks[id].predecessors) {
+            if (pred >= func.basicBlocks.size() || !dominance.Dominates(static_cast<int32_t>(id), static_cast<int32_t>(pred)))
+                continue;
+            loop = true;
+            if (LoopWrites(func, id, pred, reg)) {
+                writes = true;
+                if (!LoopUpdatesArithmetic(func, id, pred, reg)) {
+                    arithmetic = false;
+                    break;
+                }
+            }
+        }
+        if (!loop || !writes || !arithmetic)
+            continue;
+        if (!best || dominance.Dominates(static_cast<int32_t>(*best), static_cast<int32_t>(id)))
+            best = id;
+    }
+    return best;
+}
+
 static bool FromConstants(const AnalyzedFunction &func, const DominatorIntervals &dominance, const BasicBlock &start, const LiftedInstruction *at, uint8_t reg,
                           int depth) {
     const auto *block = &start;
     const auto *inst = at;
     for (int steps = 0; depth < 16 && steps < 64 && block->lpHead && block->lpTail; ++steps) {
         while (inst-- > block->lpHead) {
+            if (ControlFlowAnalyzer::JumpOperand(inst->operation) || inst->operation == LiftedOperation::RETURN)
+                continue;
             if (inst->operands.empty() || inst->operands[0].type != LiftedOperandType::Register)
                 continue;
             const uint8_t dest = inst->operands[0].value.reg;
@@ -3180,17 +3244,23 @@ static bool FromConstants(const AnalyzedFunction &func, const DominatorIntervals
                     return false;
             return true;
         }
-        // a path from code nothing enters carries no value; one around a loop may carry the state
-        if (block->predecessors.empty())
-            return block != &func.basicBlocks.front();
+        // a path from code nothing enters carries no value; an arithmetic loop is checked from the ways that enter it
         std::vector<uint32_t> entries;
-        for (const uint32_t id : block->predecessors) {
-            if (id >= func.basicBlocks.size())
-                return false;
-            if (!dominance.Dominates(block->dwBlockId, id))
-                entries.push_back(id);
-            else if (LoopWrites(func, block->dwBlockId, id, reg))
-                return false;
+        if (const auto header = EnclosingArithmeticLoop(func, dominance, *block, reg)) {
+            for (const uint32_t id : func.basicBlocks[*header].predecessors)
+                if (id < func.basicBlocks.size() && !dominance.Dominates(static_cast<int32_t>(*header), static_cast<int32_t>(id)))
+                    entries.push_back(id);
+        } else if (block->predecessors.empty()) {
+            return block != &func.basicBlocks.front();
+        } else {
+            for (const uint32_t id : block->predecessors) {
+                if (id >= func.basicBlocks.size())
+                    return false;
+                if (!dominance.Dominates(block->dwBlockId, id))
+                    entries.push_back(id);
+                else if (LoopWrites(func, block->dwBlockId, id, reg) && !LoopUpdatesArithmetic(func, block->dwBlockId, id, reg))
+                    return false;
+            }
         }
         if (entries.empty())
             return false;
