@@ -282,6 +282,8 @@ class DeadArmPruner {
     mutable const std::vector<std::shared_ptr<Statement>> *m_walking = nullptr;
     // locals written by the loop whose condition is being tested: a loop test sees their value change between passes
     mutable const boost::unordered_flat_set<std::string> *m_testWrites = nullptr;
+    // locals an enclosing loop writes, which have no constant value across the outer scan's combined statements
+    mutable const boost::unordered_flat_set<std::string> *m_carriedWrites = nullptr;
     struct ScopedTestWrites {
         const boost::unordered_flat_set<std::string> *&slot;
         const boost::unordered_flat_set<std::string> *saved;
@@ -315,7 +317,20 @@ class DeadArmPruner {
                 combined.insert(combined.end(), m_straight->begin(), m_straight->end());
                 m_enclosing.pop_back();
                 const auto *walking = std::exchange(m_walking, enclosing.body);
+                boost::unordered_flat_set<std::string> mergedCarried;
+                const auto *carried = m_carriedWrites;
+                if (enclosing.loopWrites) {
+                    if (!carried)
+                        carried = enclosing.loopWrites.get();
+                    else if (carried != enclosing.loopWrites.get()) {
+                        mergedCarried = *carried;
+                        mergedCarried.insert(enclosing.loopWrites->begin(), enclosing.loopWrites->end());
+                        carried = &mergedCarried;
+                    }
+                }
+                const auto *outerCarried = std::exchange(m_carriedWrites, carried);
                 const auto forwardOuter = Forward(Statements(combined), name);
+                m_carriedWrites = outerCarried;
                 m_walking = walking;
                 m_enclosing.push_back(enclosing);
                 if (forwardOuter)
@@ -840,6 +855,8 @@ class DeadArmPruner {
     // the constructor `name` holds here: a run's own tracking is authoritative, since the statements ahead of it predate
     // its stores
     std::shared_ptr<TableLiteralNode> TableOf(const std::string &name, const Binding *binding) const {
+        if (m_carriedWrites && m_carriedWrites->contains(name))
+            return nullptr;
         if (m_tables)
             if (auto table = RunTable(name))
                 return table;
@@ -860,7 +877,20 @@ class DeadArmPruner {
                 combined.insert(combined.end(), m_straight->begin(), m_straight->end());
                 m_enclosing.pop_back();
                 const auto *walking = std::exchange(m_walking, enclosing.body);
+                boost::unordered_flat_set<std::string> mergedCarried;
+                const auto *carried = m_carriedWrites;
+                if (enclosing.loopWrites) {
+                    if (!carried)
+                        carried = enclosing.loopWrites.get();
+                    else if (carried != enclosing.loopWrites.get()) {
+                        mergedCarried = *carried;
+                        mergedCarried.insert(enclosing.loopWrites->begin(), enclosing.loopWrites->end());
+                        carried = &mergedCarried;
+                    }
+                }
+                const auto *outerCarried = std::exchange(m_carriedWrites, carried);
                 Forward(Statements(combined), name, &table);
+                m_carriedWrites = outerCarried;
                 m_walking = walking;
                 m_enclosing.push_back(enclosing);
             }
@@ -1695,6 +1725,8 @@ class DeadArmPruner {
         if (AsLiteral<NilLiteralNode>(expression))
             return Constant{std::monostate{}};
         if (const auto *name = NameOf(expression)) {
+            if (m_carriedWrites && m_carriedWrites->contains(*name))
+                return std::nullopt;
             if (m_env)
                 if (const auto it = m_env->find(*name); it != m_env->end())
                     return it->second;
