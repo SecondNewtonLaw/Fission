@@ -4137,7 +4137,15 @@ class DeadArmPruner {
                 Decides(&kept);
                 std::shared_ptr<Expression> residue;
                 Simplify(branch->condition);
-                const auto decided = Decide(branch->condition, residue);
+                const auto fallsThrough = [](const std::shared_ptr<BlockStatementNode> &arm) {
+                    const auto last = arm && !arm->body.empty() ? arm->body.back() : nullptr;
+                    return !last || (last->nodeKind != ASTNodeKind::ReturnExpression && last->nodeKind != ASTNodeKind::BreakStatement &&
+                                     last->nodeKind != ASTNodeKind::ContinueStatement);
+                };
+                const auto literal = AsLiteral<BooleanLiteralNode>(branch->condition);
+                const bool keep = !m_deep && (!branch->elseBranch || branch->elseBranch->body.empty()) && fallsThrough(branch->thenBranch) && !literal &&
+                                  Truthy(Evaluate(branch->condition).value_or(Constant{false}));
+                const auto decided = keep ? std::optional<bool>{} : Decide(branch->condition, residue);
                 m_straight = nullptr;
                 Decides(nullptr);
                 if (const auto condition = decided) {
