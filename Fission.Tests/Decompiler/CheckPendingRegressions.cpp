@@ -8027,3 +8027,14 @@ TEST_CASE("Duplicate inlined helper bodies are not peeled loop entries", "[Decom
     INFO(DecompileWith(source, 2, 1, flags));
     CheckTraceWith(source, 2, 1, flags);
 }
+
+TEST_CASE("A single-pass flag loop does not leave a constant if guard", "[Decompiler][DeadArmPruner][Semantics]") {
+    const std::string source = "local n = select(\"#\", ...)\nlocal total = n\nlocal running = true\n"
+                               "while running do\n    total += 9\n    running = false\nend\n"
+                               "print(total)\nreturn total";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto output = DecompileWith(source, 1, 1, flags);
+    INFO(output);
+    CHECK(output.find("if ") == std::string::npos);
+    CheckTraceWith(source, 1, 1, flags);
+}
