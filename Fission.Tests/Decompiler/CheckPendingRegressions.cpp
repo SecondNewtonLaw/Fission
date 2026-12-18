@@ -8038,3 +8038,94 @@ TEST_CASE("A single-pass flag loop does not leave a constant if guard", "[Decomp
     CHECK(output.find("if ") == std::string::npos);
     CheckTraceWith(source, 1, 1, flags);
 }
+
+TEST_CASE("A dispatcher arm whose body was already lifted as a threaded continuation still runs", "[Decompiler][CFA][Semantics]") {
+    fuzz::EnableLuauFlags();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    const int k1 = builder.addConstantNumber(1);
+    const int k2 = builder.addConstantNumber(2);
+    const int kf = builder.addConstantString({"flag", 4});
+    builder.emitAD(LOP_LOADN, 0, 1);
+    builder.emitAD(LOP_LOADN, 1, 0);
+    const size_t header = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIF, 0, 0);
+    const size_t exit = builder.emitLabel();
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+    const size_t c1 = builder.emitLabel();
+    builder.emitAD(LOP_JUMPXEQKN, 0, 0);
+    builder.emitAux(static_cast<uint32_t>(k1) | 0x80000000u);
+    const size_t j1 = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t c2 = builder.emitLabel();
+    builder.emitAD(LOP_JUMPXEQKN, 0, 0);
+    builder.emitAux(static_cast<uint32_t>(k2) | 0x80000000u);
+    const size_t j2 = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t dflt = builder.emitLabel();
+    builder.emitABC(LOP_LOADB, 0, 0, 0);
+    const size_t jd = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t b1 = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 2, 1);
+    builder.emitABC(LOP_ADD, 1, 1, 2);
+    builder.emitABC(LOP_GETGLOBAL, 3, 0, 0);
+    builder.emitAux(static_cast<uint32_t>(kf));
+    const size_t jDirect = builder.emitLabel();
+    builder.emitAD(LOP_JUMPIF, 3, 0);
+    builder.emitAD(LOP_LOADN, 2, 2);
+    builder.emitABC(LOP_OR, 0, 3, 2);
+    const size_t jb1 = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t pathTrue = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 0, 2);
+    const size_t jPath = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t b2 = builder.emitLabel();
+    builder.emitAD(LOP_LOADN, 2, 2);
+    builder.emitABC(LOP_ADD, 1, 1, 2);
+    builder.emitABC(LOP_GETGLOBAL, 3, 0, 0);
+    builder.emitAux(static_cast<uint32_t>(kf));
+    std::vector<size_t> chainJumps;
+    for (int i = 0; i < 300; ++i) {
+        chainJumps.push_back(builder.emitLabel());
+        builder.emitAD(LOP_JUMPIF, 3, 0);
+    }
+    builder.emitABC(LOP_LOADB, 0, 0, 0);
+    const size_t jb2 = builder.emitLabel();
+    builder.emitAD(LOP_JUMP, 0, 0);
+    const size_t retl = builder.emitLabel();
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+    REQUIRE(builder.patchJumpD(header, c1));
+    REQUIRE(builder.patchJumpD(c1, c2));
+    REQUIRE(builder.patchJumpD(j1, b1));
+    REQUIRE(builder.patchJumpD(c2, dflt));
+    REQUIRE(builder.patchJumpD(j2, b2));
+    REQUIRE(builder.patchJumpD(jd, header));
+    REQUIRE(builder.patchJumpD(jDirect, pathTrue));
+    REQUIRE(builder.patchJumpD(jPath, b2));
+    REQUIRE(builder.patchJumpD(jb1, header));
+    REQUIRE(builder.patchJumpD(jb2, header));
+    for (const size_t jump : chainJumps)
+        REQUIRE(builder.patchJumpD(jump, retl));
+    builder.endFunction(6, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+
+    const auto flags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes | DecompilerFlags::OmitFissionComments;
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), DecompilerSettings{flags});
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    const Luau::CompileOptions options{2, 1};
+    const auto originalPrelude = Luau::compile("", options);
+    const auto flaggedPrelude = Luau::compile("flag = true", options);
+    const auto decompiled = Luau::compile(result.decompilationOutput, options);
+    for (const auto &prelude : {originalPrelude, flaggedPrelude}) {
+        const auto original = fuzz::RunLuauTrace(builder.getBytecode(), prelude);
+        const auto actual = fuzz::RunLuauTrace(decompiled, prelude);
+        REQUIRE(original.status == fuzz::SemTrace::Status::Ok);
+        CHECK(actual.status == original.status);
+        CHECK(actual.trace == original.trace);
+    }
+}

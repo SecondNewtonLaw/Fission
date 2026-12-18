@@ -4909,9 +4909,15 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         // arms without a join still end at the enclosing region, so reaching the latch lifts as `continue`
                         const uint32_t armStop = mergeIdx == InvalidBlockId && !m_loopExitStack.empty() ? stopBlockId : mergeIdx;
                         ifStmt->condition = (trueCond);
-                        ifStmt->thenBranch = CreateBlock(co_await LiftControlFlow(trueIdx, armStop, visited));
-                        m_definedRegisters = definedBeforeBranches;
-                        elseStmts = co_await LiftControlFlow(falseIdx, armStop, visited);
+                        if (falseIdx < m_currentFunction->basicBlocks.size() && m_currentFunction->basicBlocks[falseIdx].bType == BlockType::IfHeader) {
+                            elseStmts = co_await LiftControlFlow(falseIdx, armStop, visited);
+                            m_definedRegisters = definedBeforeBranches;
+                            ifStmt->thenBranch = CreateBlock(co_await LiftControlFlow(trueIdx, armStop, visited));
+                        } else {
+                            ifStmt->thenBranch = CreateBlock(co_await LiftControlFlow(trueIdx, armStop, visited));
+                            m_definedRegisters = definedBeforeBranches;
+                            elseStmts = co_await LiftControlFlow(falseIdx, armStop, visited);
+                        }
                         // the arm the test falls into is the source's `then`; an or-chain's body can be that fallthrough itself
                         const auto *trueHead = m_currentFunction->basicBlocks[trueIdx].lpHead;
                         const auto *falseHead = m_currentFunction->basicBlocks[falseIdx].lpHead;
