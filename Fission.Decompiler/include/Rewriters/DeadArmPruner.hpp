@@ -4347,6 +4347,8 @@ class DeadArmPruner {
                 if (loop->lpLoopBody) {
                     auto loopWrites = std::make_shared<boost::unordered_flat_set<std::string>>();
                     AllWrites(statement, *loopWrites);
+                    if (const auto *name = NameOf(loop->loopVariable))
+                        loopWrites->insert(*name);
                     const EnterArm arm{m_enclosing, {&loop->lpLoopBody->body, Statements{kept}, &body, std::move(loopWrites)}};
                     WalkBlock(loop->lpLoopBody->body);
                 }
@@ -4383,6 +4385,9 @@ class DeadArmPruner {
                 {
                     auto loopWrites = std::make_shared<boost::unordered_flat_set<std::string>>();
                     AllWrites(statement, *loopWrites);
+                    for (const auto &variable : loop->loopVariables)
+                        if (const auto *name = NameOf(variable))
+                            loopWrites->insert(*name);
                     const EnterArm arm{m_enclosing, {loop->body ? &loop->body->body : nullptr, Statements{kept}, &body, std::move(loopWrites)}};
                     WalkScoped(loop->body, loop->loopVariables);
                 }

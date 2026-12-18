@@ -7997,3 +7997,23 @@ TEST_CASE("Renaming a call's local declaration leaves the outer binding its argu
         R"(local m = __integration_subject(); print(m.nearest(1, { 5 }, "")); print(m.nearest(6, { 4, 6, 6, 1, 3, 9, 12 }, "")))"
     );
 }
+
+TEST_CASE("A numeric-for control local shadows an enclosing same-named local", "[Decompiler][DeadArmPruner][Semantics]") {
+    const std::string source = "local function scan(limit)\n    local total = 0\n    for index = 1, 4 do\n        index = index * 2\n        total += index\n    end\n"
+                               "    for index = limit, 1, -1 do\n        if index % 2 == 0 then continue end\n        total += index * 3\n    end\n    return total\nend\n"
+                               "print(scan(6), scan(9), scan(2))";
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    const Luau::CompileOptions options{1, 2};
+    DecompilerSettings settings;
+    settings.flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::OmitFissionComments;
+    settings.deepDeadArms = true;
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(source, settings, options);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    const auto original = fuzz::RunLuauTrace(Luau::compile(source, options), Luau::compile("", options));
+    const auto decompiled = fuzz::RunLuauTrace(Luau::compile(result.decompilationOutput, options), Luau::compile("", options));
+    REQUIRE(original.status == fuzz::SemTrace::Status::Ok);
+    CHECK(decompiled.status == original.status);
+    CHECK(decompiled.trace == original.trace);
+}
