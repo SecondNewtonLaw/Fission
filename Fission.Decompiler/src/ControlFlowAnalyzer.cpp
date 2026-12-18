@@ -1981,35 +1981,47 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
     // A rotated or condition-dispatched loop can put its real test inside the body while the
     // header is a user branch or a condition-dispatch block. Any dominated test whose one arm
     // reaches a latch and whose other arm escapes the loop contributes the real loop exit.
+    std::vector<std::vector<uint32_t>> latchesByHeader(blocks.size());
+    std::vector<uint32_t> conditionalTests;
+    for (const auto &candidate : blocks) {
+        if (candidate.bType == BlockType::LoopLatch && candidate.loopHeader && *candidate.loopHeader < blocks.size())
+            latchesByHeader[*candidate.loopHeader].push_back(candidate.dwBlockId);
+        if (candidate.bType != BlockType::Dead && candidate.bTerminator == BlockTerminator::Conditional && candidate.successors.size() == 2)
+            conditionalTests.push_back(candidate.dwBlockId);
+    }
+    std::vector<uint32_t> loopStamp(blocks.size(), 0), latchReachStamp(blocks.size(), 0);
+    uint32_t loopEpoch = 0, latchReachEpoch = 0;
     for (BasicBlock &header : blocks) {
+        const uint32_t headerId = header.dwBlockId;
         if (header.bType != BlockType::LoopHeader || !header.loopLatch)
             continue;
         if ((header.dwBlockFlags & static_cast<uint32_t>(LoopBlockFlags::ForNumericLoop | LoopBlockFlags::ForGeneralLoop |
                                                           LoopBlockFlags::ForGeneralLoop_Pairs | LoopBlockFlags::ForGeneralLoop_Indexed)) != 0)
             continue;
-        std::vector<uint32_t> latches;
-        for (const auto &candidate : blocks)
-            if (candidate.bType == BlockType::LoopLatch && candidate.loopHeader && *candidate.loopHeader == header.dwBlockId)
-                latches.push_back(candidate.dwBlockId);
-        if (latches.empty())
+        if (headerId >= latchesByHeader.size() || latchesByHeader[headerId].empty())
             continue;
-        std::vector<uint8_t> inLoop(blocks.size(), 0);
-        inLoop[header.dwBlockId] = 1;
+        const auto &latches = latchesByHeader[headerId];
+        if (++loopEpoch == 0) {
+            std::ranges::fill(loopStamp, 0);
+            loopEpoch = 1;
+        }
+        const auto inLoop = [&](uint32_t id) { return id < loopStamp.size() && loopStamp[id] == loopEpoch; };
+        loopStamp[headerId] = loopEpoch;
         std::vector<uint32_t> pending = latches;
         while (!pending.empty()) {
             const uint32_t id = pending.back();
             pending.pop_back();
-            if (id >= blocks.size() || inLoop[id] || !dominates(header.dwBlockId, id))
+            if (id >= blocks.size() || loopStamp[id] == loopEpoch || !dominates(headerId, id))
                 continue;
-            inLoop[id] = 1;
+            loopStamp[id] = loopEpoch;
             for (const uint32_t pred : blocks[id].predecessors)
-                if (pred < blocks.size() && !inLoop[pred] && dominates(header.dwBlockId, pred))
+                if (pred < blocks.size() && loopStamp[pred] != loopEpoch && dominates(headerId, pred))
                     pending.push_back(pred);
         }
         const auto settleExit = [&](uint32_t target) {
             for (int hops = 0; hops < 16 && target < blocks.size(); ++hops) {
                 const auto &candidate = blocks[target];
-                if (candidate.bType != BlockType::Standard || candidate.successors.size() != 1 || target == header.dwBlockId || !candidate.lpHead)
+                if (candidate.bType != BlockType::Standard || candidate.successors.size() != 1 || target == headerId || !candidate.lpHead)
                     break;
                 bool empty = true;
                 for (const LiftedInstruction *inst = candidate.lpHead; inst && inst <= candidate.lpTail; ++inst)
@@ -2050,29 +2062,52 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         const bool whileOnly = (header.dwBlockFlags & static_cast<uint32_t>(LoopBlockFlags::WhileLoop)) != 0 &&
                                (header.dwBlockFlags & static_cast<uint32_t>(LoopBlockFlags::RepeatUntilLoop | LoopBlockFlags::ForNumericLoop |
                                    LoopBlockFlags::ForGeneralLoop | LoopBlockFlags::ForGeneralLoop_Pairs | LoopBlockFlags::ForGeneralLoop_Indexed)) == 0;
-        const bool oldExitInside = header.loopExit.has_value() && *header.loopExit < blocks.size() && inLoop[*header.loopExit];
+        const bool oldExitInside = header.loopExit.has_value() && *header.loopExit < blocks.size() && inLoop(*header.loopExit);
         const bool oldExitReturns = header.loopExit.has_value() && *header.loopExit < blocks.size() && blocks[*header.loopExit].bType == BlockType::Return;
         const bool oldExitLatch = header.loopExit.has_value() && *header.loopExit < blocks.size() && blocks[*header.loopExit].bType == BlockType::LoopLatch;
         if (header.loopExit.has_value() && *header.loopExit < blocks.size()) {
             if (!whileOnly || !((latches.size() > 1 && (oldExitInside || oldExitReturns)) || oldExitLatch))
                 continue;
-        } else if (whileOnly && latches.size() < 2) {
+        } else if (whileOnly && latches.size() < 2)
             continue;
+        if (++latchReachEpoch == 0) {
+            std::ranges::fill(latchReachStamp, 0);
+            latchReachEpoch = 1;
+        }
+        const auto reachesLatch = [&](uint32_t id) { return id < latchReachStamp.size() && latchReachStamp[id] == latchReachEpoch; };
+        std::vector<uint32_t> reachPending;
+        for (const uint32_t latch : latches) {
+            if (latch >= blocks.size() || reachesLatch(latch))
+                continue;
+            latchReachStamp[latch] = latchReachEpoch;
+            reachPending.push_back(latch);
+        }
+        while (!reachPending.empty()) {
+            const uint32_t current = reachPending.back();
+            reachPending.pop_back();
+            if (current == headerId)
+                continue;
+            for (const uint32_t pred : blocks[current].predecessors) {
+                if (pred >= blocks.size() || pred == headerId || reachesLatch(pred))
+                    continue;
+                latchReachStamp[pred] = latchReachEpoch;
+                reachPending.push_back(pred);
+            }
         }
         std::vector<uint32_t> exits;
-        for (const BasicBlock &test : blocks) {
-            if (test.dwBlockId == header.dwBlockId || test.bType == BlockType::Dead || test.bTerminator != BlockTerminator::Conditional ||
-                test.successors.size() != 2 || !inLoop[test.dwBlockId])
+        for (const uint32_t testId : conditionalTests) {
+            if (testId == headerId || !inLoop(testId))
                 continue;
-            bool reachesLatch = false;
+            const auto &test = blocks[testId];
+            bool reachesLatchArm = false;
             std::vector<uint32_t> testExits;
             for (const uint32_t successor : test.successors) {
-                const bool armReaches = std::ranges::any_of(latches, [&](uint32_t latch) { return reachesBefore(successor, latch, header.dwBlockId); });
-                reachesLatch = reachesLatch || armReaches;
+                const bool armReaches = reachesLatch(successor);
+                reachesLatchArm = reachesLatchArm || armReaches;
                 if (!armReaches)
                     testExits.push_back(settleExit(successor));
             }
-            if (!reachesLatch)
+            if (!reachesLatchArm)
                 continue;
             for (const uint32_t exit : testExits)
                 if (std::ranges::find(exits, exit) == exits.end())
@@ -2097,7 +2132,7 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
             if (common == postExit)
                 break;
         }
-        if (common == UINT32_MAX || common == postExit || common >= blocks.size() || common == header.dwBlockId)
+        if (common == UINT32_MAX || common == postExit || common >= blocks.size() || common == headerId)
             continue;
         if (oldExitLatch && !oldExitInside && !oldExitReturns && blocks[common].bType == BlockType::LoopHeader)
             continue;
