@@ -783,7 +783,10 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         // unconditional latch is unrelated to the loop's continuation. A header test's arm that cannot reach the
         // latch without re-entering the header is the real exit, unless it is an early return that never reaches
         // the continuation layout placed after the latch.
-        if (header.bType == BlockType::LoopHeader && header.bTerminator == BlockTerminator::Conditional && header.successors.size() == 2) {
+        const bool forPrepHeader =
+            header.lpTail && (header.lpTail->operation == LiftedOperation::FORNPREP || header.lpTail->operation == LiftedOperation::FORGPREP ||
+                              header.lpTail->operation == LiftedOperation::FORGPREP_INEXT || header.lpTail->operation == LiftedOperation::FORGPREP_NEXT);
+        if (!forPrepHeader && header.bType == BlockType::LoopHeader && header.bTerminator == BlockTerminator::Conditional && header.successors.size() == 2) {
             std::optional<uint32_t> candidate;
             for (const uint32_t successor : header.successors) {
                 if (successor == latch.dwBlockId || successor == header.dwBlockId || reachesBefore(successor, latch.dwBlockId, header.dwBlockId))
@@ -1717,6 +1720,14 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                         conditionalLatch = nullptr;
                     }
 
+                    if (conditionalLatch && successor.bTerminator == BlockTerminator::Conditional && successor.loopLatch &&
+                        *successor.loopLatch != block.dwBlockId &&
+                        (successor.dwBlockFlags & static_cast<uint32_t>(LoopBlockFlags::RepeatUntilLoop)) != 0) {
+                        Explain(block, "structure: conditional B{} before bridge B{} trails an inner repeat header B{}; keep inner latch B{}",
+                                conditionalLatch->dwBlockId, block.dwBlockId, successor.dwBlockId, *successor.loopLatch);
+                        conditionalLatch = nullptr;
+                    }
+
                     if (conditionalLatch) {
                         successor.dwBlockFlags &= ~static_cast<uint32_t>(LoopBlockFlags::WhileLoop);
                         successor.dwBlockFlags |= static_cast<uint32_t>(LoopBlockFlags::RepeatUntilLoop);
@@ -1828,7 +1839,7 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                             if (headerSucc != block.dwBlockId) {
                                 if (backEdges > 1 || blocks.at(headerSucc).bType == BlockType::Return) {
                                     block.loopExit = headerSucc;
-                                    if (innermostLatch)
+                                    if (innermostLatch || successor.bTerminator == BlockTerminator::Conditional)
                                         successor.loopExit = headerSucc;
                                 }
                                 break;
@@ -2062,7 +2073,8 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         const bool whileOnly = (header.dwBlockFlags & static_cast<uint32_t>(LoopBlockFlags::WhileLoop)) != 0 &&
                                (header.dwBlockFlags & static_cast<uint32_t>(LoopBlockFlags::RepeatUntilLoop | LoopBlockFlags::ForNumericLoop |
                                    LoopBlockFlags::ForGeneralLoop | LoopBlockFlags::ForGeneralLoop_Pairs | LoopBlockFlags::ForGeneralLoop_Indexed)) == 0;
-        const bool oldExitInside = header.loopExit.has_value() && *header.loopExit < blocks.size() && inLoop(*header.loopExit);
+        const bool oldExitInside = header.loopExit.has_value() && *header.loopExit < blocks.size() && dominates(headerId, *header.loopExit) &&
+                                   reachesBefore(*header.loopExit, *header.loopLatch, headerId);
         const bool oldExitReturns = header.loopExit.has_value() && *header.loopExit < blocks.size() && blocks[*header.loopExit].bType == BlockType::Return;
         const bool oldExitLatch = header.loopExit.has_value() && *header.loopExit < blocks.size() && blocks[*header.loopExit].bType == BlockType::LoopLatch;
         if (header.loopExit.has_value() && *header.loopExit < blocks.size()) {
@@ -8444,7 +8456,7 @@ static bool UnpeelCopiedLoopEntries(AnalyzedFunction &func) {
             continue;
         const uint32_t headerId = livePreds[realId].front();
         auto &header = blocks[headerId];
-        if (header.bType == BlockType::Dead || !header.lpTail || header.bTerminator != BlockTerminator::Conditional || header.successors.size() != 2 ||
+        if (header.bType != BlockType::LoopHeader || !header.lpTail || header.bTerminator != BlockTerminator::Conditional || header.successors.size() != 2 ||
             std::ranges::find(header.successors, realId) == header.successors.end() || !onCycle[headerId])
             continue;
         for (auto copyIt = std::lower_bound(copies.begin(), copies.end(), std::pair{*signatures[realId], uint32_t{0}});
