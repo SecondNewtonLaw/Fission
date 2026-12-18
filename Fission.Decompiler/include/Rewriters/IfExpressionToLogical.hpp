@@ -24,6 +24,8 @@ class IfExpressionToLogical : public ASTRewriter {
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         for (auto &statement : stmts) {
             FoldBooleanBranch(statement);
+            if (m_logical)
+                FoldAssignmentBranch(statement);
             ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) {
                 Transform(const_cast<std::shared_ptr<Expression> &>(expression), m_logical);
             });
@@ -48,6 +50,49 @@ class IfExpressionToLogical : public ASTRewriter {
         Transform(value, false);
         if (!NodeCast<IfExpressionNode>(value))
             statement = Fission::MakeShared<AssignmentStatementNode>(first->left, value);
+    }
+
+    static bool ExtractAssignmentValue(const std::shared_ptr<Statement> &statement, std::shared_ptr<Expression> &target,
+                                       std::shared_ptr<Expression> &value) {
+        if (!statement)
+            return false;
+        if (const auto block = NodeCast<BlockStatementNode>(statement))
+            return block->body.size() == 1 && ExtractAssignmentValue(block->body.front(), target, value);
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
+            if (!assignment->extraLeft.empty() || !assignment->extraRight.empty() || IdentifierName(assignment->left).empty())
+                return false;
+            if (target && IdentifierName(target) != IdentifierName(assignment->left))
+                return false;
+            if (!target)
+                target = assignment->left;
+            value = assignment->right;
+            return value != nullptr;
+        }
+        const auto branch = NodeCast<IfStatementNode>(statement);
+        if (!branch || !branch->thenBranch || !branch->elseBranch)
+            return false;
+        std::shared_ptr<Expression> thenTarget, elseTarget, thenValue, elseValue;
+        if (!ExtractAssignmentValue(branch->thenBranch, thenTarget, thenValue) || !ExtractAssignmentValue(branch->elseBranch, elseTarget, elseValue))
+            return false;
+        if (IdentifierName(thenTarget) != IdentifierName(elseTarget) || (target && IdentifierName(target) != IdentifierName(thenTarget)))
+            return false;
+        if (!IsTruthyConstant(thenValue))
+            return false;
+        if (!target)
+            target = thenTarget;
+        value = Fission::MakeShared<BinaryExpressionNode>(
+            "or", Fission::MakeShared<BinaryExpressionNode>("and", branch->condition, thenValue), elseValue
+        );
+        return true;
+    }
+
+    static void FoldAssignmentBranch(std::shared_ptr<Statement> &statement) {
+        if (!NodeCast<IfStatementNode>(statement))
+            return;
+        std::shared_ptr<Expression> target, value;
+        if (!ExtractAssignmentValue(statement, target, value))
+            return;
+        statement = Fission::MakeShared<AssignmentStatementNode>(target, value);
     }
 
     static std::string IdentifierName(const std::shared_ptr<Expression> &expression) {
