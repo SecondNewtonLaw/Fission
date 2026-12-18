@@ -57,6 +57,7 @@
 #include "Rewriters/ShortCircuitChainFolder.hpp"
 #include "Rewriters/ShortCircuitFolder.hpp"
 #include "Rewriters/TableConstructorRebuilder.hpp"
+#include "Rewriters/TandemLoopFolder.hpp"
 #include "Rewriters/WhileTrueRepeatRewriter.hpp"
 #include "SafetyGuard.hpp"
 #include "SourceGenerator/AstJsonSerializer.hpp"
@@ -1648,8 +1649,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // sink those so the binding sits at its first use instead of shifting register first-use order.
     timeRewriter("Leading Declaration Sink (late)", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
     timeRewriter("Library Idiom Folder", [&] { LibraryIdiomFolder{}.Run(liftedAST.statements); });
-    if (deepArms)
+    if (deepArms) {
+        timeRewriter("Tandem Loop Folder", [&] { TandemLoopFolder{}.Run(liftedAST.statements); });
         timeRewriter("Counter Loop Folder", [&] { CounterLoopFolder{}.Run(liftedAST.statements); });
+    }
     timeRewriter("Loop Stride Folder", [&] { LoopStrideFolder{}.Run(liftedAST.statements); });
     timeRewriter("Loop Variable Write Folder", [&] { LoopVariableWriteFolder{}.Run(liftedAST.statements); });
     if ((flags & DecompilerFlags::RerollLoops) == DecompilerFlags::RerollLoops)

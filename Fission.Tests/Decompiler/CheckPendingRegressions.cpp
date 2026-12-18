@@ -8292,3 +8292,74 @@ TEST_CASE("A non-finite arithmetic test is decided instead of left as a branch",
     CHECK(actual.trace == original.trace);
     CHECK(result.decompilationOutput.find("if ") == std::string::npos);
 }
+
+
+TEST_CASE("A four-state tandem dispatcher folds into a flag loop", "[Decompiler][Rewriters][Semantics]") {
+    const std::string source = R"LUA(local function run(data, total, flag, emit)
+    local i, state = 0, 2
+    while state ~= 0 do
+        if state == 1 then
+            i += 1
+            local x = data[i]
+            total += x
+            emit("blue", total)
+            if i ~= #data then
+                state = total < 0 and 1 or 3
+            else
+                state = 4
+            end
+        elseif state == 2 then
+            state = flag and 1 or 3
+        elseif state == 3 then
+            i += 1
+            local x = data[i]
+            total -= x
+            emit("gold", total)
+            if i ~= #data then
+                state = total < 0 and 3 or 1
+            else
+                state = 4
+            end
+        elseif state == 4 then
+            state = 0
+        end
+    end
+    return total
+end
+local out = {}
+run({ 1, -2, 3 }, 4, true, function(tag, value) table.insert(out, tag .. ":" .. value) end)
+print(table.concat(out, ","))
+)LUA";
+    const Luau::CompileOptions options{2, 1};
+    const auto bytecode = Luau::compile(source, options);
+    const auto flags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes | DecompilerFlags::OmitFissionComments;
+    DecompilerSettings settings{flags};
+    settings.deepDeadArms = true;
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, settings);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    const auto decompiled = Luau::compile(result.decompilationOutput, options);
+    const auto prelude = Luau::compile("", options);
+    const auto originalTrace = fuzz::RunLuauTrace(bytecode, prelude);
+    const auto actualTrace = fuzz::RunLuauTrace(decompiled, prelude);
+    REQUIRE(originalTrace.status == fuzz::SemTrace::Status::Ok);
+    CHECK(actualTrace.status == originalTrace.status);
+    CHECK(actualTrace.trace == originalTrace.trace);
+    const auto controlKeywords = [](const std::string &text) {
+        size_t count = 0;
+        for (const char *keyword : {"if", "elseif", "while", "repeat", "for"}) {
+            size_t at = 0;
+            while ((at = text.find(keyword, at)) != std::string::npos) {
+                const bool left = at == 0 || !std::isalnum(static_cast<unsigned char>(text[at - 1]));
+                const size_t end = at + std::string_view{keyword}.size();
+                const bool right = end >= text.size() || !std::isalnum(static_cast<unsigned char>(text[end]));
+                if (left && right)
+                    ++count;
+                at = end;
+            }
+        }
+        return count;
+    };
+    CHECK(controlKeywords(result.decompilationOutput) == 3);
+}
