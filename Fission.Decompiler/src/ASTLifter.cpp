@@ -4196,7 +4196,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 const bool loopJumpMerge = mergeIdx == InvalidBlockId || isInnermostLatch(mergeIdx);
                 // an arm with code before its jump to the latch joins there as `if`/`else`; only a bare jump is `continue`
                 const auto armJoinsAtLatch = [&](int32_t join) {
-                    if (join == static_cast<int32_t>(InvalidBlockId) || static_cast<size_t>(join) >= m_currentFunction->basicBlocks.size())
+                    if (mergeIdx == InvalidBlockId)
                         return false;
                     return std::ranges::any_of(std::array{trueIdx, falseIdx}, [&](uint32_t arm) {
                         const auto &block = m_currentFunction->basicBlocks[arm];

@@ -1979,6 +1979,9 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
     for (BasicBlock &header : blocks) {
         if (header.bType != BlockType::LoopHeader || !header.loopLatch)
             continue;
+        if ((header.dwBlockFlags & static_cast<uint32_t>(LoopBlockFlags::ForNumericLoop | LoopBlockFlags::ForGeneralLoop |
+                                                          LoopBlockFlags::ForGeneralLoop_Pairs | LoopBlockFlags::ForGeneralLoop_Indexed)) != 0)
+            continue;
         std::vector<uint32_t> latches;
         for (const auto &candidate : blocks)
             if (candidate.bType == BlockType::LoopLatch && candidate.loopHeader && *candidate.loopHeader == header.dwBlockId)
