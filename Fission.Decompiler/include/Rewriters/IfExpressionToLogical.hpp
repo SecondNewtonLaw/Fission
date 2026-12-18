@@ -16,7 +16,7 @@ class IfExpressionToLogical : public ASTRewriter {
   public:
     // `logical` also rewrites value arms into `C and A or B`; the boolean folds are exact and always run.
     void Run(std::vector<std::shared_ptr<Statement>> &statements, const bool logical = true) {
-        m_logical = logical && !HasFlattenedStateMachine(statements);
+        m_logical = logical;
         ASTRewriter::Run(statements);
     }
 
@@ -78,7 +78,17 @@ class IfExpressionToLogical : public ASTRewriter {
         if (const auto boolean = AsLiteral<BooleanLiteralNode>(expression))
             return boolean->value;
         const auto kind = FoldedConstant(expression);
-        return kind == ConstantKind::Number || kind == ConstantKind::String;
+        if (kind == ConstantKind::Number || kind == ConstantKind::String)
+            return true;
+        if (const auto binary = NodeCast<BinaryExpressionNode>(expression)) {
+            if (binary->op == "or")
+                return IsTruthyConstant(binary->right) || IsTruthyConstant(binary->left);
+            if (binary->op == "and")
+                return IsTruthyConstant(binary->left) && IsTruthyConstant(binary->right);
+        }
+        if (const auto conditional = NodeCast<IfExpressionNode>(expression))
+            return IsTruthyConstant(conditional->thenExpr) && IsTruthyConstant(conditional->elseExpr);
+        return false;
     }
 
     // Exact negation: `==`/`~=` swap, every other test keeps its expression under `not` so NaN and

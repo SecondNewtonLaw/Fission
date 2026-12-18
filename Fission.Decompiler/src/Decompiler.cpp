@@ -1628,7 +1628,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
             liftedAST.statements, (flags & DecompilerFlags::OmitFissionComments) == static_cast<DecompilerFlags>(0) || !vanillaEnvironment
         );
     });
-    timeRewriter("If-Expression To Logical", [&] { IfExpressionToLogical{}.Run(liftedAST.statements, vanillaEnvironment && inlineSources->constantOperands); });
+    timeRewriter("If-Expression To Logical", [&] { IfExpressionToLogical{}.Run(liftedAST.statements, allowLoopFolding || (vanillaEnvironment && inlineSources->constantOperands)); });
     timeRewriter("Leading Declaration Sink", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
     // Rebuild constructors the lifter split into an empty table plus field stores; consecutive
     // stores into a fresh table preserve evaluation order and enable the compiler's table template.
@@ -1666,6 +1666,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Deep Chain Splitter", [&] { DeepChainSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Long If-Chain Splitter", [&] { LongIfChainSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Known Loop Cleaner 3", [&] { if (allowLoopFolding) KnownLoopCleaner{true}.Run(liftedAST.statements); });
+    timeRewriter("If-Expression To Logical 2", [&] { if (allowLoopFolding) IfExpressionToLogical{}.Run(liftedAST.statements, true); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "AST rewrites changed root statement count from {} to {}", statementsBeforeRewrite, liftedAST.statements.size()
