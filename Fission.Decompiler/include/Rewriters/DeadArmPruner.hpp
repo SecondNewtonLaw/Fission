@@ -4207,16 +4207,19 @@ class DeadArmPruner {
                 boost::unordered_flat_set<std::string> testWrites;
                 if (m_deep)
                     AllWrites(statement, testWrites);
-                const ScopedTestWrites testScope{m_testWrites, m_deep ? &testWrites : nullptr};
-                Simplify(loop->condition);
                 std::shared_ptr<Expression> residue;
-                BindEntryValues(kept);
-                const Statements keptView{kept};
-                m_straight = m_deep ? &keptView : nullptr;
-                Decides(&kept);
-                const auto entered = Decide(loop->condition, residue);
-                m_straight = nullptr;
-                Decides(nullptr);
+                std::optional<bool> entered;
+                {
+                    const ScopedTestWrites testScope{m_testWrites, m_deep ? &testWrites : nullptr};
+                    Simplify(loop->condition);
+                    BindEntryValues(kept);
+                    const Statements keptView{kept};
+                    m_straight = m_deep ? &keptView : nullptr;
+                    Decides(&kept);
+                    entered = Decide(loop->condition, residue);
+                    m_straight = nullptr;
+                    Decides(nullptr);
+                }
                 PopScope();
                 if (entered && !*entered) {
                     if (residue)
