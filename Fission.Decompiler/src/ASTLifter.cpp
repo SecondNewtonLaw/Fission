@@ -662,6 +662,7 @@ struct PendingChildLift {
     bool keepUnreadLocals = true;
     bool shuffled = false;
     bool done = false;
+    bool ownsBox = false;
 };
 static thread_local std::vector<PendingChildLift> *t_pendingChildLifts = nullptr;
 // indices into t_pendingChildLifts per target function, in push order
@@ -822,9 +823,13 @@ static void RewriteBoxedStatement(const std::shared_ptr<Statement> &stmt, const 
     }
     case ASTNodeKind::FunctionDeclarationNode: {
         const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(stmt);
-        if (fn->lpFunctionBody && !t_generatedForwarders.contains(fn->lpFunctionBody.get()))
+        if (fn->lpFunctionBody) {
+            // a nested closure body is deferred; carry the rewrite to it so its own lift resolves the boxed names
+            if (g_pendingClones && g_pendingClones->unfilled.contains(fn->lpFunctionBody.get()))
+                t_lambdaBoxRewrite.try_emplace(fn->lpFunctionBody.get(), names);
             for (const auto &child : fn->lpFunctionBody->body)
                 RewriteBoxedStatement(child, names);
+        }
         break;
     }
     case ASTNodeKind::BlockStatement:
@@ -1026,7 +1031,7 @@ static void RunPendingChildLift(size_t index) {
         std::vector<std::string> previous;
         ~BoxNameScope() { t_currentBoxNames = std::move(previous); }
     } boxNameScope{t_currentBoxNames};
-    if (rewrite != t_lambdaBoxRewrite.end())
+    if (rewrite != t_lambdaBoxRewrite.end() && item.ownsBox)
         t_currentBoxNames = rewrite->second;
     item.body->body = child.LiftBody(*item.function).statements;
     pending[index].shuffled = child.HadShuffledRegisters();
@@ -1360,6 +1365,7 @@ bool ASTLifter::TryLambdaLiftClosure(
         for (const auto &[name, mode] : captures)
             captureNames.push_back(name);
         t_lambdaBoxRewrite[body.get()] = captureNames;
+        t_pendingChildLifts->back().ownsBox = true;
         std::unordered_map<int32_t, std::shared_ptr<FunctionArgumentExpression>> args;
         int32_t index = 0;
         args[index++] = Fission::MakeShared<FunctionArgumentExpression>(

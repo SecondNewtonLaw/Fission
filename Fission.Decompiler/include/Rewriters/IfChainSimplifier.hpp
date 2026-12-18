@@ -365,7 +365,7 @@ class IfChainSimplifier : public ASTRewriter {
         };
         std::vector<std::shared_ptr<Statement>> tail(reference.end() - static_cast<std::ptrdiff_t>(length), reference.end());
         for (size_t guard = stmts.size(); guard-- > at;)
-            m_loopRepeat->condition = Fission::MakeShared<BinaryExpressionNode>("or", NodeCast<IfStatementNode>(stmts[guard])->condition, m_loopRepeat->condition);
+            m_loopRepeat->condition = JoinCondition("or", NodeCast<IfStatementNode>(stmts[guard])->condition, m_loopRepeat->condition);
         stmts.resize(at);
         for (size_t at = 0; at < arms.size(); ++at) {
             auto &body = arms[at]->body;
@@ -707,7 +707,7 @@ class IfChainSimplifier : public ASTRewriter {
                 auto inner = NodeCast<IfStatementNode>(ifS->elseBranch->body.front());
                 if (!inner || !SameBody(ifS->thenBranch, inner->thenBranch))
                     break;
-                ifS->condition = Fission::MakeShared<BinaryExpressionNode>("or", ifS->condition, inner->condition);
+                ifS->condition = JoinCondition("or", ifS->condition, inner->condition);
                 ifS->elseBranch = inner->elseBranch;
             }
             // `if a then if b then X else Y end else Y end` runs Y unless both hold
@@ -715,7 +715,7 @@ class IfChainSimplifier : public ASTRewriter {
                 auto inner = NodeCast<IfStatementNode>(ifS->thenBranch->body.front());
                 if (!inner || !inner->elseBranch || ConstantTest(inner->condition) || !SameBody(ifS->elseBranch, inner->elseBranch))
                     break;
-                ifS->condition = Fission::MakeShared<BinaryExpressionNode>("and", ifS->condition, inner->condition);
+                ifS->condition = JoinCondition("and", ifS->condition, inner->condition);
                 ifS->thenBranch = inner->thenBranch;
             }
         }
@@ -727,13 +727,13 @@ class IfChainSimplifier : public ASTRewriter {
                 NodeCast<ReturnStatementNode>(first->thenBranch->body.front()) && MayHaveEffects(first->condition) &&
                 MayHaveEffects(next->condition)) {
                 if (SameBody(first->thenBranch, next->thenBranch)) {
-                    first->condition = Fission::MakeShared<BinaryExpressionNode>("or", first->condition, next->condition);
+                    first->condition = JoinCondition("or", first->condition, next->condition);
                     first->elseBranch = next->elseBranch;
                     stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1));
                     continue;
                 }
                 if (SameBody(first->thenBranch, next->elseBranch)) {
-                    first->condition = Fission::MakeShared<BinaryExpressionNode>("or", first->condition, InvertCondition(next->condition));
+                    first->condition = JoinCondition("or", first->condition, InvertCondition(next->condition));
                     first->elseBranch = next->thenBranch;
                     stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1));
                     continue;
@@ -741,7 +741,7 @@ class IfChainSimplifier : public ASTRewriter {
                 // `if a then return X end; if b then U end; return X`, U leaving: X runs unless `b` alone holds
                 if (!next->elseBranch && next->thenBranch && AlwaysExits(next->thenBranch->body) && i + 3 == stmts.size() &&
                     SameStatement(first->thenBranch->body.front(), stmts[i + 2])) {
-                    first->condition = Fission::MakeShared<BinaryExpressionNode>("or", first->condition, InvertCondition(next->condition));
+                    first->condition = JoinCondition("or", first->condition, InvertCondition(next->condition));
                     auto taken = std::move(next->thenBranch->body);
                     stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
                     stmts.insert(stmts.end(), std::make_move_iterator(taken.begin()), std::make_move_iterator(taken.end()));
@@ -753,6 +753,20 @@ class IfChainSimplifier : public ASTRewriter {
     }
 
     // a literal test, possibly negated, is constant folding's to settle
+    static bool SamePureLocalRead(const std::shared_ptr<Expression> &a, const std::shared_ptr<Expression> &b) {
+        const auto left = NodeCast<IdentifierExpressionNode>(a);
+        const auto right = NodeCast<IdentifierExpressionNode>(b);
+        return left && right && left->identifier && right->identifier && !left->identifier->bIsGlobal && !right->identifier->bIsGlobal &&
+               left->identifier->name == right->identifier->name;
+    }
+
+    static std::shared_ptr<Expression> JoinCondition(const char *op, const std::shared_ptr<Expression> &left, const std::shared_ptr<Expression> &right) {
+        // `x and x` / `x or x` over a local read is one test: nothing between the reads can change its value.
+        if (SamePureLocalRead(left, right))
+            return left;
+        return Fission::MakeShared<BinaryExpressionNode>(op, left, right);
+    }
+
     static bool ConstantTest(std::shared_ptr<Expression> condition) {
         for (auto negated = NodeCast<UnaryExpressionNode>(condition); negated && negated->op == "not "; negated = NodeCast<UnaryExpressionNode>(condition))
             condition = negated->operand;

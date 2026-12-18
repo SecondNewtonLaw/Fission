@@ -23,7 +23,6 @@
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -479,6 +478,10 @@ class DeadArmPruner {
         const auto targets = [&](const std::shared_ptr<Expression> &target) {
             if (const auto *name = NameOf(target))
                 names.push_back(*name);
+            else if (const auto member = NodeCast<MemberExpressionNode>(target); member && NameOf(member->table))
+                names.push_back(*NameOf(member->table));
+            else if (const auto index = NodeCast<IndexExpressionNode>(target); index && NameOf(index->left))
+                names.push_back(*NameOf(index->left));
             else if (target && target->nodeKind != ASTNodeKind::MemberExpression && target->nodeKind != ASTNodeKind::IndexExpression)
                 ForEachSubExpression(target, [&](const std::shared_ptr<Expression> &child) {
                     if (const auto *name = NameOf(child))
@@ -3556,14 +3559,44 @@ class DeadArmPruner {
         for (const auto &name : written) {
             if (control.contains(name) || !IsLocal(name))
                 continue;
-            const auto it = std::ranges::find_if(kept.rbegin(), kept.rend(), [&](const std::shared_ptr<Statement> &statement) {
-                const auto declaration = NodeCast<VariableDeclarationNode>(statement);
-                return declaration && NameOf(declaration->identifier) && *NameOf(declaration->identifier) == name;
-            });
-            const Past past{m_past};
-            if (auto value = it != kept.rend() ? Evaluate(NodeCast<VariableDeclarationNode>(*it)->identifier) : std::nullopt) {
+            // The binding may be declared outside this block or initialized by an assignment before the loop;
+            // find its last straight-line store so the entry value is known to the pass runner.
+            std::optional<Constant> value;
+            std::shared_ptr<Expression> target;
+            const auto *outerStraight = std::exchange(m_straight, nullptr);
+            for (auto it = kept.rbegin(); it != kept.rend(); ++it) {
+                const auto &statement = *it;
+                if (!statement)
+                    continue;
+                if (const auto assignment = NodeCast<AssignmentStatementNode>(statement);
+                    assignment && NameOf(assignment->left) && *NameOf(assignment->left) == name) {
+                    if (NameOf(assignment->left) && assignment->left->nodeKind == ASTNodeKind::IdentifierExpression &&
+                        assignment->right && !DeclarationHoister::Mentions(assignment->right, name)) {
+                        value = Evaluate(assignment->right);
+                        target = assignment->left;
+                    }
+                    break;
+                }
+                if (const auto declaration = NodeCast<VariableDeclarationNode>(statement);
+                    declaration && NameOf(declaration->identifier) && *NameOf(declaration->identifier) == name) {
+                    if (declaration->value && !DeclarationHoister::Mentions(declaration->value, name)) {
+                        value = Evaluate(declaration->value);
+                        target = declaration->identifier;
+                    }
+                    break;
+                }
+                if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(statement);
+                    compound && NameOf(compound->left) && *NameOf(compound->left) == name)
+                    break;
+                std::vector<std::string> statementWrites;
+                Writes(statement, statementWrites);
+                if (std::ranges::find(statementWrites, name) != statementWrites.end())
+                    break;
+            }
+            m_straight = outerStraight;
+            if (value && target) {
                 Declare(name, Binding{std::move(value), false, std::nullopt});
-                passes.targets.try_emplace(name, NodeCast<VariableDeclarationNode>(*it)->identifier);
+                passes.targets.try_emplace(name, std::move(target));
             }
         }
         m_straight = nullptr;
@@ -3671,6 +3704,15 @@ class DeadArmPruner {
         auto &body = loop.body->body;
         if (body.empty())
             return false;
+        // a block wrapper left around the whole loop body hides its exit
+        if (body.size() == 1) {
+            if (const auto block = NodeCast<BlockStatementNode>(body.front());
+                block && !block->body.empty() && block->body.back() && block->body.back()->nodeKind == ASTNodeKind::ReturnExpression &&
+                !LeavesLoop(block->body)) {
+                unreachable = Splice(kept, block->body);
+                return true;
+            }
+        }
         // ends in a return no path skips: it runs once
         if (body.back() && body.back()->nodeKind == ASTNodeKind::ReturnExpression && !LeavesLoop(body)) {
             unreachable = Splice(kept, body);
@@ -3817,7 +3859,14 @@ class DeadArmPruner {
     void BindEntryValues(const std::vector<std::shared_ptr<Statement>> &kept) {
         auto first = kept.end();
         while (first != kept.begin()) {
-            const auto declaration = NodeCast<VariableDeclarationNode>(*(first - 1));
+            const auto &statement = *(first - 1);
+            if (!statement)
+                break;
+            if (statement->nodeKind == ASTNodeKind::Comment) {
+                --first;
+                continue;
+            }
+            const auto declaration = NodeCast<VariableDeclarationNode>(statement);
             if (!declaration || declaration->bExported || !NameOf(declaration->identifier))
                 break;
             --first;
@@ -3826,7 +3875,11 @@ class DeadArmPruner {
         m_scopes.emplace_back();
         Decides(&kept);
         for (auto statement = first; statement != kept.end(); ++statement) {
+            if (!*statement || (*statement)->nodeKind == ASTNodeKind::Comment)
+                continue;
             const auto declaration = NodeCast<VariableDeclarationNode>(*statement);
+            if (!declaration)
+                continue;
             const Past past{m_past};
             auto value = declaration->value ? Evaluate(declaration->value) : std::optional<Constant>{std::monostate{}};
             Declare(*NameOf(declaration->identifier), Binding{std::move(value), declaration->value && m_unwritten.contains(&declaration->bConst), std::nullopt});
@@ -4208,6 +4261,7 @@ class DeadArmPruner {
                     AllWrites(statement, testWrites);
                 std::shared_ptr<Expression> residue;
                 std::optional<bool> entered;
+                const bool conditionWritesLoop = std::ranges::any_of(testWrites, [&](const std::string &name) { return FreeIn(loop->condition, name); });
                 {
                     const ScopedTestWrites testScope{m_testWrites, m_deep ? &testWrites : nullptr};
                     Simplify(loop->condition);
@@ -4235,7 +4289,11 @@ class DeadArmPruner {
                 }
                 TrimContinue(loop->body);
                 bool returns = false;
-                if (const auto forever = Evaluate(loop->condition); m_deep && forever && Truthy(*forever) && loop->body)
+                std::optional<Constant> forever = Evaluate(loop->condition);
+                const bool conditionWritesLoopKnown = forever && conditionWritesLoop;
+                if (conditionWritesLoopKnown)
+                    forever.reset();
+                if (m_deep && forever && Truthy(*forever) && loop->body)
                     if (auto passes = UnrollPasses(*loop, kept, returns)) {
                         // what the passes run goes on as this block, where the walk prunes it like any other code
                         if (returns)
@@ -4245,7 +4303,7 @@ class DeadArmPruner {
                         continue;
                     }
                 // `while c do` around a dispatch on the state c reads: a `while true` that leaves once c fails
-                if (const auto forever = Evaluate(loop->condition); m_deep && !forever && loop->body) {
+                if (m_deep && !forever && !conditionWritesLoopKnown && loop->body) {
                     auto guarded = Fission::MakeShared<WhileStatementNode>();
                     guarded->condition = Fission::MakeShared<BooleanLiteralNode>(true);
                     guarded->body = Fission::MakeShared<BlockStatementNode>();
@@ -4263,8 +4321,7 @@ class DeadArmPruner {
                         continue;
                     }
                 }
-                if (const auto forever = Evaluate(loop->condition);
-                    forever && Truthy(*forever) && loop->body && (Unroll(*loop, kept, unreachable) || Reshape(*loop, kept, unreachable)))
+                if (forever && Truthy(*forever) && loop->body && (Unroll(*loop, kept, unreachable) || Reshape(*loop, kept, unreachable)))
                     continue;
                 // `while flag do ... flag = false end` entered with `flag` set runs its body once
                 if (entered && *entered && !residue && loop->body && !loop->body->body.empty() && !LeavesLoop(loop->body->body)) {

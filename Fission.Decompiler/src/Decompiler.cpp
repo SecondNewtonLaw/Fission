@@ -14,6 +14,8 @@
 #include "Rewriters/ConditionFolder.hpp"
 #include "Rewriters/CommutedNumberGuard.hpp"
 #include "Rewriters/ConstLocalMarker.hpp"
+#include "Rewriters/KnownLoopCleaner.hpp"
+#include "Rewriters/ConstLiteralFolder.hpp"
 #include "Rewriters/ConstantConditionFolder.hpp"
 #include "Rewriters/ConstructorResultRenamer.hpp"
 #include "Rewriters/BoolStoreFolder.hpp"
@@ -1598,8 +1600,11 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("If-Expression Folder 2", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
     timeRewriter("Write-Only Local Eliminator", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("Bool Store Folder", [&] { BoolStoreFolder{}.Run(liftedAST.statements); });
+    const bool allowLoopFolding = (flags & DecompilerFlags::RerollLoops) == DecompilerFlags::RerollLoops;
+    timeRewriter("Const Literal Folder", [&] { if (allowLoopFolding) ConstLiteralFolder{}.Run(liftedAST.statements); });
     const bool deepArms = settings.deepDeadArms.value_or(controlFlowAnalyzer.Flattened() || (flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR);
     timeRewriter("Dead Arm Pruner", [&] { DeadArmPruner{deepArms, true}.Run(liftedAST.statements); });
+    timeRewriter("Known Loop Cleaner", [&] { if (allowLoopFolding) KnownLoopCleaner{true}.Run(liftedAST.statements); });
     timeRewriter("Write-Only Local Eliminator 2", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("Dead Local Eliminator 2", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("While-True Repeat Rewriter 2", [&] { WhileTrueRepeatRewriter{}.Run(liftedAST.statements); });
@@ -1657,8 +1662,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Loop Variable Write Folder", [&] { LoopVariableWriteFolder{}.Run(liftedAST.statements); });
     if ((flags & DecompilerFlags::RerollLoops) == DecompilerFlags::RerollLoops)
         timeRewriter("Loop Reroller", [&] { LoopReroller{}.Run(liftedAST.statements); });
+    timeRewriter("Known Loop Cleaner 2", [&] { if (allowLoopFolding) KnownLoopCleaner{true}.Run(liftedAST.statements); });
     timeRewriter("Deep Chain Splitter", [&] { DeepChainSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Long If-Chain Splitter", [&] { LongIfChainSplitter{}.Run(liftedAST.statements); });
+    timeRewriter("Known Loop Cleaner 3", [&] { if (allowLoopFolding) KnownLoopCleaner{true}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "AST rewrites changed root statement count from {} to {}", statementsBeforeRewrite, liftedAST.statements.size()

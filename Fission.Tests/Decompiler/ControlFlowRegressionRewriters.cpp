@@ -587,3 +587,114 @@ TEST_CASE("Regress: loop terminal branches recover elseif", "[Decompiler][Contro
 // is a method-call result, emitted `local v = obj:Method()` inside the branch
 // (shadowing the hoisted merge variable) so the post-merge read saw the wrong
 // value. The call-result branch must use a bare assignment.
+
+TEST_CASE("Integration: guarded loop rotation preserves prefix effects and per-iteration scope", "[Decompiler][Rewriter][Regression][Integration]") {
+    integration_test::Check({
+        R"LUA(local function sum(n)
+    local total, i = 0, 0
+    while true do
+        total += i
+        if not (i < n) then
+            break
+        end
+        i += 1
+    end
+    return total
+end
+print(sum(0), sum(4), sum(7)))LUA",
+        R"LUA(local function gather(limit)
+    local total, i = 0, 0
+    while true do
+        total += i
+        if i < limit then
+            local step = { v = i * 2 }
+            total += step.v
+        else
+            return total
+        end
+        i += 1
+    end
+end
+print(gather(1), gather(4)) )LUA",
+        R"LUA(local function choose(n)
+    local i = 0
+    while true do
+        i += 1
+        if i % 2 == 0 then
+            return i * n
+        end
+    end
+end
+print(choose(3), choose(5)) )LUA"
+    });
+}
+
+TEST_CASE("Integration: state dispatch loops preserve returns and captured state", "[Decompiler][Rewriter][Regression][Integration]") {
+    integration_test::CheckWithFlags(
+        R"LUA(local function walk(state, budget)
+    local payload = 0
+    while true do
+        if state == 1 then
+            payload += budget
+            state = 2
+        elseif state == 2 then
+            payload *= 3
+            state = 4
+        elseif state == 3 then
+            return payload, "stop"
+        elseif state == 4 then
+            return payload + 1
+        else
+            return "fallback"
+        end
+    end
+end
+print(walk(1, 5))
+print(walk(4, 0))
+print(walk(9, 0)))LUA",
+        DecompilerFlags::OptimizeIR | DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops,
+        {0, 1, 2}, {0, 2}
+    );
+}
+
+TEST_CASE("Integration: captured scalar and table loops preserve closure and alias behavior", "[Decompiler][Rewriter][Regression][Integration]") {
+    integration_test::Check({
+        R"LUA(local function run()
+    local value = 1
+    local function bump() value += 2 end
+    local function read() return value end
+    local acc = 0
+    for i = 1, 3 do
+        acc += i
+    end
+    bump()
+    print(acc, read(), value)
+end
+run())LUA",
+        R"LUA(local function alias()
+    local a = {}
+    local b = a
+    for i = 1, 3 do
+        a[i] = i * 2
+    end
+    b.x = 5
+    print(a[1], a[2], a[3], b.x)
+end
+alias())LUA",
+        R"LUA(local function nested()
+    local v = 0
+    local function make()
+        return function(n)
+            local function add() v += n end
+            return function()
+                add()
+                return v
+            end
+        end
+    end
+    local reader = make()(3)
+    print(reader(), reader(), reader())
+end
+nested())LUA"
+    });
+}

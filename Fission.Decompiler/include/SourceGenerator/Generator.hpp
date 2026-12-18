@@ -49,6 +49,10 @@ class SourceGenerator : public Visitor {
     bool m_measureMultiline = false;
     std::string m_vectorConstructorAlias;
     bool m_sawVectorConstant = false;
+    bool m_packHoistedImpls = false;
+    bool m_hoistedImplTableEmitted = false;
+    std::string m_hoistedImplTable;
+    std::unordered_set<std::string> m_hoistedImplNames;
 
     bool SawVectorConstant() const { return m_sawVectorConstant; }
 
@@ -376,6 +380,11 @@ class SourceGenerator : public Visitor {
         StatementSpacing spacing;
         for (size_t i = 0; i < lpNode->programBody.size(); ++i) {
             const auto &body = lpNode->programBody[i];
+            if (m_packHoistedImpls && !m_hoistedImplTableEmitted)
+                if (const auto fn = NodeCast<FunctionDeclarationNode>(body); fn && fn->bIsHoistedImpl) {
+                    m_hoistedImplTableEmitted = true;
+                    buffer << "local " << m_hoistedImplTable << " = {}\n\n";
+                }
             if (first && !m_vectorConstructorAlias.empty() && !NodeCast<CommentNode>(body)) {
                 buffer << "local " << m_vectorConstructorAlias << " = " << vectorConstructor << "\n";
                 first = false;
@@ -438,6 +447,22 @@ class SourceGenerator : public Visitor {
             return;
         }
 
+        if (m_packHoistedImpls && lpNode->bIsHoistedImpl) {
+            const auto name = RestoreReservedNames(lpNode->functionName);
+            buffer << this->GetIndentation();
+            if (lpNode->bNative)
+                buffer << "@native ";
+            buffer << m_hoistedImplTable << "[\"" << name << "\"] = function(";
+            EmitFunctionArguments(lpNode);
+            buffer << ")";
+            this->NextLine();
+            this->IncreaseIndentation();
+            lpNode->lpFunctionBody->Accept(this);
+            this->DecreaseIndentation();
+            buffer << this->GetIndentation() << "end";
+            this->NextLine();
+            return;
+        }
         buffer << this->GetIndentation();
         if (lpNode->bAnonymousInSource && !lpNode->bExported) {
             const auto name = RestoreReservedNames(lpNode->functionName);
@@ -1055,6 +1080,10 @@ class SourceGenerator : public Visitor {
 
     void Visit(IdentifierExpressionNode *lpNode) override {
         (void)lpNode;
+        if (m_packHoistedImpls && lpNode->identifier && !lpNode->identifier->bIsGlobal && m_hoistedImplNames.contains(lpNode->identifier->name)) {
+            buffer << m_hoistedImplTable << "[\"" << RestoreReservedNames(lpNode->identifier->name) << "\"]";
+            return;
+        }
         lpNode->identifier->Accept(this);
     }
 
@@ -1064,6 +1093,18 @@ class SourceGenerator : public Visitor {
         buffer.clear();
         m_vectorConstructorAlias = std::move(vectorConstructorAlias);
         m_sawVectorConstant = false;
+        m_packHoistedImpls = false;
+        m_hoistedImplTableEmitted = false;
+        m_hoistedImplTable = "__fission_impls";
+        m_hoistedImplNames.clear();
+        std::vector<std::string> hoistedImpls;
+        for (const auto &statement : lpRoot->programBody)
+            if (const auto fn = NodeCast<FunctionDeclarationNode>(statement); fn && fn->bIsHoistedImpl)
+                hoistedImpls.push_back(fn->functionName);
+        if (hoistedImpls.size() > 64) {
+            m_packHoistedImpls = true;
+            m_hoistedImplNames.insert(hoistedImpls.begin(), hoistedImpls.end());
+        }
         dwIndentationLevel = 0;
         m_minPrecedence = 0;
         m_measuring = 0;

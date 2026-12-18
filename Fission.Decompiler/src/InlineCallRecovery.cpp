@@ -1059,6 +1059,124 @@ FoldCall(const std::vector<const LiftedInstruction *> &body, const std::vector<L
     return std::nullopt;
 }
 
+static std::optional<int32_t> LoadedInteger(const LiftedInstruction &instruction) {
+    if (instruction.operation != LiftedOperation::LOAD || instruction.operands.size() < 2)
+        return std::nullopt;
+    const auto &source = instruction.operands[1];
+    if (source.type == LiftedOperandType::ImmediateInteger)
+        return source.value.imm.n;
+    if (source.type == LiftedOperandType::ImmediateConstant && source.value.imm.k >= 0) {
+        // numeric constants are folded by the caller's pool lookup; out of range stays unresolved
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+// A counted helper loop inlined with a constant bound is unrolled into straight-line loads and
+// accumulation. Rebuild the call from the repeated table indices and the callee's loop shape.
+static std::optional<Recovery> RecoverUnrolledAccumulation(
+    std::span<const LiftedFunction *const> chain, const DeserializedFunction *callee, const LiftedFunction &calleeFunction,
+    const std::vector<LiftedInstruction> &instructions, const std::vector<const LiftedInstruction *> &body, int32_t source, int32_t lo, int32_t hi,
+    RecoveryState &state
+) {
+    if (callee->numparams != 2 || body.size() < 5)
+        return std::nullopt;
+    const auto &calleeBody = calleeFunction.instructions;
+    size_t prep = calleeBody.size(), loop = calleeBody.size();
+    for (size_t at = 0; at < calleeBody.size(); ++at) {
+        if (calleeBody[at].operation == LiftedOperation::FORNPREP && prep == calleeBody.size())
+            prep = at;
+        else if (calleeBody[at].operation == LiftedOperation::FORNLOOP && prep != calleeBody.size() && loop == calleeBody.size())
+            loop = at;
+    }
+    if (prep + 2 >= loop || loop >= calleeBody.size() || calleeBody[loop].operands.empty())
+        return std::nullopt;
+    const int32_t controlBase = calleeBody[prep].operands[0].value.reg;
+    if (controlBase + 2 >= 256 || calleeBody[prep].operands.size() < 2)
+        return std::nullopt;
+    // only the canonical `for i = 1, n, 1` window (limit, step=1, index=1) is inferred from repetition count
+    const LiftedInstruction *stepInit = nullptr, *indexInit = nullptr;
+    for (size_t at = 0; at < prep; ++at) {
+        const auto &inst = calleeBody[at];
+        if (inst.operands.empty() || inst.operands[0].type != LiftedOperandType::Register)
+            continue;
+        if (inst.operands[0].value.reg == controlBase + 1)
+            stepInit = &inst;
+        else if (inst.operands[0].value.reg == controlBase + 2)
+            indexInit = &inst;
+    }
+    if (!stepInit || !indexInit || LoadedInteger(*stepInit) != 1 || LoadedInteger(*indexInit) != 1)
+        return std::nullopt;
+    // the callee itself must be the single-table accumulation loop this unrolled body stands for
+    const LiftedInstruction *calleeLoad = nullptr, *calleeGet = nullptr, *calleeAdd = nullptr;
+    for (size_t at = 0; at < prep; ++at)
+        if (calleeBody[at].operation == LiftedOperation::LOAD && LoadedInteger(calleeBody[at]) == 0)
+            calleeLoad = &calleeBody[at];
+    for (size_t at = prep + 1; at < loop; ++at) {
+        const auto op = calleeBody[at].operation;
+        if (op == LiftedOperation::NOP)
+            continue;
+        if (op == LiftedOperation::GETTABLE && !calleeGet)
+            calleeGet = &calleeBody[at];
+        else if (op == LiftedOperation::ADD && !calleeAdd)
+            calleeAdd = &calleeBody[at];
+        else
+            return std::nullopt;
+    }
+    if (!calleeLoad || !calleeGet || !calleeAdd || calleeBody[loop + 1].operation != LiftedOperation::RETURN)
+        return std::nullopt;
+    const int32_t accum = calleeLoad->operands[0].value.reg;
+    if (calleeAdd->operands.size() < 3 || calleeAdd->operands[0].value.reg != accum || calleeBody[loop + 1].operands[0].value.reg != accum)
+        return std::nullopt;
+
+    const int32_t bodyAccum = body.front()->operands[0].value.reg;
+    if (LoadedInteger(*body.front()) != 0)
+        return std::nullopt;
+    size_t at = 1;
+    int32_t tableReg = -1;
+    int32_t iterations = 0;
+    for (; at + 1 < body.size(); at += 2) {
+        const auto &get = *body[at];
+        const auto &add = *body[at + 1];
+        if (get.operation != LiftedOperation::GETTABLEN || add.operation != LiftedOperation::ADD || get.operands.size() < 3 || add.operands.size() < 3)
+            break;
+        const auto index = get.operands[2].type == LiftedOperandType::ImmediateInteger ? std::optional<int32_t>{get.operands[2].value.imm.n} : std::nullopt;
+        if (!index || *index != iterations || get.operands[1].type != LiftedOperandType::Register)
+            return std::nullopt;
+        if (tableReg < 0)
+            tableReg = get.operands[1].value.reg;
+        else if (get.operands[1].value.reg != tableReg)
+            return std::nullopt;
+        const int32_t temp = get.operands[0].value.reg;
+        if (add.operands[0].value.reg != bodyAccum || add.operands[1].value.reg != bodyAccum || add.operands[2].value.reg != temp)
+            return std::nullopt;
+        ++iterations;
+    }
+    if (iterations == 0 || at + 1 != body.size() || body[at]->operation != LiftedOperation::MOVE || body[at]->operands.size() < 2 ||
+        body[at]->operands[0].type != LiftedOperandType::Register || body[at]->operands[1].type != LiftedOperandType::Register ||
+        body[at]->operands[1].value.reg != bodyAccum)
+        return std::nullopt;
+    const int32_t result = body[at]->operands[0].value.reg;
+    const auto closure = EnsureClosure(chain, callee, lo, state, true);
+    if (!closure)
+        return std::nullopt;
+    int32_t frame = 0;
+    for (const auto &instruction : instructions)
+        for (const auto &operand : instruction.operands)
+            if (operand.type == LiftedOperandType::Register)
+                frame = std::max(frame, static_cast<int32_t>(operand.value.reg) + 1);
+    if (frame + 3 > 255)
+        return std::nullopt;
+    Recovery recovery{lo, hi, source, {}};
+    recovery.code.push_back(closure->upvalue ? LiftedInstruction{LiftedOperation::GETUPVAL, -1, {Register(frame), Integer(closure->index)}}
+                                             : LiftedInstruction{LiftedOperation::MOVE, -1, {Register(frame), Register(closure->index)}});
+    recovery.code.push_back(LiftedInstruction{LiftedOperation::MOVE, -1, {Register(frame + 1), Register(tableReg)}});
+    recovery.code.push_back(LiftedInstruction{LiftedOperation::LOAD, -1, {Register(frame + 2), Integer(iterations)}});
+    recovery.code.push_back(LiftedInstruction{LiftedOperation::CALL, -1, {Register(frame), Integer(3), Integer(2)}});
+    recovery.code.push_back(LiftedInstruction{LiftedOperation::MOVE, -1, {Register(result), Register(frame)}});
+    return recovery;
+}
+
 static std::optional<Recovery> RecoverRegion(
     const AnalyzedFunction &analyzed, RecoveryCache &cache, std::span<const LiftedFunction *const> chain, const InlineSourceMap &map,
     RecoveryState &state, int32_t source, int32_t lo, int32_t hi, int32_t frame
@@ -1173,6 +1291,8 @@ static std::optional<Recovery> RecoverRegion(
     }
 
     const auto &calleeBody = calleeScan.body;
+    if (auto unrolled = RecoverUnrolledAccumulation(chain, callee, *liftedCallee->second, instructions, body, source, lo, hi, state))
+        return unrolled;
 
     // the inlined body is the callee's code with constant arguments folded and dead arms dropped: align the two by operation
     const size_t m = calleeBody.size(), n = body.size();

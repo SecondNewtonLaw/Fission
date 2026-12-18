@@ -1362,12 +1362,29 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
         m_cfChainShape = CfChainShape{};
         return OrChainInfo{buildChainCondition(shape.links), shape.body, shape.elseIdx, std::move(shape.chainBlocks)};
     }
+    const auto pureJumpTrampoline = [&](uint32_t id) {
+        if (id >= blocks.size())
+            return false;
+        const auto &b = blocks[id];
+        if (b.bType == BlockType::IfHeader || b.successors.size() != 1 || carriesMergedValue(id))
+            return false;
+        for (const LiftedInstruction *inst = b.lpHead; inst && inst <= b.lpTail; ++inst)
+            if (inst->operation != LiftedOperation::NOP && inst->operation != LiftedOperation::JUMP && inst->operation != LiftedOperation::PHI)
+                return false;
+        return true;
+    };
+    const auto reachesBody = [&](uint32_t start) {
+        uint32_t next = start;
+        for (int hops = 0; hops < 8 && next != body && next < blocks.size() && pureJumpTrampoline(next); ++hops)
+            next = blocks[next].successors.front();
+        return next == body;
+    };
     const auto isLink = [&](uint32_t id) {
         if (id >= blocks.size())
             return false;
         const auto &b = blocks[id];
         if (b.bType != BlockType::IfHeader || !b.ifStatementTrue.has_value() || !b.ifStatementFalse.has_value() ||
-            (b.ifStatementTrue.value() != body && b.ifStatementFalse.value() != body))
+            (!reachesBody(b.ifStatementTrue.value()) && !reachesBody(b.ifStatementFalse.value())))
             return false;
         const auto *closure = truthyClosure(id);
         for (auto *inst = b.lpHead; inst && inst < b.lpTail; ++inst)
@@ -1508,6 +1525,16 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
         }
     }
 
+    std::vector<uint32_t> skippedArms;
+    const auto skipPureTrampolines = [&](uint32_t start) {
+        std::vector<uint32_t> skipped;
+        uint32_t next = start;
+        for (int hops = 0; hops < 8 && next != body && pureJumpTrampoline(next); ++hops) {
+            skipped.push_back(next);
+            next = blocks[next].successors.front();
+        }
+        return std::pair{next, std::move(skipped)};
+    };
     while (cur < blocks.size() && !guard.contains(cur)) {
         const auto &b = blocks[cur];
         if (b.bType != BlockType::IfHeader || !b.ifStatementTrue.has_value() || !b.ifStatementFalse.has_value())
@@ -1517,10 +1544,13 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
 
         const uint32_t bt = b.ifStatementTrue.value();
         const uint32_t bf = b.ifStatementFalse.value();
+        const auto [trueArm, trueSkipped] = skipPureTrampolines(bt);
+        const auto [falseArm, falseSkipped] = skipPureTrampolines(bf);
 
-        if (bt == body) {
+        if (trueArm == body) {
             links.push_back({cur, false});
             guard.insert(cur);
+            skippedArms.insert(skippedArms.end(), trueSkipped.begin(), trueSkipped.end());
             // a test also reached from outside the chain is a join of the enclosing code, not the next term
             const bool enteredFromChain = bf < blocks.size() && std::ranges::all_of(blocks[bf].predecessors, [&](uint32_t p) { return guard.contains(p); });
             if (isLink(bf) && enteredFromChain) {
@@ -1535,9 +1565,10 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
             truthyFinal = truthyClosure(cur) != nullptr;
             break;
         }
-        if (bf == body) {
+        if (falseArm == body) {
             links.push_back({cur, true}); // inverted final term: false edge reaches body
             guard.insert(cur);
+            skippedArms.insert(skippedArms.end(), falseSkipped.begin(), falseSkipped.end());
             elseIdx = bt;
             complete = true;
             invertedFinal = true;
@@ -1576,9 +1607,10 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
     OrChainInfo info;
     info.bodyIdx = body;
     info.elseIdx = elseIdx;
-    info.chainBlocks.reserve(links.size());
+    info.chainBlocks.reserve(links.size() + skippedArms.size());
     for (const auto &lk : links)
         info.chainBlocks.push_back(lk.blockId);
+    info.chainBlocks.insert(info.chainBlocks.end(), skippedArms.begin(), skippedArms.end());
     if (!build) {
         m_cfChainShape.pending = true;
         m_cfChainShape.headerId = headerId;
