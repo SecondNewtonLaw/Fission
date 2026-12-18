@@ -2812,6 +2812,59 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             if (!definition || definition->operation == LiftedOperation::PHI || definition->operands.empty() ||
                 definition->operands[0].type != LiftedOperandType::Register || definition->operands[0].value.reg != reg)
                 continue;
+            switch (definition->operation) {
+            case LiftedOperation::LOAD:
+                // a dead initial local value needs a name apart from the register's later live binding;
+                // a bare nil declaration stays the declaration its later assignment fills
+                if (ref.version != 1 || (definition->operands.size() > 1 && definition->operands[1].type == LiftedOperandType::ImmediateNil))
+                    continue;
+                break;
+            case LiftedOperation::ADD:
+            case LiftedOperation::SUB:
+            case LiftedOperation::MUL:
+            case LiftedOperation::DIV:
+            case LiftedOperation::MOD:
+            case LiftedOperation::POW:
+            case LiftedOperation::IDIV:
+            case LiftedOperation::ADDK:
+            case LiftedOperation::SUBK:
+            case LiftedOperation::MULK:
+            case LiftedOperation::DIVK:
+            case LiftedOperation::MODK:
+            case LiftedOperation::POWK:
+            case LiftedOperation::IDIVK:
+            case LiftedOperation::SUBRK:
+            case LiftedOperation::DIVRK:
+            case LiftedOperation::MINUS:
+            case LiftedOperation::LENGTH:
+            case LiftedOperation::CONCAT:
+                break;
+            default:
+                continue;
+            }
+            // `x = x op y` updates the local that already owns this register; keep it an assignment.
+            bool readsOwnRegister = false;
+            std::vector<const LiftedInstruction *> pending{definition};
+            boost::unordered_flat_set<const LiftedInstruction *> visited;
+            while (!pending.empty() && !readsOwnRegister) {
+                const auto *at = pending.back();
+                pending.pop_back();
+                if (!at || !visited.insert(at).second)
+                    continue;
+                for (size_t operandIndex = 1; operandIndex < at->operands.size(); ++operandIndex) {
+                    const auto &operand = at->operands[operandIndex];
+                    if (operand.type != LiftedOperandType::Register)
+                        continue;
+                    if (operand.value.reg == reg) {
+                        readsOwnRegister = true;
+                        break;
+                    }
+                    if (const auto *input = analyzedFunction.GetDefinition(operand))
+                        pending.push_back(input);
+                }
+            }
+            if (readsOwnRegister)
+                continue;
             const bool liveOther = std::ranges::any_of(definitions, [&](const auto &entry) {
                 return entry.first != ref && (analyzedFunction.UseCount(entry.first) > 0 ||
                                               (entry.second && !entry.second->operands.empty() && analyzedFunction.IsConsumedByPhi(entry.second->operands[0])));
