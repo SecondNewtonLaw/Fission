@@ -8108,6 +8108,69 @@ static bool UnpeelCopiedLoopEntries(AnalyzedFunction &func) {
                 preds.push_back(pred);
         return preds;
     };
+    std::vector<uint8_t> onCycle(blocks.size(), 0);
+    {
+        const uint32_t count = static_cast<uint32_t>(blocks.size());
+        std::vector<std::vector<uint32_t>> reverse(count);
+        for (uint32_t from = 0; from < count; ++from)
+            for (const uint32_t to : blocks[from].successors)
+                if (to < count)
+                    reverse[to].push_back(from);
+        std::vector<uint8_t> seen(count, 0);
+        std::vector<uint32_t> order;
+        order.reserve(count);
+        struct Frame {
+            uint32_t id;
+            size_t next;
+        };
+        for (uint32_t root = 0; root < count; ++root) {
+            if (seen[root])
+                continue;
+            seen[root] = 1;
+            std::vector<Frame> stack{{root, 0}};
+            while (!stack.empty()) {
+                Fission::CheckDecompileDeadline();
+                auto &frame = stack.back();
+                const auto &successors = blocks[frame.id].successors;
+                if (frame.next < successors.size()) {
+                    const uint32_t next = successors[frame.next++];
+                    if (next < count && !seen[next]) {
+                        seen[next] = 1;
+                        stack.push_back({next, 0});
+                    }
+                } else {
+                    order.push_back(frame.id);
+                    stack.pop_back();
+                }
+            }
+        }
+        std::vector<int32_t> component(count, -1);
+        std::vector<uint32_t> componentSize;
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            if (component[*it] >= 0)
+                continue;
+            const int32_t id = static_cast<int32_t>(componentSize.size());
+            uint32_t size = 0;
+            std::vector<uint32_t> stack{*it};
+            component[*it] = id;
+            while (!stack.empty()) {
+                Fission::CheckDecompileDeadline();
+                const uint32_t current = stack.back();
+                stack.pop_back();
+                ++size;
+                for (const uint32_t next : reverse[current])
+                    if (component[next] < 0) {
+                        component[next] = id;
+                        stack.push_back(next);
+                    }
+            }
+            componentSize.push_back(size);
+        }
+        for (uint32_t id = 0; id < count; ++id) {
+            if (componentSize[component[id]] > 1 || std::ranges::find(blocks[id].successors, id) != blocks[id].successors.end())
+                onCycle[id] = 1;
+        }
+    }
     for (const auto &real : blocks) {
         if (real.bType == BlockType::Dead || !real.lpHead || !real.lpTail || real.lpTail->operation == LiftedOperation::JUMP || real.lpTail->operation == LiftedOperation::LOADNJUMP ||
             real.lpTail->operation == LiftedOperation::RETURN)
@@ -8120,34 +8183,7 @@ static bool UnpeelCopiedLoopEntries(AnalyzedFunction &func) {
         if (header.bType == BlockType::Dead || !header.lpTail || header.bTerminator != BlockTerminator::Conditional || header.successors.size() != 2 ||
             std::ranges::find(header.successors, real.dwBlockId) == header.successors.end())
             continue;
-        // the header lies on a loop even when a peeled entry reaches its back edge before the header
-        bool headerOnCycle = false;
-        {
-            std::vector<uint8_t> seen(blocks.size(), 0);
-            std::vector<uint32_t> pending;
-            for (const uint32_t succ : header.successors)
-                if (succ < blocks.size() && succ != headerId && !seen[succ]) {
-                    seen[succ] = 1;
-                    pending.push_back(succ);
-                }
-            while (!pending.empty() && !headerOnCycle) {
-                const uint32_t current = pending.back();
-                pending.pop_back();
-                for (const uint32_t pred : livePredecessors(current))
-                    if (pred == headerId) {
-                        headerOnCycle = true;
-                        break;
-                    }
-                if (headerOnCycle)
-                    break;
-                for (const uint32_t next : blocks[current].successors)
-                    if (next < blocks.size() && next != headerId && !seen[next]) {
-                        seen[next] = 1;
-                        pending.push_back(next);
-                    }
-            }
-        }
-        if (!headerOnCycle)
+        if (!onCycle[headerId])
             continue;
         for (const auto &copy : blocks) {
             if (copy.dwBlockId == real.dwBlockId || copy.bType != BlockType::Standard || real.bType != BlockType::Standard || !copy.lpHead || !copy.lpTail ||
