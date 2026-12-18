@@ -741,22 +741,6 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         if (!latch.lpTail || !header.lpHead || latch.lpTail < header.lpHead)
             return std::nullopt;
         const auto &instructions = func.lpLiftedFunction->instructions;
-        // A scrambled layout can put an inverted header test ahead of its exit, so the physical block after an
-        // unconditional latch is unrelated to the loop's continuation. A header test's arm that cannot reach the
-        // latch without re-entering the header is the real exit regardless of where the blocks were emitted.
-        if (header.bType == BlockType::LoopHeader && header.bTerminator == BlockTerminator::Conditional && header.successors.size() == 2) {
-            std::optional<uint32_t> candidate;
-            for (const uint32_t successor : header.successors) {
-                if (successor == latch.dwBlockId || successor == header.dwBlockId || reachesBefore(successor, latch.dwBlockId, header.dwBlockId))
-                    continue;
-                if (candidate && *candidate != successor)
-                    candidate.reset();
-                else if (!candidate)
-                    candidate = successor;
-            }
-            if (candidate)
-                return candidate;
-        }
         auto afterIndex = static_cast<size_t>(latch.lpTail - firstInstruction) + 1;
         // Luau threads a jump to the loop end through the forward JUMPs that follow it (the skip over an enclosing else)
         const auto exitAt = [&](size_t index) -> std::optional<uint32_t> {
@@ -772,7 +756,7 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
             return std::nullopt;
         };
         // a bare jump the loop falls into is the exit only if no break was threaded past it to its target
-        std::optional<uint32_t> bareJumpExit;
+        std::optional<uint32_t> layoutExit, bareJumpExit;
         for (int hops = 0; hops < 8 && afterIndex < instructions.size(); ++hops) {
             // a zero-length jump is lifted as NOP; the exit starts after it
             size_t next = afterIndex;
@@ -783,15 +767,36 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                 exit = exitAt(next);
             const bool jumps = next < instructions.size() && instructions[next].operation == LiftedOperation::JUMP && GetJumpOffset(&instructions[next]) > 0;
             if (exit) {
-                if (!jumps || blocks[*exit].lpHead != &instructions[next] || blocks[*exit].lpTail != &instructions[next])
-                    return exit;
+                if (!jumps || blocks[*exit].lpHead != &instructions[next] || blocks[*exit].lpTail != &instructions[next]) {
+                    layoutExit = exit;
+                    break;
+                }
                 bareJumpExit = bareJumpExit.value_or(*exit);
             }
             if (!jumps)
                 break;
             afterIndex = next + static_cast<size_t>(GetJumpOffset(&instructions[next]));
         }
-        return bareJumpExit;
+        if (!layoutExit)
+            layoutExit = bareJumpExit;
+        // A scrambled layout can put an inverted header test ahead of its exit, so the physical block after an
+        // unconditional latch is unrelated to the loop's continuation. A header test's arm that cannot reach the
+        // latch without re-entering the header is the real exit, unless it is an early return that never reaches
+        // the continuation layout placed after the latch.
+        if (header.bType == BlockType::LoopHeader && header.bTerminator == BlockTerminator::Conditional && header.successors.size() == 2) {
+            std::optional<uint32_t> candidate;
+            for (const uint32_t successor : header.successors) {
+                if (successor == latch.dwBlockId || successor == header.dwBlockId || reachesBefore(successor, latch.dwBlockId, header.dwBlockId))
+                    continue;
+                if (candidate && *candidate != successor)
+                    candidate.reset();
+                else if (!candidate)
+                    candidate = successor;
+            }
+            if (candidate && (!layoutExit || reachesBefore(*candidate, *layoutExit, header.dwBlockId)))
+                return candidate;
+        }
+        return layoutExit;
     };
 
     // Post-dominator tree (Cooper-Harvey-Kennedy on the reversed graph), built on first use: structure identification
