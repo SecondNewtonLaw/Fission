@@ -3699,7 +3699,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
             };
             if (visited.contains(currentBlockId)) {
                 // another arm already closed this loop; entering its header runs another iteration of the loop it heads
-                if (m_currentFunction->basicBlocks[currentBlockId].bType == BlockType::LoopHeader && appendLiftedWalk())
+                if (const auto lift = m_blockLifts.find(currentBlockId); lift != m_blockLifts.end() && lift->second->loopWrapper && appendLiftedWalk())
                     break;
 
                 // every path into a shared break block runs its statements and leaves
@@ -5077,7 +5077,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         const uint32_t root = *block.loopExit;
                         if (root == predId || root == currentBlockId || root >= m_currentFunction->basicBlocks.size())
                             continue;
-                        if (m_currentFunction->basicBlocks[root].bType == BlockType::Return)
+                        const auto &rootBlock = m_currentFunction->basicBlocks[root];
+                        if (rootBlock.bType == BlockType::Return || rootBlock.bTerminator != BlockTerminator::Conditional)
                             continue;
                         boost::unordered_flat_map<uint32_t, uint8_t> state;
                         std::vector<uint32_t> reachable;
@@ -6385,6 +6386,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         loopLift->block = currentBlockId;
                         loopLift->next = InvalidBlockId;
                         loopLift->statements.push_back(whileNode);
+                        loopLift->loopWrapper = true;
                         m_blockLifts[currentBlockId] = std::move(loopLift);
                         compoundHandled = true;
                     } else if (block.bTerminator == BlockTerminator::Conditional && block.successors.size() == 2) {

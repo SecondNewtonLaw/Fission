@@ -483,6 +483,7 @@ struct ASTLifterFunctionState {
         // break/continue the walk emitted on reaching `next`
         std::vector<std::shared_ptr<Statement>> trailer{};
         std::shared_ptr<BlockLift> successor{};
+        bool loopWrapper = false;
     };
     std::unordered_map<uint32_t, std::shared_ptr<BlockLift>> m_blockLifts;
     // visited blocks a walk meets as a tail it must repeat, with the loop exit that tail runs to
