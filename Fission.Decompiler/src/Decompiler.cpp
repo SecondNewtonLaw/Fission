@@ -16,6 +16,7 @@
 #include "Rewriters/ConstLocalMarker.hpp"
 #include "Rewriters/KnownLoopCleaner.hpp"
 #include "Rewriters/ConstLiteralFolder.hpp"
+#include "Rewriters/ParameterAliasEliminator.hpp"
 #include "Rewriters/ConstantConditionFolder.hpp"
 #include "Rewriters/ConstructorResultRenamer.hpp"
 #include "Rewriters/BoolStoreFolder.hpp"
@@ -1703,6 +1704,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // split stage; split those too, then repair any shadow the new per-branch locals introduced.
     timeRewriter("Local Declaration Splitter (late)", [&] { LocalDeclarationSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Shadow Renamer (late)", [&] { ShadowRenamer{}.Run(liftedAST.statements); });
+    timeRewriter("Parameter Alias Eliminator", [&] { if (allowLoopFolding) ParameterAliasEliminator{}.Run(liftedAST.statements); });
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
     if (shuffledAllocator)
         timeRewriter("Dead Local Eliminator 4", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });

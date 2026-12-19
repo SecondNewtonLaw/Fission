@@ -739,3 +739,15 @@ print(run()))LUA",
         DecompilerFlags::RerollLoops | DecompilerFlags::AutoNameVariables | DecompilerFlags::InferTypes, {0, 1, 2}, {0, 2}
     );
 }
+
+TEST_CASE("Integration: parameter aliases do not rewrite table field keys", "[Decompiler][Rewriter][Regression][Integration]") {
+    integration_test::CheckWithFlags(
+        R"LUA(local function make(seed)
+    local field = seed
+    local object = { field = field }
+    return function() return object.field end
+end
+print(make(7)()))LUA",
+        DecompilerFlags::RerollLoops | DecompilerFlags::AutoNameVariables | DecompilerFlags::InferTypes, {0, 1, 2}, {0, 2}
+    );
+}
