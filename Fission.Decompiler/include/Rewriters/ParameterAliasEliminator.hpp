@@ -17,7 +17,7 @@
 class ParameterAliasEliminator {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        ProcessBlocks(statements);
+        ProcessBlocks(statements, {});
         EliminateAliases(statements, {});
     }
 
@@ -230,7 +230,7 @@ class ParameterAliasEliminator {
             bool removed = false;
             for (size_t index = 0; index < body.size(); ++index) {
                 const auto declaration = NodeCast<VariableDeclarationNode>(body[index]);
-                if (!declaration || declaration->bExported || declaration->bRetain || declaration->bDroppedStore || declaration->type.has_value() ||
+                if (!declaration || declaration->bExported || declaration->bRetain || declaration->bDroppedStore ||
                     !declaration->extraIdentifiers.empty() || !declaration->extraValues.empty() || !declaration->value)
                     continue;
                 const auto *alias = NameOf(declaration->identifier);
@@ -259,12 +259,12 @@ class ParameterAliasEliminator {
     static void ProcessFunction(FunctionDeclarationNode &function) {
         if (!function.lpFunctionBody)
             return;
-        ProcessBlocks(function.lpFunctionBody->body);
         std::unordered_set<std::string> parameters;
         for (const auto &[_, argument] : function.argumentsNames)
             if (argument)
                 if (const auto *name = NameOf(argument->argumentName))
                     parameters.insert(*name);
+        ProcessBlocks(function.lpFunctionBody->body, parameters);
         EliminateAliases(function.lpFunctionBody->body, parameters);
     }
 
@@ -280,7 +280,7 @@ class ParameterAliasEliminator {
         });
     }
 
-    static void ProcessBlocks(std::vector<std::shared_ptr<Statement>> &body) {
+    static void ProcessBlocks(std::vector<std::shared_ptr<Statement>> &body, const std::unordered_set<std::string> &visible) {
         for (auto &statement : body) {
             if (!statement)
                 continue;
@@ -292,7 +292,10 @@ class ParameterAliasEliminator {
                 ProcessExpression(const_cast<std::shared_ptr<Expression> &>(expression));
             });
             ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) {
-                ProcessBlocks(const_cast<std::vector<std::shared_ptr<Statement>> &>(nested));
+                auto &mutableNested = const_cast<std::vector<std::shared_ptr<Statement>> &>(nested);
+                ProcessBlocks(mutableNested, visible);
+                if (!NodeCast<RepeatStatementNode>(statement))
+                    EliminateAliases(mutableNested, visible);
             });
         }
     }

@@ -751,3 +751,19 @@ print(make(7)()))LUA",
         DecompilerFlags::RerollLoops | DecompilerFlags::AutoNameVariables | DecompilerFlags::InferTypes, {0, 1, 2}, {0, 2}
     );
 }
+
+TEST_CASE("Integration: aliases declared in repeat bodies remain visible to the until condition", "[Decompiler][Rewriter][Regression][Integration]") {
+    integration_test::CheckWithFlags(
+        R"LUA(local function run(n)
+    local i, total = 0, 0
+    repeat
+        i += 1
+        local value = (i * 2) % 11
+        total += value
+    until value >= n or i >= 8
+    return i, total
+end
+print(run(5), run(20)))LUA",
+        DecompilerFlags::RerollLoops | DecompilerFlags::AutoNameVariables | DecompilerFlags::InferTypes, {0, 1, 2}, {0, 2}
+    );
+}
