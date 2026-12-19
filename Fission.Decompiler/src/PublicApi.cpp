@@ -636,13 +636,13 @@ namespace {
             return std::unexpected(MakeError(ErrorCode::InvalidBytecode, "Bytecode input is empty"));
 
         DecompilerSettings settings(MapDecompileFlags(options));
-        settings.rewriterExtensions = options.rewriters.extensions;
         auto decompiler = std::make_unique<::Decompiler>();
         decompiler->SetDecompileBudget(options.budget);
         const auto start = std::chrono::steady_clock::now();
+        const std::string bytecodeString(bytecode);
         DecompilationResult result = options.format == BytecodeFormat::Roblox
-                                         ? decompiler->DecompileRobloxBytecode(std::string(bytecode), settings)
-                                         : decompiler->DecompileVanillaBytecode(std::string(bytecode), settings);
+                                         ? decompiler->DecompileRobloxBytecode(bytecodeString, settings, options.rewriters)
+                                         : decompiler->DecompileVanillaBytecode(bytecodeString, settings, options.rewriters);
         const auto end = std::chrono::steady_clock::now();
         if (result.resultCode != DecompileResult::Success)
             return std::unexpected(MapDecompileError(result));

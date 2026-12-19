@@ -1,4 +1,5 @@
 #include "Decompiler.hpp"
+#include "Fission/Rewriter.hpp"
 #include "FissionAllocator.hpp"
 
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
@@ -1292,7 +1293,8 @@ static void InferTypes(ASTFunction &ast, const bool sourceTyped) {
 static void OptimizeAST(ASTFunction &ast) { OptimizeStatements(ast.statements); }
 
 DecompilationResult
-Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId) {
+Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId,
+                                  const Fission::RewriterOptions *rewriterOptions) {
     const DecompilerFlags flags = settings.flags;
     // outlives the stage release below, which frees most of what the decompile allocated
     Fission::NodeArenaScope arena;
@@ -1323,7 +1325,7 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
     }
 
     try {
-        auto result = CommonDecompilerEntryImpl(bytecode, decoder, settings, targetBytecodeId);
+        auto result = CommonDecompilerEntryImpl(bytecode, decoder, settings, targetBytecodeId, rewriterOptions);
         result.debugNotes = m_debugNotes.Render();
         return result;
     } catch (const std::exception &error) {
@@ -1337,7 +1339,7 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
                 ~ResetForced() { SetForcedClosureLifting(false); }
             } resetForced;
             try {
-                auto retried = CommonDecompilerEntryImpl(bytecode, decoder, settings, targetBytecodeId);
+                auto retried = CommonDecompilerEntryImpl(bytecode, decoder, settings, targetBytecodeId, rewriterOptions);
                 retried.debugNotes = m_debugNotes.Render();
                 return retried;
             } catch (const std::exception &retryError) {
@@ -1380,7 +1382,8 @@ static void RequireParsableNesting(const std::string &source, size_t deepestInde
 }
 
 DecompilationResult
-Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId) {
+Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId,
+                                      const Fission::RewriterOptions *rewriterOptions) {
     const DecompilerFlags flags = settings.flags;
     DEBUG_ASSERT(decoder != nullptr);
     DecompilationResult res{};
@@ -1536,7 +1539,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         ++rewriteStages.back().passes;
     };
     auto runRewriterExtensions = [&](Fission::RewriterPhase phase) {
-        for (const auto &extension : settings.rewriterExtensions) {
+        if (!rewriterOptions)
+            return;
+        for (const auto &extension : rewriterOptions->extensions) {
             if (!extension || extension->Phase() != phase || (extension->RobloxOnly() && !robloxProgram))
                 continue;
             const std::string name(extension->Name());
@@ -1942,13 +1947,14 @@ namespace {
 } // namespace
 
 DecompilationResult Decompiler::CommonDecompilerEntryOnLargeStack(
-    const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId
+    const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId,
+    const Fission::RewriterOptions *rewriterOptions
 ) {
     DecompilationResult result{};
     std::exception_ptr failure;
     RunOnLargeStack(kDecompileStackSize, [&] {
         try {
-            result = CommonDecompilerEntry(bytecode, decoder, settings, targetBytecodeId);
+            result = CommonDecompilerEntry(bytecode, decoder, settings, targetBytecodeId, rewriterOptions);
         } catch (...) {
             failure = std::current_exception();
         }
@@ -1981,6 +1987,11 @@ DecompilationResult Decompiler::DecompileVanillaBytecode(const std::string &byte
     return CommonDecompilerEntryOnLargeStack(bytecode, &normalDecoder, settings);
 }
 
+DecompilationResult Decompiler::DecompileVanillaBytecode(const std::string &bytecode, const DecompilerSettings &settings, const Fission::RewriterOptions &rewriterOptions) {
+    auto normalDecoder = Fission::InstructionDecoder{};
+    return CommonDecompilerEntryOnLargeStack(bytecode, &normalDecoder, settings, UINT32_MAX, &rewriterOptions);
+}
+
 DecompilationResult Decompiler::DecompileVanillaFunction(const std::string &bytecode, uint32_t bytecodeId, const DecompilerSettings &settings) {
     auto normalDecoder = Fission::InstructionDecoder{};
     return CommonDecompilerEntryOnLargeStack(bytecode, &normalDecoder, settings, bytecodeId);
@@ -1989,6 +2000,11 @@ DecompilationResult Decompiler::DecompileVanillaFunction(const std::string &byte
 DecompilationResult Decompiler::DecompileRobloxBytecode(const std::string &bytecode, const DecompilerSettings &settings) {
     auto robloxDecoder = Fission::RobloxClientDecoder{};
     return CommonDecompilerEntryOnLargeStack(bytecode, &robloxDecoder, settings);
+}
+
+DecompilationResult Decompiler::DecompileRobloxBytecode(const std::string &bytecode, const DecompilerSettings &settings, const Fission::RewriterOptions &rewriterOptions) {
+    auto robloxDecoder = Fission::RobloxClientDecoder{};
+    return CommonDecompilerEntryOnLargeStack(bytecode, &robloxDecoder, settings, UINT32_MAX, &rewriterOptions);
 }
 
 DecompilationResult Decompiler::DecompileRobloxBytecodeFromFile(const std::string &fileName, const DecompilerSettings &settings) {

@@ -3,7 +3,6 @@
 #include "ControlFlowAnalyzer.hpp"
 #include "Deserializer.hpp"
 #include "FissionDebugNotes.hpp"
-#include "Fission/Rewriter.hpp"
 #include <chrono>
 #include <optional>
 #include <set>
@@ -26,6 +25,10 @@
 #include "ASTLifter.hpp"
 #include "SSABuilder.hpp"
 #include "SourceGenerator/Generator.hpp"
+
+namespace Fission {
+struct RewriterOptions;
+}
 
 enum class DecompileResult : uint8_t {
     Success,
@@ -92,7 +95,6 @@ struct DecompilerSettings {
     std::optional<bool> deepDeadArms{};
     int inlineRecoveryRounds = 4;
     int constantPropagationRounds = 16;
-    std::vector<std::shared_ptr<const Fission::RewriterExtension>> rewriterExtensions{};
 
     DecompilerSettings() = default;
     DecompilerSettings(DecompilerFlags f) : flags(f) {}
@@ -135,15 +137,18 @@ class Decompiler {
     std::chrono::steady_clock::duration m_decompileBudget = std::chrono::seconds(120);
 
     DecompilationResult
-    CommonDecompilerEntry(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId = UINT32_MAX);
+    CommonDecompilerEntry(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId = UINT32_MAX,
+                          const Fission::RewriterOptions *rewriterOptions = nullptr);
     // CommonDecompilerEntry converts pipeline exceptions into FailedToDecompile.
     DecompilationResult
-    CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId);
+    CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId,
+                              const Fission::RewriterOptions *rewriterOptions);
     // CommonDecompilerEntry runs every rewriter over an AST nested one node per source level. Deeply
     // nested input overflows a default stack in those recursive walks, so the pipeline runs on a
     // dedicated thread with a larger stack.
     DecompilationResult CommonDecompilerEntryOnLargeStack(
-        const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId = UINT32_MAX
+        const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId = UINT32_MAX,
+        const Fission::RewriterOptions *rewriterOptions = nullptr
     );
 
   public:
@@ -153,9 +158,12 @@ class Decompiler {
         const std::string &fileName, const DecompilerSettings &settings = {}, const Luau::CompileOptions &compileOpts = {1, 2}
     );
     DecompilationResult DecompileRobloxBytecode(const std::string &bytecode, const DecompilerSettings &settings = {});
+    DecompilationResult DecompileRobloxBytecode(const std::string &bytecode, const DecompilerSettings &settings, const Fission::RewriterOptions &rewriterOptions);
     DecompilationResult DecompileRobloxBytecodeFromFile(const std::string &fileName, const DecompilerSettings &settings = {});
     // Decompile non-Roblox Luau bytecode with the identity decoder.
     DecompilationResult DecompileVanillaBytecode(const std::string &bytecode, const DecompilerSettings &settings = {});
+    // Additive overload: apply custom rewriters without changing DecompilerSettings layout.
+    DecompilationResult DecompileVanillaBytecode(const std::string &bytecode, const DecompilerSettings &settings, const Fission::RewriterOptions &rewriterOptions);
     // Decompile a single proto as the root function. Used by per-function views.
     DecompilationResult DecompileVanillaFunction(const std::string &bytecode, uint32_t bytecodeId, const DecompilerSettings &settings = {});
 
