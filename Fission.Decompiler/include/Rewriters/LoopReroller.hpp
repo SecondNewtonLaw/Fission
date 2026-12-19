@@ -11,6 +11,7 @@
 #include "SourceGenerator/Generator.hpp"
 
 #include <algorithm>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -61,7 +62,7 @@ class LoopReroller {
     Counts *m_counts = nullptr;
     std::vector<Stmt> *m_root = nullptr;
     std::unordered_set<std::string> m_capturedNames;
-    std::unordered_map<const void *, std::pair<std::shared_ptr<void>, size_t>> m_hashes;
+    boost::unordered_flat_map<const void *, std::pair<std::shared_ptr<void>, size_t>> m_hashes;
 
     static Expr &Mutable(const Expr &slot) { return const_cast<Expr &>(slot); }
 
