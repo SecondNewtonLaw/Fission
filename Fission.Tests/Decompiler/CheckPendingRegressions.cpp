@@ -6834,6 +6834,19 @@ print(f({1, 2, 0, 255, 7, 3, 255}, 5, print))
         }
 }
 
+TEST_CASE("A run of continue guards in a loop body stays flat instead of nesting past the parser", "[Decompiler][IfChainSimplifier]") {
+    // each `if v == i then ...; continue end` lifted as an if/else around the rest of the body, one level per guard: 1200
+    // guards nested deeper than the Luau parser accepts and the decompile failed
+    std::string source = "local function run(t)\n    local acc = 0\n    for _, v in pairs(t) do\n";
+    for (int i = 0; i < 1200; ++i)
+        source += "        if v == " + std::to_string(i) + " then acc += 1 continue end\n        if acc > " + std::to_string(i) + " then acc -= v end\n";
+    source += "    end\n    return acc\nend\nprint(run({1, 2, 3, 700, 1199, 5000}))\n";
+    CheckTraceWith(source, 1, 1, DecompilerFlags::OptimizeIR);
+    const auto out = DecompileWith(source, 1, 1, DecompilerFlags::OptimizeIR);
+    CHECK(out.find("continue") != std::string::npos);
+    CHECK(out.find("            if v == 1 then") == std::string::npos);
+}
+
 // fixtures are compiled O2 debug 1 and then dispatcher-threaded: each state's `s = K; jump` retargeted at state K's body
 static std::string CheckThreadedFixture(
     const char *name,

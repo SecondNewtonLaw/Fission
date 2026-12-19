@@ -99,6 +99,8 @@ class IfChainSimplifier : public ASTRewriter {
             NestContinueGuards(tail);
         HoistCopiedLoopTail(stmts);
         ElseContinuedArms(stmts, m_tailScopeExpr);
+        if (!m_loopRepeat)
+            ContinueNestedTails(stmts);
         if (stmts.size() < 3 ||
             (!NodeCast<AssignmentStatementNode>(stmts.back()) && !NodeCast<ExpressionStatementNode>(stmts.back())))
             return;
@@ -150,6 +152,29 @@ class IfChainSimplifier : public ASTRewriter {
                 arm->body.pop_back();
             if (arm)
                 ElseContinuedArms(arm->body, tail);
+        }
+    }
+
+    // `if c then A else ...; if d then B else ... end end` closing a loop body nests once per test, as deep as the chain is
+    // long; the same code is a run of `if c then A continue end` guards. A chain of one stays an if/else.
+    static void ContinueNestedTails(std::vector<std::shared_ptr<Statement>> &stmts) {
+        const auto nests = [](const std::shared_ptr<Statement> &statement) {
+            const auto branch = NodeCast<IfStatementNode>(statement);
+            if (!branch || !branch->thenBranch || branch->thenBranch->body.empty() || !branch->elseBranch || branch->elseBranch->body.size() < 2)
+                return false;
+            const auto inner = NodeCast<IfStatementNode>(branch->elseBranch->body.back());
+            return inner && inner->elseBranch;
+        };
+        if (stmts.empty() || !nests(stmts.back()) || !nests(std::static_pointer_cast<IfStatementNode>(stmts.back())->elseBranch->body.back()))
+            return;
+        while (!stmts.empty() && nests(stmts.back())) {
+            const auto branch = std::static_pointer_cast<IfStatementNode>(stmts.back());
+            auto rest = std::move(branch->elseBranch->body);
+            branch->elseBranch.reset();
+            const auto &last = branch->thenBranch->body.back();
+            if (!NodeCast<BreakStatementNode>(last) && !NodeCast<ContinueStatementNode>(last) && !NodeCast<ReturnStatementNode>(last))
+                branch->thenBranch->body.push_back(Fission::MakeShared<ContinueStatementNode>());
+            stmts.insert(stmts.end(), std::make_move_iterator(rest.begin()), std::make_move_iterator(rest.end()));
         }
     }
 
