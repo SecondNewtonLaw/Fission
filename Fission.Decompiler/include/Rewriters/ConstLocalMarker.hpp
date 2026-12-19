@@ -255,12 +255,33 @@ class ConstLocalMarker {
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { WalkExpression(child); });
     }
 
+    static bool BindsInBlock(const std::shared_ptr<Statement> &statement) {
+        if (!statement)
+            return false;
+        if (const auto wrapped = NodeCast<ExpressionStatementNode>(statement))
+            return wrapped->expression && wrapped->expression != statement && BindsInBlock(wrapped->expression);
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
+            return NameOf(declaration->identifier) != nullptr;
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement))
+            return function->bIsLocalDeclaration;
+        if (const auto call = NodeCast<CallExpressionNode>(statement))
+            return call->bIsLocalDeclaration && !call->rets.empty();
+        if (const auto method = NodeCast<NameCallExpressionNode>(statement))
+            return method->bIsLocalDeclaration && !method->rets.empty();
+        return false;
+    }
+
     void WalkScopedBlock(const std::shared_ptr<BlockStatementNode> &block, const std::vector<std::shared_ptr<Expression>> &bindings = {}) {
+        if (!block)
+            return;
+        if (bindings.empty() && std::ranges::none_of(block->body, [](const std::shared_ptr<Statement> &statement) { return BindsInBlock(statement); })) {
+            WalkBlock(block->body);
+            return;
+        }
         m_scopes.emplace_back();
         for (const auto &binding : bindings)
             Bind(binding);
-        if (block)
-            WalkBlock(block->body);
+        WalkBlock(block->body);
         m_scopes.pop_back();
     }
 
