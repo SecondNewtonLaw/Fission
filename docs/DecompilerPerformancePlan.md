@@ -111,6 +111,7 @@ Acceptance:
 - `scale-cfa-early-returns`: AST rewriting dropped from about 2.26 s to 1.36 s and total decompilation from about 4.05 s to 3.06 s after Phase 2/3, with byte-identical output.
 - `scale-cfa-dispatch-linear`: total decompilation measured 2.57 s with byte-identical output.
 - `scale-closure-loop-captures`: remained at 0.368 s with byte-identical output.
+- `ConstLocalMarker` now avoids pushing a new scope for blocks with no direct declarations, avoiding quadratic scope walks on deeply nested `elseif` chains. This dropped `scale-cfa-early-returns` AST rewriting from 1.57 s to 1.15 s and total decompilation from 3.28 s to 2.95 s; clean follow-up runs measured 2.05 s on dispatch and 2.76 s on early-returns, all with byte-identical output.
 - Verification: full suite 1365/1365 passed and all 23 stress samples passed.
 
 ## Phase 3: Final naming and alias/reroll passes
