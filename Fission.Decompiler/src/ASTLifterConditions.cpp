@@ -1135,7 +1135,9 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             const auto &exits = regionExits(x);
             return exits.lowestBack >= x && !exits.deadEnd && loopJumpsExit && exits.leaves;
         };
-        if (result < 0 && loopJumpsExit && onlyLeavesRegion(branchA) != onlyLeavesRegion(branchB)) {
+        if (const bool leavesA = result < 0 && loopJumpsExit && onlyLeavesRegion(branchA); result < 0 && loopJumpsExit && leavesA != onlyLeavesRegion(branchB)) {
+            // the arm that stays in the region rejects most candidates, and its failed walks leave witnesses that reject the rest
+            const uint32_t staying = leavesA ? branchB : branchA, leaving = leavesA ? branchA : branchB;
             // ascending over everything either arm reaches; the forward reach from A grows in id order as it is asked
             // the fallthrough arm is the `then` body, never the join
             // a block inside a loop neither arm is in is entered through that loop's header, so it is no join of theirs
@@ -1147,7 +1149,7 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             };
             for (uint32_t cur = (std::min)(branchA, branchB); cur < blocks.size(); ++cur)
                 if ((visited.contains(cur) || reachedFromA(cur)) && cur != branchB && !insideForeignLoop(cur) && !witnessFails(cur, branchB) &&
-                    postDominates(cur, branchA) && postDominates(cur, branchB)) {
+                    postDominates(cur, staying) && postDominates(cur, leaving)) {
                     result = static_cast<int32_t>(cur);
                     break;
                 }
