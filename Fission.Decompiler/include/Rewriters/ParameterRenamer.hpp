@@ -214,7 +214,10 @@ class ParameterRenamer {
 
 
     void RenameFunction(const std::shared_ptr<FunctionDeclarationNode> &function) {
-        if (!function || !function->lpFunctionBody || function->argumentsNames.empty())
+        if (!function || !function->lpFunctionBody || std::ranges::none_of(function->argumentsNames, [](const auto &entry) {
+                const auto identifier = entry.second ? NodeCast<IdentifierExpressionNode>(entry.second->argumentName) : nullptr;
+                return identifier && identifier->identifier && IsGeneratedArgument(identifier->identifier->name);
+            }))
             return;
         std::unordered_set<std::string> usedLeaves;
         boost::unordered_flat_set<std::string> occupiedNames;
@@ -265,12 +268,13 @@ class ParameterRenamer {
         if (candidates.empty())
             return;
         auto *body = &function->lpFunctionBody->body;
+        bool occupiedReady = true;
         ScopeAwareRenamer::Run(
             function->lpFunctionBody->body,
             [body, candidates](const std::vector<std::shared_ptr<Statement>> &scope) {
                 return &scope == body ? candidates : std::vector<std::pair<std::string, std::string>>{};
             },
-            /*includeParams=*/true, function
+            /*includeParams=*/true, function, nullptr, &occupiedNames, &occupiedReady
         );
     }
 
