@@ -198,6 +198,9 @@ struct ASTLifterFunctionState {
     mutable const void *m_emHeldOf = nullptr;
     // ReachingDefinition: the registers each block defines, so a chain step past a block defining none skips its lookup
     std::vector<std::bitset<256>> m_emBlockDefines;
+    // ReachingDefinition: per register, the nearest defining block up each block's dominator chain and preorder for building it
+    std::array<std::vector<int32_t>, 256> m_reachNearest;
+    std::vector<int32_t> m_reachDomOrder;
     // Writes to a by-reference captured local after its capture; without debug locals they reassign that local.
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_capturedVariableWrites;
     // `target op= rhs`: a store writing back, through the load's own register, an arithmetic op on that load.
@@ -423,6 +426,8 @@ struct ASTLifterFunctionState {
     std::vector<std::pair<uint32_t, std::string>> m_earlyForExits;
     // Blocks whose lifting is still in progress up the call chain; a shared tail must not re-enter them.
     std::vector<uint32_t> m_liftingBlocks;
+    std::vector<uint32_t> m_liftingCount;
+    bool IsLifting(uint32_t id) const { return id < m_liftingCount.size() && m_liftingCount[id] != 0; }
     // set while a shared tail a sibling arm lifted is copied: a latch back to the innermost loop's header ends the copy
     bool m_latchByHeader = false;
     // Phi outputs of a condition's value term, read as the term's rebuilt expression while the condition is lifted.

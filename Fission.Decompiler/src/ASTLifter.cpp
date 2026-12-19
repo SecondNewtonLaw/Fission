@@ -3874,10 +3874,17 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
         walked.insert(currentBlockId);
         struct LiftingScope {
             std::vector<uint32_t> &stack;
-            ~LiftingScope() { stack.pop_back(); }
+            std::vector<uint32_t> &count;
+            ~LiftingScope() {
+                --count[stack.back()];
+                stack.pop_back();
+            }
         };
+        if (m_liftingCount.size() <= currentBlockId)
+            m_liftingCount.resize(currentBlockId + 1);
+        ++m_liftingCount[currentBlockId];
         m_liftingBlocks.push_back(currentBlockId);
-        const LiftingScope liftingScope{m_liftingBlocks};
+        const LiftingScope liftingScope{m_liftingBlocks, m_liftingCount};
 
         auto &block = m_currentFunction->basicBlocks[currentBlockId];
         const OriginStamp stamp{nodes, nodes.size(), block.lpTail ? block.lpTail->instructionIndex : -1};

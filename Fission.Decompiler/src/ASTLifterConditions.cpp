@@ -371,7 +371,7 @@ ASTLifter::SharedTailRegion(uint32_t start, uint32_t stop, size_t maxInstruction
             continue;
         const auto &block = blocks[id];
         if (inRegion.size() > maxBlocks || !block.lpHead || (block.successors.empty() && block.bType != BlockType::Return) ||
-            std::ranges::find(m_liftingBlocks, id) != m_liftingBlocks.end())
+            IsLifting(id))
             return std::nullopt;
         instructions += static_cast<size_t>(block.lpTail - block.lpHead) + 1;
         if (instructions > maxInstructions)
@@ -500,8 +500,7 @@ bool ASTLifter::IsInnermostLoopLatch(uint32_t blockId) const {
         return false;
     // A latch whose header is still being lifted above the current block belongs to an enclosing
     // loop; a nested body branch to it leaves the nested loop for that outer back-edge.
-    if (latch.loopHeader.has_value() && std::ranges::find(m_liftingBlocks, *latch.loopHeader) != m_liftingBlocks.end() &&
-        !m_liftingBlocks.empty() && m_liftingBlocks.back() != *latch.loopHeader)
+    if (latch.loopHeader.has_value() && !m_liftingBlocks.empty() && m_liftingBlocks.back() != *latch.loopHeader && IsLifting(*latch.loopHeader))
         return true;
     if (m_loopExitStack.empty())
         return false;
