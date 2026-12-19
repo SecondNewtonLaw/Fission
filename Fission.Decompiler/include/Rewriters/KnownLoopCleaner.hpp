@@ -6,6 +6,9 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
 #include "SafetyGuard.hpp"
+#include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
+#include <boost/unordered/unordered_node_map.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -163,6 +166,12 @@ class KnownLoopCleaner {
     int m_changes = 0;
     std::unordered_map<const Expression *, const void *> m_exprBind;
     std::vector<std::unordered_map<std::string, const void *>> m_bindScopes;
+    // the binding pass numbers each function on entry; a binding records the function it was declared in, and a function
+    // the numbers its own body and the functions inside it took
+    uint32_t m_bindClock = 0;
+    std::vector<uint32_t> m_bindFunctions;
+    boost::unordered_flat_map<const void *, uint32_t> m_bindingOwner;
+    boost::unordered_flat_map<const FunctionDeclarationNode *, std::pair<uint32_t, uint32_t>> m_functionSpan;
     bool m_emitting = false;
     bool m_symbolic = false;
     bool m_allowLoopFolding = true;
@@ -1332,8 +1341,11 @@ class KnownLoopCleaner {
     }
 
     // Forward binding pass: every identifier reference resolves to the declaration binding it names.
+    void NoteBinding(const void *binding) { m_bindingOwner.try_emplace(binding, m_bindFunctions.back()); }
+
     void BindName(const std::string &name, const void *binding, const std::shared_ptr<Expression> &declarationExpr = nullptr) {
         if (!name.empty() && binding) {
+            NoteBinding(binding);
             m_bindScopes.back()[name] = binding;
             if (declarationExpr)
                 m_exprBind[declarationExpr.get()] = binding;
@@ -1380,6 +1392,7 @@ class KnownLoopCleaner {
                 if (call->bIsLocalDeclaration) {
                     if (const auto *name = NameOf(ret)) {
                         const void *binding = ret.get();
+                        NoteBinding(binding);
                         m_bindScopes.back()[*name] = binding;
                         m_exprBind[ret.get()] = binding;
                     }
@@ -1396,6 +1409,7 @@ class KnownLoopCleaner {
                 if (method->bIsLocalDeclaration) {
                     if (const auto *name = NameOf(ret)) {
                         const void *binding = ret.get();
+                        NoteBinding(binding);
                         m_bindScopes.back()[*name] = binding;
                         m_exprBind[ret.get()] = binding;
                     }
@@ -1428,6 +1442,8 @@ class KnownLoopCleaner {
     }
 
     void BindFunction(const FunctionDeclarationNode &function) {
+        const uint32_t entered = m_bindClock++;
+        m_bindFunctions.push_back(entered);
         m_bindScopes.emplace_back();
         for (const auto &[_, argument] : function.argumentsNames)
             if (argument)
@@ -1435,6 +1451,8 @@ class KnownLoopCleaner {
         if (function.lpFunctionBody)
             BindBlock(function.lpFunctionBody->body);
         m_bindScopes.pop_back();
+        m_bindFunctions.pop_back();
+        m_functionSpan.insert_or_assign(&function, std::pair{entered, m_bindClock});
     }
 
     void BindBlock(const std::vector<std::shared_ptr<Statement>> &body) {
@@ -1542,8 +1560,10 @@ class KnownLoopCleaner {
             const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
             if (function->bIsLocalDeclaration) {
                 const std::string &name = function->functionName;
-                if (!name.empty())
+                if (!name.empty()) {
+                    NoteBinding(function.get());
                     m_bindScopes.back()[name] = function.get();
+                }
             }
             BindFunction(*function);
             return;
@@ -1576,11 +1596,16 @@ class KnownLoopCleaner {
         m_exprBind.clear();
         m_bindScopes.clear();
         m_bindScopes.emplace_back();
+        m_bindClock = 1;
+        m_bindFunctions.assign(1, 0);
+        m_bindingOwner.clear();
+        m_functionSpan.clear();
         BindBlock(body);
         m_bindScopes.clear();
+        m_bindFunctions.clear();
     }
 
-    using LiveSet = std::unordered_set<const void *>;
+    using LiveSet = boost::unordered_flat_set<const void *>;
     std::unordered_map<const Statement *, LiveSet> m_liveAfterByLoop;
     LiveSet m_liveFallback;
     const std::vector<std::shared_ptr<Statement>> *m_liveCacheRoot = nullptr;
@@ -1593,6 +1618,242 @@ class KnownLoopCleaner {
         m_liveCacheReady = false;
         m_liveCacheRoot = nullptr;
         m_liveAfterByLoop.clear();
+        m_liveSummaries.clear();
+        m_containsLoop.clear();
+        m_liveCaptures.clear();
+    }
+
+    // every statement's transfer is F(X) = gen | (X - kill), or gen alone when `all`, so a loop body reaches its fixpoint from
+    // one application: F(L | F(L)) == F(L)
+    struct LiveSummary {
+        LiveSet gen, kill;
+        bool all = false;
+    };
+    std::unordered_map<const void *, LiveSummary> m_liveSummaries;
+    std::unordered_map<const Statement *, bool> m_containsLoop;
+    mutable boost::unordered_node_map<const FunctionDeclarationNode *, LiveSet> m_liveCaptures;
+    bool m_liveFreeCaptures = false;
+
+    // only a loop records its live-after; a statement holding none is applied from its summary
+    bool ContainsLoop(const std::shared_ptr<Statement> &statement) {
+        if (!statement)
+            return false;
+        if (IsLoopStatement(statement))
+            return true;
+        if (const auto found = m_containsLoop.find(statement.get()); found != m_containsLoop.end())
+            return found->second;
+        bool found = false;
+        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &inner : body)
+                found = found || ContainsLoop(inner);
+        });
+        m_containsLoop.emplace(statement.get(), found);
+        return found;
+    }
+
+    static LiveSet ApplySummary(const LiveSummary &summary, LiveSet in) {
+        if (summary.all)
+            return summary.gen;
+        for (const auto *killed : summary.kill)
+            in.erase(killed);
+        Merge(in, summary.gen);
+        return in;
+    }
+    static void SummaryKill(LiveSummary &summary, const void *binding) {
+        summary.gen.erase(binding);
+        if (!summary.all)
+            summary.kill.insert(binding);
+    }
+    // rest := first(rest(X))
+    static void ComposeBefore(const LiveSummary &first, LiveSummary &rest) {
+        if (first.all) {
+            rest = first;
+            return;
+        }
+        for (const auto *killed : first.kill)
+            rest.gen.erase(killed);
+        Merge(rest.gen, first.gen);
+        if (!rest.all)
+            Merge(rest.kill, first.kill);
+    }
+    static LiveSummary Compose(const LiveSummary &first, LiveSummary rest) {
+        ComposeBefore(first, rest);
+        return rest;
+    }
+    // a(X) | b(X)
+    static LiveSummary Join(const LiveSummary &a, const LiveSummary &b) {
+        LiveSummary out{a.gen, {}, a.all && b.all};
+        Merge(out.gen, b.gen);
+        if (!out.all) {
+            if (a.all)
+                out.kill = b.kill;
+            else if (b.all)
+                out.kill = a.kill;
+            else
+                for (const auto *killed : a.kill)
+                    if (b.kill.contains(killed))
+                        out.kill.insert(killed);
+        }
+        return out;
+    }
+    static LiveSummary Passing(LiveSet gen) { return {std::move(gen), {}, false}; }
+    static LiveSummary Constant(LiveSet gen) { return {std::move(gen), {}, true}; }
+
+    const LiveSummary &BodySummary(const std::vector<std::shared_ptr<Statement>> &body) {
+        if (const auto found = m_liveSummaries.find(&body); found != m_liveSummaries.end())
+            return found->second;
+        LiveSummary summary;
+        for (auto it = body.rbegin(); it != body.rend(); ++it)
+            StatementSummary(*it, summary);
+        return m_liveSummaries.emplace(&body, std::move(summary)).first->second;
+    }
+
+    // a condition is read again before every iteration, a for loop's bounds only once
+    LiveSummary LoopSummary(const LiveSet &reads, const std::vector<std::shared_ptr<Statement>> *body, bool readEachIteration, bool repeat) {
+        if (m_liveDepth >= m_liveFallbackDepth) {
+            const LiveSummary loopLive = Passing(Union({reads, m_liveFallback}));
+            if (!body)
+                return loopLive;
+            ++m_liveDepth;
+            const LiveSummary inner = Compose(BodySummary(*body), loopLive);
+            --m_liveDepth;
+            return Join(loopLive, inner);
+        }
+        const LiveSummary own = Passing(reads);
+        if (!body)
+            return repeat ? Constant({}) : own;
+        ++m_liveDepth;
+        const LiveSummary bodyIn = Compose(BodySummary(*body), readEachIteration ? own : LiveSummary{});
+        --m_liveDepth;
+        return repeat ? bodyIn : Join(own, bodyIn);
+    }
+
+    // after := statement(after(X)), mirroring AnalyzeStatement
+    void StatementSummary(const std::shared_ptr<Statement> &statement, LiveSummary &after) {
+        if (!statement)
+            return;
+        const auto kill = [&](const void *binding) {
+            if (binding)
+                SummaryKill(after, binding);
+        };
+        const auto target = [&](const std::shared_ptr<Expression> &expression) {
+            if (const auto binding = Bound(m_exprBind, expression))
+                SummaryKill(after, binding);
+            else
+                AddTargetUses(expression, after.gen);
+        };
+        const auto read = [&](const std::shared_ptr<Expression> &expression) { AddExprUses(expression, after.gen); };
+        switch (statement->nodeKind) {
+        case ASTNodeKind::VariableDeclaration: {
+            const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(statement);
+            kill(Bound(m_exprBind, declaration->identifier));
+            read(declaration->value);
+            for (const auto &extra : declaration->extraValues)
+                read(extra);
+            for (const auto &extra : declaration->extraIdentifiers)
+                kill(Bound(m_exprBind, extra));
+            return;
+        }
+        case ASTNodeKind::AssignmentStatement: {
+            const auto assignment = std::static_pointer_cast<AssignmentStatementNode>(statement);
+            target(assignment->left);
+            read(assignment->right);
+            for (const auto &extra : assignment->extraLeft)
+                target(extra);
+            for (const auto &extra : assignment->extraRight)
+                read(extra);
+            return;
+        }
+        case ASTNodeKind::CompoundAssignment: {
+            const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(statement);
+            target(compound->left);
+            read(compound->left);
+            read(compound->right);
+            return;
+        }
+        case ASTNodeKind::ExpressionStatement: {
+            const auto expression = std::static_pointer_cast<ExpressionStatementNode>(statement);
+            if (const auto call = NodeCast<CallExpressionNode>(expression->expression)) {
+                for (const auto &ret : call->rets)
+                    target(ret);
+                read(call->callee);
+                for (const auto &argument : call->arguments)
+                    read(argument);
+                return;
+            }
+            if (const auto method = NodeCast<NameCallExpressionNode>(expression->expression)) {
+                for (const auto &ret : method->rets)
+                    target(ret);
+                read(method->calledOn);
+                for (const auto &argument : method->arguments)
+                    read(argument);
+                return;
+            }
+            read(expression->expression);
+            return;
+        }
+        case ASTNodeKind::IfStatement: {
+            const auto branch = std::static_pointer_cast<IfStatementNode>(statement);
+            const LiveSummary thenSummary = branch->thenBranch ? BodySummary(branch->thenBranch->body) : LiveSummary{};
+            const LiveSummary elseSummary = branch->elseBranch ? BodySummary(branch->elseBranch->body) : LiveSummary{};
+            ComposeBefore(Join(Constant(ReadsExpression(branch->condition)), Join(thenSummary, elseSummary)), after);
+            return;
+        }
+        case ASTNodeKind::BlockStatement:
+            ComposeBefore(BodySummary(std::static_pointer_cast<BlockStatementNode>(statement)->body), after);
+            return;
+        case ASTNodeKind::WhileStatement: {
+            const auto loop = std::static_pointer_cast<WhileStatementNode>(statement);
+            ComposeBefore(LoopSummary(ReadsExpression(loop->condition), loop->body ? &loop->body->body : nullptr, true, false), after);
+            return;
+        }
+        case ASTNodeKind::RepeatStatement: {
+            const auto loop = std::static_pointer_cast<RepeatStatementNode>(statement);
+            ComposeBefore(LoopSummary(ReadsExpression(loop->condition), loop->body ? &loop->body->body : nullptr, true, true), after);
+            return;
+        }
+        case ASTNodeKind::ForNumeric: {
+            const auto loop = std::static_pointer_cast<ForNumericNode>(statement);
+            LiveSet bounds = ReadsExpression(loop->startVariable);
+            Merge(bounds, ReadsExpression(loop->maxIncreased));
+            Merge(bounds, ReadsExpression(loop->increaseBy));
+            ComposeBefore(LoopSummary(bounds, loop->lpLoopBody ? &loop->lpLoopBody->body : nullptr, false, false), after);
+            return;
+        }
+        case ASTNodeKind::ForGeneral: {
+            const auto loop = std::static_pointer_cast<ForGeneralNode>(statement);
+            ComposeBefore(LoopSummary(ReadsExpression(loop->generator), loop->body ? &loop->body->body : nullptr, false, false), after);
+            return;
+        }
+        case ASTNodeKind::FunctionDeclarationNode:
+            AddFunctionCaptures(*std::static_pointer_cast<FunctionDeclarationNode>(statement), after.gen);
+            return;
+        case ASTNodeKind::ReturnExpression: {
+            LiveSet out;
+            for (const auto &value : std::static_pointer_cast<ReturnStatementNode>(statement)->returnValues)
+                Merge(out, ReadsExpression(value));
+            after = Constant(std::move(out));
+            return;
+        }
+        case ASTNodeKind::BreakStatement:
+        case ASTNodeKind::ContinueStatement:
+        case ASTNodeKind::Comment:
+            return;
+        default: {
+            LiveSet reads;
+            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { Merge(reads, ReadsExpression(expression)); });
+            LiveSummary own = Passing(std::move(reads));
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { own = Join(own, Compose(BodySummary(nested), own)); });
+            ComposeBefore(own, after);
+            return;
+        }
+        }
+    }
+
+    // a loop body's live-in at its fixpoint, walked once from there so the loops inside record their final live-after
+    LiveSet LoopBodyIn(const std::vector<std::shared_ptr<Statement>> &body, const LiveSet &entry) {
+        const LiveSet bodyIn = ApplySummary(BodySummary(body), entry);
+        return AnalyzeStatements(body, Union({entry, bodyIn}));
     }
 
     static void Merge(LiveSet &into, const LiveSet &other) { into.insert(other.begin(), other.end()); }
@@ -1687,8 +1948,24 @@ class KnownLoopCleaner {
     }
 
     void AddFunctionCaptures(const FunctionDeclarationNode &function, LiveSet &out) const {
-        if (function.lpFunctionBody)
+        if (!function.lpFunctionBody)
+            return;
+        const auto span = m_liveFreeCaptures ? m_functionSpan.find(&function) : m_functionSpan.end();
+        if (span == m_functionSpan.end()) {
             AddAllMappedStatements(function.lpFunctionBody->body, out);
+            return;
+        }
+        // only the closure's free bindings: one declared inside it is never a binding the enclosing loops ask about
+        auto [captures, fresh] = m_liveCaptures.try_emplace(&function);
+        if (fresh) {
+            LiveSet mentioned;
+            AddAllMappedStatements(function.lpFunctionBody->body, mentioned);
+            const auto [first, last] = span->second;
+            for (const auto *binding : mentioned)
+                if (const auto owner = m_bindingOwner.find(binding); owner == m_bindingOwner.end() || owner->second < first || owner->second >= last)
+                    captures->second.insert(binding);
+        }
+        Merge(out, captures->second);
     }
 
     void AddTargetUses(const std::shared_ptr<Expression> &target, LiveSet &out) const {
@@ -1821,13 +2098,7 @@ class KnownLoopCleaner {
             LiveSet bodyIn;
             if (loop->body) {
                 ++m_liveDepth;
-                for (int pass = 0; pass < 8; ++pass) {
-                    LiveSet next = AnalyzeStatements(loop->body->body, Union({liveAfter, condition, bodyIn}));
-                    if (next == bodyIn)
-                        break;
-                    bodyIn = std::move(next);
-                }
-                bodyIn = AnalyzeStatements(loop->body->body, Union({liveAfter, condition, bodyIn}));
+                bodyIn = LoopBodyIn(loop->body->body, Union({liveAfter, condition}));
                 --m_liveDepth;
             }
             return Union({liveAfter, condition, bodyIn});
@@ -1847,13 +2118,7 @@ class KnownLoopCleaner {
             LiveSet bodyIn;
             if (loop->body) {
                 ++m_liveDepth;
-                for (int pass = 0; pass < 8; ++pass) {
-                    LiveSet next = AnalyzeStatements(loop->body->body, Union({liveAfter, condition, bodyIn}));
-                    if (next == bodyIn)
-                        break;
-                    bodyIn = std::move(next);
-                }
-                bodyIn = AnalyzeStatements(loop->body->body, Union({liveAfter, condition, bodyIn}));
+                bodyIn = LoopBodyIn(loop->body->body, Union({liveAfter, condition}));
                 --m_liveDepth;
             }
             return bodyIn;
@@ -1875,13 +2140,7 @@ class KnownLoopCleaner {
             LiveSet bodyIn;
             if (loop->lpLoopBody) {
                 ++m_liveDepth;
-                for (int pass = 0; pass < 8; ++pass) {
-                    LiveSet next = AnalyzeStatements(loop->lpLoopBody->body, Union({liveAfter, bodyIn}));
-                    if (next == bodyIn)
-                        break;
-                    bodyIn = std::move(next);
-                }
-                bodyIn = AnalyzeStatements(loop->lpLoopBody->body, Union({liveAfter, bodyIn}));
+                bodyIn = LoopBodyIn(loop->lpLoopBody->body, liveAfter);
                 --m_liveDepth;
             }
             return Union({bounds, liveAfter, bodyIn});
@@ -1901,13 +2160,7 @@ class KnownLoopCleaner {
             LiveSet bodyIn;
             if (loop->body) {
                 ++m_liveDepth;
-                for (int pass = 0; pass < 8; ++pass) {
-                    LiveSet next = AnalyzeStatements(loop->body->body, Union({liveAfter, bodyIn}));
-                    if (next == bodyIn)
-                        break;
-                    bodyIn = std::move(next);
-                }
-                bodyIn = AnalyzeStatements(loop->body->body, Union({liveAfter, bodyIn}));
+                bodyIn = LoopBodyIn(loop->body->body, liveAfter);
                 --m_liveDepth;
             }
             return Union({generator, liveAfter, bodyIn});
@@ -1939,7 +2192,13 @@ class KnownLoopCleaner {
 
     LiveSet AnalyzeStatements(const std::vector<std::shared_ptr<Statement>> &body, LiveSet liveAfter) {
         for (auto it = body.rbegin(); it != body.rend(); ++it)
-            liveAfter = AnalyzeStatement(*it, std::move(liveAfter));
+            if (ContainsLoop(*it))
+                liveAfter = AnalyzeStatement(*it, std::move(liveAfter));
+            else {
+                LiveSummary own;
+                StatementSummary(*it, own);
+                liveAfter = ApplySummary(own, std::move(liveAfter));
+            }
         return liveAfter;
     }
 
@@ -1967,10 +2226,13 @@ class KnownLoopCleaner {
             for (const auto &root : *m_functionRoot)
                 maxNesting = std::max(maxNesting, MaxLoopNesting(root));
         m_liveFallbackDepth = maxNesting > 32 ? 2 : 100000;
-        m_liveFallback = CollectReadBindings(nullptr);
+        const auto fallback = CollectReadBindings(nullptr);
+        m_liveFallback = LiveSet(fallback.begin(), fallback.end());
         if (m_functionRoot) {
             m_collectLiveAfter = true;
+            m_liveFreeCaptures = true;
             AnalyzeStatements(*m_functionRoot, LiveSet{});
+            m_liveFreeCaptures = false;
             m_collectLiveAfter = false;
         }
     }

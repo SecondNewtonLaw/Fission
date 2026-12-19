@@ -761,6 +761,32 @@ TEST_CASE("Compiler audit: wide table population plans in one pass", "[Decompile
     lifting_semantics_test::CheckSameTrace(source, out, 0);
 }
 
+TEST_CASE("Compiler audit: known loop cleanup stays linear under deep loop nesting", "[Decompiler][CompilerAudit][KnownLoopCleaner]") {
+    // Loop-removal liveness re-walked every loop body to its fixpoint inside each walk of the enclosing loop, so the
+    // cost grew as 3^depth: fourteen nested loops around a removable counted loop ran past a minute.
+    std::string source = "local function run(t)\n    local acc = 0\n    for i = 1, 3 do\n        acc = acc + i\n    end\n";
+    constexpr int kDepth = 14;
+    std::string indent = "    ";
+    for (int depth = 0; depth < kDepth; ++depth) {
+        source += indent + "for _, v" + std::to_string(depth) + " in pairs(" + (depth == 0 ? std::string("t") : "v" + std::to_string(depth - 1)) + ") do\n";
+        indent += "    ";
+        source += indent + "if v" + std::to_string(depth) + " == " + std::to_string(depth) + " then acc = acc + " + std::to_string(depth) + " end\n";
+    }
+    source += indent + "print(acc)\n";
+    for (int depth = 0; depth < kDepth; ++depth) {
+        indent.resize(indent.size() - 4);
+        source += indent + "end\n";
+    }
+    source += "    return acc\nend\nprint(run({}))\n";
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto out = lifting_semantics_test::DecompileOrFail(source, 1, DecompilerFlags::RerollLoops, 1);
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    REQUIRE(lifting_semantics_test::CompilesOk(out));
+    CHECK(elapsed < 10.0);
+    lifting_semantics_test::CheckSameTrace(source, out, 1);
+}
+
 TEST_CASE("Semantic oracle: prelude output does not mask an equal subject error", "[Decompiler][CompilerAudit][Semantics]") {
     // Prelude prints are harness setup, not subject behavior. They must not make two identical
     // subject errors look like a judged execution.
