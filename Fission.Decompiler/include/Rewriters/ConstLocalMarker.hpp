@@ -60,6 +60,8 @@ class ConstLocalMarker {
     // after UnwrittenFlags: the `bConst` flags of the locals a nested function reads or writes
     const boost::unordered_flat_set<bool *> &CapturedFlags() const { return m_captured; }
 
+    bool HasClassDeclaration() const { return m_sawClass; }
+
     // after UnwrittenFlags: the `bConst` flags of locals holding a constructor nothing but field reads ever touch
     std::vector<bool *> SealedFlags() const {
         std::vector<bool *> sealed;
@@ -86,6 +88,7 @@ class ConstLocalMarker {
     boost::unordered_flat_set<bool *> m_escaped;
     // inside a statement whose field accesses may be stores
     bool m_anyStore = false;
+    bool m_sawClass = false;
 
     void Escape(const std::shared_ptr<Expression> &expression) {
         if (const auto *name = NameOf(expression))
@@ -222,8 +225,11 @@ class ConstLocalMarker {
         if (!expression)
             return;
         if (const auto *name = NameOf(expression)) {
-            Touch(*name);
-            Escape(expression);
+            if (bool *flag = Lookup(*name)) {
+                if (const auto level = m_level.find(flag); level != m_level.end() && level->second < m_function)
+                    m_captured.insert(flag);
+                m_escaped.insert(flag);
+            }
             return;
         }
         // the length of a table nothing else touches reads it like a field does
@@ -387,6 +393,7 @@ class ConstLocalMarker {
             auto *const classDeclaration =
                 statement->nodeKind == ASTNodeKind::ClassDeclaration ? static_cast<ClassDeclarationNode *>(statement.get()) : nullptr
         ) {
+            m_sawClass = true;
             WalkExpression(classDeclaration->superclass);
             for (const auto &method : classDeclaration->methods)
                 if (method)

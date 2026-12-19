@@ -50,7 +50,8 @@ class DeadArmPruner {
         m_captured = marker.CapturedFlags();
         for (bool *flag : marker.SealedFlags())
             m_sealed.insert(flag);
-        CollectClasses(statements);
+        if (marker.HasClassDeclaration())
+            CollectClasses(statements);
         m_scopes.emplace_back();
         WalkBlock(statements);
         PopScope();
