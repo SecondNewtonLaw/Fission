@@ -341,11 +341,16 @@ struct ASTLifterFunctionState {
         uint32_t epoch = 0;
         bool loopJumpsExit = false;
         uint32_t generation = 0;
+        uint64_t lastUse = 0;
         size_t walked = 0;
         std::vector<uint32_t> stamps;
         std::vector<Summary> summaries;
         std::vector<std::pair<uint32_t, size_t>> stack;
     } m_cfMergeWalk;
+    // Fold state for merge targets queried repeatedly; least-recently-used slots are reused.
+    std::array<CfMergeWalk, 4> m_cfMergeWalkCache;
+    boost::unordered_flat_map<uint32_t, uint8_t> m_cfMergeWalkUses;
+    uint64_t m_cfMergeWalkClock = 0;
     // what a walk from a block meets with no merge to stop at: its lowest back-edge target, a dead end, a region exit
     struct CfRegionExits {
         uint32_t loopExit = 0;
@@ -356,8 +361,10 @@ struct ASTLifterFunctionState {
         bool leaves = false;
     };
     boost::unordered_flat_map<uint32_t, CfRegionExits> m_cfRegionExits;
-    // flood block -> the block it was entered from
-    boost::unordered_flat_map<uint32_t, uint32_t> m_cfFloodScratch;
+    // flood block -> the block it was entered from, stamped per query
+    std::vector<uint32_t> m_cfFloodMarks;
+    std::vector<uint32_t> m_cfFloodParents;
+    uint32_t m_cfFloodGeneration = 0;
     // CanReach's visited blocks: a block is visited when its mark equals the query's stamp
     std::vector<uint32_t> m_cfReachMarks;
     uint32_t m_cfReachStamp = 0;

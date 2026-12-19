@@ -714,8 +714,16 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
         };
         if (witnessFails(m, x))
             return finish(false);
-        auto &from = m_cfFloodScratch;
-        from.clear();
+        if (m_cfFloodMarks.size() != blocks.size()) {
+            m_cfFloodMarks.assign(blocks.size(), 0);
+            m_cfFloodParents.assign(blocks.size(), InvalidBlockId);
+            m_cfFloodGeneration = 0;
+        }
+        if (++m_cfFloodGeneration == 0) {
+            std::fill(m_cfFloodMarks.begin(), m_cfFloodMarks.end(), 0);
+            m_cfFloodGeneration = 1;
+        }
+        const uint32_t floodGeneration = m_cfFloodGeneration;
         auto &stack = m_cfFloodStack;
         stack.clear();
         stack.emplace_back(x, InvalidBlockId);
@@ -726,7 +734,7 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             witness.epoch = m_cfGraphEpoch;
             witness.loopJumpsExit = loopJumpsExit;
             witness.path.clear();
-            for (uint32_t id = end; id != InvalidBlockId; id = from.at(id))
+            for (uint32_t id = end; id != InvalidBlockId; id = m_cfFloodParents[id])
                 witness.path.insert(id);
             return finish(false);
         };
@@ -743,8 +751,43 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             });
         };
         // the walk below folded bottom-up, shared by every x asked against this m once walks against it have covered the
-        // graph's size; walks that fail early stay cheaper, and a failing x still walks for its witness
-        auto &fold = m_cfMergeWalk;
+        // graph's size; walks that fail early stay cheaper, and a failing x still walks for its witness. Repeated
+        // targets keep their folded summaries in a small cache instead of rebuilding them every time another target
+        // is asked about.
+        constexpr uint8_t kMergeFoldPromoteAfter = 4;
+        auto useCount = m_cfMergeWalkUses.find(m);
+        if (useCount == m_cfMergeWalkUses.end())
+            useCount = m_cfMergeWalkUses.emplace(m, 0).first;
+        if (useCount->second < kMergeFoldPromoteAfter)
+            ++useCount->second;
+        CfMergeWalk *foldSlot = &m_cfMergeWalk;
+        bool cachedFold = false;
+        if (useCount->second >= kMergeFoldPromoteAfter && x < blocks.size()) {
+            cachedFold = true;
+            const auto usable = [&](const CfMergeWalk &candidate) {
+                return candidate.m == m && candidate.blocks == blocks.data() && candidate.loopExit == loopExit &&
+                       candidate.loopJumpsExit == loopJumpsExit && candidate.epoch == m_cfGraphEpoch &&
+                       candidate.stamps.size() == blocks.size();
+            };
+            const auto findUsable = [&] { return std::ranges::find_if(m_cfMergeWalkCache, usable); };
+            auto found = findUsable();
+            if (found != m_cfMergeWalkCache.end()) {
+                foldSlot = &*found;
+            } else {
+                const auto reusable = [&](const CfMergeWalk &candidate) {
+                    return candidate.m == 0 || candidate.m != m || candidate.blocks != blocks.data() ||
+                           candidate.loopExit != loopExit || candidate.loopJumpsExit != loopJumpsExit ||
+                           candidate.epoch != m_cfGraphEpoch || candidate.stamps.size() != blocks.size();
+                };
+                auto slot = std::ranges::find_if(m_cfMergeWalkCache, reusable);
+                if (slot == m_cfMergeWalkCache.end())
+                    slot = std::ranges::min_element(m_cfMergeWalkCache, [](const CfMergeWalk &a, const CfMergeWalk &b) {
+                        return a.lastUse < b.lastUse;
+                    });
+                foldSlot = &*slot;
+            }
+        }
+        auto &fold = *foldSlot;
         bool folded = x < blocks.size();
         if (fold.blocks != blocks.data() || fold.m != m || fold.loopExit != loopExit || fold.loopJumpsExit != loopJumpsExit ||
             fold.epoch != m_cfGraphEpoch || fold.stamps.size() != blocks.size()) {
@@ -761,7 +804,9 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             ++fold.generation;
             fold.walked = 0;
         }
-        folded = folded && fold.walked >= blocks.size();
+        if (cachedFold)
+            fold.lastUse = ++m_cfMergeWalkClock;
+        folded = folded && (cachedFold || fold.walked >= blocks.size());
         const auto walked = [&](const BasicBlock &block, uint32_t succ) {
             return succ > block.dwBlockId && succ != m && !continuesLoop(block, succ) && succ != loopExit && !jumpsToSharedReturn(block, succ);
         };
@@ -818,8 +863,10 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             stack.pop_back();
             if (cur == m)
                 continue; // this path reached M
-            if (!from.try_emplace(cur, parent).second)
+            if (m_cfFloodMarks[cur] == floodGeneration)
                 continue;
+            m_cfFloodMarks[cur] = floodGeneration;
+            m_cfFloodParents[cur] = parent;
             ++fold.walked;
             const auto &block = blocks[cur];
             // flow that reaches M's own continuation without passing M joins past it, whatever exit it takes later
