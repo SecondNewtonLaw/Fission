@@ -17,8 +17,9 @@ class LongConditionSplitter : public ASTRewriter {
     static constexpr size_t kMaxTerms = 200;
 
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        CollectNames(statements);
+        m_root = &statements;
         ASTRewriter::Run(statements);
+        m_root = nullptr;
     }
 
   protected:
@@ -31,6 +32,10 @@ class LongConditionSplitter : public ASTRewriter {
             if (!CollectLongTerms(branch->condition, terms))
                 continue;
 
+            if (!m_namesCollected && m_root) {
+                CollectNames(*m_root);
+                m_namesCollected = true;
+            }
             const std::string name = NextName();
             const auto identifier = [&] { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name)); };
             const bool isAnd = NodeCast<BinaryExpressionNode>(branch->condition)->op == "and";
@@ -141,5 +146,7 @@ class LongConditionSplitter : public ASTRewriter {
         }
     }
 
+    const std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
     std::unordered_set<std::string> m_names;
+    bool m_namesCollected = false;
 };
