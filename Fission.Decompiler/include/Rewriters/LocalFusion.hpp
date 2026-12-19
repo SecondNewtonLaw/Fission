@@ -37,6 +37,9 @@ class LocalFusion : public ASTRewriter {
         // this statement list, so a body-list usage count can miss reads from it.
         if (m_tailScopeExpr)
             return;
+        // a block with no temporary to fuse from leaves its names to the parent, which collects them on demand
+        if (stmts.size() < 2 || std::none_of(stmts.begin(), stmts.end() - 1, MayStartFusion))
+            return;
         m_names.clear();
         m_ids.clear();
         m_mentions.clear();
@@ -289,6 +292,25 @@ class LocalFusion : public ASTRewriter {
             if (!std::isalnum(static_cast<unsigned char>(character)) && character != '_')
                 return false;
         return true;
+    }
+
+    // the definitions TryFuseAt can start from, before any check past the name
+    static bool MayStartFusion(const std::shared_ptr<Statement> &statement) {
+        std::shared_ptr<Expression> target;
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
+            if (const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier); identifier && identifier->identifier && identifier->identifier->bSynthetic)
+                return true;
+            target = declaration->identifier;
+        } else if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
+            target = assignment->left;
+        } else if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
+            if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->rets.size() == 1)
+                target = call->rets.front();
+            else if (const auto method = NodeCast<NameCallExpressionNode>(expression->expression); method && method->rets.size() == 1)
+                target = method->rets.front();
+        }
+        const auto identifier = NodeCast<IdentifierExpressionNode>(target);
+        return identifier && identifier->identifier && IsGeneratedTemp(identifier->identifier->name);
     }
 
     static std::string IdentifierName(const std::shared_ptr<Expression> &expression) {
