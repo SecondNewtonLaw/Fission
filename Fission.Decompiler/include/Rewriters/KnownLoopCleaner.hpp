@@ -2226,8 +2226,11 @@ class KnownLoopCleaner {
             for (const auto &root : *m_functionRoot)
                 maxNesting = std::max(maxNesting, MaxLoopNesting(root));
         m_liveFallbackDepth = maxNesting > 32 ? 2 : 100000;
-        const auto fallback = CollectReadBindings(nullptr);
-        m_liveFallback = LiveSet(fallback.begin(), fallback.end());
+        m_liveFallback.clear();
+        if (maxNesting > 32) {
+            const auto fallback = CollectReadBindings(nullptr);
+            m_liveFallback = LiveSet(fallback.begin(), fallback.end());
+        }
         if (m_functionRoot) {
             m_collectLiveAfter = true;
             m_liveFreeCaptures = true;
