@@ -540,6 +540,7 @@ if (BUILD_TESTING)
             Fission.Tests/Decompiler/LiftingSemanticsPart3.cpp
             Fission.Tests/Decompiler/RewriterReviewRegressions.cpp
             Fission.Tests/Decompiler/DeepPrunerRegressions.cpp
+            Fission.Tests/Decompiler/SafetyGuardTests.cpp
             Fission.Tests/Decompiler/ControlFlowRegressions.cpp
             Fission.Tests/Decompiler/ControlFlowRegressionRewriters.cpp
             Fission.Tests/Decompiler/ControlFlowRegressionClosures.cpp

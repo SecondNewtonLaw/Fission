@@ -5,9 +5,11 @@
 #pragma once
 #include <libassert/assert.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -47,12 +49,20 @@ namespace Fission {
 
     inline void CheckDecompileDeadline() { ScopedDecompileBudget::Check(); }
 
-    // RAII: routes libassert failures through a throwing handler for the lifetime of the
-    // scope, restoring the previous handler on destruction. lets a bad bytecode unwind to
-    // the top-level catch instead of taking the whole process down. handler is process
-    // global, so one decompile at a time (the lifter isn't reentrant anyway).
+    // RAII: libassert failures on this thread throw for the lifetime of the scope, so bad bytecode
+    // unwinds to the top-level catch instead of taking the whole process down. The process-global
+    // handler is installed once; outside every scope it defers to the handler it replaced.
     class ScopedThrowingAssertHandler {
-        libassert::handler_ptr m_previousHandler;
+        static inline thread_local uint32_t t_depth = 0;
+        static inline std::atomic<libassert::handler_ptr> s_previousHandler{nullptr};
+        static inline std::once_flag s_installed;
+
+        static void Handler(const libassert::assertion_info &info) {
+            if (t_depth > 0)
+                ThrowingHandler(info);
+            if (const auto previous = s_previousHandler.load())
+                previous(info);
+        }
 
         [[noreturn]] static void ThrowingHandler(const libassert::assertion_info &info) {
 #ifndef PRODUCTION_BUILD
@@ -67,8 +77,14 @@ namespace Fission {
         }
 
       public:
-        ScopedThrowingAssertHandler() : m_previousHandler(libassert::get_failure_handler()) { libassert::set_failure_handler(&ThrowingHandler); }
-        ~ScopedThrowingAssertHandler() { libassert::set_failure_handler(m_previousHandler); }
+        ScopedThrowingAssertHandler() {
+            std::call_once(s_installed, [] {
+                s_previousHandler.store(libassert::get_failure_handler());
+                libassert::set_failure_handler(&Handler);
+            });
+            ++t_depth;
+        }
+        ~ScopedThrowingAssertHandler() { --t_depth; }
 
         ScopedThrowingAssertHandler(const ScopedThrowingAssertHandler &) = delete;
         ScopedThrowingAssertHandler &operator=(const ScopedThrowingAssertHandler &) = delete;

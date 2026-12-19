@@ -166,6 +166,8 @@ class KnownLoopCleaner {
     bool m_emitting = false;
     bool m_symbolic = false;
     bool m_allowLoopFolding = true;
+    // set on the cleaner run over an unrolled result, which starts no cleaner of its own
+    bool m_nestedCleanup = false;
     bool m_allowLiveLoopFold = false;
     int m_dispatchId = 0;
 
@@ -3593,12 +3595,10 @@ class KnownLoopCleaner {
             return false;
         }
         if (!result.empty()) {
-            static int cleanDepth = 0;
-            if (cleanDepth < 1 && CountKnownControlBlock(result) > 0) {
-                ++cleanDepth;
+            if (!m_nestedCleanup && CountKnownControlBlock(result) > 0) {
                 KnownLoopCleaner cleaner;
+                cleaner.m_nestedCleanup = true;
                 cleaner.Run(result);
-                --cleanDepth;
             }
         }
         ++m_changes;
