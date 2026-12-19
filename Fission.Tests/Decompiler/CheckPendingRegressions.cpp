@@ -6834,6 +6834,43 @@ print(f({1, 2, 0, 255, 7, 3, 255}, 5, print))
         }
 }
 
+TEST_CASE("A loop header entered from an if test and from inside that test's other arm lifts as a loop on both paths", "[Decompiler][Lifter]") {
+    // the walk inside the repeat cached its header as a plain block, and the second entry copied that body without the loop
+    // around it, leaving `continue` and `break` outside any loop
+    const auto source = R"LUA(
+local function f(a, b, s, i, n)
+    local d
+    while true do
+        if a then
+            if b then
+                d = 2
+            end
+            if d then
+                break
+            end
+        end
+        while true do
+            if s[i] then
+                d = 1
+                break
+            end
+            i = i + 1
+            if i < n then
+                continue
+            end
+            break
+        end
+        break
+    end
+    return i, d
+end
+print(f(true, true, {}, 0, 3), f(true, false, {}, 0, 3), f(false, true, {[2] = true}, 0, 3), f(false, false, {}, 5, 3))
+)LUA";
+    for (int opt = 1; opt <= 2; ++opt)
+        for (int debug = 0; debug <= 2; ++debug)
+            CheckTraceWith(source, opt, debug, DecompilerFlags::OptimizeIR);
+}
+
 TEST_CASE("A run of continue guards in a loop body stays flat instead of nesting past the parser", "[Decompiler][IfChainSimplifier]") {
     // each `if v == i then ...; continue end` lifted as an if/else around the rest of the body, one level per guard: 1200
     // guards nested deeper than the Luau parser accepts and the decompile failed

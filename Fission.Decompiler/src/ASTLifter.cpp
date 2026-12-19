@@ -3926,24 +3926,30 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
 
         // Linear continuation for the next iteration; -1 terminates the loop.
         uint32_t nextBlockId = InvalidBlockId;
+        // set where this iteration lifts the loop the block heads: the walk inside that loop cached the header as a plain
+        // block, and a later entry into the header must copy the loop instead
+        bool headsLiftedLoop = false;
         struct LiftRecord {
             std::unordered_map<uint32_t, std::shared_ptr<BlockLift>> &lifts;
             std::shared_ptr<BlockLift> &previous;
             const std::vector<std::shared_ptr<Statement>> &nodes;
             const uint32_t &next;
+            const bool &loop;
             size_t from;
             uint32_t block;
             ~LiftRecord() {
                 auto lift = Fission::MakeShared<BlockLift>(
                     block, next, std::vector<std::shared_ptr<Statement>>(nodes.begin() + static_cast<std::ptrdiff_t>(std::min(from, nodes.size())), nodes.end())
                 );
+                lift->loopWrapper = loop;
                 if (previous)
                     previous->successor = lift;
                 previous = lift;
-                lifts.try_emplace(block, std::move(lift));
+                if (const auto [cached, fresh] = lifts.try_emplace(block, lift); !fresh && loop && !cached->second->loopWrapper)
+                    cached->second = std::move(lift);
             }
         };
-        const LiftRecord liftRecord{m_blockLifts, previousLift, nodes, nextBlockId, iterationStart, currentBlockId};
+        const LiftRecord liftRecord{m_blockLifts, previousLift, nodes, nextBlockId, headsLiftedLoop, iterationStart, currentBlockId};
 
         // A backward conditional test is a LoopLatch only when a loop encloses it. In a shuffled
         // `elseif` chain the next test can be laid out earlier, making the jump backward without any
@@ -5024,6 +5030,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
             break;
         }
         case BlockType::LoopHeader: {
+            headsLiftedLoop = true;
             struct SharedRepeat {
                 uint32_t condition, latch, exit;
                 bool compound = false;
