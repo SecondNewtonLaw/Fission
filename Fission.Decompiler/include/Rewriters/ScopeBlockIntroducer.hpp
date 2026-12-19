@@ -247,14 +247,24 @@ class ScopeBlockIntroducer {
     }
 
     // A block scopes away every binding declared inside it, so its end must cover the last use of each
-    // of them; otherwise an inner declaration used later silently turns into a global write.
-    static size_t
-    EncloseDeclaredNames(const std::vector<std::vector<std::string>> &declNames, const std::vector<size_t> &lifeLastUse, size_t start, size_t end) {
-        // `end` only grows, so one forward sweep reaches the same fixed point as rescanning
-        for (size_t i = start; i <= end && i < declNames.size(); ++i)
-            if (!declNames[i].empty() && lifeLastUse[i] > end)
-                end = lifeLastUse[i];
-        return end;
+    // of them; otherwise an inner declaration used later silently turns into a global write. Each
+    // declaration's region is its own span chained through every declaration span it overlaps to the
+    // right; merging those spans right to left on a stack answers every start in one pass.
+    static std::vector<size_t> EnclosedRegionEnds(const std::vector<std::vector<std::string>> &declNames, const std::vector<size_t> &lifeLastUse) {
+        std::vector<size_t> ends(declNames.size(), 0);
+        std::vector<std::pair<size_t, size_t>> merged;
+        for (size_t d = declNames.size(); d-- > 0;) {
+            if (declNames[d].empty())
+                continue;
+            size_t end = (std::max)(d, lifeLastUse[d]);
+            while (!merged.empty() && merged.back().first <= end) {
+                end = (std::max)(end, merged.back().second);
+                merged.pop_back();
+            }
+            merged.emplace_back(d, end);
+            ends[d] = end;
+        }
+        return ends;
     }
 
     // A declaration whose uses all sit inside one contiguous run of this list is wrapped in its own
@@ -292,6 +302,12 @@ class ScopeBlockIntroducer {
                 lastDecl[name] = i;
         }
         const bool pressure = declaredCount >= kLocalPressure;
+        const std::vector<size_t> regionEnds = EnclosedRegionEnds(declNames, lifeLastUse);
+        std::vector<size_t> moduleLevelBefore(n + 1, 0), declarationOnlyBefore(n + 1, 0);
+        for (size_t i = 0; i < n; ++i) {
+            moduleLevelBefore[i + 1] = moduleLevelBefore[i] + IsModuleLevel(body[i]);
+            declarationOnlyBefore[i + 1] = declarationOnlyBefore[i] + IsDeclarationOnly(body[i]);
+        }
 
         std::vector<std::pair<size_t, size_t>> intervals;
         for (size_t d = 0; d < n; ++d) {
@@ -305,16 +321,14 @@ class ScopeBlockIntroducer {
                 continue;
             // enclosing declarations can pull the region to the list end; a block that spans the whole
             // list scopes nothing away and would only hide top-level constructs from later passes
-            const size_t regionEnd = EncloseDeclaredNames(declNames, lifeLastUse, d, lastUse);
+            const size_t regionEnd = regionEnds[d];
             if (regionEnd + 1 >= n)
                 continue;
-            const auto regionBegin = body.begin() + static_cast<std::ptrdiff_t>(d);
-            const auto regionEndIt = body.begin() + static_cast<std::ptrdiff_t>(regionEnd) + 1;
-            if (std::any_of(regionBegin, regionEndIt, [](const std::shared_ptr<Statement> &stmt) { return IsModuleLevel(stmt); }))
+            if (moduleLevelBefore[regionEnd + 1] != moduleLevelBefore[d])
                 continue;
             // A region holding only declarations ends no observable lifetime: the values are consumed by
             // later statements (which the region would have to include) or by closures that keep them.
-            if (std::all_of(regionBegin, regionEndIt, [](const std::shared_ptr<Statement> &stmt) { return IsDeclarationOnly(stmt); }))
+            if (declarationOnlyBefore[regionEnd + 1] - declarationOnlyBefore[d] == regionEnd + 1 - d)
                 continue;
             intervals.emplace_back(d, regionEnd);
         }
