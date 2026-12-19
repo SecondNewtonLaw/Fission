@@ -91,16 +91,24 @@ class ParameterAliasEliminator {
             const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
             if (function->bIsLocalDeclaration && !function->functionName.empty())
                 RecordTarget(usage, Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(function->functionName)));
-            if (nestedFunction && !function->functionName.empty())
-                usage.nestedMentions.insert(function->functionName);
-            for (const auto &[_, argument] : function->argumentsNames) {
-                if (!argument)
-                    continue;
-                if (const auto *name = NameOf(argument->argumentName))
-                    ++usage.declarations[*name];
+            if (nestedFunction) {
+                if (!function->functionName.empty())
+                    usage.nestedMentions.insert(function->functionName);
+                for (const auto &[_, argument] : function->argumentsNames)
+                    if (argument)
+                        if (const auto *name = NameOf(argument->argumentName))
+                            ++usage.declarations[*name];
+                if (function->lpFunctionBody)
+                    ScanBlock(function->lpFunctionBody->body, usage, true);
+            } else if (function->lpFunctionBody) {
+                Usage inner;
+                ScanBlock(function->lpFunctionBody->body, inner, true);
+                for (const auto &captured : function->capturedNames) {
+                    usage.nestedMentions.insert(captured);
+                    if (inner.writes.contains(captured))
+                        usage.writes.insert(captured);
+                }
             }
-            if (function->lpFunctionBody)
-                ScanBlock(function->lpFunctionBody->body, usage, true);
             return;
         }
         case ASTNodeKind::VariableDeclaration: {
