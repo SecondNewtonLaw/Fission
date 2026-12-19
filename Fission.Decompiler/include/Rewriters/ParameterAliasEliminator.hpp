@@ -176,12 +176,17 @@ class ParameterAliasEliminator {
             ScanStatement(statement, usage, nestedFunction);
     }
 
-    static void ReplaceInExpression(std::shared_ptr<Expression> &expression, const std::string &alias, const std::shared_ptr<Expression> &replacement) {
+    using AliasMap = std::unordered_map<std::string, std::shared_ptr<Expression>>;
+
+    static void ReplaceInExpression(std::shared_ptr<Expression> &expression, const AliasMap &aliases) {
         if (!expression)
             return;
-        if (const auto *name = NameOf(expression); name && *name == alias) {
-            expression = CloneExpression(replacement);
-            return;
+        if (const auto *name = NameOf(expression)) {
+            const auto found = aliases.find(*name);
+            if (found != aliases.end()) {
+                expression = CloneExpression(found->second);
+                return;
+            }
         }
         if (NodeCast<FunctionDeclarationNode>(expression))
             return;
@@ -189,44 +194,46 @@ class ParameterAliasEliminator {
             for (auto &entry : table->expressions) {
                 if (const auto pair = NodeCast<BinaryExpressionNode>(entry); pair && pair->op == "=") {
                     if (pair->nodeKind == ASTNodeKind::TableBinaryExpression)
-                        ReplaceInExpression(pair->left, alias, replacement);
-                    ReplaceInExpression(pair->right, alias, replacement);
+                        ReplaceInExpression(pair->left, aliases);
+                    ReplaceInExpression(pair->right, aliases);
                     continue;
                 }
-                ReplaceInExpression(entry, alias, replacement);
+                ReplaceInExpression(entry, aliases);
             }
             return;
         }
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
-            ReplaceInExpression(const_cast<std::shared_ptr<Expression> &>(child), alias, replacement);
+            ReplaceInExpression(const_cast<std::shared_ptr<Expression> &>(child), aliases);
         });
     }
 
-    static void ReplaceInStatement(const std::shared_ptr<Statement> &statement, const std::string &alias, const std::shared_ptr<Expression> &replacement) {
+    static void ReplaceInStatement(const std::shared_ptr<Statement> &statement, const AliasMap &aliases) {
         if (!statement || NodeCast<FunctionDeclarationNode>(statement))
             return;
         ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) {
-            ReplaceInExpression(const_cast<std::shared_ptr<Expression> &>(expression), alias, replacement);
+            ReplaceInExpression(const_cast<std::shared_ptr<Expression> &>(expression), aliases);
         });
         ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
             for (const auto &inner : body)
-                ReplaceInStatement(inner, alias, replacement);
+                ReplaceInStatement(inner, aliases);
         });
     }
 
     static void EliminateAliases(std::vector<std::shared_ptr<Statement>> &body, const std::unordered_set<std::string> &parameters) {
-        std::unordered_map<std::string, size_t> topLevelDeclaration;
-        for (size_t index = 0; index < body.size(); ++index) {
-            const auto declaration = NodeCast<VariableDeclarationNode>(body[index]);
-            if (!declaration || !declaration->extraIdentifiers.empty() || declaration->bExported || declaration->bDroppedStore)
-                continue;
-            if (const auto *name = NameOf(declaration->identifier))
-                if (!topLevelDeclaration.contains(*name))
-                    topLevelDeclaration.emplace(*name, index);
-        }
         for (int pass = 0; pass < 64; ++pass) {
+            std::unordered_map<std::string, size_t> topLevelDeclaration;
+            for (size_t index = 0; index < body.size(); ++index) {
+                const auto declaration = NodeCast<VariableDeclarationNode>(body[index]);
+                if (!declaration || !declaration->extraIdentifiers.empty() || declaration->bExported || declaration->bDroppedStore)
+                    continue;
+                if (const auto *name = NameOf(declaration->identifier))
+                    if (!topLevelDeclaration.contains(*name))
+                        topLevelDeclaration.emplace(*name, index);
+            }
             Usage usage;
             ScanBlock(body, usage, false);
+            AliasMap replacements;
+            std::vector<bool> remove(body.size(), false);
             bool removed = false;
             for (size_t index = 0; index < body.size(); ++index) {
                 const auto declaration = NodeCast<VariableDeclarationNode>(body[index]);
@@ -245,14 +252,35 @@ class ParameterAliasEliminator {
                     continue;
                 if (usage.declarations[*alias] != 1 || usage.writes.contains(*alias) || usage.nestedMentions.contains(*alias))
                     continue;
-                for (size_t next = index + 1; next < body.size(); ++next)
-                    ReplaceInStatement(body[next], *alias, declaration->value);
-                body.erase(body.begin() + static_cast<std::ptrdiff_t>(index));
+                std::shared_ptr<Expression> replacement = declaration->value;
+                if (const auto prior = replacements.find(*source); prior != replacements.end())
+                    replacement = prior->second;
+                replacements.emplace(*alias, replacement);
+                remove[index] = true;
                 removed = true;
-                break;
             }
             if (!removed)
                 break;
+            AliasMap active;
+            std::vector<std::shared_ptr<Statement>> kept;
+            kept.reserve(body.size() - replacements.size());
+            for (size_t index = 0; index < body.size(); ++index) {
+                if (remove[index]) {
+                    const auto declaration = NodeCast<VariableDeclarationNode>(body[index]);
+                    const auto *alias = declaration ? NameOf(declaration->identifier) : nullptr;
+                    if (alias) {
+                        const auto replacement = replacements.find(*alias);
+                        if (replacement != replacements.end()) {
+                            active.emplace(*alias, replacement->second);
+                            continue;
+                        }
+                    }
+                }
+                if (!active.empty())
+                    ReplaceInStatement(body[index], active);
+                kept.push_back(std::move(body[index]));
+            }
+            body = std::move(kept);
         }
     }
 
