@@ -73,12 +73,12 @@ namespace net = boost::asio;
 using tcp = net::ip::tcp;
 
 namespace {
-    constexpr unsigned int kFunctionCount = 1500;
+    constexpr unsigned int kFunctionCount = 800;
     constexpr unsigned int kWarmupFunctionCount = 60;
     constexpr unsigned int kBurstCount = 4;
     // A single burst peaks well above this, so a broken trim path leaves a clearly detectable
     // excess. The allowance covers normal allocator fragmentation and test-process growth.
-    constexpr std::uint64_t kResidentAllowanceKiB = 48ull * 1024;
+    constexpr std::uint64_t kResidentAllowanceKiB = 24ull * 1024;
 
     void EnableLuauFFlagsOnce() {
         static bool enabled = false;
