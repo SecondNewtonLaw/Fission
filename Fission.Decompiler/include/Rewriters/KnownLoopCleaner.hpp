@@ -114,7 +114,22 @@ class KnownLoopCleaner {
   public:
     explicit KnownLoopCleaner(const bool allowLoopFolding = true) : m_allowLoopFolding(allowLoopFolding) {}
 
+    static size_t CountStatementsDeep(const std::vector<std::shared_ptr<Statement>> &body) {
+        size_t count = 0;
+        for (const auto &statement : body) {
+            if (!statement)
+                continue;
+            ++count;
+            if (const auto function = NodeCast<FunctionDeclarationNode>(statement); function && function->lpFunctionBody)
+                count += CountStatementsDeep(function->lpFunctionBody->body);
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { count += CountStatementsDeep(nested); });
+        }
+        return count;
+    }
+
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
+        if (CountStatementsDeep(statements) > 3000)
+            return;
         m_captured.clear();
         CollectCapturedBlock(statements, m_captured);
         m_functionRoot = &statements;
