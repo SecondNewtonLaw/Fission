@@ -1568,6 +1568,7 @@ class KnownLoopCleaner {
     LiveSet m_liveFallback;
     const Statement *m_liveTarget = nullptr;
     int m_liveDepth = 0;
+    int m_liveFallbackDepth = 100000;
 
     static void Merge(LiveSet &into, const LiveSet &other) { into.insert(other.begin(), other.end()); }
     static LiveSet Union(std::initializer_list<LiveSet> sets) {
@@ -1782,33 +1783,109 @@ class KnownLoopCleaner {
         }
         case ASTNodeKind::WhileStatement: {
             const auto loop = std::static_pointer_cast<WhileStatementNode>(statement);
-            LiveSet loopLive = Union({liveAfter, ReadsExpression(loop->condition)});
-            if (loop->body)
-                AnalyzeLoopBody(loop->body->body, loopLive);
-            return loopLive;
+            const LiveSet condition = ReadsExpression(loop->condition);
+            if (m_liveDepth >= m_liveFallbackDepth) {
+                LiveSet loopLive = Union({liveAfter, condition, m_liveFallback});
+                if (loop->body) {
+                    ++m_liveDepth;
+                    Merge(loopLive, AnalyzeStatements(loop->body->body, loopLive));
+                    --m_liveDepth;
+                }
+                return loopLive;
+            }
+            LiveSet bodyIn;
+            if (loop->body) {
+                ++m_liveDepth;
+                for (int pass = 0; pass < 8; ++pass) {
+                    LiveSet next = AnalyzeStatements(loop->body->body, Union({liveAfter, condition, bodyIn}));
+                    if (next == bodyIn)
+                        break;
+                    bodyIn = std::move(next);
+                }
+                bodyIn = AnalyzeStatements(loop->body->body, Union({liveAfter, condition, bodyIn}));
+                --m_liveDepth;
+            }
+            return Union({liveAfter, condition, bodyIn});
         }
         case ASTNodeKind::RepeatStatement: {
             const auto loop = std::static_pointer_cast<RepeatStatementNode>(statement);
-            LiveSet loopLive = Union({liveAfter, ReadsExpression(loop->condition)});
-            if (loop->body)
-                AnalyzeLoopBody(loop->body->body, loopLive);
-            return loopLive;
+            const LiveSet condition = ReadsExpression(loop->condition);
+            if (m_liveDepth >= m_liveFallbackDepth) {
+                LiveSet loopLive = Union({liveAfter, condition, m_liveFallback});
+                if (loop->body) {
+                    ++m_liveDepth;
+                    Merge(loopLive, AnalyzeStatements(loop->body->body, loopLive));
+                    --m_liveDepth;
+                }
+                return loopLive;
+            }
+            LiveSet bodyIn;
+            if (loop->body) {
+                ++m_liveDepth;
+                for (int pass = 0; pass < 8; ++pass) {
+                    LiveSet next = AnalyzeStatements(loop->body->body, Union({liveAfter, condition, bodyIn}));
+                    if (next == bodyIn)
+                        break;
+                    bodyIn = std::move(next);
+                }
+                bodyIn = AnalyzeStatements(loop->body->body, Union({liveAfter, condition, bodyIn}));
+                --m_liveDepth;
+            }
+            return bodyIn;
         }
         case ASTNodeKind::ForNumeric: {
             const auto loop = std::static_pointer_cast<ForNumericNode>(statement);
-            LiveSet loopLive = Union({liveAfter, ReadsExpression(loop->startVariable)});
-            Merge(loopLive, ReadsExpression(loop->maxIncreased));
-            Merge(loopLive, ReadsExpression(loop->increaseBy));
-            if (loop->lpLoopBody)
-                AnalyzeLoopBody(loop->lpLoopBody->body, loopLive);
-            return loopLive;
+            LiveSet bounds = ReadsExpression(loop->startVariable);
+            Merge(bounds, ReadsExpression(loop->maxIncreased));
+            Merge(bounds, ReadsExpression(loop->increaseBy));
+            if (m_liveDepth >= m_liveFallbackDepth) {
+                LiveSet loopLive = Union({bounds, liveAfter, m_liveFallback});
+                if (loop->lpLoopBody) {
+                    ++m_liveDepth;
+                    Merge(loopLive, AnalyzeStatements(loop->lpLoopBody->body, loopLive));
+                    --m_liveDepth;
+                }
+                return loopLive;
+            }
+            LiveSet bodyIn;
+            if (loop->lpLoopBody) {
+                ++m_liveDepth;
+                for (int pass = 0; pass < 8; ++pass) {
+                    LiveSet next = AnalyzeStatements(loop->lpLoopBody->body, Union({liveAfter, bodyIn}));
+                    if (next == bodyIn)
+                        break;
+                    bodyIn = std::move(next);
+                }
+                bodyIn = AnalyzeStatements(loop->lpLoopBody->body, Union({liveAfter, bodyIn}));
+                --m_liveDepth;
+            }
+            return Union({bounds, liveAfter, bodyIn});
         }
         case ASTNodeKind::ForGeneral: {
             const auto loop = std::static_pointer_cast<ForGeneralNode>(statement);
-            LiveSet loopLive = Union({liveAfter, ReadsExpression(loop->generator)});
-            if (loop->body)
-                AnalyzeLoopBody(loop->body->body, loopLive);
-            return loopLive;
+            const LiveSet generator = ReadsExpression(loop->generator);
+            if (m_liveDepth >= m_liveFallbackDepth) {
+                LiveSet loopLive = Union({generator, liveAfter, m_liveFallback});
+                if (loop->body) {
+                    ++m_liveDepth;
+                    Merge(loopLive, AnalyzeStatements(loop->body->body, loopLive));
+                    --m_liveDepth;
+                }
+                return loopLive;
+            }
+            LiveSet bodyIn;
+            if (loop->body) {
+                ++m_liveDepth;
+                for (int pass = 0; pass < 8; ++pass) {
+                    LiveSet next = AnalyzeStatements(loop->body->body, Union({liveAfter, bodyIn}));
+                    if (next == bodyIn)
+                        break;
+                    bodyIn = std::move(next);
+                }
+                bodyIn = AnalyzeStatements(loop->body->body, Union({liveAfter, bodyIn}));
+                --m_liveDepth;
+            }
+            return Union({generator, liveAfter, bodyIn});
         }
         case ASTNodeKind::FunctionDeclarationNode: {
             const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
@@ -1835,26 +1912,33 @@ class KnownLoopCleaner {
         }
     }
 
-    void AnalyzeLoopBody(const std::vector<std::shared_ptr<Statement>> &body, LiveSet &loopLive) {
-        if (m_liveDepth < 16)
-            AddAllMappedStatements(body, loopLive);
-        else
-            Merge(loopLive, m_liveFallback);
-        ++m_liveDepth;
-        Merge(loopLive, AnalyzeStatements(body, loopLive));
-        --m_liveDepth;
-    }
-
     LiveSet AnalyzeStatements(const std::vector<std::shared_ptr<Statement>> &body, LiveSet liveAfter) {
         for (auto it = body.rbegin(); it != body.rend(); ++it)
             liveAfter = AnalyzeStatement(*it, std::move(liveAfter));
         return liveAfter;
     }
 
+    static int MaxLoopNesting(const std::shared_ptr<Statement> &statement) {
+        if (!statement)
+            return 0;
+        const int own = IsLoopStatement(statement) ? 1 : 0;
+        int deepest = 0;
+        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &inner : body)
+                deepest = std::max(deepest, MaxLoopNesting(inner));
+        });
+        return own + deepest;
+    }
+
     LiveSet ComputeLiveAfter(const Statement *target) {
         m_liveTarget = target;
         m_targetLiveAfter.clear();
         m_liveDepth = 0;
+        int maxNesting = 0;
+        if (m_functionRoot)
+            for (const auto &root : *m_functionRoot)
+                maxNesting = std::max(maxNesting, MaxLoopNesting(root));
+        m_liveFallbackDepth = maxNesting > 32 ? 2 : 100000;
         m_liveFallback = CollectReadBindings(nullptr);
         if (m_functionRoot)
             AnalyzeStatements(*m_functionRoot, LiveSet{});
@@ -2890,6 +2974,22 @@ class KnownLoopCleaner {
                 transformedPrefix.push_back(inner);
                 loopPrefixCopy.push_back(CloneStatement(inner));
                 continue;
+            }
+            if (const auto wrapped = NodeCast<ExpressionStatementNode>(inner)) {
+                const auto call = NodeCast<CallExpressionNode>(wrapped->expression);
+                const auto method = NodeCast<NameCallExpressionNode>(wrapped->expression);
+                if ((call && call->bIsLocalDeclaration && !call->rets.empty()) ||
+                    (method && method->bIsLocalDeclaration && !method->rets.empty())) {
+                    auto clone = CloneStatement(inner);
+                    const auto clonedWrapped = NodeCast<ExpressionStatementNode>(clone);
+                    if (const auto clonedCall = NodeCast<CallExpressionNode>(clonedWrapped->expression); clonedCall && clonedCall->bIsLocalDeclaration)
+                        clonedCall->bIsLocalDeclaration = false;
+                    else if (const auto clonedMethod = NodeCast<NameCallExpressionNode>(clonedWrapped->expression); clonedMethod && clonedMethod->bIsLocalDeclaration)
+                        clonedMethod->bIsLocalDeclaration = false;
+                    transformedPrefix.push_back(inner);
+                    loopPrefixCopy.push_back(std::move(clone));
+                    continue;
+                }
             }
             transformedPrefix.push_back(inner);
             loopPrefixCopy.push_back(CloneStatement(inner));

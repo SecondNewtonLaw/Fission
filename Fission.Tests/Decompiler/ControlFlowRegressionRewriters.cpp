@@ -715,3 +715,27 @@ TEST_CASE("Regress: deeply nested repeated loops stay linear in liveness", "[Dec
     REQUIRE(result.resultCode == DecompileResult::Success);
     CHECK(Recompiles(result.decompilationOutput));
 }
+
+TEST_CASE("Integration: guarded loop with a call-result local keeps its loop-carried update", "[Decompiler][Rewriter][Regression][Integration]") {
+    integration_test::CheckWithFlags(
+        R"LUA(local function counter(n)
+    local c = 0
+    return function()
+        c += 1
+        if c <= n then return c end
+    end
+end
+local function run()
+    local it = counter(6)
+    local sum = 0
+    while true do
+        local value = it()
+        if value == nil then break end
+        sum += value
+    end
+    return sum
+end
+print(run()))LUA",
+        DecompilerFlags::RerollLoops | DecompilerFlags::AutoNameVariables | DecompilerFlags::InferTypes, {0, 1, 2}, {0, 2}
+    );
+}
