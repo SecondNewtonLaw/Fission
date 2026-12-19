@@ -698,3 +698,20 @@ end
 nested())LUA"
     });
 }
+
+TEST_CASE("Regress: deeply nested repeated loops stay linear in liveness", "[Decompiler][Rewriter][Regression]") {
+    std::string source = "local x = 0\n";
+    for (int i = 0; i < 150; ++i)
+        source += "while x < 1 do\n";
+    source += "x += 1\n";
+    for (int i = 0; i < 150; ++i)
+        source += "end\n";
+    source += "return x\n";
+    Decompiler decompiler;
+    Luau::CompileOptions opts{};
+    opts.optimizationLevel = 1;
+    opts.debugLevel = 2;
+    const auto result = decompiler.DecompileTestCode(source, DecompilerFlags::RerollLoops | DecompilerFlags::AutoNameVariables, opts);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    CHECK(Recompiles(result.decompilationOutput));
+}
