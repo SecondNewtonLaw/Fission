@@ -453,11 +453,34 @@ const LiftedInstruction *ASTLifter::ReachingDefinition(const SSARef &current, in
             }
         for (auto &[key, versions] : m_versionsByRegBlock)
             std::ranges::sort(versions);
+        for (auto &nearest : m_reachNearest)
+            nearest.clear();
+        m_reachDomOrder.clear();
     }
-    for (int32_t block = here; block >= 0 && static_cast<size_t>(block) < m_idoms.size(); block = m_idoms[block]) {
-        // a block defining nothing for this register has no entry to look up
-        if (!m_emBlockDefines[block].test(current.regIndex))
-            continue;
+    const auto size = static_cast<int32_t>(m_idoms.size());
+    if (static_cast<size_t>(here) >= m_idoms.size())
+        return nullptr;
+    const auto parentOf = [&](int32_t block) { return m_idoms[block] >= 0 && m_idoms[block] < size ? m_idoms[block] : -1; };
+    auto &nearest = m_reachNearest[current.regIndex];
+    if (nearest.empty()) {
+        if (m_reachDomOrder.empty()) {
+            std::vector<std::vector<int32_t>> children(size);
+            std::vector<int32_t> pending;
+            for (int32_t block = 0; block < size; ++block)
+                (parentOf(block) >= 0 ? children[parentOf(block)] : pending).push_back(block);
+            m_reachDomOrder.reserve(size);
+            while (!pending.empty()) {
+                const int32_t block = pending.back();
+                pending.pop_back();
+                m_reachDomOrder.push_back(block);
+                pending.insert(pending.end(), children[block].begin(), children[block].end());
+            }
+        }
+        nearest.assign(size, -1);
+        for (const int32_t block : m_reachDomOrder)
+            nearest[block] = m_emBlockDefines[block].test(current.regIndex) ? block : parentOf(block) >= 0 ? nearest[parentOf(block)] : -1;
+    }
+    for (int32_t block = nearest[here]; block >= 0; block = parentOf(block) >= 0 ? nearest[parentOf(block)] : -1) {
         const auto found = m_versionsByRegBlock.find((static_cast<uint64_t>(current.regIndex) << 32) | static_cast<uint32_t>(block));
         if (found == m_versionsByRegBlock.end())
             continue;
