@@ -454,9 +454,9 @@ namespace {
         Luau::AstNameTable names(allocator);
         Luau::ParseResult parsed = Luau::Parser::parse(source.data(), source.size(), names, allocator, Luau::ParseOptions{});
         if (!parsed.errors.empty())
-            return std::unexpected(MakeError(ErrorCode::InvalidSource, "Luau source failed to parse", ParseDiagnostics(parsed.errors)));
+            return (MakeError(ErrorCode::InvalidSource, "Luau source failed to parse", ParseDiagnostics(parsed.errors)));
         if (!parsed.root)
-            return std::unexpected(MakeError(ErrorCode::InvalidSource, "Luau source produced no syntax tree"));
+            return (MakeError(ErrorCode::InvalidSource, "Luau source produced no syntax tree"));
 
         std::unordered_map<Luau::AstLocal *, LocalBinding> bindings;
         std::vector<Luau::AstLocal *> bindingOrder;
@@ -631,9 +631,9 @@ namespace {
 
     Result<DecompiledModule> DecompileImpl(std::string_view bytecode, const DecompileOptions &options) {
         if (options.budget <= std::chrono::milliseconds{0})
-            return std::unexpected(MakeError(ErrorCode::InvalidArgument, "Decompile budget must be positive"));
+            return (MakeError(ErrorCode::InvalidArgument, "Decompile budget must be positive"));
         if (bytecode.empty())
-            return std::unexpected(MakeError(ErrorCode::InvalidBytecode, "Bytecode input is empty"));
+            return (MakeError(ErrorCode::InvalidBytecode, "Bytecode input is empty"));
 
         DecompilerSettings settings(MapDecompileFlags(options));
         auto decompiler = std::make_unique<::Decompiler>();
@@ -645,7 +645,7 @@ namespace {
                                          : decompiler->DecompileVanillaBytecode(bytecodeString, settings, options.rewriters);
         const auto end = std::chrono::steady_clock::now();
         if (result.resultCode != DecompileResult::Success)
-            return std::unexpected(MapDecompileError(result));
+            return (MapDecompileError(result));
 
         DecompiledModule module;
         module.source = std::move(result.decompilationOutput);
@@ -659,7 +659,7 @@ namespace {
         if (HasRenameWork(options.rename)) {
             auto renamed = RenameSourceImpl(module.source, options.rename);
             if (!renamed)
-                return std::unexpected(renamed.error());
+                return (renamed.error());
             module.source = std::move(renamed->source);
             module.diagnostics.insert(module.diagnostics.end(), renamed->diagnostics.begin(), renamed->diagnostics.end());
         }
@@ -692,7 +692,7 @@ namespace {
 
 Result<Compilation> CompileSource(std::string_view source, const CompileOptions &options) {
     if (options.optimizationLevel < 0 || options.optimizationLevel > 2 || options.debugLevel < 0 || options.debugLevel > 2)
-        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "Compile optimization and debug levels must be between 0 and 2 inclusive"));
+        return (MakeError(ErrorCode::InvalidArgument, "Compile optimization and debug levels must be between 0 and 2 inclusive"));
 
     try {
         Luau::CompileOptions compileOptions;
@@ -708,18 +708,18 @@ Result<Compilation> CompileSource(std::string_view source, const CompileOptions 
                 diagnostics = ParseDiagnostics(parsed.errors);
             }
             std::string message = bytecode.size() > 1 ? bytecode.substr(1) : "Luau compilation failed";
-            return std::unexpected(MakeError(diagnostics.empty() ? ErrorCode::CompileFailed : ErrorCode::InvalidSource, std::move(message), std::move(diagnostics)));
+            return (MakeError(diagnostics.empty() ? ErrorCode::CompileFailed : ErrorCode::InvalidSource, std::move(message), std::move(diagnostics)));
         }
         Compilation compilation;
         compilation.bytecode.resize(bytecode.size());
         std::memcpy(compilation.bytecode.data(), bytecode.data(), bytecode.size());
         return compilation;
     } catch (const Luau::ParseErrors &error) {
-        return std::unexpected(MakeError(ErrorCode::InvalidSource, error.what(), ParseDiagnostics(error.getErrors())));
+        return (MakeError(ErrorCode::InvalidSource, error.what(), ParseDiagnostics(error.getErrors())));
     } catch (const std::exception &error) {
-        return std::unexpected(MakeError(ErrorCode::CompileFailed, error.what()));
+        return (MakeError(ErrorCode::CompileFailed, error.what()));
     } catch (...) {
-        return std::unexpected(MakeError(ErrorCode::CompileFailed, "Luau compilation failed"));
+        return (MakeError(ErrorCode::CompileFailed, "Luau compilation failed"));
     }
 }
 
@@ -730,7 +730,7 @@ Result<DecompiledModule> Decompile(std::span<const std::byte> bytecode, const De
 Result<DecompiledModule> DecompileSource(std::string_view source, const DecompileOptions &options, const CompileOptions &compile) {
     auto compilation = CompileSource(source, compile);
     if (!compilation)
-        return std::unexpected(compilation.error());
+        return (compilation.error());
     return DecompileImpl(std::string_view(reinterpret_cast<const char *>(compilation->bytecode.data()), compilation->bytecode.size()), options);
 }
 
@@ -743,14 +743,14 @@ Result<OptimizationResult> OptimizeIR(std::span<const std::byte> bytecode, const
     auto module = Decompile(bytecode, decompileOptions);
     const auto end = std::chrono::steady_clock::now();
     if (!module)
-        return std::unexpected(module.error());
+        return (module.error());
     return OptimizeFromModule(std::move(*module), std::chrono::duration_cast<std::chrono::milliseconds>(end - start));
 }
 
 Result<OptimizationResult> OptimizeSource(std::string_view source, const OptimizationOptions &options, const CompileOptions &compile) {
     auto compilation = CompileSource(source, compile);
     if (!compilation)
-        return std::unexpected(compilation.error());
+        return (compilation.error());
     return OptimizeIR(compilation->bytecode, options, BytecodeFormat::Vanilla);
 }
 

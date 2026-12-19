@@ -3,11 +3,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <expected>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <span>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace Fission {
@@ -42,7 +43,39 @@ struct Error {
     std::vector<Diagnostic> diagnostics;
 };
 
-template <class T> using Result = std::expected<T, Error>;
+template <class T> class Result {
+  public:
+    Result(T value) : m_storage(std::move(value)) {}
+    Result(Error error) : m_storage(std::move(error)) {}
+
+    bool has_value() const noexcept { return std::holds_alternative<T>(m_storage); }
+    explicit operator bool() const noexcept { return has_value(); }
+
+    T &operator*() & { return std::get<T>(m_storage); }
+    const T &operator*() const & { return std::get<T>(m_storage); }
+    T &&operator*() && { return std::get<T>(std::move(m_storage)); }
+    const T &&operator*() const && { return std::get<T>(std::move(m_storage)); }
+    T *operator->() { return &std::get<T>(m_storage); }
+    const T *operator->() const { return &std::get<T>(m_storage); }
+
+    T &value() & {
+        if (!has_value())
+            throw std::runtime_error(std::get<Error>(m_storage).message);
+        return std::get<T>(m_storage);
+    }
+    const T &value() const & {
+        if (!has_value())
+            throw std::runtime_error(std::get<Error>(m_storage).message);
+        return std::get<T>(m_storage);
+    }
+
+    Error &error() & { return std::get<Error>(m_storage); }
+    const Error &error() const & { return std::get<Error>(m_storage); }
+    Error &&error() && { return std::get<Error>(std::move(m_storage)); }
+
+  private:
+    std::variant<T, Error> m_storage;
+};
 
 inline Error MakeError(ErrorCode code, std::string message, std::vector<Diagnostic> diagnostics = {}) {
     return Error{code, std::move(message), std::move(diagnostics)};
