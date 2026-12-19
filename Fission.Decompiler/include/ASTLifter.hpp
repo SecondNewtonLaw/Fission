@@ -427,6 +427,10 @@ struct ASTLifterFunctionState {
     // Blocks whose lifting is still in progress up the call chain; a shared tail must not re-enter them.
     std::vector<uint32_t> m_liftingBlocks;
     std::vector<uint32_t> m_liftingCount;
+    // MustMaterialize: the old-value chain walk's worklist and its per-instruction visit stamps
+    std::vector<const LiftedInstruction *> m_oldValueChain;
+    std::vector<uint32_t> m_oldValueSeen;
+    uint32_t m_oldValueStamp = 0;
     bool IsLifting(uint32_t id) const { return id < m_liftingCount.size() && m_liftingCount[id] != 0; }
     // set while a shared tail a sibling arm lifted is copied: a latch back to the innermost loop's header ends the copy
     bool m_latchByHeader = false;

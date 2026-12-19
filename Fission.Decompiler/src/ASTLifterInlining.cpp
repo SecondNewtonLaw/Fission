@@ -1193,7 +1193,27 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             writer->operation == LiftedOperation::MOVE || written.regIndex < deserialized->numparams ||
             SSABuilder::GetRegisterAccess(*writer, 0) != AccessType::Write || knownInlined(writer))
             return nullptr;
-        std::vector<const LiftedInstruction *> chain{writer};
+        const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+        if (m_oldValueSeen.size() < instructions.size())
+            m_oldValueSeen.assign(instructions.size(), 0);
+        if (++m_oldValueStamp == 0) {
+            std::ranges::fill(m_oldValueSeen, 0);
+            m_oldValueStamp = 1;
+        }
+        const auto seen = [&](const LiftedInstruction *instruction) {
+            const auto index = static_cast<size_t>(instruction->instructionIndex);
+            return index < m_oldValueSeen.size() && &instructions[index] == instruction ? m_oldValueSeen[index] == m_oldValueStamp
+                                                                                       : std::ranges::find(m_oldValueChain, instruction) != m_oldValueChain.end();
+        };
+        const auto mark = [&](const LiftedInstruction *instruction) {
+            const auto index = static_cast<size_t>(instruction->instructionIndex);
+            if (index < m_oldValueSeen.size() && &instructions[index] == instruction)
+                m_oldValueSeen[index] = m_oldValueStamp;
+            m_oldValueChain.push_back(instruction);
+        };
+        auto &chain = m_oldValueChain;
+        chain.clear();
+        mark(writer);
         for (size_t at = 0; at < chain.size() && chain.size() < 64; ++at) {
             const auto *reader = chain[at];
             for (size_t i = 0; i < reader->operands.size(); ++i) {
@@ -1210,8 +1230,8 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
                 const auto *inputDef = m_currentFunction->GetDefinition(input);
                 if (inputDef && inputDef != reader && inputDef->operation != LiftedOperation::PHI && inputDef->instructionIndex < writer->instructionIndex &&
                     inputDef->instructionIndex > reader->instructionIndex - 64 && m_currentFunction->IsSingleUse(input) && BlockOf(inputDef) == BlockOf(writer) &&
-                    std::ranges::find(chain, inputDef) == chain.end())
-                    chain.push_back(inputDef);
+                    !seen(inputDef))
+                    mark(inputDef);
             }
         }
         return nullptr;
