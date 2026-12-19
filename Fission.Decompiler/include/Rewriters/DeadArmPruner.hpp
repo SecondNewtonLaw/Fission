@@ -1304,7 +1304,36 @@ class DeadArmPruner {
         std::optional<SeedIndex> seeds;
         boost::unordered_flat_set<std::string> dropped;
         const auto *outerDropped = std::exchange(m_dropped, &dropped);
+        // the walk erases only at its own index, so positions below it never move: each name's declarations and
+        // plain stores are indexed once instead of rescanned for every statement
+        boost::unordered_flat_map<std::string, std::vector<size_t>> declarationsOf, storesOf;
+        bool positionsIndexed = false;
+        // the statements past the walk, each joined once in walk order: a higher stamp sits earlier in the block
+        using Joined = std::vector<std::pair<uint32_t, std::shared_ptr<Statement>>>;
+        boost::unordered_flat_map<std::string, Joined> laterReaders;
+        Joined laterReadAll, laterLeaving;
+        uint32_t joinStamp = 0;
+        const Statement *lastJoined = nullptr;
+        const auto lastBefore = [](const boost::unordered_flat_map<std::string, std::vector<size_t>> &positions, const std::string &name, size_t before) {
+            const auto found = positions.find(name);
+            if (found == positions.end())
+                return static_cast<size_t>(-1);
+            const auto at = std::ranges::lower_bound(found->second, before);
+            return at == found->second.begin() ? static_cast<size_t>(-1) : *std::prev(at);
+        };
         for (size_t index = kept.size(); index-- > 0;) {
+            if (index + 1 < kept.size() && kept[index + 1].get() != lastJoined) {
+                const auto &joined = kept[index + 1];
+                lastJoined = joined.get();
+                ++joinStamp;
+                if (const auto &names = m_walked.Of(joined)) {
+                    for (const auto &name : *names)
+                        laterReaders[name].emplace_back(joinStamp, joined);
+                } else
+                    laterReadAll.emplace_back(joinStamp, joined);
+                if (LeavesLoop(std::span(&joined, 1)))
+                    laterLeaving.emplace_back(joinStamp, joined);
+            }
             const auto declaration = NodeCast<VariableDeclarationNode>(kept[index]);
             const auto loop = NodeCast<ForNumericNode>(kept[index]);
             const auto whileLoop = m_deep ? NodeCast<WhileStatementNode>(kept[index]) : nullptr;
@@ -1331,20 +1360,27 @@ class DeadArmPruner {
             else if (!(m_deep && store && Access(store->left, base, key) && NameOf(base) && IsLocal(*NameOf(base))))
                 continue;
             const auto later = std::span(kept).subspan(index + 1);
+            const auto indexPositions = [&] {
+                if (std::exchange(positionsIndexed, true))
+                    return;
+                for (size_t at = 0; at <= index; ++at)
+                    if (const auto earlier = NodeCast<VariableDeclarationNode>(kept[at]); earlier && NameOf(earlier->identifier))
+                        declarationsOf[*NameOf(earlier->identifier)].push_back(at);
+                    else if (const auto write = NodeCast<AssignmentStatementNode>(kept[at]); write && NameOf(write->left))
+                        storesOf[*NameOf(write->left)].push_back(at);
+            };
             const auto declaredAt = [&](const std::string &name) {
-                for (size_t at = index; at-- > 0;)
-                    if (const auto earlier = NodeCast<VariableDeclarationNode>(kept[at]); earlier && NameOf(earlier->identifier) && *NameOf(earlier->identifier) == name)
-                        return at;
-                return static_cast<size_t>(-1);
+                indexPositions();
+                return lastBefore(declarationsOf, name, index);
             };
             // where a local last took its value in this block ahead of the statement, and that value: a plain store starts a table over
             const auto valuedAt = [&](const std::string &name) -> std::pair<size_t, std::shared_ptr<Expression>> {
                 constexpr size_t none = static_cast<size_t>(-1);
                 const size_t at = declaredAt(name);
-                if (m_deep)
-                    for (size_t back = index; back-- > (at == none ? 0 : at + 1);)
-                        if (const auto write = NodeCast<AssignmentStatementNode>(kept[back]); write && NameOf(write->left) && *NameOf(write->left) == name)
-                            return {back, DeclarationHoister::Mentions(write->right, name) ? nullptr : write->right};
+                if (const size_t back = m_deep ? lastBefore(storesOf, name, index) : none; back != none && (at == none || back > at)) {
+                    const auto write = NodeCast<AssignmentStatementNode>(kept[back]);
+                    return {back, DeclarationHoister::Mentions(write->right, name) ? nullptr : write->right};
+                }
                 if (at == none)
                     return {at, nullptr};
                 const auto declared = NodeCast<VariableDeclarationNode>(kept[at]);
@@ -1360,7 +1396,26 @@ class DeadArmPruner {
             // only lose its value to such a store
             bool clearsValue = false;
             const auto dead = [&](const std::string &name, const bool own) {
-                for (const auto &statement : later) {
+                const bool countsLeaving = !declaration && (!own || std::ranges::any_of(ownTest, readPending(name)));
+                // only readers of the name, and loop exits where they count, decide anything; the rest pass untouched
+                static const Joined none;
+                const auto readers = laterReaders.find(name);
+                const std::array<const Joined *, 3> lists{readers == laterReaders.end() ? &none : &readers->second, &laterReadAll,
+                                                          countsLeaving ? &laterLeaving : &none};
+                std::array<size_t, 3> cursor{lists[0]->size(), lists[1]->size(), lists[2]->size()};
+                const auto advance = [&]() -> const std::shared_ptr<Statement> * {
+                    uint32_t stamp = 0;
+                    for (size_t list = 0; list < lists.size(); ++list)
+                        if (cursor[list] > 0)
+                            stamp = (std::max)(stamp, (*lists[list])[cursor[list] - 1].first);
+                    const std::shared_ptr<Statement> *next = nullptr;
+                    for (size_t list = 0; stamp != 0 && list < lists.size(); ++list)
+                        if (cursor[list] > 0 && (*lists[list])[cursor[list] - 1].first == stamp)
+                            next = &(*lists[list])[--cursor[list]].second;
+                    return next;
+                };
+                while (const auto *next = advance()) {
+                    const auto &statement = *next;
                     // names here are still per register: a local of the same name declared further in is another variable
                     if (m_deep && read(name)(statement) && !Free({statement}, name)) {
                         if (DeclaresName(statement, name))
