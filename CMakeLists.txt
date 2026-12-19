@@ -373,6 +373,13 @@ add_library(Fission.Decompiler STATIC
         Fission.Decompiler/include/Analysis/CorrelatedReads.hpp
         Fission.Decompiler/src/Analysis/CorrelatedReads.cpp
         Fission.Decompiler/src/Decompiler.cpp
+        Fission.Decompiler/src/PublicApi.cpp
+        Fission.Decompiler/include/Fission/Decompiler.hpp
+        Fission.Decompiler/include/Fission/Fission.hpp
+        Fission.Decompiler/include/Fission/Optimizer.hpp
+        Fission.Decompiler/include/Fission/Renamer.hpp
+        Fission.Decompiler/include/Fission/Rewriter.hpp
+        Fission.Decompiler/include/Fission/Types.hpp
         Fission.Decompiler/include/SafetyGuard.hpp
         Fission.Decompiler/include/FloatingPointClassify.hpp
         Fission.Decompiler/include/SourceGenerator/Generator.hpp
@@ -401,6 +408,7 @@ add_library(Fission.Decompiler STATIC
 )
 
 target_include_directories(Fission.Decompiler PUBLIC Fission.Decompiler/include)
+add_library(Fission::Decompiler ALIAS Fission.Decompiler)
 target_compile_options(Fission.Decompiler PRIVATE ${CXX_COMPILE_OPTIONS})
 target_link_options(Fission.Decompiler PRIVATE ${CXX_LINK_OPTIONS})
 target_link_libraries(Fission.Decompiler PUBLIC Fission.Common libassert::assert Luau.Ast Luau.Compiler Luau.VM Luau.VM.Internals Boost::container Boost::unordered Threads::Threads)
@@ -514,6 +522,7 @@ if (BUILD_TESTING)
 
     add_executable(Fission.Tests
             Fission.Tests/TestLibassertHandler.cpp
+            Fission.Tests/API/PublicApiTests.cpp
             Fission.Tests/Decoding/BytecodeV6Decoding.cpp
             Fission.Tests/Decoding/BytecodeV10V12Decoding.cpp
             Fission.Tests/Decoding/LegacyTypeEncodingRegression.cpp

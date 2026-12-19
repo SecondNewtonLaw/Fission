@@ -3,6 +3,7 @@
 #include "ControlFlowAnalyzer.hpp"
 #include "Deserializer.hpp"
 #include "FissionDebugNotes.hpp"
+#include "Fission/Rewriter.hpp"
 #include <chrono>
 #include <optional>
 #include <set>
@@ -91,6 +92,7 @@ struct DecompilerSettings {
     std::optional<bool> deepDeadArms{};
     int inlineRecoveryRounds = 4;
     int constantPropagationRounds = 16;
+    std::vector<std::shared_ptr<const Fission::RewriterExtension>> rewriterExtensions{};
 
     DecompilerSettings() = default;
     DecompilerSettings(DecompilerFlags f) : flags(f) {}

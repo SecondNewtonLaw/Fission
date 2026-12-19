@@ -1535,6 +1535,15 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         rewriteStages.back().time += std::chrono::steady_clock::now() - start;
         ++rewriteStages.back().passes;
     };
+    auto runRewriterExtensions = [&](Fission::RewriterPhase phase) {
+        for (const auto &extension : settings.rewriterExtensions) {
+            if (!extension || extension->Phase() != phase || (extension->RobloxOnly() && !robloxProgram))
+                continue;
+            const std::string name(extension->Name());
+            timeRewriter(name.c_str(), [&] { extension->Rewrite(liftedAST.statements); });
+        }
+    };
+    runRewriterExtensions(Fission::RewriterPhase::BeforeNaming);
     timeRewriter("Inline Region Marker", [&] { InlineRegionMarker{inlineSources}.Run(liftedAST.statements); });
     timeRewriter("Short-Circuit Chain Folder", [&] { ShortCircuitChainFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
     // Hoisting must run while names still identify registers and before later passes reshape scopes.
@@ -1591,6 +1600,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         passes.push_back({GlobalAssignmentRenamer::Detect});
         ScopeAwareRenamer::Run(liftedAST.statements, passes);
     });
+    runRewriterExtensions(Fission::RewriterPhase::AfterNaming);
     // Fold branch assignments before scope blocks separate declarations from their diamonds.
     rewriteStage = "Value Folding";
     timeRewriter("If-Expression Folder", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
@@ -1714,6 +1724,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // ConstantConditionFolder{}.Run(liftedAST.statements);
     const auto robloxPropagationEnd = std::chrono::steady_clock::now();
 
+    runRewriterExtensions(Fission::RewriterPhase::Final);
     // an unread local left in place for its possible metamethod gets a note saying why
     if ((flags & DecompilerFlags::OmitFissionComments) == static_cast<DecompilerFlags>(0))
         DeadLocalEliminator{true}.Run(liftedAST.statements);
