@@ -1579,11 +1579,19 @@ class KnownLoopCleaner {
     }
 
     using LiveSet = std::unordered_set<const void *>;
-    LiveSet m_targetLiveAfter;
+    std::unordered_map<const Statement *, LiveSet> m_liveAfterByLoop;
     LiveSet m_liveFallback;
-    const Statement *m_liveTarget = nullptr;
+    const std::vector<std::shared_ptr<Statement>> *m_liveCacheRoot = nullptr;
+    bool m_liveCacheReady = false;
+    bool m_collectLiveAfter = false;
     int m_liveDepth = 0;
     int m_liveFallbackDepth = 100000;
+
+    void InvalidateLiveCache() {
+        m_liveCacheReady = false;
+        m_liveCacheRoot = nullptr;
+        m_liveAfterByLoop.clear();
+    }
 
     static void Merge(LiveSet &into, const LiveSet &other) { into.insert(other.begin(), other.end()); }
     static LiveSet Union(std::initializer_list<LiveSet> sets) {
@@ -1707,8 +1715,8 @@ class KnownLoopCleaner {
     LiveSet AnalyzeStatement(const std::shared_ptr<Statement> &statement, LiveSet liveAfter) {
         if (!statement)
             return liveAfter;
-        if (statement.get() == m_liveTarget)
-            m_targetLiveAfter = liveAfter;
+        if (m_collectLiveAfter && IsLoopStatement(statement))
+            m_liveAfterByLoop[statement.get()] = liveAfter;
         switch (statement->nodeKind) {
         case ASTNodeKind::VariableDeclaration: {
             const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(statement);
@@ -1945,9 +1953,12 @@ class KnownLoopCleaner {
         return own + deepest;
     }
 
-    LiveSet ComputeLiveAfter(const Statement *target) {
-        m_liveTarget = target;
-        m_targetLiveAfter.clear();
+    void EnsureLiveAfterCache() {
+        if (m_liveCacheReady && m_liveCacheRoot == m_functionRoot)
+            return;
+        InvalidateLiveCache();
+        m_liveCacheRoot = m_functionRoot;
+        m_liveCacheReady = true;
         m_liveDepth = 0;
         int maxNesting = 0;
         if (m_functionRoot)
@@ -1955,9 +1966,20 @@ class KnownLoopCleaner {
                 maxNesting = std::max(maxNesting, MaxLoopNesting(root));
         m_liveFallbackDepth = maxNesting > 32 ? 2 : 100000;
         m_liveFallback = CollectReadBindings(nullptr);
-        if (m_functionRoot)
+        if (m_functionRoot) {
+            m_collectLiveAfter = true;
             AnalyzeStatements(*m_functionRoot, LiveSet{});
-        return m_targetLiveAfter;
+            m_collectLiveAfter = false;
+        }
+    }
+
+    const LiveSet &LiveAfterFor(const Statement *target) {
+        EnsureLiveAfterCache();
+        const auto found = m_liveAfterByLoop.find(target);
+        if (found != m_liveAfterByLoop.end())
+            return found->second;
+        static const LiveSet empty;
+        return empty;
     }
 
     static bool UnrollUnsupportedExpression(const std::shared_ptr<Expression> &expression) {
@@ -2092,6 +2114,7 @@ class KnownLoopCleaner {
                 emitted.push_back(std::move(inner));
         }
         ++m_changes;
+        InvalidateLiveCache();
         return true;
     }
 
@@ -2346,6 +2369,7 @@ class KnownLoopCleaner {
             loop->body->body.erase(loop->body->body.begin() + static_cast<std::ptrdiff_t>(index));
         loop->condition = condition;
         ++m_changes;
+        InvalidateLiveCache();
         return true;
     }
 
@@ -2916,6 +2940,7 @@ class KnownLoopCleaner {
         emitted.clear();
         emitted.push_back(statement);
         ++m_changes;
+        InvalidateLiveCache();
         return true;
     }
 
@@ -3112,6 +3137,7 @@ class KnownLoopCleaner {
                     emitted.push_back(std::move(inner));
             }
             ++m_changes;
+        InvalidateLiveCache();
             return true;
         }
 
@@ -3193,6 +3219,7 @@ class KnownLoopCleaner {
                             emitted.push_back(std::move(inner));
                     }
                     ++m_changes;
+        InvalidateLiveCache();
                     return true;
                 }
             }
@@ -3242,6 +3269,7 @@ class KnownLoopCleaner {
                 emitted.push_back(std::move(inner));
         }
         ++m_changes;
+        InvalidateLiveCache();
         return true;
     }
 
@@ -3316,6 +3344,7 @@ class KnownLoopCleaner {
             emitted.push_back(std::move(statement));
         }
         ++m_changes;
+        InvalidateLiveCache();
         return true;
     }
 
@@ -3435,6 +3464,7 @@ class KnownLoopCleaner {
             emitted.push_back(Fission::MakeShared<ExpressionStatementNode>(call));
         InvalidateWrittenOuter(statement);
         ++m_changes;
+        InvalidateLiveCache();
         return true;
     }
 
@@ -3572,6 +3602,7 @@ class KnownLoopCleaner {
             }
         }
         ++m_changes;
+        InvalidateLiveCache();
         emitted = std::move(result);
         return true;
     }
@@ -3620,6 +3651,7 @@ class KnownLoopCleaner {
                 emitted.push_back(std::move(inner));
         }
         ++m_changes;
+        InvalidateLiveCache();
         return true;
     }
 
@@ -3759,40 +3791,42 @@ class KnownLoopCleaner {
             if (HasNestedControlStatement(inner))
                 return false;
         // Outer locals the loop assigns must not be read after the loop.
-        const LiveSet liveAfter = ComputeLiveAfter(statement.get());
         std::unordered_set<std::string> writes;
         for (const auto &inner : *body)
             CollectWritesStatement(inner, writes, nullptr);
         std::unordered_set<std::string> locals;
         CollectLocalDeclarations(*body, locals);
+        struct OuterWrite {
+            const std::string *name = nullptr;
+            size_t depth = 0;
+            const Slot *slot = nullptr;
+        };
+        std::vector<OuterWrite> outerWrites;
+        outerWrites.reserve(writes.size());
         for (const auto &name : writes) {
             if (locals.contains(name))
                 continue;
-            const Slot *outer = nullptr;
-            for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope) {
-                const auto found = scope->find(name);
-                if (found != scope->end()) {
-                    outer = &found->second;
-                    break;
-                }
-            }
-            if (!outer)
-                return false; // a global store or a value outside the tracked scopes
-            if (!outer->binding)
-                return false;
-        }
-        bool hasDeadOuterWrite = false;
-        for (const auto &name : writes) {
-            if (locals.contains(name))
-                continue;
-            for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope) {
-                const auto found = scope->find(name);
-                if (found == scope->end())
+            bool foundOuter = false;
+            for (size_t depth = m_scopes.size(); depth-- > 0;) {
+                const auto found = m_scopes[depth].find(name);
+                if (found == m_scopes[depth].end())
                     continue;
-                if (found->second.binding && !liveAfter.contains(found->second.binding) && !m_captured.contains(name))
-                    hasDeadOuterWrite = true;
+                if (!found->second.binding)
+                    return false;
+                outerWrites.push_back({&name, depth, &found->second});
+                foundOuter = true;
                 break;
             }
+            if (!foundOuter)
+                return false; // a global store or a value outside the tracked scopes
+        }
+        const LiveSet *liveAfter = nullptr;
+        bool hasDeadOuterWrite = false;
+        if (!outerWrites.empty()) {
+            liveAfter = &LiveAfterFor(statement.get());
+            for (const auto &outer : outerWrites)
+                if (outer.slot->binding && !liveAfter->contains(outer.slot->binding) && !m_captured.contains(*outer.name))
+                    hasDeadOuterWrite = true;
         }
         Scopes sim = DeepCopyScopes(m_scopes);
         m_budget = 2048;
@@ -3802,45 +3836,39 @@ class KnownLoopCleaner {
             return false;
         // Preserve live scalar results the loop computed before dropping it.
         emissions.clear();
-        for (const auto &name : writes) {
-            if (locals.contains(name))
+        for (const auto &outer : outerWrites) {
+            const auto &name = *outer.name;
+            const auto &oldSlot = *outer.slot;
+            const bool captured = m_captured.contains(name);
+            if (!oldSlot.binding || (!liveAfter->contains(oldSlot.binding) && !captured))
                 continue;
-            for (size_t depth = m_scopes.size(); depth-- > 0;) {
-                const auto oldIt = m_scopes[depth].find(name);
-                if (oldIt == m_scopes[depth].end())
+            const auto newIt = sim[outer.depth].find(name);
+            if (newIt == sim[outer.depth].end() || !newIt->second.value)
+                return false;
+            if (Table(*newIt->second.value)) {
+                if (captured && NextOverwritesVariable(statement.get(), name))
                     continue;
-                const auto &oldSlot = oldIt->second;
-                const bool captured = m_captured.contains(name);
-                if (!oldSlot.binding || (!liveAfter.contains(oldSlot.binding) && !captured))
-                    break;
-                const auto newIt = sim[depth].find(name);
-                if (newIt == sim[depth].end() || !newIt->second.value)
-                    return false;
-                if (Table(*newIt->second.value)) {
-                    if (captured && NextOverwritesVariable(statement.get(), name))
-                        break;
-                    if (const auto replay = FindConstantTableReplay(statement, name); replay && oldSlot.id) {
-                        emissions.push_back(Fission::MakeShared<AssignmentStatementNode>(
-                            Fission::MakeShared<IdentifierExpressionNode>(oldSlot.id), CloneExpression(replay)
-                        ));
-                        break;
-                    }
-                    return false;
+                if (const auto replay = FindConstantTableReplay(statement, name); replay && oldSlot.id) {
+                    emissions.push_back(Fission::MakeShared<AssignmentStatementNode>(
+                        Fission::MakeShared<IdentifierExpressionNode>(oldSlot.id), CloneExpression(replay)
+                    ));
+                    continue;
                 }
-                if (SameValue(oldSlot.value, newIt->second.value))
-                    break;
-                if (!captured && !hasDeadOuterWrite && !m_allowLiveLoopFold)
-                    return false;
-                if (!oldSlot.id)
-                    return false;
-                emissions.push_back(Fission::MakeShared<AssignmentStatementNode>(
-                    Fission::MakeShared<IdentifierExpressionNode>(oldSlot.id), LiteralValue(*newIt->second.value)
-                ));
-                break;
+                return false;
             }
+            if (SameValue(oldSlot.value, newIt->second.value))
+                continue;
+            if (!captured && !hasDeadOuterWrite && !m_allowLiveLoopFold)
+                return false;
+            if (!oldSlot.id)
+                return false;
+            emissions.push_back(Fission::MakeShared<AssignmentStatementNode>(
+                Fission::MakeShared<IdentifierExpressionNode>(oldSlot.id), LiteralValue(*newIt->second.value)
+            ));
         }
         m_scopes = std::move(sim);
         ++m_changes;
+        InvalidateLiveCache();
         return true;
     }
 
@@ -4148,6 +4176,7 @@ class KnownLoopCleaner {
                         wrapper->body = std::move(loop->body->body);
                         out.push_back(std::move(wrapper));
                         ++m_changes;
+        InvalidateLiveCache();
                         continue;
                     }
                 }
@@ -4245,6 +4274,7 @@ class KnownLoopCleaner {
             TransformExpression(branch->condition);
             if (const auto condition = Evaluate(branch->condition, m_scopes)) {
                 ++m_changes;
+        InvalidateLiveCache();
                 const auto &arm = Truthy(*condition) ? branch->thenBranch : branch->elseBranch;
                 if (const auto block = arm) {
                     const Scopes before = DeepCopyScopes(m_scopes);
