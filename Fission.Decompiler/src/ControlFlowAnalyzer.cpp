@@ -5626,6 +5626,14 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
         for (uint32_t i = 0; i < order.size(); ++i)
             rank[order[i]] = i;
     }
+    // a loop entered from one block ahead of it in the order and closed from behind it
+    std::vector<uint8_t> soleEntry(blocks.size(), 0);
+    for (uint32_t id = 0; id < blocks.size(); ++id) {
+        const auto &preds = blocks[id].predecessors;
+        soleEntry[id] = preds.size() >= 2 &&
+                        std::ranges::count_if(preds, [&](uint32_t pred) { return pred < blocks.size() && rank[pred] < rank[id]; }) == 1 &&
+                        std::ranges::any_of(preds, [&](uint32_t pred) { return pred < blocks.size() && rank[pred] != UINT32_MAX && rank[pred] >= rank[id]; });
+    }
     // the blocks of the loop a header heads: those that come back to it without passing it again
     boost::unordered_flat_map<uint32_t, std::vector<uint64_t>> loopBlocks;
     const auto loopOf = [&](uint32_t header) -> const std::vector<uint64_t> & {
@@ -5813,9 +5821,7 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
                 }
                 const State &edge = fact && blocks[succ].lpHead == fact->head ? withFact : out;
                 // the one way into a loop: run it out when its laps are junk on known values
-                if (rank[succ] > rank[id] && blocks[succ].predecessors.size() >= 2 &&
-                    std::ranges::count_if(blocks[succ].predecessors, [&](uint32_t pred) { return pred < blocks.size() && rank[pred] < rank[succ]; }) == 1 &&
-                    std::ranges::any_of(blocks[succ].predecessors, [&](uint32_t pred) { return pred < blocks.size() && rank[pred] != UINT32_MAX && rank[pred] >= rank[succ]; })) {
+                if (rank[succ] > rank[id] && soleEntry[succ]) {
                     const auto summary = summarize(succ, edge);
                     if (summary) {
                         summarized[succ] = summary->exit;
