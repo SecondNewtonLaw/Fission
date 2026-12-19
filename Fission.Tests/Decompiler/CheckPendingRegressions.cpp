@@ -8050,7 +8050,7 @@ TEST_CASE("A dispatcher arm whose body was already lifted as a threaded continua
     builder.emitAD(LOP_LOADN, 1, 0);
     const size_t header = builder.emitLabel();
     builder.emitAD(LOP_JUMPIF, 0, 0);
-    const size_t exit = builder.emitLabel();
+    builder.emitLabel();
     builder.emitABC(LOP_RETURN, 1, 2, 0);
     const size_t c1 = builder.emitLabel();
     builder.emitAD(LOP_JUMPXEQKN, 0, 0);
@@ -8167,7 +8167,7 @@ TEST_CASE("An arithmetic loop carried value tested after the loop is not a survi
     const size_t loopBack = builder.emitLabel();
     builder.emitAD(LOP_JUMP, 0, 0);
     const size_t valueTest = emitEqJump(0, k8);
-    const size_t afterValueTest = builder.emitLabel();
+    builder.emitLabel();
     builder.emitAD(LOP_LOADN, 2, 5);
     builder.emitABC(LOP_ADD, 1, 1, 2);
     const size_t restore = builder.emitLabel();
@@ -8180,7 +8180,7 @@ TEST_CASE("An arithmetic loop carried value tested after the loop is not a survi
     const size_t test1 = emitEqJump(0, k1);
     const size_t test2 = emitEqJump(0, k2);
     const size_t test3 = emitEqJump(0, k3);
-    const size_t fallthrough = builder.emitLabel();
+    builder.emitLabel();
     builder.emitAD(LOP_LOADN, 1, 99);
     const size_t defaultExit = builder.emitLabel();
     builder.emitAD(LOP_JUMP, 0, 0);
