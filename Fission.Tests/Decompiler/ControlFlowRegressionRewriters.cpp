@@ -767,3 +767,28 @@ print(run(5), run(20)))LUA",
         DecompilerFlags::RerollLoops | DecompilerFlags::AutoNameVariables | DecompilerFlags::InferTypes, {0, 1, 2}, {0, 2}
     );
 }
+
+TEST_CASE("Integration: very long and/or conditions split into executable guards", "[Decompiler][Rewriter][Regression][Integration]") {
+    std::string andTerms = "a > 0";
+    std::string orTerms = "a < 0";
+    for (int index = 1; index <= 260; ++index) {
+        andTerms += " and check(" + std::to_string(index) + ")";
+        orTerms += " or check(" + std::to_string(index) + ")";
+    }
+    const std::string source = std::format(R"LUA(local function check(index)
+    return math.abs(index) > 0
+end
+local function allTrue(a)
+    if {} then return 1 end
+    return 0
+end
+local function anyTrue(a)
+    if {} then return 1 end
+    return 0
+end
+print(allTrue(1), allTrue(-1), anyTrue(-1), anyTrue(1)))LUA",
+                                      andTerms, orTerms);
+    integration_test::CheckWithFlags(
+        source, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments, {0, 1}, {0}
+    );
+}

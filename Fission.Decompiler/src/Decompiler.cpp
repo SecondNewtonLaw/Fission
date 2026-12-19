@@ -27,6 +27,7 @@
 #include "Rewriters/MultipleAssignmentFolder.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 #include "Rewriters/DeepChainSplitter.hpp"
+#include "Rewriters/LongConditionSplitter.hpp"
 #include "Rewriters/LongIfChainSplitter.hpp"
 #include "Rewriters/ExportDeclarationRewriter.hpp"
 #include "Rewriters/GetterRenamer.hpp"
@@ -1681,6 +1682,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Known Loop Cleaner 2", [&] { if (allowLoopFolding) KnownLoopCleaner{true}.Run(liftedAST.statements); });
     timeRewriter("Deep Chain Splitter", [&] { DeepChainSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Long If-Chain Splitter", [&] { LongIfChainSplitter{}.Run(liftedAST.statements); });
+    timeRewriter("Long Condition Splitter", [&] { LongConditionSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Known Loop Cleaner 3", [&] { if (allowLoopFolding) KnownLoopCleaner{true}.Run(liftedAST.statements); });
     timeRewriter("If-Expression To Logical 2", [&] { if (allowLoopFolding) IfExpressionToLogical{}.Run(liftedAST.statements, true); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();

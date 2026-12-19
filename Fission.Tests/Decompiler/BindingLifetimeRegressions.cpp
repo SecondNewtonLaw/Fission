@@ -8,6 +8,7 @@
 #include "IntegrationTestSupport.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 #include "Rewriters/DeepChainSplitter.hpp"
+#include "Rewriters/LongConditionSplitter.hpp"
 #include "Rewriters/KindRenamer.hpp"
 #include "SourceGenerator/Generator.hpp"
 #include <catch2/catch_test_macros.hpp>
@@ -455,6 +456,33 @@ TEST_CASE("An expression deeper than the compiler recursion limit is split into 
     const auto bytecode = Luau::compile(output);
     REQUIRE(!bytecode.empty());
     CHECK(bytecode[0] != 0);
+}
+
+TEST_CASE("A condition deeper than the parser recursion limit is split into flat guards", "[Decompiler][LongConditionSplitter]") {
+    const auto name = [](const char *text) {
+        auto identifier = Fission::MakeShared<Identifier>(text);
+        identifier->bIsGlobal = true;
+        return Fission::MakeShared<IdentifierExpressionNode>(identifier);
+    };
+    const auto makeBranch = [&](const char *op, const char *variable) {
+        std::shared_ptr<Expression> chain = name(variable);
+        for (int i = 0; i < 1500; ++i)
+            chain = Fission::MakeShared<BinaryExpressionNode>(op, chain, name("y"));
+        auto branch = Fission::MakeShared<IfStatementNode>();
+        branch->condition = chain;
+        branch->thenBranch = Fission::MakeShared<BlockStatementNode>();
+        branch->thenBranch->body.push_back(Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{name("ok")}));
+        return branch;
+    };
+    std::vector<std::shared_ptr<Statement>> statements{makeBranch("and", "x"), makeBranch("or", "z")};
+    LongConditionSplitter{}.Run(statements);
+    RootNode root{statements};
+    const auto output = SourceGenerator{}.GenerateSource(&root);
+    CHECK(output.find("__fission_cond") != std::string::npos);
+    CHECK(output.find("__fission_cond_2") != std::string::npos);
+    const auto bytecode = Luau::compile(output);
+    REQUIRE_FALSE(bytecode.empty());
+    CHECK(bytecode.front() != '\0');
 }
 
 TEST_CASE("A renamer leaves a write to an outer local alone beside a nested local of the same name", "[Decompiler][KindRenamer]") {
