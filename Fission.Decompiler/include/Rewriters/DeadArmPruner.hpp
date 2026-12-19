@@ -410,6 +410,8 @@ class DeadArmPruner {
     mutable DeclarationHoister::MentionCache *m_mentions = nullptr;
     // what finished statements mention, for the whole run; a statement is forgotten when the walk reaches it
     mutable DeclarationHoister::MentionCache m_walked;
+    // what statements past the walked block mention: a statement changes only once the walk reaches it, and is forgotten then
+    mutable DeclarationHoister::MentionCache m_ahead;
     // per finished statement (what `m_straight` holds): whether it builds a closure and the locals it may write; forgotten
     // where `m_walked` is
     struct StatementFacts {
@@ -1299,8 +1301,7 @@ class DeadArmPruner {
     // junk an obfuscator leaves behind: a local, or a loop over this block's locals, whose run has no effect but on
     // locals nothing reads afterwards
     void DropDeadJunk(std::vector<std::shared_ptr<Statement>> &kept, const std::span<const std::shared_ptr<Statement>> ownTest) const {
-        // statements past this block are not walked yet and may still change
-        DeclarationHoister::MentionCache pending;
+        auto &pending = m_ahead;
         std::optional<SeedIndex> seeds;
         boost::unordered_flat_set<std::string> dropped;
         const auto *outerDropped = std::exchange(m_dropped, &dropped);
@@ -3995,6 +3996,7 @@ class DeadArmPruner {
 
     void WalkFunction(FunctionDeclarationNode &function) {
         m_walked.ForgetClosure(&function);
+        m_ahead.ForgetClosure(&function);
         m_facts.clear();
         m_scopes.emplace_back();
         for (const auto &[_, argument] : function.argumentsNames)
@@ -4178,6 +4180,7 @@ class DeadArmPruner {
                 continue;
             }
             m_walked.Forget(first.get());
+            m_ahead.Forget(first.get());
             m_facts.erase(first.get());
             auto &into = first->thenBranch->body;
             into.insert(into.end(), second->thenBranch->body.begin(), second->thenBranch->body.end());
@@ -4226,6 +4229,7 @@ class DeadArmPruner {
             if (!statement)
                 continue;
             m_walked.Forget(statement.get());
+            m_ahead.Forget(statement.get());
             m_facts.erase(statement.get());
             m_continuation.emplace_back(std::span(body).subspan(index + 1));
             m_containers.push_back(&statement);
