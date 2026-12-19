@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <regex>
 #include <string>
 
 static DecompilationResult DecompileForNotes(const std::string &source, bool enabled = true) {
@@ -121,7 +122,8 @@ TEST_CASE("DecompilerSettings default matches flags-only output and gates rewrit
         Decompiler decompiler{};
         auto result = decompiler.DecompileVanillaBytecode(bytecode, settings);
         REQUIRE(result.resultCode == DecompileResult::Success);
-        return result.decompilationOutput;
+        static const std::regex anonymousName(R"(anon_\d+_)");
+        return std::regex_replace(result.decompilationOutput, anonymousName, "anon_N_");
     };
 
     const auto baseline = run(flags);

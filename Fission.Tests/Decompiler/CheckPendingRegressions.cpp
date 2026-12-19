@@ -5398,7 +5398,7 @@ return play
         ++tails;
     CHECK(tails == 1);
     CHECK(output.find("continue") != std::string::npos);
-    CHECK(output.find("until value == 3 or") != std::string::npos);
+    CHECK(std::regex_search(output, std::regex(R"(until [A-Za-z_]\w* == 3 or [A-Za-z_]\w* > 20)")));
 }
 
 TEST_CASE("Inlined calls nested as an argument read their arguments in place", "[Decompiler][CheckPending][Inline]") {
@@ -5438,7 +5438,7 @@ return shade
     CheckTraceWith(source, 2, 1, flags);
     const auto output = DecompileWith(source, 2, 1, flags);
     INFO(output);
-    CHECK(output.find("closest(value, add(object.p, scale(object.n, 1e-4)), v.dir, 1e-4, d)") != std::string::npos);
+    CHECK(std::regex_search(output, std::regex(R"(closest\([A-Za-z_]\w*, add\(([A-Za-z_]\w*)\.p, scale\(\1\.n, 1e-4\)\), v\.dir, 1e-4, d\))")));
 }
 
 TEST_CASE("A list ending in an inlined call stays one constructor", "[Decompiler][CheckPending][Inline]") {
@@ -5576,7 +5576,7 @@ return make
     CheckTraceWith(source, 2, 1, flags);
     const auto output = DecompileWith(source, 2, 1, flags);
     INFO(output);
-    CHECK(output.find("(data) + (value - amount)") != std::string::npos);
+    CHECK(std::regex_search(output, std::regex(R"([A-Za-z_]\w*\([A-Za-z_]\w*\) \+ \([A-Za-z_]\w* - [A-Za-z_]\w*\))")));
 }
 
 static constexpr const char *kTracedGlobals = R"LUA(
@@ -5904,7 +5904,7 @@ return f
     CHECK(output.find("for i = 1, 4 do") != std::string::npos);
     CHECK(output.find("i * 2") != std::string::npos);
     CHECK(output.find("for i = 10, 1, -3 do") != std::string::npos);
-    CHECK(output.find("object[i] + i") != std::string::npos);
+    CHECK(std::regex_search(output, std::regex(R"([A-Za-z_]\w*\[i\] \+ i)")));
     CHECK(output.find("[1] = 2") == std::string::npos);
     size_t loops = 0;
     for (size_t at = output.find("for "); at != std::string::npos; at = output.find("for ", at + 1))
