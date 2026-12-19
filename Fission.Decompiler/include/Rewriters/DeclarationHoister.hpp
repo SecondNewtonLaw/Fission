@@ -1467,6 +1467,29 @@ class DeclarationHoister {
     // case: single decl only; multiple declarations can represent intentional shadowing.
     void DemoteDeepDeclarations() {
         std::unordered_map<int, ScopeDeclarationIndex> indexes;
+        enum class SiteKind : uint8_t { Variable, Function, Call };
+        using Sites = std::unordered_map<std::string, std::vector<std::pair<int, SiteKind>>>;
+        // each statement declares at most one name, so a block is indexed once instead of rescanned per name
+        std::unordered_map<const std::vector<std::shared_ptr<Statement>> *, Sites> sitesByBody;
+        const auto sitesOf = [&](const std::vector<std::shared_ptr<Statement>> &body) -> const Sites & {
+            auto [it, fresh] = sitesByBody.try_emplace(&body);
+            for (int i = 0; fresh && i < static_cast<int>(body.size()); ++i) {
+                    if (auto vd = NodeCast<VariableDeclarationNode>(body[i]))
+                        it->second[DeclName(vd)].emplace_back(i, SiteKind::Variable);
+                    else if (auto fdn = NodeCast<FunctionDeclarationNode>(body[i]); fdn && fdn->bIsLocalDeclaration)
+                        it->second[fdn->functionName].emplace_back(i, SiteKind::Function);
+                    else if (auto call = LocalDeclCall(body[i])) {
+                        bool multi = false;
+                        auto callName = call->nodeKind == ASTNodeKind::CallExpression
+                                            ? SingleRetName(std::static_pointer_cast<CallExpressionNode>(call)->rets, multi)
+                                        : call->nodeKind == ASTNodeKind::MethodCallExpression
+                                            ? SingleRetName(std::static_pointer_cast<NameCallExpressionNode>(call)->rets, multi)
+                                            : std::string{};
+                        it->second[std::move(callName)].emplace_back(i, SiteKind::Call);
+                    }
+            }
+            return it->second;
+        };
         for (const auto &[name, count] : m_declCount) {
             if (count != 1)
                 continue; // multiple decls -> intentional shadowing, leave it
@@ -1514,29 +1537,16 @@ class DeclarationHoister {
             int declIdx = -1;
             bool callDecl = false;
             std::shared_ptr<FunctionDeclarationNode> functionDecl;
-            for (int i = 0; i < static_cast<int>(declBody->size()); ++i)
-                if (auto vd = NodeCast<VariableDeclarationNode>((*declBody)[i]); vd && DeclName(vd) == name) {
+            const auto &sites = sitesOf(*declBody);
+            if (const auto found = sites.find(name); found != sites.end())
+                for (const auto &[i, kind] : found->second) {
+                    if (kind == SiteKind::Function && lca == declScope)
+                        continue;
                     declIdx = i;
+                    callDecl = kind == SiteKind::Call;
+                    if (kind == SiteKind::Function)
+                        functionDecl = std::static_pointer_cast<FunctionDeclarationNode>((*declBody)[i]);
                     break;
-                } else if (
-                    auto fdn = NodeCast<FunctionDeclarationNode>((*declBody)[i]);
-                    fdn && fdn->bIsLocalDeclaration && fdn->functionName == name && lca != declScope
-                ) {
-                    declIdx = i;
-                    functionDecl = fdn;
-                    break;
-                } else if (auto call = LocalDeclCall((*declBody)[i])) {
-                    bool multi = false;
-                    const auto callName = call->nodeKind == ASTNodeKind::CallExpression
-                                              ? SingleRetName(std::static_pointer_cast<CallExpressionNode>(call)->rets, multi)
-                                          : call->nodeKind == ASTNodeKind::MethodCallExpression
-                                              ? SingleRetName(std::static_pointer_cast<NameCallExpressionNode>(call)->rets, multi)
-                                              : std::string{};
-                    if (callName == name) {
-                        declIdx = i;
-                        callDecl = true;
-                        break;
-                    }
                 }
             if (declIdx < 0)
                 continue;
@@ -1563,13 +1573,16 @@ class DeclarationHoister {
                 (*declBody)[declIdx] =
                     Fission::MakeShared<AssignmentStatementNode>(vd->identifier, vd->value ? vd->value : Fission::MakeShared<NilLiteralNode>());
             }
-            bool alreadyDeclared = false;
-            for (const auto &stmt : *m_scopes[target].body)
-                if (auto vd = NodeCast<VariableDeclarationNode>(stmt); vd && DeclName(vd) == name)
-                    alreadyDeclared = true;
+            sitesByBody.erase(declBody);
+            const auto &targetSites = sitesOf(*m_scopes[target].body);
+            const auto targetFound = targetSites.find(name);
+            const bool alreadyDeclared = targetFound != targetSites.end() && std::ranges::any_of(targetFound->second, [](const auto &site) {
+                return site.second == SiteKind::Variable;
+            });
             if (!alreadyDeclared) {
                 InsertLeadingDeclaration(*m_scopes[target].body, name);
                 DemoteNestedLocalFunctions(*m_scopes[target].body, name);
+                sitesByBody.erase(m_scopes[target].body);
             }
             indexes.clear();
         }
