@@ -686,7 +686,7 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
     };
     // with `loopJumpsExit`, a statement jump into a shared `return` (an unrolled loop's `break`) lifts as its own `return`
     const auto jumpsToSharedReturn = [&](const BasicBlock &from, uint32_t to) {
-        return loopJumpsExit && sharedReturn(to) && from.lpTail && from.lpTail->operation == LiftedOperation::JUMP;
+        return loopJumpsExit && from.lpTail && from.lpTail->operation == LiftedOperation::JUMP && sharedReturn(to);
     };
 
     const auto witnessFails = [&](uint32_t m, uint32_t x) {
