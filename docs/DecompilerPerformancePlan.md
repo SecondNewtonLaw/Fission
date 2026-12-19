@@ -104,6 +104,15 @@ Acceptance:
 - `scale-cfa-early-returns` AST rewrite below 1.2 s and total decompile below 2.5 s.
 - No behavior, parse, or output regressions in dead-arm, state-machine, OOP, or type tests.
 
+### Phase 2 result (implemented 2026-12-19)
+
+- Profiling `DeadArmPruner::Run` showed the pass spent about 630 ms in `CollectClasses` and 197 ms in `ConstLocalMarker`, while `WalkBlock` itself took only 28 ms on `scale-cfa-early-returns`.
+- `ConstLocalMarker` now records whether any class declaration was seen during its existing walk, and `DeadArmPruner` skips `CollectClasses` when no classes exist. Identifier walking also performs one binding lookup instead of separate `Touch` and `Escape` lookups.
+- `scale-cfa-early-returns`: AST rewriting dropped from about 2.26 s to 1.36 s and total decompilation from about 4.05 s to 3.06 s after Phase 2/3, with byte-identical output.
+- `scale-cfa-dispatch-linear`: total decompilation measured 2.57 s with byte-identical output.
+- `scale-closure-loop-captures`: remained at 0.368 s with byte-identical output.
+- Verification: full suite 1365/1365 passed and all 23 stress samples passed.
+
 ## Phase 3: Final naming and alias/reroll passes
 
 Problem sites: `ParameterAliasEliminator.hpp:19`, `ParameterAliasEliminator.hpp:217`, `LoopReroller.hpp`, and `Final Naming` passes.
