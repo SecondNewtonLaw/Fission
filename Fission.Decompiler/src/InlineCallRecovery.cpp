@@ -558,31 +558,6 @@ static bool CreatesClosure(const LiftedInstruction &instruction, const Deseriali
 }
 
 // Every path from the function's entry to `to` passes through `from`.
-static bool Dominates(const std::vector<LiftedInstruction> &instructions, int32_t from, int32_t to) {
-    const auto size = static_cast<int32_t>(instructions.size());
-    if (from == 0 || to < 0 || to >= size)
-        return from <= to;
-    std::vector<bool> seen(static_cast<size_t>(size), false);
-    std::vector<int32_t> pending{0};
-    seen[0] = true;
-    while (!pending.empty()) {
-        const int32_t pc = pending.back();
-        pending.pop_back();
-        if (pc == to)
-            return false;
-        const auto &instruction = instructions[pc];
-        if (instruction.operation == LiftedOperation::RETURN)
-            continue;
-        const auto target = JumpTarget(instruction);
-        for (const int32_t next : {target.value_or(-1), !target || !JumpsAlways(instruction.operation) ? pc + 1 : -1})
-            if (next >= 0 && next < size && next != from && !seen[next]) {
-                seen[next] = true;
-                pending.push_back(next);
-            }
-    }
-    return true;
-}
-
 static std::optional<int32_t> SoleCreation(const LiftedFunction &owner, const DeserializedFunction *function) {
     std::optional<int32_t> creation;
     for (const auto &instruction : owner.instructions)
@@ -661,16 +636,56 @@ struct RecoveryState {
     };
     std::unordered_map<const LiftedFunction *, CandidateIndex> candidates;
     uint64_t generation = 0;
+    // per function and callee its sole creation, and per function and pc what entry reaches without passing that pc; a splice makes both stale
+    std::map<std::pair<const LiftedFunction *, const DeserializedFunction *>, std::pair<uint64_t, std::optional<int32_t>>> creations;
+    std::map<std::pair<const LiftedFunction *, int32_t>, std::pair<uint64_t, std::vector<bool>>> reachedAvoiding;
 };
+
+static std::optional<int32_t> SoleCreation(const LiftedFunction &owner, const DeserializedFunction *function, RecoveryState &state) {
+    auto &[generation, creation] = state.creations[{&owner, function}];
+    if (generation != state.generation + 1) {
+        generation = state.generation + 1;
+        creation = SoleCreation(owner, function);
+    }
+    return creation;
+}
+
+static bool Dominates(const LiftedFunction &function, int32_t from, int32_t to, RecoveryState &state) {
+    const auto &instructions = function.instructions;
+    const auto size = static_cast<int32_t>(instructions.size());
+    if (from == 0 || to < 0 || to >= size)
+        return from <= to;
+    auto &[generation, seen] = state.reachedAvoiding[{&function, from}];
+    if (generation != state.generation + 1) {
+        generation = state.generation + 1;
+        seen.assign(static_cast<size_t>(size), false);
+        std::vector<int32_t> pending{0};
+        seen[0] = true;
+        while (!pending.empty()) {
+            const int32_t pc = pending.back();
+            pending.pop_back();
+            const auto &instruction = instructions[pc];
+            if (instruction.operation == LiftedOperation::RETURN)
+                continue;
+            const auto target = JumpTarget(instruction);
+            for (const int32_t next : {target.value_or(-1), !target || !JumpsAlways(instruction.operation) ? pc + 1 : -1})
+                if (next >= 0 && next < size && next != from && !seen[next]) {
+                    seen[next] = true;
+                    pending.push_back(next);
+                }
+        }
+    }
+    return !seen[static_cast<size_t>(to)];
+}
 
 // Where `chain.back()` can read the callee's closure before `until`: a register still holding it, or one of its upvalues. When every call was
 // inlined the compiler never captured the closure; the capture is then added, but only when `commit` is set.
 static std::optional<ClosureAccess>
 EnsureClosure(std::span<const LiftedFunction *const> chain, const DeserializedFunction *callee, int32_t until, RecoveryState &state, bool commit) {
     const auto &function = *chain.back();
-    if (const auto creation = SoleCreation(function, callee)) {
+    if (const auto creation = SoleCreation(function, callee, state)) {
         const int32_t reg = function.instructions[*creation].operands[0].value.reg;
-        if (*creation >= until || !Dominates(function.instructions, *creation, until))
+        if (*creation >= until || !Dominates(function, *creation, until, state))
             return std::nullopt;
         for (int32_t pc = *creation + 1; pc < until; ++pc)
             if (Writes(function.instructions[pc]).test(reg))
@@ -680,7 +695,7 @@ EnsureClosure(std::span<const LiftedFunction *const> chain, const DeserializedFu
     if (chain.size() < 2)
         return std::nullopt;
     const auto &parent = *chain[chain.size() - 2];
-    const auto child = SoleCreation(parent, function.lpDeserialized);
+    const auto child = SoleCreation(parent, function.lpDeserialized, state);
     if (!child || (static_cast<size_t>(*child) < parent.inlineOrigin.size() && parent.inlineOrigin[*child] >= 0))
         return std::nullopt;
     const auto outer = EnsureClosure(chain.first(chain.size() - 1), callee, *child, state, commit);
