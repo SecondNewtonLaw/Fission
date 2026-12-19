@@ -1289,13 +1289,14 @@ class DeadArmPruner {
     }
 
     // whether `body` may read the value `name` held before it, and whether every way through it stores over that value
-    static std::pair<bool, bool> Exposure(const std::span<const std::shared_ptr<Statement>> body, const std::string &name) {
+    std::pair<bool, bool> Exposure(const std::span<const std::shared_ptr<Statement>> body, const std::string &name) const {
         for (const auto &statement : body) {
             if (!statement)
                 continue;
-            if (statement->nodeKind == ASTNodeKind::ReturnExpression && !Free({statement}, name))
+            const bool free = FreeOf(statement, name);
+            if (statement->nodeKind == ASTNodeKind::ReturnExpression && !free)
                 return {false, true};
-            if (!Free({statement}, name)) {
+            if (!free) {
                 if (DeclaresName(statement, name))
                     return {false, false};
                 continue;
