@@ -468,7 +468,7 @@ TEST_CASE("CFA: inverted loop test before its exit keeps the real exit", "[Decom
     const size_t innerBodyJump = builder.emitLabel();
     builder.emitAD(LOP_JUMPIFLT, 2, 0);
     builder.emitAux(5);
-    const size_t innerExit = builder.emitLabel();
+    builder.emitLabel();
     builder.emitAD(LOP_LOADN, 7, 10);
     builder.emitABC(LOP_ADD, 2, 2, 7);
     const size_t innerExitJump = builder.emitLabel();
