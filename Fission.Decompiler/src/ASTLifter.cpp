@@ -8962,7 +8962,7 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         // `here` is on the old value's main line: a path that skips it only ever leaves (a guard's return), never rejoins
         std::optional<std::vector<bool>> afterHere;
         const auto mainLine = [&](int32_t there) {
-            if (there == here || NearestCommonPostDominator(there, here) == here)
+            if (there == here)
                 return true;
             const auto &blocks = m_currentFunction->basicBlocks;
             if (blocks.size() > 4096)

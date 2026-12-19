@@ -809,6 +809,28 @@ TEST_CASE("Compiler audit: deep pruning stays linear over a long chain of tests 
     lifting_semantics_test::CheckSameTrace(source, out, 1);
 }
 
+TEST_CASE("Compiler audit: lifting a long run of blocks that reuse dead locals' registers stays linear", "[Decompiler][CompilerAudit][ASTLifter]") {
+    // each write into a reused register climbed the post-dominator chain of every older value, a chain as long as the loop
+    std::string source = "local function run(t)\n";
+    constexpr int kLocals = 120;
+    for (int local = 0; local < kLocals; ++local)
+        source += "    local x" + std::to_string(local) + " = 0\n";
+    source += "    local i = 0\n    while i < #t do\n        i += 1\n        local v = t[i]\n";
+    for (int test = 0; test < 3000; ++test) {
+        const auto own = std::to_string(test % kLocals), next = std::to_string((test + 1) % kLocals);
+        source += "        if v == " + std::to_string(test) + " then\n            local x" + own + " = v + " + std::to_string(test) + "\n            print(x" + own +
+                  ")\n            x" + next + " = " + std::to_string(test) + "\n        end\n";
+    }
+    source += "    end\n    return i + x0 + x7\nend\nprint(run({1, 5, 9, 33, 200, 1999}))\n";
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto out = lifting_semantics_test::DecompileOrFail(source, 1, static_cast<DecompilerFlags>(0), 1);
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    REQUIRE(lifting_semantics_test::CompilesOk(out));
+    CHECK(elapsed < 5.0);
+    lifting_semantics_test::CheckSameTrace(source, out, 1);
+}
+
 TEST_CASE("Semantic oracle: prelude output does not mask an equal subject error", "[Decompiler][CompilerAudit][Semantics]") {
     // Prelude prints are harness setup, not subject behavior. They must not make two identical
     // subject errors look like a judged execution.
