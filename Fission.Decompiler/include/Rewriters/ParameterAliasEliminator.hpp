@@ -219,8 +219,21 @@ class ParameterAliasEliminator {
         });
     }
 
+    static const VariableDeclarationNode *AliasCandidate(const std::shared_ptr<Statement> &statement) {
+        const auto *declaration = NodeAs<VariableDeclarationNode>(statement);
+        if (!declaration || declaration->bExported || declaration->bRetain || declaration->bDroppedStore || !declaration->extraIdentifiers.empty() ||
+            !declaration->extraValues.empty() || !declaration->value)
+            return nullptr;
+        const auto *alias = NameOf(declaration->identifier);
+        const auto *source = NameOf(declaration->value);
+        return alias && source && *alias != *source ? declaration : nullptr;
+    }
+
     static void EliminateAliases(std::vector<std::shared_ptr<Statement>> &body, const std::unordered_set<std::string> &parameters) {
         for (int pass = 0; pass < 64; ++pass) {
+            // the usage scan walks the whole subtree; a block with no `local a = b` has nothing to ask it
+            if (std::ranges::none_of(body, [](const std::shared_ptr<Statement> &statement) { return AliasCandidate(statement) != nullptr; }))
+                break;
             std::unordered_map<std::string, size_t> topLevelDeclaration;
             for (size_t index = 0; index < body.size(); ++index) {
                 const auto declaration = NodeCast<VariableDeclarationNode>(body[index]);
@@ -236,14 +249,11 @@ class ParameterAliasEliminator {
             std::vector<bool> remove(body.size(), false);
             bool removed = false;
             for (size_t index = 0; index < body.size(); ++index) {
-                const auto declaration = NodeCast<VariableDeclarationNode>(body[index]);
-                if (!declaration || declaration->bExported || declaration->bRetain || declaration->bDroppedStore ||
-                    !declaration->extraIdentifiers.empty() || !declaration->extraValues.empty() || !declaration->value)
+                const auto *declaration = AliasCandidate(body[index]);
+                if (!declaration)
                     continue;
                 const auto *alias = NameOf(declaration->identifier);
                 const auto *source = NameOf(declaration->value);
-                if (!alias || !source || *alias == *source)
-                    continue;
                 const bool parameterSource = parameters.contains(*source) && usage.declarations[*source] == 0;
                 const auto sourceDecl = topLevelDeclaration.find(*source);
                 const bool localSource = sourceDecl != topLevelDeclaration.end() && sourceDecl->second < index &&

@@ -8570,12 +8570,14 @@ void ControlFlowAnalyzer::IdentifyStructures(AnalyzedFunction &func) {
     };
     normalizePeeledAndEntries();
     const auto runFlagThreadTests = [&] {
-        const auto saved = func.lpLiftedFunction->instructions;
         const bool hadLayoutEdge = hasLayoutEdge();
+        std::optional<std::vector<LiftedInstruction>> saved;
+        if (!hadLayoutEdge)
+            saved = func.lpLiftedFunction->instructions;
         if (!threadFlagTests())
             return false;
         if (!hadLayoutEdge && hasLayoutEdge()) {
-            func.lpLiftedFunction->instructions = saved;
+            func.lpLiftedFunction->instructions = std::move(*saved);
             func.basicBlocks = PartitionBlocks(func.lpLiftedFunction);
             LinkBasicBlocks(func.basicBlocks);
             OptimiseGraphInternal(func.basicBlocks);

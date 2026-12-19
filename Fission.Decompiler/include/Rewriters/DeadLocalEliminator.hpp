@@ -45,6 +45,11 @@ class DeadLocalEliminator : public ASTRewriter {
         // a repeat's until-cond is in body scope; a read there is a real use
         if (m_tailScopeExpr)
             CollectExpression(m_tailScopeExpr, tail);
+        // `overwritten` only answers for a valued declaration ahead of the statement that stores
+        size_t firstValued = stmts.size();
+        for (size_t i = 0; i < stmts.size() && firstValued == stmts.size(); ++i)
+            if (const auto *declaration = NodeAs<VariableDeclarationNode>(stmts[i]); declaration && declaration->value)
+                firstValued = i;
         for (size_t i = stmts.size(); i-- > 0;) {
             auto decl =
                 stmts[i] && stmts[i]->nodeKind == ASTNodeKind::VariableDeclaration ? std::static_pointer_cast<VariableDeclarationNode>(stmts[i]) : nullptr;
@@ -75,7 +80,7 @@ class DeadLocalEliminator : public ASTRewriter {
             else if (auto es = NodeCast<ExpressionStatementNode>(stmts[i])) {
                 RecordCallShadows(NodeCast<CallExpressionNode>(es->expression), later);
                 RecordCallShadows(NodeCast<NameCallExpressionNode>(es->expression), later);
-            } else
+            } else if (i > firstValued)
                 for (const auto stored : FirstStores(stmts[i]))
                     overwritten.insert(stored);
         }
@@ -360,15 +365,13 @@ class DeadLocalEliminator : public ASTRewriter {
     }
 
     // the locals `statement` stores into on every path through it before it reads them
-    NameIds FirstStores(const std::shared_ptr<Statement> &statement) {
+    const NameIds &FirstStores(const std::shared_ptr<Statement> &statement) {
+        static const NameIds kNone;
         if (!statement)
-            return {};
+            return kNone;
         if (const auto known = m_firstStores.find(statement.get()); known != m_firstStores.end())
             return known->second;
-        const auto remember = [&](NameIds stored) {
-            m_firstStores.emplace(statement.get(), stored);
-            return stored;
-        };
+        const auto remember = [&](NameIds stored) -> const NameIds & { return m_firstStores.emplace(statement.get(), std::move(stored)).first->second; };
         NameIds stored;
         if (const auto store = NodeCast<AssignmentStatementNode>(statement); store && store->nodeKind == ASTNodeKind::AssignmentStatement && store->extraLeft.empty()) {
             const auto id = NodeCast<IdentifierExpressionNode>(store->left);
@@ -385,14 +388,14 @@ class DeadLocalEliminator : public ASTRewriter {
             return remember(std::move(stored));
         NameIds tested;
         CollectExpression(branch->condition, tested);
-        const auto first = FirstStores(branch->thenBranch->body), second = FirstStores(branch->elseBranch->body);
+        const auto first = FirstStoresOfBody(branch->thenBranch->body), second = FirstStoresOfBody(branch->elseBranch->body);
         for (const auto name : first)
             if (second.contains(name) && !tested.contains(name))
                 stored.insert(name);
         return remember(std::move(stored));
     }
 
-    NameIds FirstStores(const std::vector<std::shared_ptr<Statement>> &body) {
+    NameIds FirstStoresOfBody(const std::vector<std::shared_ptr<Statement>> &body) {
         NameIds stored, seen;
         for (const auto &statement : body) {
             if (!statement || statement->nodeKind == ASTNodeKind::Comment)

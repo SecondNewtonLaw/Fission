@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <bitset>
+#include <boost/container/small_vector.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <boost/unordered/unordered_node_map.hpp>
 #include <functional>
@@ -447,7 +448,7 @@ struct ASTLifterFunctionState {
     // instead of recursing, so a long SSA chain cannot exhaust the native stack
     uint32_t m_inlineResolveDepth = 0;
     struct ValueReads {
-        std::vector<LiftedOperand> registers;
+        boost::container::small_vector<LiftedOperand, 8> registers;
         size_t directRegisters = 0;
         bool capturedLocal = false;
         bool incomplete = false;
@@ -681,7 +682,7 @@ class ASTLifter : private ASTLifterFunctionState {
     bool ShouldInline(const LiftedInstruction *inst);
     // Resolve a set of decisions together; used by helpers that inspect a whole range.
     void ResolveInlineBatch(const std::vector<const LiftedInstruction *> &instructions);
-    void ResolveInlineWorklist(std::vector<const LiftedInstruction *> &pending);
+    void ResolveInlineWorklist(std::span<const LiftedInstruction *const> pending);
     // Mark the def chain of a value lifted inline so block lifting does not emit it again.
     void ConsumeInlinedDefs(const LiftedOperand &operand);
     void ConsumeInlinedInputs(const LiftedInstruction &def);

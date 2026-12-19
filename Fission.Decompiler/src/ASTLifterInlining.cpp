@@ -831,7 +831,7 @@ bool ASTLifter::ShouldInline(const LiftedInstruction *inst) {
             throw InlineDependencyBatch{{inst}};
     }
 
-    std::vector<const LiftedInstruction *> pending{inst};
+    const LiftedInstruction *const pending[] = {inst};
     ResolveInlineWorklist(pending);
     const auto resolved = m_shouldInlineMemo.find(inst);
     return resolved != m_shouldInlineMemo.end() ? resolved->second : false;
@@ -852,7 +852,7 @@ void ASTLifter::ResolveInlineBatch(const std::vector<const LiftedInstruction *> 
     ResolveInlineWorklist(missing);
 }
 
-void ASTLifter::ResolveInlineWorklist(std::vector<const LiftedInstruction *> &pending) {
+void ASTLifter::ResolveInlineWorklist(std::span<const LiftedInstruction *const> pending) {
     struct ResolvingGuard {
         uint32_t &depth;
         ~ResolvingGuard() { --depth; }
@@ -863,7 +863,7 @@ void ASTLifter::ResolveInlineWorklist(std::vector<const LiftedInstruction *> &pe
         const LiftedInstruction *instruction;
         bool started = false;
     };
-    std::vector<Frame> worklist;
+    boost::container::small_vector<Frame, 16> worklist;
     worklist.reserve(pending.size());
     for (const auto *inst : pending)
         worklist.push_back({inst, false});
