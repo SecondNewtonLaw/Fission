@@ -1258,6 +1258,8 @@ class DeadArmPruner {
                 std::ranges::any_of(ownTest, [&](const std::shared_ptr<Statement> &statement) { return DeclarationHoister::Mentions(statement, *name); }))
                 continue;
             std::vector<std::pair<std::vector<std::shared_ptr<Statement>> *, const Statement *>> stores;
+            // the statements enclosing a store: each changes when the store goes
+            std::vector<const Statement *> path, owners;
             const std::function<bool(std::vector<std::shared_ptr<Statement>> &, size_t)> onlyStores = [&](std::vector<std::shared_ptr<Statement>> &body,
                                                                                                          const size_t from) {
                 for (size_t at = from; at < body.size(); ++at) {
@@ -1274,6 +1276,7 @@ class DeadArmPruner {
                         if (DeclarationHoister::Mentions(store->right, *name) || (store->right && !Inert(store->right)))
                             return false;
                         stores.emplace_back(&body, statement.get());
+                        owners.insert(owners.end(), path.begin(), path.end());
                         continue;
                     }
                     const auto kind = statement->nodeKind;
@@ -1282,7 +1285,9 @@ class DeadArmPruner {
                         return false;
                     bool clean = true;
                     ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { clean = clean && !DeclarationHoister::Mentions(slot, *name); });
+                    path.push_back(statement.get());
                     ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &inner) { clean = clean && onlyStores(inner, 0); });
+                    path.pop_back();
                     if (!clean)
                         return false;
                 }
@@ -1292,6 +1297,11 @@ class DeadArmPruner {
                 continue;
             for (const auto &[body, store] : stores)
                 std::erase_if(*body, [&](const std::shared_ptr<Statement> &statement) { return statement.get() == store; });
+            for (const auto *owner : owners) {
+                m_walked.Forget(owner);
+                m_ahead.Forget(owner);
+                m_facts.erase(owner);
+            }
             m_walked.Forget(kept[index].get());
             m_facts.erase(kept[index].get());
             kept.erase(kept.begin() + static_cast<std::ptrdiff_t>(index));
