@@ -18,18 +18,22 @@
 #include <cmath>
 #include <algorithm>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 class LibraryIdiomFolder {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        m_mathFree = !Shadows(statements, "math");
-        m_tableFree = !Shadows(statements, "table");
+        const auto shadowed = Shadowed(statements, {"math", "table"});
+        m_mathFree = (shadowed & 1) == 0;
+        m_tableFree = (shadowed & 2) == 0;
         WalkBlock(statements);
     }
 
@@ -63,49 +67,72 @@ class LibraryIdiomFolder {
         return literal->value;
     }
 
-    static bool Shadows(const std::vector<std::shared_ptr<Statement>> &statements, const std::string &global) {
-        bool found = false;
-        std::function<void(const std::shared_ptr<Expression> &)> expression = [&](const std::shared_ptr<Expression> &node) {
-            if (found || !node)
-                return;
-            if (const auto *named = NameOf(node); named && *named == global) {
-                found = true;
-                return;
-            }
-            if (const auto closure = NodeCast<FunctionDeclarationNode>(node)) {
-                for (const auto &[_, argument] : closure->argumentsNames)
-                    if (argument && NameOf(argument->argumentName) && *NameOf(argument->argumentName) == global)
-                        found = true;
-                if (closure->lpFunctionBody)
-                    found = found || Shadows(closure->lpFunctionBody->body, global);
-                return;
-            }
-            ForEachSubExpression(node, expression);
-        };
-        std::function<void(const std::vector<std::shared_ptr<Statement>> &)> block = [&](const std::vector<std::shared_ptr<Statement>> &body) {
-            for (const auto &statement : body) {
-                if (found || !statement)
-                    return;
-                if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
-                    expression(declaration->identifier);
-                    for (const auto &extra : declaration->extraIdentifiers)
-                        expression(extra);
-                }
-                if (const auto generic = NodeCast<ForGeneralNode>(statement))
-                    for (const auto &variable : generic->loopVariables)
-                        expression(variable);
-                if (const auto numeric = NodeCast<ForNumericNode>(statement))
-                    expression(numeric->loopVariable);
-                ForEachStatementExpression(statement, expression);
-                if (const auto standalone = AsExpression(statement))
-                    expression(standalone);
-                ForEachChildBlock(statement, block);
-            }
-        };
-        block(statements);
-        return found;
+    static bool Shadows(const std::vector<std::shared_ptr<Statement>> &statements, const std::string &global) { return Shadowed(statements, {global}) != 0; }
+
+    // bit i set when a local somewhere is named `globals[i]`
+    static uint32_t Shadowed(const std::vector<std::shared_ptr<Statement>> &statements, std::initializer_list<std::string_view> globals) {
+        ShadowScan scan{std::span(globals.begin(), globals.size())};
+        scan.Block(statements);
+        return scan.found;
     }
 
+  private:
+    struct ShadowScan {
+        std::span<const std::string_view> globals;
+        uint32_t found = 0;
+
+        bool Done() const { return found == (uint32_t{1} << globals.size()) - 1; }
+
+        void Name(const std::string *named) {
+            if (!named)
+                return;
+            for (size_t i = 0; i < globals.size(); ++i)
+                if (*named == globals[i])
+                    found |= uint32_t{1} << i;
+        }
+
+        void Expression(const std::shared_ptr<::Expression> &node) {
+            if (Done() || !node)
+                return;
+            if (const auto *named = NameOf(node)) {
+                Name(named);
+                return;
+            }
+            if (node->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                const auto *closure = static_cast<FunctionDeclarationNode *>(node.get());
+                for (const auto &[_, argument] : closure->argumentsNames)
+                    if (argument)
+                        Name(NameOf(argument->argumentName));
+                if (closure->lpFunctionBody)
+                    Block(closure->lpFunctionBody->body);
+                return;
+            }
+            ForEachSubExpression(node, [&](const std::shared_ptr<::Expression> &child) { Expression(child); });
+        }
+
+        void Block(const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &statement : body) {
+                if (Done() || !statement)
+                    return;
+                if (const auto *declaration = NodeAs<VariableDeclarationNode>(statement)) {
+                    Expression(declaration->identifier);
+                    for (const auto &extra : declaration->extraIdentifiers)
+                        Expression(extra);
+                }
+                if (const auto *generic = NodeAs<ForGeneralNode>(statement))
+                    for (const auto &variable : generic->loopVariables)
+                        Expression(variable);
+                if (const auto *numeric = NodeAs<ForNumericNode>(statement))
+                    Expression(numeric->loopVariable);
+                ForEachStatementExpression(statement, [&](const std::shared_ptr<::Expression> &expression) { Expression(expression); });
+                if (const auto standalone = AsExpression(statement))
+                    Expression(standalone);
+                ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { Block(nested); });
+            }
+        }
+    };
+
+  protected:
     // every statement of the function, closures aside; true when `visit` asks to stop
     static bool AnyStatement(const std::vector<std::shared_ptr<Statement>> &body, const std::function<bool(const std::shared_ptr<Statement> &)> &visit) {
         for (const auto &statement : body) {

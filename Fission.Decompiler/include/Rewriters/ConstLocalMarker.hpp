@@ -21,18 +21,18 @@
 class ConstLocalMarker {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        m_scopes.emplace_back();
+        PushScope();
         WalkBlock(statements);
-        m_scopes.pop_back();
+        PopScope();
         for (const auto &[flag, written] : m_candidates)
             *flag = !written;
     }
 
     // the `bConst` flags of the initialized locals no statement writes again, left unmarked
     std::vector<bool *> UnwrittenFlags(std::vector<std::shared_ptr<Statement>> &statements) {
-        m_scopes.emplace_back();
+        PushScope();
         WalkBlock(statements);
-        m_scopes.pop_back();
+        PopScope();
         std::vector<bool *> unwritten;
         for (const auto &[flag, written] : m_candidates)
             if (!written)
@@ -73,7 +73,33 @@ class ConstLocalMarker {
 
   private:
     // a name's binding: the `bConst` flag of the declaration that may become const, or null for parameters, loop variables and the like
-    std::vector<std::unordered_map<std::string, bool *>> m_scopes;
+    // per name its bindings, innermost last, with the scope depth each was made at; per scope the names it bound
+    boost::unordered_flat_map<std::string, std::vector<std::pair<size_t, bool *>>> m_bindings;
+    std::vector<std::vector<std::string>> m_scopeNames;
+
+    void PushScope() { m_scopeNames.emplace_back(); }
+
+    void PopScope() {
+        for (const auto &name : m_scopeNames.back())
+            if (const auto bindings = m_bindings.find(name); bindings != m_bindings.end())
+                bindings->second.pop_back();
+        m_scopeNames.pop_back();
+    }
+
+    void BindName(const std::string &name, bool *flag) {
+        auto &bindings = m_bindings[name];
+        if (!bindings.empty() && bindings.back().first == m_scopeNames.size()) {
+            bindings.back().second = flag;
+            return;
+        }
+        bindings.emplace_back(m_scopeNames.size(), flag);
+        m_scopeNames.back().push_back(name);
+    }
+
+    const std::pair<size_t, bool *> *Binding(const std::string &name) const {
+        const auto bindings = m_bindings.find(name);
+        return bindings == m_bindings.end() || bindings->second.empty() ? nullptr : &bindings->second.back();
+    }
     std::unordered_map<bool *, bool> m_candidates;
     // per candidate, the locals its written values are numbers given; a write that is no such expression rules it out
     boost::unordered_flat_map<bool *, std::vector<bool *>> m_numericDeps;
@@ -120,10 +146,8 @@ class ConstLocalMarker {
     }
 
     bool *Lookup(const std::string &name) const {
-        for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
-            if (const auto binding = scope->find(name); binding != scope->end())
-                return binding->second;
-        return nullptr;
+        const auto *binding = Binding(name);
+        return binding ? binding->second : nullptr;
     }
 
     // arithmetic on numbers and `#` of a fresh table or string run no metamethod and give a number
@@ -174,7 +198,7 @@ class ConstLocalMarker {
 
     void Bind(const std::shared_ptr<Expression> &expression, bool *flag = nullptr) {
         if (const auto *name = NameOf(expression))
-            m_scopes.back()[*name] = flag;
+            BindName(*name, flag);
         else if (flag)
             m_candidates[flag] = true;
     }
@@ -189,14 +213,10 @@ class ConstLocalMarker {
 
     void Write(const std::string &name) {
         Touch(name);
-        for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
-            if (const auto binding = scope->find(name); binding != scope->end()) {
-                if (binding->second) {
-                    m_candidates[binding->second] = true;
-                    Record(binding->second, m_source);
-                }
-                return;
-            }
+        if (const auto *binding = Binding(name); binding && binding->second) {
+            m_candidates[binding->second] = true;
+            Record(binding->second, m_source);
+        }
     }
 
     void WriteTargets(const std::shared_ptr<Expression> &target) {
@@ -211,13 +231,13 @@ class ConstLocalMarker {
 
     void WalkFunction(FunctionDeclarationNode &function) {
         ++m_function;
-        m_scopes.emplace_back();
+        PushScope();
         for (const auto &[_, argument] : function.argumentsNames)
             if (argument)
                 Bind(argument->argumentName);
         if (function.lpFunctionBody)
             WalkBlock(function.lpFunctionBody->body);
-        m_scopes.pop_back();
+        PopScope();
         --m_function;
     }
 
@@ -278,11 +298,11 @@ class ConstLocalMarker {
             WalkBlock(block->body);
             return;
         }
-        m_scopes.emplace_back();
+        PushScope();
         for (const auto &binding : bindings)
             Bind(binding);
         WalkBlock(block->body);
-        m_scopes.pop_back();
+        PopScope();
     }
 
     void WalkBlock(const std::vector<std::shared_ptr<Statement>> &statements) {
@@ -366,7 +386,7 @@ class ConstLocalMarker {
         ) {
             // `local function f` sees itself; `function f` assigns an existing binding
             if (function->bIsLocalDeclaration)
-                m_scopes.back()[function->functionName] = nullptr;
+                BindName(function->functionName, nullptr);
             else if (!function->bAnonymousInline) {
                 Write(function->functionName);
                 // `function t.f()` stores into `t`
@@ -386,11 +406,11 @@ class ConstLocalMarker {
             auto *const repeat = statement->nodeKind == ASTNodeKind::RepeatStatement ? static_cast<RepeatStatementNode *>(statement.get()) : nullptr
         ) {
             // the condition sees the body's locals
-            m_scopes.emplace_back();
+            PushScope();
             if (repeat->body)
                 WalkBlock(repeat->body->body);
             WalkExpression(repeat->condition);
-            m_scopes.pop_back();
+            PopScope();
         } else if (auto *const numeric = statement->nodeKind == ASTNodeKind::ForNumeric ? static_cast<ForNumericNode *>(statement.get()) : nullptr) {
             WalkExpression(numeric->startVariable);
             WalkExpression(numeric->maxIncreased);

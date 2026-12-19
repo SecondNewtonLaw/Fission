@@ -1313,7 +1313,8 @@ class DeadArmPruner {
         boost::unordered_flat_map<std::string, Joined> laterReaders;
         Joined laterReadAll, laterLeaving;
         uint32_t joinStamp = 0;
-        const Statement *lastJoined = nullptr;
+        // kept[joinedFrom..] are joined; only a statement that may be dead asks, so the rest are joined when one does
+        size_t joinedFrom = kept.size();
         const auto lastBefore = [](const boost::unordered_flat_map<std::string, std::vector<size_t>> &positions, const std::string &name, size_t before) {
             const auto found = positions.find(name);
             if (found == positions.end())
@@ -1322,18 +1323,6 @@ class DeadArmPruner {
             return at == found->second.begin() ? static_cast<size_t>(-1) : *std::prev(at);
         };
         for (size_t index = kept.size(); index-- > 0;) {
-            if (index + 1 < kept.size() && kept[index + 1].get() != lastJoined) {
-                const auto &joined = kept[index + 1];
-                lastJoined = joined.get();
-                ++joinStamp;
-                if (const auto &names = m_walked.Of(joined)) {
-                    for (const auto &name : *names)
-                        laterReaders[name].emplace_back(joinStamp, joined);
-                } else
-                    laterReadAll.emplace_back(joinStamp, joined);
-                if (LeavesLoop(std::span(&joined, 1)))
-                    laterLeaving.emplace_back(joinStamp, joined);
-            }
             const auto declaration = NodeCast<VariableDeclarationNode>(kept[index]);
             const auto loop = NodeCast<ForNumericNode>(kept[index]);
             const auto whileLoop = m_deep ? NodeCast<WhileStatementNode>(kept[index]) : nullptr;
@@ -1359,6 +1348,17 @@ class DeadArmPruner {
                 written.push_back(*NameOf(compound->left));
             else if (!(m_deep && store && Access(store->left, base, key) && NameOf(base) && IsLocal(*NameOf(base))))
                 continue;
+            for (; joinedFrom > index + 1; --joinedFrom) {
+                const auto &joined = kept[joinedFrom - 1];
+                ++joinStamp;
+                if (const auto &names = m_walked.Of(joined)) {
+                    for (const auto &name : *names)
+                        laterReaders[name].emplace_back(joinStamp, joined);
+                } else
+                    laterReadAll.emplace_back(joinStamp, joined);
+                if (LeavesLoop(std::span(&joined, 1)))
+                    laterLeaving.emplace_back(joinStamp, joined);
+            }
             const auto later = std::span(kept).subspan(index + 1);
             const auto indexPositions = [&] {
                 if (std::exchange(positionsIndexed, true))
@@ -1540,6 +1540,7 @@ class DeadArmPruner {
                 if (declaration && NameOf(declaration->identifier))
                     dropped.insert(*NameOf(declaration->identifier));
                 kept.erase(kept.begin() + static_cast<std::ptrdiff_t>(index));
+                --joinedFrom;
             }
         }
         m_dropped = outerDropped;
