@@ -2583,14 +2583,6 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 holdersOfName[name].push_back(i);
                 analyzedFunction.debugLocalNames.insert_or_assign(std::pair<int32_t, int32_t>{local.reg, local.startpc}, name);
             }
-            // `local a, b = f(), g()` opens both locals after the last initializer, so a write counts when it is the register's last before the open
-            const auto initializes = [&](const LuauLocalVar &local, int32_t index) {
-                if (index >= local.startpc - 1)
-                    return true;
-                const auto &writes = writesByRegister[static_cast<uint8_t>(local.reg)];
-                const auto next = std::ranges::upper_bound(writes, index);
-                return next == writes.end() || *next >= local.startpc;
-            };
             std::optional<std::map<int32_t, DominatorInfo>> dominators;
             const auto dominates = [&](int32_t ancestor, int32_t block) {
                 if (ancestor < 0 || block < 0)
@@ -2633,12 +2625,37 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     continue;
                 analyzedFunction.debugLocalInitializers.emplace(last, local.reg);
             }
+            // each register's locals by opening, ties latest-listed first so the last one a scan meets is the first listed; with the
+            // furthest close among each prefix, which ends a backward scan once nothing earlier is still open
+            struct OpenOrder {
+                std::vector<size_t> locals;
+                std::vector<int32_t> closedBy;
+            };
+            std::unordered_map<int32_t, OpenOrder> opening;
+            for (const auto &[reg, indices] : localsByReg) {
+                auto &order = opening[reg];
+                order.locals = indices;
+                std::ranges::stable_sort(order.locals, [&](size_t a, size_t b) { return locals[a].startpc != locals[b].startpc ? locals[a].startpc < locals[b].startpc : a > b; });
+                int32_t furthest = std::numeric_limits<int32_t>::min();
+                for (const size_t i : order.locals)
+                    order.closedBy.push_back(furthest = std::max(furthest, locals[i].endpc));
+            }
+            // the latest-opening named local of `reg` that `index` initializes and lies within; `local a, b = f(), g()` opens both
+            // locals after the last initializer, so a write counts when it is the register's last before the open
             const auto debugLocalAt = [&](uint8_t reg, int32_t index) -> std::optional<size_t> {
-                std::optional<size_t> found;
-                const auto sameReg = localsByReg.find(reg);
-                if (sameReg == localsByReg.end())
-                    return found;
-                for (const size_t i : sameReg->second) {
+                const auto sameReg = opening.find(reg);
+                if (sameReg == opening.end())
+                    return std::nullopt;
+                int32_t bound = std::numeric_limits<int32_t>::max();
+                if (const auto writes = writesByRegister.find(reg); writes != writesByRegister.end())
+                    if (const auto next = std::ranges::upper_bound(writes->second, index); next != writes->second.end())
+                        bound = std::max(index + 1, *next);
+                const auto &order = sameReg->second;
+                auto at = std::ranges::upper_bound(order.locals, bound, {}, [&](size_t i) { return locals[i].startpc; });
+                for (size_t position = static_cast<size_t>(at - order.locals.begin()); position-- > 0;) {
+                    if (order.closedBy[position] <= index)
+                        break;
+                    const size_t i = order.locals[position];
                     if (index < locals[i].startpc && locals[i].startpc > 0 && static_cast<size_t>(locals[i].startpc - 1) < instrs.size()) {
                         const auto &prep = instrs[locals[i].startpc - 1];
                         const bool numeric = prep.operation == LiftedOperation::FORNPREP;
@@ -2647,11 +2664,10 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         if ((numeric || generic) && !prep.operands.empty() && reg >= prep.operands[0].value.reg + (numeric ? 2 : 3))
                             continue;
                     }
-                    if (!debugNames[i].empty() && locals[i].reg == reg && index < locals[i].endpc && initializes(locals[i], index) &&
-                        (!found || locals[i].startpc > locals[*found].startpc))
-                        found = i;
+                    if (!debugNames[i].empty() && index < locals[i].endpc)
+                        return i;
                 }
-                return found;
+                return std::nullopt;
             };
             const auto root = [&](const SSARef &ref) { return VariableOf(ref); };
             std::unordered_map<SSARef, std::optional<size_t>> componentLocals; // nullopt: two different locals share it

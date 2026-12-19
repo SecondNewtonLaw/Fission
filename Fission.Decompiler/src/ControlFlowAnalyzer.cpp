@@ -8417,27 +8417,37 @@ static bool UnpeelCopiedLoopEntries(AnalyzedFunction &func) {
     const auto mix = [](uint64_t &hash, const uint64_t value) {
         hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
     };
+    const auto mixInstruction = [&](uint64_t &hash, const LiftedInstruction &inst) {
+        mix(hash, static_cast<uint64_t>(inst.operation));
+        mix(hash, inst.operands.size());
+        for (const auto &operand : inst.operands) {
+            mix(hash, static_cast<uint64_t>(operand.type));
+            if (operand.type == LiftedOperandType::Register)
+                mix(hash, operand.value.reg);
+            else if (operand.type == LiftedOperandType::ImmediateBool)
+                mix(hash, operand.value.imm.b ? 1 : 0);
+            else if (operand.type != LiftedOperandType::ImmediateNil)
+                mix(hash, operand.value.imm.u);
+        }
+    };
+    // a copy matches only a block whose code, short of the pure instructions either may end with, is the same
     const auto signature = [&](const BasicBlock &block) -> std::optional<uint64_t> {
-        uint64_t hash = 1469598103934665603ULL;
         uint32_t found = 0;
+        const LiftedInstruction *coreEnd = nullptr;
         for (const auto *inst = block.lpHead; inst && inst <= block.lpTail; ++inst) {
             if (inst->operation == LiftedOperation::NOP || inst->operation == LiftedOperation::PHI)
                 continue;
-            mix(hash, static_cast<uint64_t>(inst->operation));
-            mix(hash, inst->operands.size());
-            for (const auto &operand : inst->operands) {
-                mix(hash, static_cast<uint64_t>(operand.type));
-                if (operand.type == LiftedOperandType::Register)
-                    mix(hash, operand.value.reg);
-                else if (operand.type == LiftedOperandType::ImmediateBool)
-                    mix(hash, operand.value.imm.b ? 1 : 0);
-                else if (operand.type != LiftedOperandType::ImmediateNil)
-                    mix(hash, operand.value.imm.u);
-            }
-            if (++found == 8)
-                return hash;
+            ++found;
+            if (!pureTail(*inst))
+                coreEnd = inst;
         }
-        return std::nullopt;
+        if (found < 8)
+            return std::nullopt;
+        uint64_t hash = 1469598103934665603ULL;
+        for (const auto *inst = block.lpHead; coreEnd && inst <= coreEnd; ++inst)
+            if (inst->operation != LiftedOperation::NOP && inst->operation != LiftedOperation::PHI)
+                mixInstruction(hash, *inst);
+        return hash;
     };
     std::vector<std::optional<uint64_t>> signatures(count);
     for (uint32_t id = 0; id < count; ++id)
@@ -8445,12 +8455,59 @@ static bool UnpeelCopiedLoopEntries(AnalyzedFunction &func) {
             signatures[id] = signature(blocks[id]);
     std::vector<std::pair<uint64_t, uint32_t>> copies;
     copies.reserve(count);
+    // a copy that loops back by itself, or that nothing enters, never leads a peeled path on to the header
     for (uint32_t id = 0; id < count; ++id)
-        if (blocks[id].bType == BlockType::Standard && signatures[id])
+        if (blocks[id].bType == BlockType::Standard && signatures[id] && !livePreds[id].empty() &&
+            std::ranges::none_of(blocks[id].successors, [&](uint32_t next) { return next < count && dominates(next, id); }))
             copies.emplace_back(*signatures[id], id);
     std::ranges::sort(copies, {}, [](const auto &entry) { return std::pair{entry.first, entry.second}; });
     std::vector<uint32_t> seen(count, 0);
     uint32_t stamp = 0;
+    // each block's instructions past NOPs and PHIs, gathered the first time a pair asks
+    std::vector<std::vector<const LiftedInstruction *>> filtered(count);
+    std::vector<uint8_t> isFiltered(count, 0);
+    const auto filteredOf = [&](const uint32_t id) -> const std::vector<const LiftedInstruction *> & {
+        if (!std::exchange(isFiltered[id], 1))
+            for (const auto *i = blocks[id].lpHead; i <= blocks[id].lpTail; ++i)
+                if (i->operation != LiftedOperation::NOP && i->operation != LiftedOperation::PHI)
+                    filtered[id].push_back(i);
+        return filtered[id];
+    };
+    // the blocks a walk from each copy can step to, found without the header's own limits, which only cut the walk short;
+    // nullopt when the copy's region is too large to gather
+    std::vector<std::optional<std::vector<uint32_t>>> exits(count);
+    std::vector<uint8_t> exitsKnown(count, 0);
+    std::vector<uint32_t> regionSeen(count, 0);
+    uint32_t regionStamp = 0;
+    const auto exitsOf = [&](const uint32_t copyId) -> const std::optional<std::vector<uint32_t>> & {
+        if (std::exchange(exitsKnown[copyId], 1))
+            return exits[copyId];
+        constexpr size_t kRegionLimit = 64;
+        ++regionStamp;
+        std::vector<uint32_t> targets, pending{copyId};
+        regionSeen[copyId] = regionStamp;
+        size_t walked = 0;
+        while (!pending.empty()) {
+            if (++walked > kRegionLimit)
+                return exits[copyId];
+            const uint32_t current = pending.back();
+            pending.pop_back();
+            if (std::ranges::any_of(blocks[current].successors, [&](uint32_t next) { return next < count && dominates(next, current); }))
+                continue;
+            for (const uint32_t next : blocks[current].successors) {
+                if (next >= count || dominates(next, current))
+                    continue;
+                targets.push_back(next);
+                if (dominates(copyId, next) && regionSeen[next] != regionStamp) {
+                    regionSeen[next] = regionStamp;
+                    pending.push_back(next);
+                }
+            }
+        }
+        std::ranges::sort(targets);
+        exits[copyId] = std::move(targets);
+        return exits[copyId];
+    };
     for (uint32_t realId = 0; realId < count; ++realId) {
         Fission::CheckDecompileDeadline();
         const auto &real = blocks[realId];
@@ -8476,13 +8533,10 @@ static bool UnpeelCopiedLoopEntries(AnalyzedFunction &func) {
             const auto &copyPreds = livePreds[copyId];
             if (copyPreds.empty() || std::ranges::any_of(copyPreds, [&](uint32_t pred) { return dominates(headerId, pred); }))
                 continue;
-            std::vector<const LiftedInstruction *> left, right;
-            for (const auto *i = copy.lpHead; i <= copy.lpTail; ++i)
-                if (i->operation != LiftedOperation::NOP && i->operation != LiftedOperation::PHI)
-                    left.push_back(i);
-            for (const auto *i = real.lpHead; i <= real.lpTail; ++i)
-                if (i->operation != LiftedOperation::NOP && i->operation != LiftedOperation::PHI)
-                    right.push_back(i);
+            if (const auto &reach = exitsOf(copyId); reach && !std::ranges::binary_search(*reach, headerId))
+                continue;
+            const auto &left = filteredOf(copyId);
+            const auto &right = filteredOf(realId);
             const size_t common = std::min(left.size(), right.size());
             if (common < 8)
                 continue;
