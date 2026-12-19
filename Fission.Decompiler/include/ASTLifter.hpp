@@ -82,6 +82,177 @@ struct ForwardReach {
     }
 };
 
+// per instruction, the SSA values it defines; a map's find/end/contains over a dense index of the function's instructions
+class DefinitionsByInstruction {
+  public:
+    struct Entry {
+        const LiftedInstruction *first = nullptr;
+        std::vector<SSARef> second;
+    };
+
+    void Index(const std::vector<LiftedInstruction> &instructions) {
+        m_begin = reinterpret_cast<std::uintptr_t>(instructions.data());
+        m_count = instructions.size();
+        m_entries.assign(m_count, {});
+        m_outside.clear();
+    }
+    Entry &operator[](const LiftedInstruction *inst) {
+        if (const auto at = Slot(inst); at < m_count) {
+            m_entries[at].first = inst;
+            return m_entries[at];
+        }
+        auto &entry = m_outside[inst];
+        entry.first = inst;
+        return entry;
+    }
+    [[nodiscard]] const Entry *find(const LiftedInstruction *inst) const {
+        if (const auto at = Slot(inst); at < m_count)
+            return m_entries[at].second.empty() ? nullptr : &m_entries[at];
+        const auto found = m_outside.find(inst);
+        return found == m_outside.end() ? nullptr : &found->second;
+    }
+    [[nodiscard]] static const Entry *end() { return nullptr; }
+    [[nodiscard]] bool contains(const LiftedInstruction *inst) const { return find(inst) != nullptr; }
+    [[nodiscard]] const std::vector<SSARef> &at(const LiftedInstruction *inst) const {
+        if (const auto *entry = find(inst))
+            return entry->second;
+        throw std::out_of_range("DefinitionsByInstruction::at");
+    }
+
+  private:
+    [[nodiscard]] size_t Slot(const LiftedInstruction *inst) const {
+        const auto address = reinterpret_cast<std::uintptr_t>(inst);
+        if (address < m_begin)
+            return m_count;
+        const auto offset = address - m_begin;
+        return offset % sizeof(LiftedInstruction) == 0 ? (std::min)(offset / sizeof(LiftedInstruction), m_count) : m_count;
+    }
+    std::uintptr_t m_begin = 0;
+    size_t m_count = 0;
+    std::vector<Entry> m_entries;
+    boost::unordered_flat_map<const LiftedInstruction *, Entry> m_outside;
+};
+
+// the slot of an instruction of the indexed function; any other pointer has none
+class InstructionSlots {
+  public:
+    void Index(const std::vector<LiftedInstruction> &instructions) {
+        m_begin = reinterpret_cast<std::uintptr_t>(instructions.data());
+        m_count = instructions.size();
+    }
+    [[nodiscard]] size_t Count() const { return m_count; }
+    [[nodiscard]] size_t Slot(const LiftedInstruction *inst) const {
+        const auto address = reinterpret_cast<std::uintptr_t>(inst);
+        if (address < m_begin)
+            return m_count;
+        const auto offset = address - m_begin;
+        return offset % sizeof(LiftedInstruction) == 0 ? (std::min)(offset / sizeof(LiftedInstruction), m_count) : m_count;
+    }
+
+  private:
+    std::uintptr_t m_begin = 0;
+    size_t m_count = 0;
+};
+
+// a map keyed by instruction: a dense slot per instruction of the indexed function, other keys in a side map
+template <typename T> class InstructionMap {
+  public:
+    struct Entry {
+        T second{};
+    };
+
+    // only while empty: entries are never carried over
+    void Index(const std::vector<LiftedInstruction> &instructions) {
+        m_slots.Index(instructions);
+        m_entries.assign(m_slots.Count(), {});
+        m_present.assign(m_slots.Count(), 0);
+    }
+    T &operator[](const LiftedInstruction *inst) {
+        if (const auto at = m_slots.Slot(inst); at < m_slots.Count()) {
+            m_size += !m_present[at];
+            m_present[at] = 1;
+            return m_entries[at].second;
+        }
+        const auto [entry, inserted] = m_outside.try_emplace(inst);
+        m_size += inserted;
+        return entry->second.second;
+    }
+    void emplace(const LiftedInstruction *inst, T value) {
+        if (!contains(inst))
+            (*this)[inst] = std::move(value);
+    }
+    [[nodiscard]] const Entry *find(const LiftedInstruction *inst) const {
+        if (const auto at = m_slots.Slot(inst); at < m_slots.Count())
+            return m_present[at] ? &m_entries[at] : nullptr;
+        const auto found = m_outside.find(inst);
+        return found == m_outside.end() ? nullptr : &found->second;
+    }
+    [[nodiscard]] static const Entry *end() { return nullptr; }
+    [[nodiscard]] bool contains(const LiftedInstruction *inst) const { return find(inst) != nullptr; }
+    [[nodiscard]] bool empty() const { return m_size == 0; }
+    void reserve(size_t) {}
+    void clear() {
+        if (m_size == 0)
+            return;
+        std::ranges::fill(m_present, 0);
+        m_outside.clear();
+        m_size = 0;
+    }
+
+  private:
+    InstructionSlots m_slots;
+    std::vector<Entry> m_entries;
+    std::vector<uint8_t> m_present;
+    boost::unordered_flat_map<const LiftedInstruction *, Entry> m_outside;
+    size_t m_size = 0;
+};
+
+// a set of instructions, dense over the indexed function like InstructionMap
+class InstructionSet {
+  public:
+    // only while empty: members are never carried over
+    void Index(const std::vector<LiftedInstruction> &instructions) {
+        m_slots.Index(instructions);
+        m_present.assign(m_slots.Count(), 0);
+    }
+    void insert(const LiftedInstruction *inst) {
+        if (const auto at = m_slots.Slot(inst); at < m_slots.Count()) {
+            m_size += !m_present[at];
+            m_present[at] = 1;
+        } else if (m_outside.insert(inst).second)
+            ++m_size;
+    }
+    template <typename Iterator> void insert(Iterator first, Iterator last) {
+        for (; first != last; ++first)
+            insert(*first);
+    }
+    void erase(const LiftedInstruction *inst) {
+        if (const auto at = m_slots.Slot(inst); at < m_slots.Count()) {
+            m_size -= m_present[at];
+            m_present[at] = 0;
+        } else
+            m_size -= m_outside.erase(inst);
+    }
+    [[nodiscard]] bool contains(const LiftedInstruction *inst) const {
+        if (const auto at = m_slots.Slot(inst); at < m_slots.Count())
+            return m_present[at] != 0;
+        return m_outside.contains(inst);
+    }
+    void clear() {
+        if (m_size == 0)
+            return;
+        std::ranges::fill(m_present, 0);
+        m_outside.clear();
+        m_size = 0;
+    }
+
+  private:
+    InstructionSlots m_slots;
+    std::vector<uint8_t> m_present;
+    boost::unordered_flat_set<const LiftedInstruction *> m_outside;
+    size_t m_size = 0;
+};
+
 struct ASTLifterFunctionState {
     bool m_hasClasses = false;
     boost::unordered_flat_set<int32_t> m_definedRegisters;
@@ -211,7 +382,7 @@ struct ASTLifterFunctionState {
         std::vector<const LiftedInstruction *> inlined;
     };
     std::unordered_map<const LiftedInstruction *, CompoundAssignment> m_compoundAssignments;
-    boost::unordered_flat_set<const LiftedInstruction *> m_compoundInlined;
+    InstructionSet m_compoundInlined;
 
     // Per instruction index: what lifting has rendered of it so far. Copied whole to undo a speculative lift.
     class EmissionLedger {
@@ -418,7 +589,7 @@ struct ASTLifterFunctionState {
     std::map<std::pair<int32_t, int32_t>, EffectPath> m_effectPaths;
 
     // Reverse definition map keeps ShouldInline lookup constant-time.
-    boost::unordered_flat_map<const LiftedInstruction *, std::vector<SSARef>> m_defsByInstruction;
+    DefinitionsByInstruction m_defsByInstruction;
     std::vector<int32_t> m_nextDefinitionInstruction;
 
 
@@ -439,11 +610,11 @@ struct ASTLifterFunctionState {
     boost::unordered_flat_map<SSARef, std::shared_ptr<Expression>, std::hash<SSARef>> m_valueTermOverrides;
 
     // ShouldInline inputs remain fixed during a function lift.
-    boost::unordered_flat_map<const LiftedInstruction *, bool> m_shouldInlineMemo;
-    boost::unordered_flat_map<const LiftedInstruction *, uint8_t> m_inlineBinaryDepth;
-    boost::unordered_flat_map<const LiftedInstruction *, bool> m_constructorElementMemo;
+    InstructionMap<bool> m_shouldInlineMemo;
+    InstructionMap<uint8_t> m_inlineBinaryDepth;
+    InstructionMap<bool> m_constructorElementMemo;
     boost::unordered_flat_map<const LiftedInstruction *, boost::unordered_flat_set<int32_t>> m_unrolledStoreLines;
-    boost::unordered_flat_set<const LiftedInstruction *> m_shouldInlineActive;
+    InstructionSet m_shouldInlineActive;
     // nesting of ShouldInline's worklists; past a small depth a nested query reports its dependency
     // instead of recursing, so a long SSA chain cannot exhaust the native stack
     uint32_t m_inlineResolveDepth = 0;
@@ -460,7 +631,7 @@ struct ASTLifterFunctionState {
     std::vector<LiftedOperand> m_valueReadInputs;
     boost::unordered_flat_set<const LiftedInstruction *> m_valueReadSeen;
     // Materialized LOADB-diamond booleans cannot fold into table literals.
-    std::unordered_set<const LiftedInstruction *> m_diamondBoolLoads;
+    boost::unordered_flat_set<const LiftedInstruction *> m_diamondBoolLoads;
 
     // Natural loop bodies, one per header, merged over its latches; and the registers each body writes.
     // Members are stored sparsely: thousands of sequential loops would each cost a dense bitset
@@ -512,7 +683,7 @@ struct ASTLifterFunctionState {
     // union-find over the SSA versions phis join; a root identifies one variable
     std::unordered_map<SSARef, SSARef> m_variableParent;
     // merges whose value something other than another dead merge reads
-    std::unordered_set<const LiftedInstruction *> m_livePhis;
+    boost::unordered_flat_set<const LiftedInstruction *> m_livePhis;
     // values a correlated read reaches outside their definition's dominance: each is a variable of its own
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_splitBindings;
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_pinnedBindings;

@@ -1536,6 +1536,14 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
     }
     static_cast<ASTLifterFunctionState &>(*this) = {};
     this->m_currentFunction = &analyzedFunction;
+    {
+        const auto &all = analyzedFunction.lpLiftedFunction->instructions;
+        m_compoundInlined.Index(all);
+        m_shouldInlineMemo.Index(all);
+        m_inlineBinaryDepth.Index(all);
+        m_constructorElementMemo.Index(all);
+        m_shouldInlineActive.Index(all);
+    }
     // An adversarial allocator routes values through scratch registers: definitions are followed by relay
     // copies (`MOVE` whose source the previous definition just wrote), making copy relays a large share of
     // the moves in a dense copy stream. Ordinary compiler loops and assignments move values between locals,
@@ -1641,8 +1649,9 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
     }
 
     // reverse-index definitionMap once: instruction -> its SSARefs. avoids per-instruction full scans (O(N^2)).
+    this->m_defsByInstruction.Index(analyzedFunction.lpLiftedFunction->instructions);
     for (const auto &[ref, defInst] : analyzedFunction.definitionMap)
-        this->m_defsByInstruction[defInst].push_back(ref);
+        this->m_defsByInstruction[defInst].second.push_back(ref);
 
     const auto &instructions = analyzedFunction.lpLiftedFunction->instructions;
     m_nextDefinitionInstruction.assign(instructions.size() + 1, static_cast<int32_t>(instructions.size()));

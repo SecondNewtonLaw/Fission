@@ -125,7 +125,7 @@ struct AnalyzedFunction {
     std::vector<BasicBlock> basicBlocks;
 
     boost::unordered_flat_map<SSARef, LiftedInstruction *, std::hash<SSARef>> definitionMap;
-    std::unordered_map<const LiftedInstruction *, std::vector<int32_t>> implicitUses;
+    boost::unordered_flat_map<const LiftedInstruction *, std::vector<int32_t>> implicitUses;
 
     std::vector<AnalyzedFunction> innerFunctions;
 
