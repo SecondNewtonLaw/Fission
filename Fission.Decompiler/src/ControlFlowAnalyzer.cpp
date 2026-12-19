@@ -3018,7 +3018,7 @@ static bool CrossesJoin(const AnalyzedFunction &func) {
                 return false;
             const uint8_t dest = inst->operands[0].value.reg;
             if (!std::any_of(inst + 1, static_cast<const LiftedInstruction *>(block.lpTail + 1), [&](const LiftedInstruction &later) {
-                    return std::ranges::any_of(std::span(later.operands).subspan(&later == block.lpTail ? 0 : 1),
+                    return std::ranges::any_of(std::span(later.operands).subspan(&later == block.lpTail || later.operands.empty() ? 0 : 1),
                                                [&](const LiftedOperand &operand) { return operand.type == LiftedOperandType::Register && operand.value.reg == dest; });
                 }))
                 return false;
