@@ -694,6 +694,9 @@ class ControlFlowAnalyzer {
     // Resolves a branch whose operands are constants computed in its own block into a JUMP or nothing. `threaded`
     // is set when a constant-state dispatcher was threaded past or folded, which a rerun can resolve further.
     bool FoldConstantBranches(AnalyzedFunction &func, bool &threaded);
+    bool FoldConstantBranchesOnce(AnalyzedFunction &func, bool &threaded);
+    // what each fold that changed nothing was given: asked the same again it finds nothing again
+    boost::unordered_flat_set<std::array<uint64_t, 4>, boost::hash<std::array<uint64_t, 4>>> m_idleFolds;
     // state registers of each function a JUMP was threaded past a constant-state dispatcher in; only there do its tests
     // fold on the state's constants
     boost::unordered_flat_map<const LiftedFunction *, std::bitset<256>> m_dispatchStates;
@@ -739,6 +742,7 @@ class ControlFlowAnalyzer {
     // keyed by function address, which a later decompile can reuse; a decompile that threw mid-threading leaves it allowed
     void ForgetDispatchStates() {
         m_dispatchStates.clear();
+        m_idleFolds.clear();
         m_threadingUndone.clear();
         m_threadingAllowed = false;
         m_flattened = false;

@@ -4009,6 +4009,51 @@ static bool WritesUpvalue(const LiftedFunction &function, int32_t index, int dep
 }
 
 bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &threaded) {
+    auto *lifted = func.lpLiftedFunction;
+    if (!lifted || !lifted->lpDeserialized)
+        return FoldConstantBranchesOnce(func, threaded);
+    const auto bitsOf = [lifted](const boost::unordered_flat_map<const LiftedFunction *, std::bitset<256>> &map) {
+        const auto found = map.find(lifted);
+        return std::pair{found != map.end(), found == map.end() ? std::bitset<256>{} : found->second};
+    };
+    const auto digest = [&] {
+        uint64_t first = 1469598103934665603ull, second = 0x9e3779b97f4a7c15ull;
+        const auto mix = [&](uint64_t word) {
+            first = (first ^ word) * 1099511628211ull;
+            second = (second + word + 0x9e3779b97f4a7c15ull) * 0xbf58476d1ce4e5b9ull;
+            second ^= second >> 31;
+        };
+        for (const auto &inst : lifted->instructions) {
+            mix(static_cast<uint64_t>(inst.operation) << 32 | inst.operands.size());
+            for (const auto &operand : inst.operands) {
+                mix(static_cast<uint64_t>(operand.type) << 32 | static_cast<uint32_t>(operand.ssaVersion));
+                mix(operand.type == LiftedOperandType::Register ? operand.value.reg : operand.value.imm.u);
+            }
+        }
+        for (const auto &local : lifted->lpDeserialized->locvars) {
+            mix(std::hash<std::string>{}(local.varname));
+            mix(static_cast<uint64_t>(static_cast<uint32_t>(local.startpc)) << 32 | static_cast<uint32_t>(local.endpc));
+            mix(local.reg);
+        }
+        for (const auto &[present, bits] : {bitsOf(m_dispatchStates), bitsOf(m_foldedTests)}) {
+            mix(present);
+            for (uint32_t word = 0; word < 4; ++word)
+                mix(((bits >> (word * 64)) & std::bitset<256>(~0ull)).to_ullong());
+        }
+        mix(m_threadingAllowed | m_deferInlineSelects << 1 | m_flattened << 2 | m_deferredInlineSelect << 3);
+        return std::array<uint64_t, 4>{reinterpret_cast<uintptr_t>(lifted), lifted->instructions.size(), first, second};
+    };
+    const auto before = digest();
+    if (m_idleFolds.contains(before))
+        return false;
+    const bool wasThreaded = threaded;
+    const bool changed = FoldConstantBranchesOnce(func, threaded);
+    if (!changed && threaded == wasThreaded && digest() == before)
+        m_idleFolds.insert(before);
+    return changed;
+}
+
+bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool &threaded) {
     using Value = FoldValue;
     using State = boost::unordered_flat_map<uint8_t, Value>;
     auto &blocks = func.basicBlocks;
