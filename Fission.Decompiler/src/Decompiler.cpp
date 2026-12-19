@@ -1522,6 +1522,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         std::string_view name;
         std::chrono::duration<float> time{};
         int passes = 0;
+        std::vector<std::pair<std::string, std::chrono::duration<float>>> slowest;
     };
     std::vector<RewriteStage> rewriteStages;
     std::string_view rewriteStage = "Structure";
@@ -1535,9 +1536,12 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
 #endif
         run();
         if (rewriteStages.empty() || rewriteStages.back().name != rewriteStage)
-            rewriteStages.push_back({rewriteStage});
-        rewriteStages.back().time += std::chrono::steady_clock::now() - start;
+            rewriteStages.emplace_back().name = rewriteStage;
+        const std::chrono::duration<float> took = std::chrono::steady_clock::now() - start;
+        rewriteStages.back().time += took;
         ++rewriteStages.back().passes;
+        if (took >= std::chrono::milliseconds(1))
+            rewriteStages.back().slowest.emplace_back(name, took);
     };
     auto runRewriterExtensions = [&](Fission::RewriterPhase phase) {
         if (!rewriterOptions)
@@ -1798,8 +1802,12 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
 
     if ((flags & DecompilerFlags::PrintTimingBreakdown) == DecompilerFlags::PrintTimingBreakdown) {
         std::string rewriterTimings;
-        for (const auto &stage : rewriteStages)
+        for (auto &stage : rewriteStages) {
             rewriterTimings += std::format("\t\t{}: {} ({} passes)\n", stage.name, stage.time, stage.passes);
+            std::ranges::sort(stage.slowest, std::greater{}, &std::pair<std::string, std::chrono::duration<float>>::second);
+            for (const auto &[pass, took] : stage.slowest)
+                rewriterTimings += std::format("\t\t\t{}: {}\n", pass, took);
+        }
         res.timingStatistics = std::format(
             "Decompilation Breakdown:\n\t"
             "Deserializing Bytecode: {}\n\t"
