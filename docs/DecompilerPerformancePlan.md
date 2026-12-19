@@ -73,6 +73,15 @@ Acceptance:
 - All loop, closure, state-machine, and replay regressions remain green.
 - No increase in timeouts on nested-loop/deep nesting inputs.
 
+### Phase 1 result (implemented 2026-12-19)
+
+- Reordered `TryRemoveLoop` to collect writes, local declarations, and outer write slots before any liveness query. Loops with only local writes now skip liveness entirely.
+- Replaced per-loop full-function `ComputeLiveAfter` scans with one batch backward liveness pass per function-root state. Live-after sets are collected for all loop candidates in that pass, keyed by the current function root, and invalidated at every AST rewrite site.
+- `scale-closure-loop-captures` decompilation dropped from 24.44 s (AST rewriting 24.30 s, value folding 7.70 s, scoping 16.57 s) to 0.362 s decompilation (AST rewriting 0.220 s, value folding 0.072 s, scoping 0.122 s) in the clean measurement. Output SHA-256 remained `A3F90F88396FD3F60A80D7B63985366EA8EF9C8E171AFF0D704870C03436D2EF`.
+- Repeated runs under temporary host CPU contention measured 0.93-1.09 s decompilation, still over 20x faster, with identical output.
+- `scale-cfa-dispatch-linear` alternating KLC on/off check: 2.96 s on versus 2.75 s off in the clean round, matching the prior baseline within noise; output remained identical.
+- Verification: full suite 1365/1365 passed, and all 23 stress samples passed.
+
 ## Phase 2: DeadArmPruner and value-folding passes
 
 Problem sites: `DeadArmPruner.hpp:43` (`Run`), `DeadArmPruner.hpp:565` (`Simulate`), `DeadArmPruner.hpp:4131` (`WalkBlock`), and repeated folder passes in `Decompiler.cpp`.
