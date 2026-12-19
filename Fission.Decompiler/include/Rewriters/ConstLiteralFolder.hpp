@@ -19,15 +19,38 @@ class ConstLiteralFolder {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         ConstLocalMarker{}.Run(statements);
-        m_scopes.emplace_back();
+        PushScope();
         TransformBlock(statements);
-        m_scopes.pop_back();
+        PopScope();
     }
 
   private:
     using Constant = std::variant<std::monostate, bool, double, std::string>;
-    using Env = std::unordered_map<std::string, Constant>;
-    std::vector<Env> m_scopes;
+    struct Binding {
+        size_t depth;
+        Constant value;
+    };
+    // innermost binding per name, so a lookup costs one probe however deep the nesting
+    std::unordered_map<std::string, std::vector<Binding>> m_bindings;
+    std::vector<std::vector<std::vector<Binding> *>> m_scopes;
+
+    void PushScope() { m_scopes.emplace_back(); }
+
+    void PopScope() {
+        for (auto *stack : m_scopes.back())
+            stack->pop_back();
+        m_scopes.pop_back();
+    }
+
+    void Bind(const std::string &name, Constant value) {
+        auto &stack = m_bindings[name];
+        if (!stack.empty() && stack.back().depth == m_scopes.size()) {
+            stack.back().value = std::move(value);
+            return;
+        }
+        stack.push_back({m_scopes.size(), std::move(value)});
+        m_scopes.back().push_back(&stack);
+    }
 
     static bool Truthy(const Constant &value) {
         if (std::holds_alternative<std::monostate>(value))
@@ -69,21 +92,16 @@ class ConstLiteralFolder {
     bool Lookup(const std::string &name, Constant &out) const {
         if (name.empty())
             return false;
-        for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope) {
-            const auto found = scope->find(name);
-            if (found == scope->end())
-                continue;
-            if (std::holds_alternative<std::monostate>(found->second))
-                return false;
-            out = found->second;
-            return true;
-        }
-        return false;
+        const auto found = m_bindings.find(name);
+        if (found == m_bindings.end() || found->second.empty() || std::holds_alternative<std::monostate>(found->second.back().value))
+            return false;
+        out = found->second.back().value;
+        return true;
     }
 
     void Shadow(const std::string &name) {
         if (!name.empty())
-            m_scopes.back()[name] = std::monostate{};
+            Bind(name, std::monostate{});
     }
 
     void ShadowTarget(const std::shared_ptr<Expression> &target) {
@@ -322,7 +340,7 @@ class ConstLiteralFolder {
         const std::string name = NameOf(declaration->identifier);
         if (!name.empty() && declaration->extraIdentifiers.empty() && declaration->bConst && declaration->value) {
             if (const auto value = Evaluate(declaration->value); value && !std::holds_alternative<std::monostate>(*value)) {
-                m_scopes.back()[name] = *value;
+                Bind(name, *value);
                 return;
             }
         }
@@ -346,13 +364,13 @@ class ConstLiteralFolder {
     }
 
     void TransformFunction(FunctionDeclarationNode &function) {
-        m_scopes.emplace_back();
+        PushScope();
         for (const auto &[_, argument] : function.argumentsNames)
             if (argument)
                 ShadowTarget(argument->argumentName);
         if (function.lpFunctionBody)
             TransformBlock(function.lpFunctionBody->body);
-        m_scopes.pop_back();
+        PopScope();
     }
 
     void TransformStatement(std::shared_ptr<Statement> &statement) {
@@ -402,14 +420,14 @@ class ConstLiteralFolder {
             const auto branch = std::static_pointer_cast<IfStatementNode>(statement);
             TransformExpr(branch->condition);
             if (branch->thenBranch) {
-                m_scopes.emplace_back();
+                PushScope();
                 TransformBlock(branch->thenBranch->body);
-                m_scopes.pop_back();
+                PopScope();
             }
             if (branch->elseBranch) {
-                m_scopes.emplace_back();
+                PushScope();
                 TransformBlock(branch->elseBranch->body);
-                m_scopes.pop_back();
+                PopScope();
             }
             return;
         }
@@ -417,19 +435,19 @@ class ConstLiteralFolder {
             const auto loop = std::static_pointer_cast<WhileStatementNode>(statement);
             TransformExpr(loop->condition);
             if (loop->body) {
-                m_scopes.emplace_back();
+                PushScope();
                 TransformBlock(loop->body->body);
-                m_scopes.pop_back();
+                PopScope();
             }
             return;
         }
         case ASTNodeKind::RepeatStatement: {
             const auto loop = std::static_pointer_cast<RepeatStatementNode>(statement);
-            m_scopes.emplace_back();
+            PushScope();
             if (loop->body)
                 TransformBlock(loop->body->body);
             TransformExpr(loop->condition);
-            m_scopes.pop_back();
+            PopScope();
             return;
         }
         case ASTNodeKind::ForNumeric: {
@@ -437,11 +455,11 @@ class ConstLiteralFolder {
             TransformExpr(loop->startVariable);
             TransformExpr(loop->maxIncreased);
             TransformExpr(loop->increaseBy);
-            m_scopes.emplace_back();
+            PushScope();
             ShadowTarget(loop->loopVariable);
             if (loop->lpLoopBody)
                 TransformBlock(loop->lpLoopBody->body);
-            m_scopes.pop_back();
+            PopScope();
             return;
         }
         case ASTNodeKind::ForGeneral: {
@@ -449,12 +467,12 @@ class ConstLiteralFolder {
             TransformExpr(loop->generator);
             TransformExpr(loop->state);
             TransformExpr(loop->index);
-            m_scopes.emplace_back();
+            PushScope();
             for (const auto &variable : loop->loopVariables)
                 ShadowTarget(variable);
             if (loop->body)
                 TransformBlock(loop->body->body);
-            m_scopes.pop_back();
+            PopScope();
             return;
         }
         case ASTNodeKind::FunctionDeclarationNode: {
@@ -466,9 +484,9 @@ class ConstLiteralFolder {
         }
         case ASTNodeKind::BlockStatement: {
             const auto block = std::static_pointer_cast<BlockStatementNode>(statement);
-            m_scopes.emplace_back();
+            PushScope();
             TransformBlock(block->body);
-            m_scopes.pop_back();
+            PopScope();
             return;
         }
         default:
@@ -476,9 +494,9 @@ class ConstLiteralFolder {
                 TransformExpr(const_cast<std::shared_ptr<Expression> &>(slot));
             });
             ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &blockBody) {
-                m_scopes.emplace_back();
+                PushScope();
                 TransformBlock(blockBody);
-                m_scopes.pop_back();
+                PopScope();
             });
             return;
         }
