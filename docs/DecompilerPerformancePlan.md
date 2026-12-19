@@ -148,6 +148,32 @@ Acceptance:
 - No stage regresses beyond noise after earlier phases.
 - Median total time reduced on dispatch/early-return cases by at least 20% beyond rewriter wins where feasible.
 
+### Phase 4 result (implemented 2026-12-19)
+
+VTune on `scale-cfa-early-returns` and `scale-cfa-dispatch-linear` after the rewriter phases showed three remaining hot spots:
+
+- `ConstLiteralFolder::Lookup` plus its string hashing (~9% of early-returns): each lookup re-hashed the name in every enclosing scope. It now keeps one binding stack per name with a per-scope undo list, so a lookup is one probe.
+- `ASTLifter::ReachingDefinition` (~3-5%): it stepped the whole idom chain per query. It now builds, per queried register, the nearest defining block up the dominator tree (dominator-tree preorder), so a query hops only between defining ancestors.
+- `ASTLifter::IsInnermostLoopLatch` and the shared-region walk (~5% of dispatch): they searched the lifting stack linearly on every edge. A per-block counter now makes membership O(1).
+
+After these changes no single function besides `malloc` is above ~4% of either profile.
+
+Results (CLI, release, byte-identical output on all four cases):
+
+| Case | Before | After |
+| --- | ---: | ---: |
+| `scale-cfa-early-returns` | 4.71 s | 2.47 s |
+| `scale-cfa-dispatch-linear` | 2.35 s | 1.77 s |
+| `scale-closure-loop-captures` | 0.75 s | 0.43 s |
+| `scale-cfa-deep-nesting` | 0.87 s | 0.80 s |
+
+Verification:
+
+- Full suite: 1363/1363 passed.
+- Full RLB release run: artificial 0.9722, cfa 0.9818, impossible 1.0, normal 0.9863, obfuscated 0.9947, oop 0.9851, optimization 1.0, rare 0.9918, recovery 0.9891, red_team 0.9994, scale 0.8314, ssa 0.9045, types 0.9652.
+- The four non-ok RLB cases are pre-existing: `artificial-garbage-collector` and `hell-hand-life-grid` (behavior-mismatch), `game-mazegenerator-world-manager` and `hell-rw-iter-il-numfor-float-limit` (number-changed). Their output is identical between the HEAD build and this build.
+- Scale RLB total: 65.4 s (2026-12-18) to 49.4 s. `scale-closure-loop-captures` went from 21.9 s to 0.5 s. Small cases timed slower on the server under host load (a background defragmenter was running). A same-toolchain A/B of the HEAD and changed CLIs showed equal or faster times with identical output.
+
 ## Measurement and regression gates
 
 Run before and after each phase:
