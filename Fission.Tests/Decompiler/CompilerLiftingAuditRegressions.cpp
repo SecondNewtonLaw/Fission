@@ -831,6 +831,45 @@ TEST_CASE("Compiler audit: lifting a long run of blocks that reuse dead locals' 
     lifting_semantics_test::CheckSameTrace(source, out, 1);
 }
 
+TEST_CASE("Compiler audit: a long table constructor lifts linearly", "[Decompiler][CompilerAudit][ASTLifter]") {
+    // every SETLIST searched back for its table's opener and every entry re-checked its constructor membership, n^2 over the entries
+    std::string source = "local function run(a)\n    local t = {\n";
+    for (int entry = 0; entry < 24000; ++entry)
+        source += entry % 2 ? "        k" + std::to_string(entry) + " = a + " + std::to_string(entry) + ",\n" : "        " + std::to_string(entry % 997) + ",\n";
+    source += "    }\n    return t.k1, t.k23999, #t\nend\nprint(run(3))\n";
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto out = lifting_semantics_test::DecompileOrFail(source, 1, static_cast<DecompilerFlags>(0), 1);
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    REQUIRE(lifting_semantics_test::CompilesOk(out));
+    CHECK(elapsed < 4.0);
+    lifting_semantics_test::CheckSameTrace(source, out, 1);
+}
+
+TEST_CASE("Compiler audit: known loop cleanup stays linear over a long run of small loops", "[Decompiler][CompilerAudit][KnownLoopCleaner]") {
+    // each removed loop cleared the whole liveness cache, so every later loop re-derived liveness for the function
+    std::string source = "local function run(a)\n    local acc = 0\n";
+    for (int loop = 0; loop < 600; ++loop) {
+        const auto index = std::to_string(loop);
+        if (loop % 3 == 0)
+            source += "    for j = 1, " + std::to_string(loop % 4 + 1) + " do\n        if (acc + j) % 7 == 0 then break end\n        acc = (acc + j * " + index +
+                      ") % 65521\n    end\n";
+        else if (loop % 3 == 1)
+            source += "    do\n        local k = 0\n        while k < 3 do\n            k += 1\n            if k == 2 then continue end\n            acc = (acc + k) % 65521\n"
+                      "        end\n    end\n";
+        else
+            source += "    do\n        local r = 0\n        repeat\n            r += 1\n            acc = (acc + r + " + index + ") % 65521\n        until r > 2\n    end\n";
+    }
+    source += "    return acc\nend\nprint(run(3))\n";
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto out = lifting_semantics_test::DecompileOrFail(source, 1, DecompilerFlags::RerollLoops, 1);
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    REQUIRE(lifting_semantics_test::CompilesOk(out));
+    CHECK(elapsed < 2.5);
+    lifting_semantics_test::CheckSameTrace(source, out, 1);
+}
+
 TEST_CASE("Semantic oracle: prelude output does not mask an equal subject error", "[Decompiler][CompilerAudit][Semantics]") {
     // Prelude prints are harness setup, not subject behavior. They must not make two identical
     // subject errors look like a judged execution.
