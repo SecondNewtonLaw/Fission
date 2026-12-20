@@ -1976,7 +1976,45 @@ class DeadArmPruner {
         ForEachSubExpression(target, [&](const std::shared_ptr<Expression> &child) { Bind(child); });
     }
 
+    // the values one test's parts evaluate to while it is decided, nothing changing meanwhile; a run forward from inside
+    // it sees other statements, so only evaluations in the context the test was decided in are kept
+    struct EvaluateMemo {
+        const Statements *straight;
+        int forwardDepth, past;
+        const std::vector<std::shared_ptr<Statement>> *walking, *block;
+        size_t enclosing;
+        const boost::unordered_flat_set<std::string> *carried, *testWrites;
+        RunClosures *runClosures;
+        const std::string *anchor;
+        bool exact;
+        Env *env;
+        Tables *tables;
+        boost::unordered_flat_set<std::string> *lost;
+        // pinned, so a node freed meanwhile cannot hand its address to another
+        boost::unordered_flat_map<std::pair<const Expression *, bool>, std::pair<std::shared_ptr<Expression>, std::optional<Constant>>> values{};
+        bool operator==(const EvaluateMemo &other) const {
+            return straight == other.straight && forwardDepth == other.forwardDepth && past == other.past && walking == other.walking && block == other.block &&
+                   enclosing == other.enclosing && carried == other.carried && testWrites == other.testWrites && runClosures == other.runClosures &&
+                   anchor == other.anchor && exact == other.exact && env == other.env && tables == other.tables && lost == other.lost;
+        }
+    };
+    mutable EvaluateMemo *m_evaluateMemo = nullptr;
+    EvaluateMemo EvaluateContext() const {
+        return {m_straight, m_forwardDepth, m_past, m_walking, m_block, m_enclosing.size(), m_carriedWrites, m_testWrites, m_runClosures, m_anchor, m_exact, m_env, m_tables, m_lost};
+    }
+
     std::optional<Constant> Evaluate(const std::shared_ptr<Expression> &expression) const {
+        if (!m_evaluateMemo || !expression || !(EvaluateContext() == *m_evaluateMemo))
+            return EvaluateFresh(expression);
+        const std::pair key{static_cast<const Expression *>(expression.get()), m_inValue};
+        if (const auto found = m_evaluateMemo->values.find(key); found != m_evaluateMemo->values.end())
+            return found->second.second;
+        auto value = EvaluateFresh(expression);
+        m_evaluateMemo->values.try_emplace(key, expression, value);
+        return value;
+    }
+
+    std::optional<Constant> EvaluateFresh(const std::shared_ptr<Expression> &expression) const {
         auto value = EvaluatePlain(expression);
         if (!value && !m_classNames.empty() && expression && MentionsClass(expression)) {
             int steps = kClassSteps;
@@ -2902,6 +2940,17 @@ class DeadArmPruner {
     bool Lossy(const std::shared_ptr<Expression> &expression) const { return !m_deep && HoldsLossyLiteral(expression); }
 
     std::optional<bool> Decide(const std::shared_ptr<Expression> &expression, std::shared_ptr<Expression> &residue) const {
+        std::optional<EvaluateMemo> memo;
+        if (!m_evaluateMemo)
+            m_evaluateMemo = &memo.emplace(EvaluateContext());
+        const struct Close {
+            const DeadArmPruner &pruner;
+            const bool opened;
+            ~Close() {
+                if (opened)
+                    pruner.m_evaluateMemo = nullptr;
+            }
+        } close{*this, memo.has_value()};
         residue = nullptr;
         if (const auto value = Evaluate(expression))
             return Truthy(*value);
