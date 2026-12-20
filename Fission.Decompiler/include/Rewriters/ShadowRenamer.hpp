@@ -98,44 +98,10 @@ class ShadowRenamer {
     boost::unordered_flat_map<std::string, std::pair<uint64_t, int>> m_lastSuffix;
     uint64_t m_closedScopes = 0;
 
-    // per name, the statements of one block whose RenamableOf holds it, kept in step with the renames since it was built
-    struct BlockNames {
-        boost::unordered_flat_map<std::string, std::vector<size_t>> at;
-        size_t synced = 0;
-        const std::vector<size_t> &Of(const std::string &name) const {
-            static const std::vector<size_t> none;
-            const auto found = at.find(name);
-            return found == at.end() ? none : found->second;
-        }
-    };
-    BlockNames &Indexed(std::optional<BlockNames> &index, const std::vector<std::shared_ptr<Statement>> &body) {
-        if (!index) {
-            auto &built = index.emplace();
-            for (size_t at = 0; at < body.size(); ++at)
-                for (const auto &name : RenamableOf(body[at]))
-                    built.at[name].push_back(at);
-            built.synced = m_renames.size();
-        }
-        for (; index->synced < m_renames.size(); ++index->synced) {
-            const auto &[from, to] = m_renames[index->synced];
-            const auto found = index->at.find(from);
-            if (found == index->at.end() || from == to)
-                continue;
-            auto source = found->second;
-            auto &target = index->at[to];
-            std::vector<size_t> merged;
-            merged.reserve(source.size() + target.size());
-            std::ranges::set_union(source, target, std::back_inserter(merged));
-            target = std::move(merged);
-        }
-        return *index;
-    }
-
-    // `region` and `trailing` are what the renamed binding will cover: a name read there resolves elsewhere and must not be captured;
-    // `index`, when given, answers for the region, the statements of its block from `from` on
+    // `region` and `trailing` are what the renamed binding will cover: a name read there resolves elsewhere and must not be captured
     std::string FreeName(
         const std::string &name, const std::unordered_set<std::string> &taken, std::span<const std::shared_ptr<Statement>> region,
-        const std::shared_ptr<Expression> &trailing = nullptr, const BlockNames *index = nullptr, const size_t from = 0
+        const std::shared_ptr<Expression> &trailing = nullptr
     ) {
         if (!taken.contains(name))
             return name;
@@ -148,10 +114,6 @@ class ShadowRenamer {
         const auto read = [&](const std::string &candidate) {
             if (trailingNames.contains(candidate))
                 return true;
-            if (index) {
-                const auto &at = index->Of(candidate);
-                return std::ranges::lower_bound(at, from) != at.end();
-            }
             for (const auto &statement : region)
                 if (RenamableOf(statement).contains(candidate))
                     return true;
@@ -344,7 +306,6 @@ class ShadowRenamer {
         const std::vector<std::shared_ptr<Statement>> &body, std::unordered_set<std::string> &visible, const std::shared_ptr<Expression> &trailing = nullptr
     ) {
         Scope scope{visible, m_closedScopes};
-        std::optional<BlockNames> names;
         for (size_t index = 0; index < body.size(); ++index) {
             const auto &statement = body[index];
             std::unordered_set<std::string> declared;
@@ -354,13 +315,10 @@ class ShadowRenamer {
                     scope.Add(name);
                     continue;
                 }
-                const auto &indexed = Indexed(names, body);
-                const std::string chosen = FreeName(name, visible, std::span(body).subspan(index), trailing, &indexed, index);
+                const std::string chosen = FreeName(name, visible, std::span(body).subspan(index), trailing);
                 RenameDeclaration(statement, name, chosen);
                 bool rebound = false;
-                const auto &mentioning = indexed.Of(name);
-                for (auto at = std::ranges::upper_bound(mentioning, index); at != mentioning.end() && !rebound; ++at) {
-                    const size_t later = *at;
+                for (size_t later = index + 1; later < body.size() && !rebound; ++later) {
                     // only the value of a rebinding `local` still reads this one
                     if ((rebound = Rebinds(body[later], name))) {
                         if (const auto declaration = NodeCast<VariableDeclarationNode>(body[later]))
@@ -375,7 +333,7 @@ class ShadowRenamer {
                             for (const auto &argument : call->arguments)
                                 ScopeAwareRenamer::RenameInExpression(argument, name, chosen);
                         }
-                    } else
+                    } else if (RenamableOf(body[later]).contains(name))
                         ScopeAwareRenamer::RenameInStatement(body[later], name, chosen);
                 }
                 if (trailing && !rebound)
