@@ -2304,13 +2304,18 @@ bool ASTLifter::IsConstructorElement(const LiftedInstruction *e) {
         return found;
     };
 
+    // only calls and definitions are asked about for a later instruction's answer, so only they are settled up front
     if (m_constructorElementMemo.empty()) {
         m_constructorElementMemo.reserve(instructions.size());
         for (auto it = instructions.rbegin(); it != instructions.rend(); ++it)
-            m_constructorElementMemo.emplace(&*it, evaluate(&*it));
+            if (it->operation == LiftedOperation::CALL || it->operation == LiftedOperation::CALLFB || m_defsByInstruction.contains(&*it))
+                m_constructorElementMemo.emplace(&*it, evaluate(&*it));
     }
-    const auto result = m_constructorElementMemo.find(e);
-    return result != m_constructorElementMemo.end() ? result->second : evaluate(e);
+    if (const auto *known = m_constructorElementMemo.find(e))
+        return known->second;
+    const bool result = evaluate(e);
+    m_constructorElementMemo.emplace(e, result);
+    return result;
 }
 
 // True if a store fills a fresh NEWTABLE/DUPTABLE constructor rather than mutating an existing table.

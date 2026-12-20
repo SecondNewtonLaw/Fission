@@ -283,25 +283,30 @@ static std::bitset<256> Writes(const LiftedInstruction &instruction);
 // a list's SETLIST, and the NOP its aux word lifts to, keep the stale line of an inlined last item; they belong with the constructor
 static void SettleListOrigins(LiftedFunction &function) {
     const auto &instructions = function.instructions;
+    if (std::ranges::none_of(instructions, [](const LiftedInstruction &instruction) { return instruction.operation == LiftedOperation::SETLIST; }))
+        return;
+    // the last instruction ahead of each position that wrote each register
+    std::array<size_t, 256> lastWriter;
+    lastWriter.fill(instructions.size());
     for (size_t at = 0; at < instructions.size(); ++at) {
         const auto &setList = instructions[at];
-        if (setList.operation != LiftedOperation::SETLIST || setList.instructionIndex < 0 || static_cast<size_t>(setList.instructionIndex) >= function.inlineOrigin.size())
+        if (setList.operation == LiftedOperation::SETLIST && setList.instructionIndex >= 0 && static_cast<size_t>(setList.instructionIndex) < function.inlineOrigin.size())
+            if (const size_t back = lastWriter[setList.operands[0].value.reg]; back < instructions.size())
+                if (const auto &opener = instructions[back];
+                    (opener.operation == LiftedOperation::NEWTABLE || opener.operation == LiftedOperation::DUPTABLE) && opener.instructionIndex >= 0 &&
+                    static_cast<size_t>(opener.instructionIndex) < function.inlineOrigin.size()) {
+                    const int32_t stale = function.inlineOrigin[setList.instructionIndex];
+                    for (size_t settle = at; settle < instructions.size() && (settle == at || instructions[settle].operation == LiftedOperation::NOP); ++settle)
+                        if (const auto pc = instructions[settle].instructionIndex;
+                            pc >= 0 && static_cast<size_t>(pc) < function.inlineOrigin.size() && function.inlineOrigin[pc] == stale)
+                            function.inlineOrigin[pc] = function.inlineOrigin[opener.instructionIndex];
+                }
+        const auto written = Writes(setList);
+        if (written.none())
             continue;
-        const auto table = setList.operands[0].value.reg;
-        for (size_t back = at; back-- > 0;) {
-            if (!Writes(instructions[back]).test(table))
-                continue;
-            if (const auto &opener = instructions[back];
-                (opener.operation == LiftedOperation::NEWTABLE || opener.operation == LiftedOperation::DUPTABLE) && opener.instructionIndex >= 0 &&
-                static_cast<size_t>(opener.instructionIndex) < function.inlineOrigin.size()) {
-                const int32_t stale = function.inlineOrigin[setList.instructionIndex];
-                for (size_t settle = at; settle < instructions.size() && (settle == at || instructions[settle].operation == LiftedOperation::NOP); ++settle)
-                    if (const auto pc = instructions[settle].instructionIndex;
-                        pc >= 0 && static_cast<size_t>(pc) < function.inlineOrigin.size() && function.inlineOrigin[pc] == stale)
-                        function.inlineOrigin[pc] = function.inlineOrigin[opener.instructionIndex];
-            }
-            break;
-        }
+        for (size_t reg = 0; reg < written.size(); ++reg)
+            if (written.test(reg))
+                lastWriter[reg] = at;
     }
 }
 
