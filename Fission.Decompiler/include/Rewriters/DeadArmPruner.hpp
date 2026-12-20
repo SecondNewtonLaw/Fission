@@ -1270,7 +1270,12 @@ class DeadArmPruner {
                         beside.push_back(&child);
             });
         FreeMemo memo{name};
-        for (const auto *child : beside)
+        for (const auto *child : beside) {
+            if (!FreeOf(*child, name)) {
+                memo.known.emplace(child->get(), false);
+                memo.reads.emplace(child->get(), false);
+                continue;
+            }
             if (const auto it = m_lastingReads.find(child->get()); it != m_lastingReads.end() && it->second.pin == *child)
                 if (const auto known = it->second.names.find(name); known != it->second.names.end()) {
                     if (known->second.first)
@@ -1278,6 +1283,7 @@ class DeadArmPruner {
                     if (known->second.second)
                         memo.reads.emplace(child->get(), *known->second.second);
                 }
+        }
         const bool reads = ReadsIn(std::span(m_containers[level], 1), memo);
         for (const auto *child : beside) {
             const auto free = memo.known.find(child->get());
