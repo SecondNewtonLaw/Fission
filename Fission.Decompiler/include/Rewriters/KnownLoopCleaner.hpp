@@ -157,7 +157,7 @@ class KnownLoopCleaner {
         std::shared_ptr<Identifier> id;
         const void *binding = nullptr;
     };
-    using Scope = std::unordered_map<std::string, Slot>;
+    using Scope = boost::unordered_node_map<std::string, Slot>;
     using Scopes = std::vector<Scope>;
 
     Scopes m_scopes;
@@ -4580,7 +4580,7 @@ class KnownLoopCleaner {
                 return;
             }
             const Scopes before = DeepCopyScopes(m_scopes);
-            Scopes thenState = DeepCopyScopes(m_scopes);
+            Scopes thenState;
             if (branch->thenBranch) {
                 m_scopes = DeepCopyScopes(before);
                 m_scopes.emplace_back();
