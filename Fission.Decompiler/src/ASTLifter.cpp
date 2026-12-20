@@ -1979,12 +1979,25 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 }
             // a close on a `break` or `continue` path ends the cell only there: a write the capture reaches around every close is the cell's
             const auto &blocks = analyzedFunction.basicBlocks;
+            // the closes that may end the cell, by position; whether one returns first is asked once each
+            std::vector<int32_t> closes;
+            for (const auto &[index, lowest] : analyzedFunction.lpLiftedFunction->upvalueCloses)
+                if (index >= static_cast<int32_t>(capturesEnd) && lowest <= reg)
+                    closes.push_back(index);
+            std::ranges::sort(closes);
+            std::vector<int8_t> endsCell(closes.size(), -1);
+            const auto firstEnding = [&](int32_t from, int32_t to) -> std::optional<int32_t> {
+                for (auto at = static_cast<size_t>(std::ranges::lower_bound(closes, from) - closes.begin()); at < closes.size() && closes[at] < to; ++at) {
+                    if (endsCell[at] < 0)
+                        endsCell[at] = ClosesBeforeReturn(closes[at], captureIndex) ? 0 : 1;
+                    if (endsCell[at])
+                        return closes[at];
+                }
+                return std::nullopt;
+            };
             const auto firstClose = [&](const BasicBlock &block, int32_t from) {
-                int32_t found = block.lpTail ? block.lpTail->instructionIndex + 1 : from;
-                for (const auto &[index, lowest] : analyzedFunction.lpLiftedFunction->upvalueCloses)
-                    if (index >= from && index < found && index >= static_cast<int32_t>(capturesEnd) && lowest <= reg && !ClosesBeforeReturn(index, captureIndex))
-                        found = index;
-                return found;
+                const int32_t past = block.lpTail ? block.lpTail->instructionIndex + 1 : from;
+                return firstEnding(from, past).value_or(past);
             };
             // an edge over nothing but NOPs falls through them, and a CLOSEUPVALS lifts to a NOP
             // a jump onto a NOP-only close block was retargeted past it when the block was pruned, so the NOP run ahead of the head is on the edge
@@ -1994,9 +2007,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 int32_t from = head;
                 while (from > tail + 1 && instrs[static_cast<size_t>(from - 1)].operation == LiftedOperation::NOP)
                     --from;
-                return std::ranges::any_of(analyzedFunction.lpLiftedFunction->upvalueCloses, [&](const auto &close) {
-                    return close.first >= from && close.first < head && close.first >= static_cast<int32_t>(capturesEnd) && close.second <= reg && !ClosesBeforeReturn(close.first, captureIndex);
-                });
+                return firstEnding(from, head).has_value();
             };
             std::vector<std::pair<int32_t, int32_t>> live;
             if (const int32_t start = DefinitionBlock(&instrs[static_cast<size_t>(captureIndex)]); start >= 0) {
@@ -2019,7 +2030,22 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         }
                 }
             }
-            const auto reached = [&](int32_t index) { return std::ranges::any_of(live, [&](const auto &range) { return range.first <= index && index < range.second; }); };
+            std::vector<std::pair<int32_t, int32_t>> spans;
+            {
+                auto sorted = live;
+                std::ranges::sort(sorted);
+                for (const auto &range : sorted)
+                    if (range.first >= range.second)
+                        continue;
+                    else if (!spans.empty() && range.first <= spans.back().second)
+                        spans.back().second = (std::max)(spans.back().second, range.second);
+                    else
+                        spans.push_back(range);
+            }
+            const auto reached = [&](int32_t index) {
+                const auto after = std::ranges::upper_bound(spans, index, {}, &std::pair<int32_t, int32_t>::first);
+                return after != spans.begin() && index < std::prev(after)->second;
+            };
             boost::unordered_flat_set<int32_t> versions{capturedVersion};
             for (const auto &[version, definition] : definitions)
                 if (definition->operation != LiftedOperation::PHI && definition->instructionIndex > captureIndex &&
