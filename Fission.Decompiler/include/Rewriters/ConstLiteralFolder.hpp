@@ -4,6 +4,7 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
+#include "FloatingPointClassify.hpp"
 #include "Rewriters/ConstLocalMarker.hpp"
 #include "SafetyGuard.hpp"
 
@@ -108,7 +109,7 @@ class ConstLiteralFolder {
         Shadow(NameOf(target));
     }
 
-    static bool Finite(double value) { return std::isfinite(value); }
+    static bool Finite(double value) { return Fission::IsFiniteDouble(value); }
 
     std::optional<Constant> Evaluate(const std::shared_ptr<Expression> &expression) const {
         if (!expression)

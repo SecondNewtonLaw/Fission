@@ -9,6 +9,7 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "AbstractSyntaxTree/Clone.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
+#include "FloatingPointClassify.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 #include "Rewriters/LibraryIdiomFolder.hpp"
 #include "SafetyGuard.hpp"
@@ -53,7 +54,7 @@ class LoopStrideFolder : private LibraryIdiomFolder {
             return value ? std::optional{-*value} : std::nullopt;
         }
         const auto literal = AsLiteral<NumberLiteralNode>(expression);
-        if (!literal || !std::isfinite(literal->value) || std::floor(literal->value) != literal->value || std::fabs(literal->value) > 1e9)
+        if (!literal || !Fission::IsFiniteDouble(literal->value) || std::floor(literal->value) != literal->value || std::fabs(literal->value) > 1e9)
             return std::nullopt;
         return literal->value;
     }

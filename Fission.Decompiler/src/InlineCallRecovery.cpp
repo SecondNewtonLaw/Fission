@@ -4,6 +4,7 @@
 
 #include "InlineCallRecovery.hpp"
 #include "FissionAllocator.hpp"
+#include "FloatingPointClassify.hpp"
 
 #include "SSABuilder.hpp"
 
@@ -2097,7 +2098,7 @@ static std::optional<Recovery> RecoverRegion(
             const auto operand = [&](size_t index) -> std::optional<FoldValue> { return reads(index) ? (candidate ? std::optional<FoldValue>(*candidate) : std::nullopt) : side(index); };
             const auto a1 = operand(1), a2 = operand(2);
             const auto refolded = candidate && a1 && a2 ? FoldBinary(operation, *a1, *a2) : std::nullopt;
-            consistent = refolded && SameFold(*refolded, *expected) && std::isfinite(*candidate) && (!solved || SameFold(*solved, *candidate));
+            consistent = refolded && SameFold(*refolded, *expected) && Fission::IsFiniteDouble(*candidate) && (!solved || SameFold(*solved, *candidate));
             if (consistent)
                 solved = *candidate;
         }
@@ -2379,9 +2380,9 @@ static std::optional<Recovery> RecoverRegion(
             const bool finite = candidate && std::visit(
                                                  [](const auto &value) {
                                                      if constexpr (std::is_same_v<std::decay_t<decltype(value)>, double>)
-                                                         return std::isfinite(value);
+                                                         return Fission::IsFiniteDouble(value);
                                                      else
-                                                         return std::ranges::all_of(value, [](float lane) { return std::isfinite(lane); });
+                                                         return std::ranges::all_of(value, [](float lane) { return Fission::IsFiniteDouble(lane); });
                                                  },
                                                  *candidate
                                              );

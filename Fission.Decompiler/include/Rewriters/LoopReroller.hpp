@@ -7,6 +7,7 @@
 #include "AbstractSyntaxTree/Clone.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
+#include "FloatingPointClassify.hpp"
 #include "SafetyGuard.hpp"
 #include "SourceGenerator/Generator.hpp"
 
@@ -536,7 +537,7 @@ class LoopReroller {
         std::vector<std::optional<Term>> affine; // per number, or kept
     };
 
-    static bool Integral(double value) { return std::isfinite(value) && std::floor(value) == value && std::fabs(value) < 2147483648.0; }
+    static bool Integral(double value) { return Fission::IsFiniteDouble(value) && std::floor(value) == value && std::fabs(value) < 2147483648.0; }
 
     static std::optional<Fit> FitNumbers(const std::vector<std::vector<double>> &values) {
         const size_t trips = values.size(), count = values.front().size();

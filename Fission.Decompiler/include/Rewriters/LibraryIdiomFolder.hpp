@@ -11,6 +11,7 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "AbstractSyntaxTree/Clone.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
+#include "FloatingPointClassify.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 #include "SafetyGuard.hpp"
 #include "SourceGenerator/Generator.hpp"
@@ -62,7 +63,7 @@ class LibraryIdiomFolder {
             return value ? std::optional{-*value} : std::nullopt;
         }
         const auto literal = AsLiteral<NumberLiteralNode>(expression);
-        if (!literal || !std::isfinite(literal->value))
+        if (!literal || !Fission::IsFiniteDouble(literal->value))
             return std::nullopt;
         return literal->value;
     }
@@ -485,7 +486,7 @@ class LibraryIdiomFolder {
     static constexpr double kIndexLimit = 2147483647.0;
 
     static std::optional<Range> Checked(double lo, double hi, bool integer) {
-        if (std::isnan(lo) || std::isnan(hi) || lo > hi)
+        if (Fission::IsNaNDouble(lo) || Fission::IsNaNDouble(hi) || lo > hi)
             return std::nullopt;
         return Range{lo, hi, integer && lo >= -kExact && hi <= kExact};
     }
@@ -765,8 +766,8 @@ class LibraryIdiomFolder {
                 const double products[] = {left->lo * right->lo, left->lo * right->hi, left->hi * right->lo, left->hi * right->hi};
                 return Checked(*std::ranges::min_element(products), *std::ranges::max_element(products), integer);
             }
-            const bool bounded = std::isfinite(left->lo) && std::isfinite(left->hi);
-            if (binary->op == "%" && integer && bounded && right->lo >= 1 && std::isfinite(right->hi))
+            const bool bounded = Fission::IsFiniteDouble(left->lo) && Fission::IsFiniteDouble(left->hi);
+            if (binary->op == "%" && integer && bounded && right->lo >= 1 && Fission::IsFiniteDouble(right->hi))
                 return Range{0, right->hi - 1, true};
             if (binary->op == "//" && integer && bounded && right->lo == right->hi && right->lo >= 1)
                 return Range{std::floor(left->lo / right->lo), std::floor(left->hi / right->lo), true};

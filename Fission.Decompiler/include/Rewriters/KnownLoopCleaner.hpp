@@ -5,6 +5,7 @@
 #include "AbstractSyntaxTree/Clone.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
+#include "FloatingPointClassify.hpp"
 #include "SafetyGuard.hpp"
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
@@ -254,7 +255,7 @@ class KnownLoopCleaner {
         return nullptr;
     }
 
-    static bool Finite(double value) { return std::isfinite(value); }
+    static bool Finite(double value) { return Fission::IsFiniteDouble(value); }
 
     static std::optional<double> Number(const Value &value) {
         if (const auto *number = std::get_if<double>(&value))
