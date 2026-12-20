@@ -1962,15 +1962,77 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             return *definitionCountsCache;
         };
         std::optional<std::array<std::vector<std::pair<int32_t, const LiftedInstruction *>>, 256>> definitionsByRegisterCache;
-        // a by-reference captured local's values: the captured version, its register's writes until the CLOSEUPVALS ending its scope, and phis of those
-        const auto referenceCapturedVersions = [&](uint8_t reg, int32_t capturedVersion, int32_t captureIndex, size_t capturesEnd) {
+        // a register's definitions in the order the definition map holds them
+        const auto registerDefinitions = [&](uint8_t reg) -> const std::vector<std::pair<int32_t, const LiftedInstruction *>> & {
             if (!definitionsByRegisterCache) {
                 definitionsByRegisterCache.emplace();
                 for (const auto &[ref, definition] : analyzedFunction.definitionMap)
                     if (definition)
                         (*definitionsByRegisterCache)[ref.regIndex].emplace_back(ref.version, definition);
             }
-            const auto &definitions = (*definitionsByRegisterCache)[reg];
+            return (*definitionsByRegisterCache)[reg];
+        };
+        // which of its register's versions the value of a definition runs on into through single-use temporaries; the walk
+        // is the same whatever the cell holds, so it is taken once
+        boost::unordered_flat_map<SSARef, std::vector<int32_t>, std::hash<SSARef>> feedTargetsCache;
+        const auto feedTargets = [&](uint8_t reg, int32_t version) -> const std::vector<int32_t> & {
+            const auto [entry, fresh] = feedTargetsCache.try_emplace(SSARef{reg, version});
+            if (!fresh)
+                return entry->second;
+            auto &targets = entry->second;
+            std::vector<SSARef> pending{SSARef{reg, version}};
+            for (int steps = 0; !pending.empty() && steps < 32; ++steps) {
+                const SSARef current = pending.back();
+                pending.pop_back();
+                const auto users = analyzedFunction.users.find(current);
+                if (users == analyzedFunction.users.end())
+                    continue;
+                for (const auto *user : users->second) {
+                    if (user->operation == LiftedOperation::PHI)
+                        continue;
+                    const auto outputs = m_defsByInstruction.find(user);
+                    if (outputs == m_defsByInstruction.end())
+                        continue;
+                    for (const SSARef &output : outputs->second) {
+                        if (output.regIndex == reg)
+                            targets.push_back(output.version);
+                        // a value read more than once is a local of its own, not a temporary of the write
+                        if (const auto outputUsers = analyzedFunction.users.find(output);
+                            output.regIndex != reg && outputUsers != analyzedFunction.users.end() && outputUsers->second.size() == 1)
+                            pending.push_back(output);
+                    }
+                }
+            }
+            return targets;
+        };
+        // the definitions a captured cell can grow by: phis, and writes whose value runs on into another of the register's
+        std::array<std::optional<std::vector<std::pair<int32_t, const LiftedInstruction *>>>, 256> cellGrowersCache;
+        const auto cellGrowers = [&](uint8_t reg) -> const std::vector<std::pair<int32_t, const LiftedInstruction *>> & {
+            auto &growers = cellGrowersCache[reg];
+            if (!growers) {
+                growers.emplace();
+                for (const auto &[version, definition] : registerDefinitions(reg))
+                    if (definition->operation == LiftedOperation::PHI || !feedTargets(reg, version).empty())
+                        growers->emplace_back(version, definition);
+            }
+            return *growers;
+        };
+        // a register's definitions by position, each with its place in the definition map's order
+        std::array<std::optional<std::vector<std::pair<int32_t, size_t>>>, 256> definitionsByPositionCache;
+        const auto definitionsByPosition = [&](uint8_t reg) -> const std::vector<std::pair<int32_t, size_t>> & {
+            auto &ordered = definitionsByPositionCache[reg];
+            if (!ordered) {
+                ordered.emplace();
+                const auto &definitions = registerDefinitions(reg);
+                for (size_t at = 0; at < definitions.size(); ++at)
+                    ordered->emplace_back(definitions[at].second->instructionIndex, at);
+                std::ranges::sort(*ordered);
+            }
+            return *ordered;
+        };
+        // a by-reference captured local's values: the captured version, its register's writes until the CLOSEUPVALS ending its scope, and phis of those
+        const auto referenceCapturedVersions = [&](uint8_t reg, int32_t capturedVersion, int32_t captureIndex, size_t capturesEnd) {
+            const auto &definitions = registerDefinitions(reg);
             auto closeIndex = static_cast<int32_t>(instrs.size());
             for (const auto &[index, lowest] : analyzedFunction.lpLiftedFunction->upvalueCloses)
                 if (index >= static_cast<int32_t>(capturesEnd) && lowest <= reg && !ClosesBeforeReturn(index, captureIndex)) {
@@ -2047,10 +2109,19 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 return after != spans.begin() && index < std::prev(after)->second;
             };
             boost::unordered_flat_set<int32_t> versions{capturedVersion};
-            for (const auto &[version, definition] : definitions)
-                if (definition->operation != LiftedOperation::PHI && definition->instructionIndex > captureIndex &&
-                    (definition->instructionIndex < closeIndex || reached(definition->instructionIndex)))
-                    versions.insert(version);
+            {
+                // past both the close and every reached range nothing joins the cell
+                const int32_t bound = (std::max)(closeIndex, spans.empty() ? closeIndex : spans.back().second);
+                const auto &ordered = definitionsByPosition(reg);
+                std::vector<size_t> picked;
+                for (auto at = std::ranges::upper_bound(ordered, std::pair{captureIndex, std::numeric_limits<size_t>::max()}); at != ordered.end() && at->first < bound; ++at)
+                    if (const auto *definition = definitions[at->second].second;
+                        definition->operation != LiftedOperation::PHI && (at->first < closeIndex || reached(at->first)))
+                        picked.push_back(at->second);
+                std::ranges::sort(picked);
+                for (const size_t at : picked)
+                    versions.insert(definitions[at].first);
+            }
             // a loop header ahead of the capture whose back edge leaves after the close merges a later iteration's cell
             const auto pastClose = [&](const LiftedInstruction *phi) {
                 const int32_t owner = DefinitionBlock(phi);
@@ -2062,9 +2133,10 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 const auto *latch = analyzedFunction.basicBlocks[*header.loopLatch].lpTail;
                 return latch && latch->instructionIndex >= closeIndex;
             };
+            const auto &growers = cellGrowers(reg);
             for (bool grew = true; grew;) {
                 grew = false;
-                for (const auto &[version, definition] : definitions)
+                for (const auto &[version, definition] : growers)
                     if (definition->operation == LiftedOperation::PHI && !versions.contains(version) && !pastClose(definition) &&
                         std::any_of(definition->operands.begin() + 1, definition->operands.end(), [&](const LiftedOperand &input) {
                             return versions.contains(input.ssaVersion);
@@ -2076,35 +2148,13 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             // has to be recognized as part of the captured local too.
             // `t -= b; t = (t * 7) % m` ahead of the capture reaches the cell's write only through temporaries
             const auto feedsCell = [&](int32_t version) {
-                std::vector<SSARef> pending{SSARef{reg, version}};
-                for (int steps = 0; !pending.empty() && steps < 32; ++steps) {
-                    const SSARef current = pending.back();
-                    pending.pop_back();
-                    const auto users = analyzedFunction.users.find(current);
-                    if (users == analyzedFunction.users.end())
-                        continue;
-                    for (const auto *user : users->second) {
-                        if (user->operation == LiftedOperation::PHI)
-                            continue;
-                        const auto outputs = m_defsByInstruction.find(user);
-                        if (outputs == m_defsByInstruction.end())
-                            continue;
-                        for (const SSARef &output : outputs->second) {
-                            if (output.regIndex == reg && versions.contains(output.version))
-                                return true;
-                            // a value read more than once is a local of its own, not a temporary of the write
-                            if (const auto outputUsers = analyzedFunction.users.find(output);
-                                output.regIndex != reg && outputUsers != analyzedFunction.users.end() && outputUsers->second.size() == 1)
-                                pending.push_back(output);
-                        }
-                    }
-                }
-                return false;
+                const auto &targets = feedTargets(reg, version);
+                return std::ranges::any_of(targets, [&](int32_t target) { return versions.contains(target); });
             };
             // nested merges (an `if` inside an `if`) chain phis, so their inputs expand to a fixpoint
             for (bool grew = true; grew;) {
                 grew = false;
-                for (const auto &[version, definition] : definitions) {
+                for (const auto &[version, definition] : growers) {
                     if (definition->operation == LiftedOperation::PHI && versions.contains(version) && !pastClose(definition))
                         for (size_t i = 1; i < definition->operands.size(); ++i)
                             if (definition->operands[i].type == LiftedOperandType::Register)
@@ -2189,8 +2239,9 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             // entry value opened it
                             // (at O0 the write reads that merge only through temporaries, so the merge is found by its back-edge input)
                             if (const auto *captured = analyzedFunction.GetDefinition(cap.operands[1]); captured && captured->operation != LiftedOperation::PHI)
-                                for (const auto &[mergeRef, merge] : analyzedFunction.definitionMap) {
-                                    if (mergeRef.regIndex != reg || !merge || merge->operation != LiftedOperation::PHI || !capturedVersions.contains(mergeRef.version))
+                                for (const auto &[mergeVersion, merge] : registerDefinitions(reg)) {
+                                    const SSARef mergeRef{reg, mergeVersion};
+                                    if (merge->operation != LiftedOperation::PHI || !capturedVersions.contains(mergeRef.version))
                                         continue;
                                     // at O0 the merge reaches the write through single-use temporaries
                                     const auto readsMerge = [&] {
@@ -2292,9 +2343,9 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             }
                             for (bool grew = true; grew;) {
                                 grew = false;
-                                for (const auto &[startRef, startDef] : analyzedFunction.definitionMap) {
-                                    if (startRef.regIndex != reg || !startDef || startDef->operation != LiftedOperation::PHI ||
-                                        !starts.contains(startRef.version))
+                                for (const auto &[startVersion, startDef] : registerDefinitions(reg)) {
+                                    const SSARef startRef{reg, startVersion};
+                                    if (startDef->operation != LiftedOperation::PHI || !starts.contains(startRef.version))
                                         continue;
                                     const int32_t owner = DefinitionBlock(startDef);
                                     const int32_t headIndex = owner >= 0 && analyzedFunction.basicBlocks[owner].lpHead
@@ -2378,10 +2429,9 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             for (const auto &local : analyzedFunction.lpLiftedFunction->lpDeserialized->locvars)
                                 if (local.reg == cap.operands[1].value.reg && local.startpc <= static_cast<int32_t>(capturesEnd) &&
                                     cap.instructionIndex < local.endpc)
-                                    for (const auto &[ref, definition] : analyzedFunction.definitionMap)
-                                        if (ref.regIndex == local.reg && definition && local.startpc <= definition->instructionIndex &&
-                                            definition->instructionIndex < local.endpc)
-                                            analyzedFunction.ssaOverrides.Set(ref, name);
+                                    for (const auto &[version, definition] : registerDefinitions(static_cast<uint8_t>(local.reg)))
+                                        if (local.startpc <= definition->instructionIndex && definition->instructionIndex < local.endpc)
+                                            analyzedFunction.ssaOverrides.Set(SSARef{static_cast<uint8_t>(local.reg), version}, name);
                         // with no debug range covering it, a later write to the cell would otherwise open a new local
                         if (mode == 1)
                             for (const int32_t version : capturedVersions)
