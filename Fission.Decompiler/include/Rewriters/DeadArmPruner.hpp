@@ -405,7 +405,13 @@ class DeadArmPruner {
     // tables whose dead field stores were swept: no compiler folds a table it writes
     mutable boost::unordered_flat_set<std::string> m_fieldWritten;
     // closures a forward run built: what they capture may change behind the run's back
-    mutable std::vector<std::shared_ptr<Statement>> *m_runClosures = nullptr;
+    struct RunClosures {
+        std::vector<std::shared_ptr<Statement>> statements;
+        // per statement, what the functions it builds mention; nullopt when they may mention any name
+        std::vector<std::optional<DeclarationHoister::NameSet>> names;
+        boost::unordered_flat_set<const Statement *> seen;
+    };
+    mutable RunClosures *m_runClosures = nullptr;
     // the mentions of the outermost simulation in progress; a simulation never rewrites a statement it reads
     mutable DeclarationHoister::MentionCache *m_mentions = nullptr;
     // what finished statements mention, for the whole run; a statement is forgotten when the walk reaches it
@@ -529,7 +535,7 @@ class DeadArmPruner {
         if (m_anchor && *m_anchor == name)
             return true;
         return m_straight && Uncaptured(*m_straight, m_straight->size(), name) &&
-               (!m_runClosures || std::ranges::none_of(*m_runClosures, [&](const auto &closure) { return ClosureMentions(closure, name); }));
+               (!m_runClosures || std::ranges::none_of(m_runClosures->names, [&](const auto &names) { return !names || names->contains(name); }));
     }
 
     // whether the local a store to `name` at `straight[at]` reaches is one no closure holds
@@ -637,8 +643,10 @@ class DeadArmPruner {
                 ok = false;
                 break;
             }
-            if (m_runClosures && closure)
-                m_runClosures->push_back(raw);
+            if (m_runClosures && closure && m_runClosures->seen.insert(raw.get()).second) {
+                m_runClosures->statements.push_back(raw);
+                m_runClosures->names.push_back(ClosureNames(raw));
+            }
             const auto wrapped = NodeCast<ExpressionStatementNode>(raw);
             const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : raw;
             switch (subject->nodeKind) {
@@ -1101,7 +1109,7 @@ class DeadArmPruner {
             auto *outerEnv = std::exchange(m_env, &env);
             m_tables = &seeded;
             const bool outerExact = std::exchange(m_exact, true);
-            std::vector<std::shared_ptr<Statement>> closures;
+            RunClosures closures;
             auto *outerClosures = std::exchange(m_runClosures, &closures);
             auto *outerLost = std::exchange(m_lost, nullptr);
             const auto *outerAnchor = std::exchange(m_anchor, write ? &name : nullptr);
@@ -1995,8 +2003,8 @@ class DeadArmPruner {
             const auto *binding = Find(*name);
             if (binding && binding->value)
                 return binding->value;
-            if (!m_straight || (m_runClosures && std::ranges::any_of(*m_runClosures, [&](const auto &closure) {
-                                    return DeclarationHoister::Mentions(closure, *name);
+            if (!m_straight || (m_runClosures && std::ranges::any_of(m_runClosures->statements, [&](const auto &closure) {
+                                    return m_mentions ? m_mentions->Mentions(closure, *name) : DeclarationHoister::Mentions(closure, *name);
                                 })))
                 return std::nullopt;
             // what the block stored before a forward run began knows nothing of the run's own state
@@ -3095,6 +3103,39 @@ class DeadArmPruner {
             found = found || std::ranges::any_of(nested, [&](const std::shared_ptr<Statement> &inner) { return ClosureMentions(inner, name); });
         });
         return found;
+    }
+
+    // the names `ClosureMentions` holds for; nullopt when a function `statement` builds may mention any name
+    static std::optional<DeclarationHoister::NameSet> ClosureNames(const std::shared_ptr<Statement> &statement) {
+        DeclarationHoister::NameSet names;
+        bool any = false;
+        const std::function<void(const std::shared_ptr<Statement> &)> walk = [&](const std::shared_ptr<Statement> &at) {
+            if (!at)
+                return;
+            const std::function<void(const std::shared_ptr<Expression> &)> visit = [&](const std::shared_ptr<Expression> &expression) {
+                if (!expression || any)
+                    return;
+                if (const auto function = NodeCast<FunctionDeclarationNode>(expression); function && function->lpFunctionBody) {
+                    for (const auto &inner : function->lpFunctionBody->body)
+                        if (inner) {
+                            if (const auto mentioned = DeclarationHoister::MentionedNames(inner))
+                                names.insert(mentioned->begin(), mentioned->end());
+                            else
+                                any = true;
+                        }
+                    return;
+                }
+                ForEachSubExpression(expression, visit);
+            };
+            ForEachStatementExpression(at, visit);
+            if (const auto expression = AsExpression(at))
+                visit(expression);
+            ForEachChildBlock(at, [&](std::vector<std::shared_ptr<Statement>> &nested) { std::ranges::for_each(nested, walk); });
+        };
+        walk(statement);
+        if (any)
+            return std::nullopt;
+        return names;
     }
 
     // a function `statement` builds may store into `name` when it is called
