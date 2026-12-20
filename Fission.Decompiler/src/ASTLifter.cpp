@@ -7398,9 +7398,27 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
         if (m_currentFunction->UseCount(ref) != 0 || m_currentFunction->IsConsumedByPhi(output) || m_referenceCapturedValues.contains(ref) ||
             m_capturedVariableWrites.contains(ref))
             return false;
+        const auto *function = m_currentFunction->lpLiftedFunction->lpDeserialized;
+        if (m_nestedProtosOf != function) {
+            m_nestedProtosOf = function;
+            m_nestedProtos.clear();
+            std::vector<const DeserializedFunction *> below;
+            for (const auto *child : function->subfunctions)
+                if (child)
+                    below.push_back(child);
+            while (!below.empty()) {
+                const auto *at = below.back();
+                below.pop_back();
+                for (const auto *child : at->subfunctions)
+                    if (child && m_nestedProtos.insert(child).second)
+                        below.push_back(child);
+            }
+        }
+        if (proto && !m_nestedProtos.contains(proto))
+            return false;
         boost::unordered_flat_set<const DeserializedFunction *> seen;
         std::vector<const DeserializedFunction *> pending;
-        for (const auto *child : m_currentFunction->lpLiftedFunction->lpDeserialized->subfunctions)
+        for (const auto *child : function->subfunctions)
             if (child && child != proto && seen.insert(child).second)
                 pending.push_back(child);
         while (!pending.empty()) {
