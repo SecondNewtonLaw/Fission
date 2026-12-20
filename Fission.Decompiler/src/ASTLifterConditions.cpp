@@ -2115,20 +2115,24 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                    return inst.operation == LiftedOperation::NOP || inst.operation == LiftedOperation::RETURN;
                });
     };
-    std::vector<uint8_t> reachable(blocks.size(), 0);
-    if (!blocks.empty()) {
-        std::vector<uint32_t> stack{blocks.front().dwBlockId};
-        reachable[stack.front()] = 1;
-        while (!stack.empty()) {
-            const uint32_t id = stack.back();
-            stack.pop_back();
-            for (const uint32_t succ : blocks[id].successors)
-                if (succ < blocks.size() && !reachable[succ]) {
-                    reachable[succ] = 1;
-                    stack.push_back(succ);
-                }
+    if (m_entryReachableOf != m_currentFunction || m_entryReachable.size() != blocks.size()) {
+        m_entryReachableOf = m_currentFunction;
+        m_entryReachable.assign(blocks.size(), 0);
+        if (!blocks.empty()) {
+            std::vector<uint32_t> stack{blocks.front().dwBlockId};
+            m_entryReachable[stack.front()] = 1;
+            while (!stack.empty()) {
+                const uint32_t id = stack.back();
+                stack.pop_back();
+                for (const uint32_t succ : blocks[id].successors)
+                    if (succ < blocks.size() && !m_entryReachable[succ]) {
+                        m_entryReachable[succ] = 1;
+                        stack.push_back(succ);
+                    }
+            }
         }
     }
+    const auto &reachable = m_entryReachable;
     for (const auto id : headers)
         if (id != headerId && !termEntryOf.contains(id))
             for (const auto pred : blocks[id].predecessors)

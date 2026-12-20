@@ -613,6 +613,9 @@ struct ASTLifterFunctionState {
     InstructionMap<bool> m_shouldInlineMemo;
     InstructionMap<uint8_t> m_inlineBinaryDepth;
     InstructionMap<bool> m_constructorElementMemo;
+    // which blocks the function's entry reaches, for the function it was worked out for
+    std::vector<uint8_t> m_entryReachable;
+    const AnalyzedFunction *m_entryReachableOf = nullptr;
     boost::unordered_flat_map<const LiftedInstruction *, boost::unordered_flat_set<int32_t>> m_unrolledStoreLines;
     InstructionSet m_shouldInlineActive;
     // nesting of ShouldInline's worklists; past a small depth a nested query reports its dependency
