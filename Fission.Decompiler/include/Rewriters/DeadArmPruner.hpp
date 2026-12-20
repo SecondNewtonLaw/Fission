@@ -353,7 +353,7 @@ class DeadArmPruner {
         std::optional<Constant> stored;
         for (auto it = straight->rbegin(); it != straight->rend(); ++it) {
             const auto &statement = *it;
-            if (!statement || !DeclarationHoister::Mentions(statement, name))
+            if (!statement || !m_walked.Mentions(statement, name))
                 continue;
             const auto &facts = FactsOf(statement);
             const auto declaration = NodeCast<VariableDeclarationNode>(statement);
@@ -425,7 +425,7 @@ class DeadArmPruner {
         bool closure = false;
         std::vector<std::string> writes;
     };
-    mutable std::unordered_map<const Statement *, StatementFacts> m_facts;
+    mutable boost::unordered_node_map<const Statement *, StatementFacts> m_facts;
     const StatementFacts &FactsOf(const std::shared_ptr<Statement> &statement) const {
         auto [it, fresh] = m_facts.try_emplace(statement.get());
         if (fresh) {
@@ -571,7 +571,12 @@ class DeadArmPruner {
 
     // runs `statements` forward over `env`, running out numeric loops whose range is known; false when control may leave
     // the run (a return, a break, a value-dependent loop exit) or the budget runs out. A scoped run drops its own locals.
-    bool Simulate(std::span<const std::shared_ptr<Statement>> statements, Env &env, int &budget, const bool scoped = true) const {
+    // a run for one local's value ends once that local is unknown and no statement left may write it
+    struct Settle {
+        const std::string *name;
+        size_t lastWriter;
+    };
+    bool Simulate(std::span<const std::shared_ptr<Statement>> statements, Env &env, int &budget, const bool scoped = true, Settle *settle = nullptr) const {
         const Past past{m_past};
         DeclarationHoister::MentionCache ownMentions;
         auto *const outerMentions = m_mentions;
@@ -634,6 +639,12 @@ class DeadArmPruner {
         };
         bool ok = true;
         for (const auto &raw : statements) {
+            if (settle && static_cast<size_t>(&raw - statements.data()) > settle->lastWriter && !tables.contains(*settle->name)) {
+                if (const auto held = env.find(*settle->name); held == env.end() || !held->second) {
+                    ok = false;
+                    break;
+                }
+            }
             if (!raw)
                 continue;
             const bool closure = m_forwardDepth ? FactsOf(raw).closure : HasNestedClosure(raw);
@@ -1113,7 +1124,14 @@ class DeadArmPruner {
             auto *outerClosures = std::exchange(m_runClosures, &closures);
             auto *outerLost = std::exchange(m_lost, nullptr);
             const auto *outerAnchor = std::exchange(m_anchor, write ? &name : nullptr);
-            const bool ok = Simulate(std::span(straight).subspan(index), env, budget, false);
+            const auto run = std::span(straight).subspan(index);
+            Settle settle{&name, 0};
+            for (size_t at = run.size(); at-- > 0;)
+                if (run[at] && (DeclaresName(run[at], name) || std::ranges::contains(FactsOf(run[at]).writes, name))) {
+                    settle.lastWriter = at;
+                    break;
+                }
+            const bool ok = Simulate(run, env, budget, false, &settle);
             m_anchor = outerAnchor;
             m_lost = outerLost;
             m_runClosures = outerClosures;
@@ -2411,7 +2429,7 @@ class DeadArmPruner {
             return nullptr;
         for (auto it = m_straight->rbegin(); it != m_straight->rend(); ++it) {
             const auto &statement = *it;
-            if (!statement || !DeclarationHoister::Mentions(statement, name))
+            if (!statement || !m_walked.Mentions(statement, name))
                 continue;
             if (origin && HoldsExpression(statement, origin))
                 continue;
