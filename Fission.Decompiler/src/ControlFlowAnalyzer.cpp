@@ -12,6 +12,7 @@
 
 #include <array>
 #include <bitset>
+#include <boost/container/flat_map.hpp>
 #include <boost/container/small_vector.hpp>
 #include <cmath>
 #include <deque>
@@ -3778,11 +3779,12 @@ struct FoldTableShape;
 // a register's value as constant folding knows it; a table is one no other register or call can reach
 struct FoldValue {
     // Falsy, Truthy and Range (numbers in [number, upper]) are what a join of differing values still knows; only tests read them
-    enum class Kind { Nil, Bool, Number, String, Table, Falsy, Truthy, Range } kind;
+    enum class Kind : uint8_t { Nil, Bool, Number, String, Table, Falsy, Truthy, Range } kind;
     bool boolean = false;
     double number = 0;
     const std::string *text = nullptr;
-    std::shared_ptr<const FoldTableShape> table{};
+    // owned by the fold that made it, which outlives every value it hands out
+    const FoldTableShape *table = nullptr;
     double upper = 0;
     enum class Special : uint8_t { None, NaN, PosInf, NegInf } special = Special::None;
     bool Truthy() const { return kind != Kind::Nil && kind != Kind::Falsy && (kind != Kind::Bool || boolean); }
@@ -4076,8 +4078,24 @@ bool ControlFlowAnalyzer::FoldConstantBranches(AnalyzedFunction &func, bool &thr
 
 bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool &threaded) {
     using Value = FoldValue;
-    using State = boost::unordered_flat_map<uint8_t, Value>;
+    using State = boost::container::flat_map<uint8_t, Value>;
+    const auto eraseIf = [](State &state, auto &&pred) {
+        auto sequence = state.extract_sequence();
+        size_t kept = 0;
+        for (size_t at = 0; at < sequence.size(); ++at)
+            if (!pred(sequence[at])) {
+                if (kept != at)
+                    sequence[kept] = std::move(sequence[at]);
+                ++kept;
+            }
+        const size_t erased = sequence.size() - kept;
+        sequence.resize(kept);
+        state.adopt_sequence(boost::container::ordered_unique_range, std::move(sequence));
+        return erased;
+    };
     auto &blocks = func.basicBlocks;
+    std::deque<FoldTableShape> shapes;
+    const auto newShape = [&shapes](FoldTableShape shape = {}) { return &shapes.emplace_back(std::move(shape)); };
     if (blocks.empty())
         return false;
 
@@ -4415,7 +4433,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
     std::array<std::optional<Value>, 256> fixed;
     {
         std::array<boost::container::small_vector<const LiftedInstruction *, 2>, 256> writers;
-        std::array<std::shared_ptr<FoldTableShape>, 256> tableShapes{};
+        std::array<FoldTableShape *, 256> tableShapes{};
         boost::container::small_vector<uint8_t, 4> written;
         // a multret call's open SSA range covers guard registers restored after it; only its own results are writes here
         const auto collectWriters = [](const LiftedInstruction &instruction, boost::container::small_vector<uint8_t, 4> &out) {
@@ -4457,7 +4475,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             if (writers[reg].size() == 1 && writers[reg][0]->operation == LiftedOperation::NEWTABLE && writers[reg][0]->operands.size() >= 1 &&
                 writers[reg][0]->operands[0].type == LiftedOperandType::Register && writers[reg][0]->operands[0].value.reg == reg) {
                 tables.set(reg);
-                tableShapes[reg] = std::make_shared<FoldTableShape>();
+                tableShapes[reg] = newShape();
             }
         // only a fresh table nothing mutates or hands out keeps its known shape
         for (const auto &block : blocks) {
@@ -4969,9 +4987,9 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 state.erase(ops[index].value.reg);
         }
         const auto reshape = [&](uint8_t reg, auto &&edit) {
-            auto shape = std::make_shared<FoldTableShape>(*state[reg].table);
+            auto *shape = newShape(*state[reg].table);
             if (edit(*shape))
-                state[reg].table = std::move(shape);
+                state[reg].table = shape;
             else
                 state.erase(reg);
         };
@@ -5089,7 +5107,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 result = FoldNegate(*value);
             break;
         case LiftedOperation::NEWTABLE:
-            result = Value{Value::Kind::Table, false, 0, nullptr, std::make_shared<FoldTableShape>()};
+            result = Value{Value::Kind::Table, false, 0, nullptr, newShape()};
             break;
         case LiftedOperation::DUPTABLE: {
             // the template's keys start nil unless the constant carries their values
@@ -5097,7 +5115,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             const auto *layout = k >= 0 && static_cast<size_t>(k) < pool->size() ? std::get_if<LuauTable>(&(*pool)[k].constantData) : nullptr;
             if (!layout)
                 break;
-            auto shape = std::make_shared<FoldTableShape>();
+            auto *shape = newShape();
             bool known = true;
             for (size_t i = 0; i < layout->valueConstantIndices.size() && known; ++i) {
                 const int32_t valueIndex = layout->valueConstantIndices[i];
@@ -5113,7 +5131,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             if (!known)
                 break;
             std::ranges::sort(shape->fields, {}, &std::pair<std::string, FoldValue>::first);
-            result = Value{Value::Kind::Table, false, 0, nullptr, std::move(shape)};
+            result = Value{Value::Kind::Table, false, 0, nullptr, shape};
             break;
         }
         case LiftedOperation::LENGTH:
@@ -5197,7 +5215,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             if (!ops.empty() && ops[0].type == LiftedOperandType::Register) {
                 const uint8_t base = ops[0].value.reg;
                 const auto outlined = operation == LiftedOperation::NAMECALL ? std::nullopt : callClosure(inst, state);
-                boost::unordered::erase_if(state, [&](const auto &entry) { return entry.first >= base || (!outlined && cells.test(entry.first)); });
+                eraseIf(state, [&](const auto &entry) { return entry.first >= base || (!outlined && cells.test(entry.first)); });
                 if (outlined)
                     state[base] = *outlined;
                 return;
@@ -5209,7 +5227,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             // a numeric loop touches only its limit, step and index
             if (!ops.empty() && ops[0].type == LiftedOperandType::Register) {
                 const uint8_t base = ops[0].value.reg;
-                boost::unordered::erase_if(state, [&](const auto &entry) { return entry.first >= base && entry.first <= base + 2; });
+                eraseIf(state, [&](const auto &entry) { return entry.first >= base && entry.first <= base + 2; });
                 return;
             }
             state.clear();
@@ -5221,7 +5239,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             // the iteration calls its generator or __iter, which reach only the loop's own registers and the cells
             if (!ops.empty() && ops[0].type == LiftedOperandType::Register) {
                 const uint8_t base = ops[0].value.reg;
-                boost::unordered::erase_if(state, [&](const auto &entry) { return entry.first >= base || cells.test(entry.first); });
+                eraseIf(state, [&](const auto &entry) { return entry.first >= base || cells.test(entry.first); });
                 return;
             }
             state.clear();
@@ -5819,8 +5837,12 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 target = edge;
                 changed = true;
             } else {
-                changed = boost::unordered::erase_if(*target, [&](auto &entry) {
-                    const auto it = edge.find(entry.first);
+                // both run in register order, so one pass over each pairs them up
+                auto cursor = edge.begin();
+                changed = eraseIf(*target, [&](auto &entry) {
+                    while (cursor != edge.end() && cursor->first < entry.first)
+                        ++cursor;
+                    const auto it = cursor != edge.end() && cursor->first == entry.first ? cursor : edge.end();
                     if (it == edge.end())
                         return true;
                     if (it->second == entry.second)
