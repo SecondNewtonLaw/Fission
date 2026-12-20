@@ -151,7 +151,10 @@ class ASTRewriter {
                 m_functionStack.pop_back();
                 continue;
             }
-            ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { RewriteExpression(expr); });
+            ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) {
+                if (MayHoldFunction(expr))
+                    RewriteExpression(expr);
+            });
             const auto repeat = stmt && stmt->nodeKind == ASTNodeKind::RepeatStatement ? std::static_pointer_cast<RepeatStatementNode>(stmt) : nullptr;
             const bool loop = IsLoopStatement(stmt);
             ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
@@ -190,6 +193,15 @@ class ASTRewriter {
             RewriteBlock(fn->lpFunctionBody->body);
             m_functionStack.pop_back();
         } else
-            ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { RewriteExpression(child); });
+            ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) {
+                if (MayHoldFunction(child))
+                    RewriteExpression(child);
+            });
+    }
+
+    // names and scalar literals hold no expression, so no function body either
+    static bool MayHoldFunction(const std::shared_ptr<Expression> &expr) {
+        return expr && expr->nodeKind != ASTNodeKind::IdentifierExpression &&
+               (expr->nodeKind != ASTNodeKind::LiteralValue || static_cast<const LiteralNode *>(expr.get())->bIsTableLiteral);
     }
 };
