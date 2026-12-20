@@ -391,3 +391,25 @@ TEST_CASE("Types: a parameter passed on is typed once the function it reaches is
     CHECK(ContainsRegex(out, std::regex(R"(function\s+\w+\(\w+\s*:\s*number\s*,\s*\w+\s*:\s*string\))")));
     CHECK(ContainsRegex(out, std::regex(R"(local function \w+\(\w+\s*:\s*number\s*,\s*\w+\s*:\s*string\))")));
 }
+
+TEST_CASE("Types: a bare local only ever given tables is typed as a table and one given anything else is not", "[Decompiler][Types][Integration]") {
+    const auto out = DecompileTyped(R"(
+        local function build(n)
+            local list
+            local other
+            if n > 0 then
+                list = {}
+                other = {}
+            else
+                list = {n}
+                other = n
+            end
+            list[1] = n
+            print(#list, other)
+        end
+        build(2)
+        build(-1)
+    )");
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"(local \w+\s*:\s*\{ any \}\s*\n\s*local \w+\s*\n)")));
+}

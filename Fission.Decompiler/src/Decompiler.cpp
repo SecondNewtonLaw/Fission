@@ -1059,22 +1059,24 @@ static void CollectCallFactsFromStatements(
     }
 }
 
-// whether every store to `name` in `stmts` (outside closures) puts a table constructor there, and one does
-static bool OnlyTablesStored(const std::vector<std::shared_ptr<Statement>> &stmts, const std::string &name) {
-    bool stored = false, other = false;
+// per name, the last of `stmts` that (outside closures) stores a table constructor into it, and the last that stores anything else
+using LastStores = boost::unordered_flat_map<std::string, std::pair<std::ptrdiff_t, std::ptrdiff_t>>;
+static LastStores LastStoresIn(const std::vector<std::shared_ptr<Statement>> &stmts) {
+    LastStores last;
+    std::ptrdiff_t at = 0;
     const std::function<void(const std::vector<std::shared_ptr<Statement>> &)> walk = [&](const std::vector<std::shared_ptr<Statement>> &body) {
         for (const auto &stmt : body) {
-            if (const auto assignment = NodeCast<AssignmentStatementNode>(stmt); assignment && GetSimpleIdentifierName(assignment->left) == name) {
-                if (AsLiteral<TableLiteralNode>(assignment->right))
-                    stored = true;
-                else
-                    other = true;
-            }
+            if (const auto assignment = NodeCast<AssignmentStatementNode>(stmt))
+                if (const auto name = GetSimpleIdentifierName(assignment->left)) {
+                    auto &[table, other] = last.try_emplace(*name, -1, -1).first->second;
+                    (AsLiteral<TableLiteralNode>(assignment->right) ? table : other) = at;
+                }
             ForEachChildBlock(stmt, walk);
         }
     };
-    walk(stmts);
-    return stored && !other;
+    for (; at < static_cast<std::ptrdiff_t>(stmts.size()); ++at)
+        walk({stmts[static_cast<size_t>(at)]});
+    return last;
 }
 
 static VariableTypes EnterLocalScope(const FunctionDeclarationNode &fn, const VariableTypes &outer) {
@@ -1146,6 +1148,14 @@ static void AnnotateFunctionExpressions(const std::shared_ptr<Expression> &expr,
 }
 
 static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &stmts, const FunctionReturnTypes &returns, VariableTypes scope) {
+    std::optional<LastStores> stores;
+    // every store past the declaration puts a table constructor there, and one does
+    const auto onlyTablesStored = [&](size_t at, const std::string &name) {
+        if (!stores)
+            stores = LastStoresIn(stmts);
+        const auto found = stores->find(name);
+        return found != stores->end() && found->second.first > static_cast<std::ptrdiff_t>(at) && found->second.second <= static_cast<std::ptrdiff_t>(at);
+    };
     for (size_t at = 0; at < stmts.size(); ++at) {
         auto &stmt = stmts[at];
         if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
@@ -1156,7 +1166,7 @@ static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &s
         if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
             auto type = decl->type ? std::nullopt : InferExpressionType(decl->value, &scope, &returns);
             if (const auto name = GetSimpleIdentifierName(decl->identifier); !decl->type && (!decl->value || AsLiteral<NilLiteralNode>(decl->value)) && name &&
-                OnlyTablesStored({stmts.begin() + static_cast<std::ptrdiff_t>(at) + 1, stmts.end()}, *name))
+                onlyTablesStored(at, *name))
                 type = "{ any }";
             if (type && *type != "nil" && *type != "table")
                 decl->type = MakeTypeAnnotation(*type);
