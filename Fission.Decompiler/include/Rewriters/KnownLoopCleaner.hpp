@@ -172,6 +172,20 @@ class KnownLoopCleaner {
     uint32_t m_bindClock = 0;
     std::vector<uint32_t> m_bindFunctions;
     boost::unordered_flat_map<const void *, uint32_t> m_bindingOwner;
+    // each binding's declared name (none when it was bound under two), and while liveness runs, the names the function writes:
+    // a binding whose name it never writes is one no loop of it asks about
+    static constexpr uint32_t kNoName = std::numeric_limits<uint32_t>::max();
+    boost::unordered_flat_map<std::string, uint32_t> m_nameIds;
+    boost::unordered_flat_map<const void *, uint32_t> m_bindingNameIds;
+    std::vector<uint32_t> m_writtenStamp;
+    uint32_t m_liveEpoch = 0;
+    bool m_liveFiltering = false;
+    bool Tracked(const void *binding) const {
+        if (!m_liveFiltering)
+            return true;
+        const auto name = m_bindingNameIds.find(binding);
+        return name == m_bindingNameIds.end() || name->second >= m_writtenStamp.size() || m_writtenStamp[name->second] == m_liveEpoch;
+    }
     boost::unordered_flat_map<const FunctionDeclarationNode *, std::pair<uint32_t, uint32_t>> m_functionSpan;
     bool m_emitting = false;
     bool m_symbolic = false;
@@ -1347,6 +1361,9 @@ class KnownLoopCleaner {
     void BindName(const std::string &name, const void *binding, const std::shared_ptr<Expression> &declarationExpr = nullptr) {
         if (!name.empty() && binding) {
             NoteBinding(binding);
+            const auto id = m_nameIds.try_emplace(name, static_cast<uint32_t>(m_nameIds.size())).first->second;
+            if (const auto [known, fresh] = m_bindingNameIds.try_emplace(binding, id); !fresh && known->second != id)
+                known->second = kNoName;
             m_bindScopes.back()[name] = binding;
             if (declarationExpr)
                 m_exprBind[declarationExpr.get()] = binding;
@@ -1890,7 +1907,7 @@ class KnownLoopCleaner {
         if (!expression)
             return;
         if (expression->nodeKind == ASTNodeKind::IdentifierExpression) {
-            if (const auto binding = Bound(m_exprBind, expression))
+            if (const auto binding = Bound(m_exprBind, expression); binding && Tracked(binding))
                 out.insert(binding);
             return;
         }
@@ -1936,7 +1953,7 @@ class KnownLoopCleaner {
     void AddAllMappedExpr(const std::shared_ptr<Expression> &expression, LiveSet &out) const {
         if (!expression)
             return;
-        if (const auto binding = Bound(m_exprBind, expression))
+        if (const auto binding = Bound(m_exprBind, expression); binding && Tracked(binding))
             out.insert(binding);
         if (const auto function = NodeCast<FunctionDeclarationNode>(expression)) {
             if (function->lpFunctionBody)
@@ -1952,7 +1969,7 @@ class KnownLoopCleaner {
                 continue;
             ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { AddAllMappedExpr(expression, out); });
             if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
-                if (const auto binding = Bound(m_exprBind, declaration->identifier))
+                if (const auto binding = Bound(m_exprBind, declaration->identifier); binding && Tracked(binding))
                     out.insert(binding);
                 AddAllMappedExpr(declaration->value, out);
             }
@@ -2235,6 +2252,23 @@ class KnownLoopCleaner {
     void EnsureLiveAfterCache() {
         if (m_liveCacheReady && m_liveCacheRoot == m_functionRoot)
             return;
+        // liveness is per binding, so the analysis only follows those a loop's writes may name
+        m_writtenStamp.resize(m_nameIds.size(), 0);
+        ++m_liveEpoch;
+        if (m_functionRoot) {
+            std::unordered_set<std::string> written;
+            for (const auto &root : *m_functionRoot)
+                CollectWritesStatement(root, written, nullptr);
+            for (const auto &name : written)
+                if (const auto id = m_nameIds.find(name); id != m_nameIds.end())
+                    m_writtenStamp[id->second] = m_liveEpoch;
+        }
+        m_liveFiltering = true;
+        ComputeLiveAfter();
+        m_liveFiltering = false;
+    }
+
+    void ComputeLiveAfter() {
         ResetLiveCache();
         m_liveCacheRoot = m_functionRoot;
         m_liveCacheReady = true;
@@ -2246,8 +2280,9 @@ class KnownLoopCleaner {
         m_liveFallbackDepth = maxNesting > 32 ? 2 : 100000;
         m_liveFallback.clear();
         if (maxNesting > 32) {
-            const auto fallback = CollectReadBindings(nullptr);
-            m_liveFallback = LiveSet(fallback.begin(), fallback.end());
+            for (const auto *binding : CollectReadBindings(nullptr))
+                if (Tracked(binding))
+                    m_liveFallback.insert(binding);
         }
         if (m_functionRoot) {
             m_collectLiveAfter = true;
