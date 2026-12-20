@@ -373,7 +373,16 @@ do local a, b = pair(3); print(a, b) end
 print(a, b))LUA");
 }
 
-// RequireRenamer: path-style require(...) -> module leaf name
-
-// A path-style `require(A.B.Mod)` bound to an auto-named local is renamed to the
-// module's leaf name, and every reference follows.
+TEST_CASE("Naming: a require by string path names its local after the path even when captured", "[Decompiler][Naming][Regression]") {
+    const auto out = DecompileOrFail(R"LUA(local Abilities = require("./Bots/Abilities")
+local Economy = require("./Economy")
+local M = {}
+function M.economy() return Economy end
+print(Abilities, M.economy())
+return M.economy())LUA",
+                                     1, 1);
+    INFO(out);
+    CHECK(ContainsRegex(out, std::regex(R"(\bAbilities = require\("\./Bots/Abilities"\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(\bEconomy = require\("\./Economy"\))")));
+    CHECK_FALSE(Contains(out, "captured"));
+}

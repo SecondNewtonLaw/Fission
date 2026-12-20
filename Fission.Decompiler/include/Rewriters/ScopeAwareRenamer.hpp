@@ -71,6 +71,11 @@ class ScopeAwareRenamer {
 
     static void PruneStaleRenameComments(std::vector<std::shared_ptr<Statement>> &root) { PruneStaleRenameCommentsInScope(root, nullptr); }
 
+    // the lifter's name for a captured local with no debug name (`captured1_3_17`)
+    static bool IsCapturedPlaceholder(const std::string &s) {
+        return s.size() > 8 && s.starts_with("captured") && std::isdigit(static_cast<unsigned char>(s[8]));
+    }
+
     static bool IsBareIdentifier(const std::string &s) {
         if (s.empty())
             return false;

@@ -23,7 +23,7 @@ class RequireRenamer {
 
   private:
     static bool IsGeneratedName(const std::string &name) {
-        if (name.size() > 8 && name.rfind("captured", 0) == 0 && std::isdigit(static_cast<unsigned char>(name[8])))
+        if (ScopeAwareRenamer::IsCapturedPlaceholder(name))
             return true;
         if (name.size() < 2 || name[0] != 'v' || !std::isdigit(static_cast<unsigned char>(name[1])))
             return false;
@@ -47,11 +47,6 @@ class RequireRenamer {
         return id && id->identifier && (id->identifier->name == "require" || id->identifier->name == "import");
     }
 
-    static bool IsImportCallee(const std::shared_ptr<Expression> &callee) {
-        auto id = NodeCast<IdentifierExpressionNode>(callee);
-        return id && id->identifier && id->identifier->name == "import";
-    }
-
     // Last path component of a module string ("modules/RemoteSpy" -> "RemoteSpy").
     static std::string StringPathLeaf(const std::string &path) {
         std::string value = path;
@@ -67,15 +62,16 @@ class RequireRenamer {
         return ScopeAwareRenamer::IsBareIdentifier(value) ? value : std::string{};
     }
 
-    static std::string StringImportLeaf(const std::shared_ptr<CallExpressionNode> &call) {
-        if (!call || !IsImportCallee(call->callee) || call->arguments.size() != 1)
+    // `require("./Bots/Abilities")`, `import("modules/Foo")`
+    static std::string StringPathRequireLeaf(const std::shared_ptr<CallExpressionNode> &call) {
+        if (!call || !IsRequireCallee(call->callee) || call->arguments.size() != 1)
             return "";
         if (const auto literal = AsLiteral<StringLiteralNode>(call->arguments[0]))
             return StringPathLeaf(literal->value);
         return "";
     }
 
-    // The single `require(<path>)` arg must be a path (member/index chain), not a string literal.
+    // `require(script.Parent.Foo)`: the instance path's last key
     static std::string PathRequireLeaf(const std::shared_ptr<CallExpressionNode> &call) {
         if (!call || !IsRequireCallee(call->callee) || call->arguments.size() != 1)
             return "";
@@ -92,7 +88,7 @@ class RequireRenamer {
             candidates.emplace_back(identifier->identifier->name, leaf);
             return;
         }
-        if (const std::string leaf = StringImportLeaf(call); !leaf.empty() && IsGeneratedName(identifier->identifier->name))
+        if (const std::string leaf = StringPathRequireLeaf(call); !leaf.empty() && IsGeneratedName(identifier->identifier->name))
             candidates.emplace_back(identifier->identifier->name, leaf);
     }
 

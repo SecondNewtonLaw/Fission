@@ -23,6 +23,8 @@ class LengthCountRenamer {
 
   private:
     static bool IsAutoName(const std::string &s) {
+        if (ScopeAwareRenamer::IsCapturedPlaceholder(s))
+            return true;
         if (s.size() < 2 || s[0] != 'v' || !std::isdigit(static_cast<unsigned char>(s[1])))
             return false;
         size_t i = 1;
