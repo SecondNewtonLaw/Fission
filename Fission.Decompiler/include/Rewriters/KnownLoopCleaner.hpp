@@ -260,6 +260,60 @@ class KnownLoopCleaner {
         return copy;
     }
 
+    struct KnownValue {
+        size_t depth;
+        std::string name;
+        Value value;
+    };
+
+    static std::vector<KnownValue> KnownValues(const Scopes &scopes) {
+        std::vector<KnownValue> known;
+        for (size_t depth = 0; depth < scopes.size(); ++depth)
+            for (const auto &[name, slot] : scopes[depth])
+                if (slot.value)
+                    known.push_back({depth, name, *slot.value});
+        return known;
+    }
+
+    static std::vector<KnownValue> TakeKnownValues(Scopes &scopes) {
+        std::vector<KnownValue> known;
+        for (size_t depth = 0; depth < scopes.size(); ++depth)
+            for (auto &[name, slot] : scopes[depth])
+                if (slot.value) {
+                    known.push_back({depth, name, std::move(*slot.value)});
+                    slot.value.reset();
+                }
+        return known;
+    }
+
+    // Gives the known slots private copies of their values, as DeepCopyScopes would.
+    static void SeedKnownValues(Scopes &scopes, const std::vector<KnownValue> &known) {
+        std::unordered_map<const TableData *, std::shared_ptr<TableData>> seen;
+        for (const auto &entry : known) {
+            const auto found = scopes[entry.depth].find(entry.name);
+            if (found != scopes[entry.depth].end())
+                found->second.value = DeepCopyValue(entry.value, seen);
+        }
+    }
+
+    // Keeps a slot's value only where it matches `other`; the then arm's value wins.
+    static void MergeKnownValues(Scopes &scopes, const std::vector<KnownValue> &other, bool otherIsThen) {
+        boost::unordered_flat_map<std::pair<size_t, std::string_view>, const Value *, boost::hash<std::pair<size_t, std::string_view>>> index;
+        index.reserve(other.size());
+        for (const auto &entry : other)
+            index.emplace(std::pair<size_t, std::string_view>{entry.depth, entry.name}, &entry.value);
+        for (size_t depth = 0; depth < scopes.size(); ++depth)
+            for (auto &[name, slot] : scopes[depth]) {
+                if (!slot.value)
+                    continue;
+                const auto found = index.find(std::pair<size_t, std::string_view>{depth, name});
+                if (found == index.end() || !SameKnown(*found->second, *slot.value))
+                    slot.value.reset();
+                else if (otherIsThen)
+                    slot.value = *found->second;
+            }
+    }
+
     const Slot *FindConst(const Scopes &scopes, const std::string &name) const {
         for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope) {
             const auto found = scope->find(name);
@@ -521,16 +575,18 @@ class KnownLoopCleaner {
         return std::nullopt;
     }
 
+    static bool SameKnown(const Value &a, const Value &b) {
+        if (a.index() != b.index())
+            return false;
+        if (const auto *leftTable = std::get_if<std::shared_ptr<TableData>>(&a))
+            return *leftTable == std::get<std::shared_ptr<TableData>>(b);
+        return a == b;
+    }
+
     static bool SameValue(const std::optional<Value> &a, const std::optional<Value> &b) {
         if (a.has_value() != b.has_value())
             return false;
-        if (!a)
-            return true;
-        if (a->index() != b->index())
-            return false;
-        if (const auto *leftTable = std::get_if<std::shared_ptr<TableData>>(&*a))
-            return *leftTable == std::get<std::shared_ptr<TableData>>(*b);
-        return *a == *b;
+        return !a || SameKnown(*a, *b);
     }
 
     struct AssignmentResult {
@@ -2777,33 +2833,43 @@ class KnownLoopCleaner {
                 }
                 return flow;
             }
-            const Scopes before = DeepCopyScopes(m_scopes);
-            Scopes thenState = before;
-            Scopes elseState = before;
+            if (!branch->thenBranch && !branch->elseBranch) {
+                const Scopes snapshot = DeepCopyScopes(m_scopes);
+                MergeBranches(m_scopes, snapshot, snapshot);
+                out.push_back(std::move(statement));
+                return UnrollFlow::Next;
+            }
+            const auto original = KnownValues(m_scopes);
+            std::vector<KnownValue> thenValues;
             std::vector<std::shared_ptr<Statement>> thenOut;
             std::vector<std::shared_ptr<Statement>> elseOut;
             UnrollFlow thenFlow = UnrollFlow::Next;
             UnrollFlow elseFlow = UnrollFlow::Next;
             if (branch->thenBranch) {
-                m_scopes = DeepCopyScopes(before);
+                SeedKnownValues(m_scopes, original);
                 m_scopes.emplace_back();
                 thenFlow = TransformUnrolledBlock(branch->thenBranch->body, thenOut);
                 m_scopes.pop_back();
-                thenState = m_scopes;
+                if (branch->elseBranch)
+                    thenValues = TakeKnownValues(m_scopes);
             }
             if (branch->elseBranch) {
-                m_scopes = DeepCopyScopes(before);
+                SeedKnownValues(m_scopes, original);
                 m_scopes.emplace_back();
                 elseFlow = TransformUnrolledBlock(branch->elseBranch->body, elseOut);
                 m_scopes.pop_back();
-                elseState = m_scopes;
             }
-            m_scopes = before;
             if (thenFlow == UnrollFlow::Invalid || elseFlow == UnrollFlow::Invalid ||
                 (thenFlow == UnrollFlow::Break || thenFlow == UnrollFlow::Continue) ||
-                (elseFlow == UnrollFlow::Break || elseFlow == UnrollFlow::Continue))
+                (elseFlow == UnrollFlow::Break || elseFlow == UnrollFlow::Continue)) {
+                TakeKnownValues(m_scopes);
+                SeedKnownValues(m_scopes, original);
                 return UnrollFlow::Invalid;
-            MergeBranches(before, thenState, elseState);
+            }
+            if (branch->elseBranch)
+                MergeKnownValues(m_scopes, branch->thenBranch ? thenValues : original, true);
+            else
+                MergeKnownValues(m_scopes, original, false);
             if (branch->thenBranch)
                 branch->thenBranch->body = std::move(thenOut);
             if (branch->elseBranch)
@@ -4197,7 +4263,7 @@ class KnownLoopCleaner {
 
     void TransformFunction(FunctionDeclarationNode &function) {
         const auto *savedRoot = m_functionRoot;
-        const Scopes savedScopes = std::move(m_scopes);
+        Scopes savedScopes = std::move(m_scopes);
         const bool savedLiveFold = m_allowLiveLoopFold;
         m_allowLiveLoopFold = function.functionName.empty() || function.bAnonymousInSource || function.bAnonymousInline;
         m_scopes.clear();
@@ -4208,40 +4274,54 @@ class KnownLoopCleaner {
                 if (argument)
                     if (const auto *name = NameOf(argument->argumentName))
                         argumentNames.insert(*name);
+            struct CaptureUse {
+                std::shared_ptr<Identifier> identifier;
+                const void *binding = nullptr;
+            };
+            boost::unordered_flat_map<std::string_view, CaptureUse> uses;
+            for (const auto &captured : function.capturedNames)
+                if (!argumentNames.contains(captured))
+                    uses.try_emplace(captured);
+            size_t unbound = uses.size();
+            std::function<void(const std::shared_ptr<Statement> &)> scanStatement;
+            std::function<void(const std::shared_ptr<Expression> &)> scanExpression;
+            scanExpression = [&](const std::shared_ptr<Expression> &expression) {
+                if (!expression || unbound == 0)
+                    return;
+                if (const auto id = NodeCast<IdentifierExpressionNode>(expression); id && id->identifier) {
+                    if (const auto use = uses.find(id->identifier->name); use != uses.end()) {
+                        if (!use->second.binding) {
+                            use->second.identifier = id->identifier;
+                            if (const auto found = m_exprBind.find(expression.get()); found != m_exprBind.end() && found->second) {
+                                use->second.binding = found->second;
+                                --unbound;
+                            }
+                        }
+                        return;
+                    }
+                }
+                if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode)
+                    return;
+                ForEachSubExpression(expression, scanExpression);
+            };
+            scanStatement = [&](const std::shared_ptr<Statement> &inner) {
+                if (!inner || unbound == 0)
+                    return;
+                if (inner->nodeKind == ASTNodeKind::FunctionDeclarationNode)
+                    return;
+                ForEachStatementExpression(inner, scanExpression);
+                ForEachChildBlock(inner, [&](const std::vector<std::shared_ptr<Statement>> &nested) {
+                    for (const auto &child : nested)
+                        scanStatement(child);
+                });
+            };
+            for (const auto &inner : function.lpFunctionBody->body)
+                scanStatement(inner);
             for (const auto &captured : function.capturedNames) {
                 if (argumentNames.contains(captured) || m_scopes.back().contains(captured))
                     continue;
-                std::shared_ptr<Identifier> identifier;
-                const void *binding = nullptr;
-                std::function<void(const std::shared_ptr<Statement> &)> scanStatement;
-                std::function<void(const std::shared_ptr<Expression> &)> scanExpression;
-                scanExpression = [&](const std::shared_ptr<Expression> &expression) {
-                    if (!expression || (identifier && binding))
-                        return;
-                    if (const auto id = NodeCast<IdentifierExpressionNode>(expression); id && id->identifier && id->identifier->name == captured) {
-                        identifier = id->identifier;
-                        if (const auto found = m_exprBind.find(expression.get()); found != m_exprBind.end())
-                            binding = found->second;
-                        return;
-                    }
-                    if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode)
-                        return;
-                    ForEachSubExpression(expression, scanExpression);
-                };
-                scanStatement = [&](const std::shared_ptr<Statement> &inner) {
-                    if (!inner || (identifier && binding))
-                        return;
-                    if (inner->nodeKind == ASTNodeKind::FunctionDeclarationNode)
-                        return;
-                    ForEachStatementExpression(inner, scanExpression);
-                    ForEachChildBlock(inner, [&](const std::vector<std::shared_ptr<Statement>> &nested) {
-                        for (const auto &child : nested)
-                            scanStatement(child);
-                    });
-                };
-                for (const auto &inner : function.lpFunctionBody->body)
-                    scanStatement(inner);
-                m_scopes.back()[captured] = Slot{std::nullopt, identifier, binding};
+                const auto &use = uses.find(captured)->second;
+                m_scopes.back()[captured] = Slot{std::nullopt, use.identifier, use.binding};
             }
         }
         for (const auto &[_, argument] : function.argumentsNames)
@@ -4253,7 +4333,7 @@ class KnownLoopCleaner {
             m_functionRoot = &function.lpFunctionBody->body;
             TransformBlock(function.lpFunctionBody->body);
         }
-        m_scopes = savedScopes;
+        m_scopes = std::move(savedScopes);
         m_functionRoot = savedRoot;
         m_allowLiveLoopFold = savedLiveFold;
     }
@@ -4389,25 +4469,23 @@ class KnownLoopCleaner {
     }
 
     void MergeBranches(const Scopes &before, const Scopes &thenState, const Scopes &elseState) {
-        Scopes merged = DeepCopyScopes(before);
-        for (size_t depth = 0; depth < merged.size(); ++depth) {
-            for (auto &[name, slot] : merged[depth]) {
-                const auto findIn = [&](const Scopes &where) -> const Slot * {
+        static const std::optional<Value> kUnknown;
+        Scopes merged;
+        merged.reserve(before.size());
+        for (size_t depth = 0; depth < before.size(); ++depth) {
+            auto &scope = merged.emplace_back();
+            for (const auto &[name, slot] : before[depth]) {
+                const auto findIn = [&](const Scopes &where) -> const std::optional<Value> & {
                     if (depth < where.size()) {
                         const auto found = where[depth].find(name);
                         if (found != where[depth].end())
-                            return &found->second;
+                            return found->second.value;
                     }
-                    return nullptr;
+                    return kUnknown;
                 };
-                const auto *thenSlot = findIn(thenState);
-                const auto *elseSlot = findIn(elseState);
-                const std::optional<Value> l = thenSlot ? thenSlot->value : std::nullopt;
-                const std::optional<Value> r = elseSlot ? elseSlot->value : std::nullopt;
-                if (SameValue(l, r))
-                    slot.value = l;
-                else
-                    slot.value.reset();
+                const auto &l = findIn(thenState);
+                const auto &r = findIn(elseState);
+                scope.emplace(name, Slot{SameValue(l, r) ? l : std::nullopt, slot.id, slot.binding});
             }
         }
         m_scopes = std::move(merged);
@@ -4600,11 +4678,9 @@ class KnownLoopCleaner {
         InvalidateLiveCache();
                 const auto &arm = Truthy(*condition) ? branch->thenBranch : branch->elseBranch;
                 if (const auto block = arm) {
-                    const Scopes before = DeepCopyScopes(m_scopes);
                     m_scopes.emplace_back();
                     TransformBlock(block->body);
                     m_scopes.pop_back();
-                    (void)before;
                     if (!block->body.empty()) {
                         auto wrapped = Fission::MakeShared<BlockStatementNode>();
                         wrapped->body = std::move(block->body);
@@ -4614,26 +4690,31 @@ class KnownLoopCleaner {
                 }
                 return;
             }
-            const Scopes before = DeepCopyScopes(m_scopes);
-            Scopes thenState;
+            if (!branch->thenBranch && !branch->elseBranch) {
+                const Scopes snapshot = DeepCopyScopes(m_scopes);
+                MergeBranches(m_scopes, snapshot, snapshot);
+                out.push_back(std::move(statement));
+                return;
+            }
+            const auto original = KnownValues(m_scopes);
+            std::vector<KnownValue> thenValues;
             if (branch->thenBranch) {
-                m_scopes = DeepCopyScopes(before);
+                SeedKnownValues(m_scopes, original);
                 m_scopes.emplace_back();
                 TransformBlock(branch->thenBranch->body);
                 m_scopes.pop_back();
-                thenState = std::move(m_scopes);
-            } else {
-                thenState = before;
+                if (branch->elseBranch)
+                    thenValues = TakeKnownValues(m_scopes);
             }
-            Scopes elseState = before;
             if (branch->elseBranch) {
-                m_scopes = DeepCopyScopes(before);
+                SeedKnownValues(m_scopes, original);
                 m_scopes.emplace_back();
                 TransformBlock(branch->elseBranch->body);
                 m_scopes.pop_back();
-                elseState = std::move(m_scopes);
+                MergeKnownValues(m_scopes, branch->thenBranch ? thenValues : original, true);
+            } else {
+                MergeKnownValues(m_scopes, original, false);
             }
-            MergeBranches(before, thenState, elseState);
             out.push_back(std::move(statement));
             return;
         }
