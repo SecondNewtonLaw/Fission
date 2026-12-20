@@ -1151,6 +1151,12 @@ const ASTLifterFunctionState::OlderValues &ASTLifter::OlderValuesOf(uint8_t reg)
                 if (seenLoops.insert(loop).second)
                     older.loops.emplace_back(position, loop);
     }
+    if (!older.blocks.empty() && older.blocks.front().second >= 0) {
+        const auto &nest = m_loopsOfBlock[older.blocks.front().second];
+        while (older.uniformBlocks < older.blocks.size() && older.blocks[older.uniformBlocks].second >= 0 &&
+               m_loopsOfBlock[older.blocks[older.uniformBlocks].second] == nest)
+            ++older.uniformBlocks;
+    }
     return older;
 }
 
@@ -9165,14 +9171,26 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         bool reusedDeadLocal = !constructor && here >= 0 && (!readsOld || shuffledReuse);
         if (reusedDeadLocal && olderCount > 0) {
             reusedDeadLocal = !history.prefix[olderCount - 1].captured;
-            for (const auto &[first, there] : history.blocks) {
-                if (first >= olderCount || !reusedDeadLocal)
-                    break;
-                // a shuffling allocator also hands a register an outer value left dead to a local of a loop body
-                const auto enclosedBy = [&](const auto &outer, const auto &inner) { return std::ranges::all_of(outer, [&](const auto loop) { return std::ranges::find(inner, loop) != inner.end(); }); };
-                reusedDeadLocal = there >= 0 &&
-                                  ((m_loopsOfBlock[there] == m_loopsOfBlock[here] && (mainLine(there) || !mergesAcross())) ||
-                                   (m_registersShuffled && enclosedBy(m_loopsOfBlock[there], m_loopsOfBlock[here]) && !mergesAcross()));
+            const auto spanned = static_cast<size_t>(
+                std::ranges::lower_bound(history.blocks, olderCount, {}, &std::pair<size_t, int32_t>::first) - history.blocks.begin()
+            );
+            // an older value outside this write's loop nest was another local; inside it, one only a merge rejoins past the write
+            if (reusedDeadLocal && spanned > 0 && !m_registersShuffled) {
+                const int32_t first = history.blocks.front().second;
+                reusedDeadLocal = first >= 0 && history.uniformBlocks >= spanned && m_loopsOfBlock[first] == m_loopsOfBlock[here];
+                if (reusedDeadLocal && !(spanned == 1 && first == here) && mergesAcross())
+                    for (size_t at = 0; at < spanned && reusedDeadLocal; ++at)
+                        reusedDeadLocal = mainLine(history.blocks[at].second);
+            } else {
+                for (const auto &[first, there] : history.blocks) {
+                    if (first >= olderCount || !reusedDeadLocal)
+                        break;
+                    // a shuffling allocator also hands a register an outer value left dead to a local of a loop body
+                    const auto enclosedBy = [&](const auto &outer, const auto &inner) { return std::ranges::all_of(outer, [&](const auto loop) { return std::ranges::find(inner, loop) != inner.end(); }); };
+                    reusedDeadLocal = there >= 0 &&
+                                      ((m_loopsOfBlock[there] == m_loopsOfBlock[here] && (mainLine(there) || !mergesAcross())) ||
+                                       (m_registersShuffled && enclosedBy(m_loopsOfBlock[there], m_loopsOfBlock[here]) && !mergesAcross()));
+                }
             }
         }
         if (startsNewBinding && olderCount > 0) {

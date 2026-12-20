@@ -276,6 +276,7 @@ struct ASTLifterFunctionState {
     std::optional<std::map<int32_t, DominatorInfo>> m_dominators;
     // Preorder entry/exit of each block in the dominator tree (-1 when unreached), and the block owning each phi.
     std::vector<std::pair<int32_t, int32_t>> m_dominatorIntervals;
+    int32_t m_dominatorEpoch = 0;
     boost::unordered_flat_map<const LiftedInstruction *, int32_t> m_phiBlocks;
     // Ascending SSA versions of each register defined per block, keyed (reg << 32 | block), and each block's idom.
     boost::unordered_flat_map<uint64_t, std::vector<int32_t>> m_versionsByRegBlock;
@@ -318,6 +319,8 @@ struct ASTLifterFunctionState {
         std::vector<Prefix> prefix;
         std::vector<std::pair<size_t, int32_t>> blocks;
         std::vector<std::pair<size_t, uint32_t>> loops;
+        // how many leading `blocks` are defined blocks inside the first one's loop nest
+        size_t uniformBlocks = 0;
     };
     boost::unordered_flat_map<uint8_t, OlderValues> m_olderValues;
     // Registers declared ahead of a loop whose break arms first write them; their first version assigns.
@@ -326,6 +329,12 @@ struct ASTLifterFunctionState {
     struct OlderLocals {
         std::vector<std::pair<int32_t, int32_t>> carriers; // version, defining block
         int32_t settled = 1;
+        // the dominator-tree positions the carriers' blocks cover, each by the first carrier covering it: start -> (end, version);
+        // and the first carrier with no block
+        std::map<int32_t, std::pair<int32_t, int32_t>> covered;
+        int32_t unrooted = std::numeric_limits<int32_t>::max();
+        size_t coveredCarriers = 0;
+        int32_t coveredEpoch = -1;
     };
     boost::unordered_flat_map<uint8_t, OlderLocals> m_olderLocals;
     const void *m_olderLocalsOf = nullptr;
@@ -922,6 +931,7 @@ class ASTLifter : private ASTLifterFunctionState {
     // whether a write of `current` at `here` assigns an existing variable: a predeclared register, a value a read merge joins,
     // or an older named value of the register defined in a block dominating `here`
     bool OlderLocalEncloses(const SSARef &current, int32_t here);
+    void EnsureDominatorIntervals();
     bool BlockDominates(int32_t dominator, int32_t block);
     int32_t DefinitionBlock(const LiftedInstruction *definition);
     const LiftedInstruction *ReachingDefinition(const SSARef &current, int32_t here);

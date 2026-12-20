@@ -350,12 +350,46 @@ bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
     }
     // versions whose verdict is settled (a memoized inline decision, or a merge) are kept; the scan resumes past them
     auto &known = m_olderLocals[current.regIndex];
-    for (const auto &[version, there] : known.carriers) {
-        if (version >= current.version)
-            return false;
-        if (there < 0 || BlockDominates(there, here))
-            return true;
+    EnsureDominatorIntervals();
+    if (known.coveredEpoch != m_dominatorEpoch) {
+        known.covered.clear();
+        known.unrooted = std::numeric_limits<int32_t>::max();
+        known.coveredCarriers = 0;
+        known.coveredEpoch = m_dominatorEpoch;
     }
+    const auto &blocks = m_currentFunction->basicBlocks;
+    for (; known.coveredCarriers < known.carriers.size(); ++known.coveredCarriers) {
+        const auto [version, there] = known.carriers[known.coveredCarriers];
+        if (there < 0) {
+            known.unrooted = (std::min)(known.unrooted, version);
+            continue;
+        }
+        if (static_cast<size_t>(there) >= blocks.size() || m_dominatorIntervals[there].first < 0)
+            continue;
+        const auto [from, to] = m_dominatorIntervals[there];
+        int32_t cursor = from;
+        if (const auto at = known.covered.upper_bound(cursor); at != known.covered.begin() && std::prev(at)->second.first >= cursor)
+            cursor = std::prev(at)->second.first + 1;
+        while (cursor <= to) {
+            const auto next = known.covered.lower_bound(cursor);
+            const bool last = next == known.covered.end() || next->first > to;
+            if (const int32_t gapEnd = last ? to : next->first - 1; gapEnd >= cursor)
+                known.covered.emplace_hint(next, cursor, std::pair{gapEnd, version});
+            if (last)
+                break;
+            cursor = next->second.first + 1;
+        }
+    }
+    int32_t enclosing = known.unrooted;
+    if (here >= 0 && static_cast<size_t>(here) < blocks.size() && m_dominatorIntervals[here].first >= 0) {
+        const int32_t point = m_dominatorIntervals[here].first;
+        if (const auto at = known.covered.upper_bound(point); at != known.covered.begin() && std::prev(at)->second.first >= point)
+            enclosing = (std::min)(enclosing, std::prev(at)->second.second);
+    }
+    if (enclosing < current.version)
+        return true;
+    if (!known.carriers.empty() && known.carriers.back().first >= current.version)
+        return false;
     for (int32_t version = known.settled; version < current.version; ++version) {
         const auto *older = m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, version});
         bool carries = older != nullptr, settled = true;
@@ -388,9 +422,10 @@ bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
     }
     return false;
 }
-bool ASTLifter::BlockDominates(int32_t dominator, int32_t block) {
+void ASTLifter::EnsureDominatorIntervals() {
     const auto &blocks = m_currentFunction->basicBlocks;
     if (m_dominatorIntervals.size() != blocks.size()) {
+        ++m_dominatorEpoch;
         if (!m_dominators)
             m_dominators = AnalyzeDenominators(*m_currentFunction);
         m_dominatorIntervals.assign(blocks.size(), {-1, -1});
@@ -417,6 +452,10 @@ bool ASTLifter::BlockDominates(int32_t dominator, int32_t block) {
             }
         }
     }
+}
+bool ASTLifter::BlockDominates(int32_t dominator, int32_t block) {
+    EnsureDominatorIntervals();
+    const auto &blocks = m_currentFunction->basicBlocks;
     if (dominator < 0 || block < 0 || static_cast<size_t>(dominator) >= blocks.size() || static_cast<size_t>(block) >= blocks.size())
         return false;
     const auto [outerIn, outerOut] = m_dominatorIntervals[dominator];
