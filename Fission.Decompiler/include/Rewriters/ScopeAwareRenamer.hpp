@@ -62,11 +62,11 @@ class ScopeAwareRenamer {
     ) {
         bool usedReady = false;
         boost::unordered_flat_set<std::string> usedNames; // computed lazily: only if some scope has candidates
-        FreeNameMemo free;
+        FreeNameMemo free, touched;
         if (sharedUsed && sharedReady)
-            ProcessScope(root, root, passes, *sharedUsed, *sharedReady, enclosingFn, memo, false, free);
+            ProcessScope(root, root, passes, *sharedUsed, *sharedReady, enclosingFn, memo, false, free, touched);
         else
-            ProcessScope(root, root, passes, usedNames, usedReady, enclosingFn, memo, false, free);
+            ProcessScope(root, root, passes, usedNames, usedReady, enclosingFn, memo, false, free, touched);
     }
 
     static void PruneStaleRenameComments(std::vector<std::shared_ptr<Statement>> &root) { PruneStaleRenameCommentsInScope(root, nullptr); }
@@ -219,13 +219,13 @@ class ScopeAwareRenamer {
     static bool ProcessScope(
         std::vector<std::shared_ptr<Statement>> &scope, std::vector<std::shared_ptr<Statement>> &root, std::span<const Pass> passes,
         boost::unordered_flat_set<std::string> &usedNames, bool &usedReady, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn, ScopeMemo *memo,
-        bool functionBody, FreeNameMemo &free
+        bool functionBody, FreeNameMemo &free, FreeNameMemo &touched
     ) {
         // only a function body: a root block may carry statements appended for this run alone
         if (functionBody && memo && memo->inert.contains(&scope))
             return true;
         for (const auto &pass : passes)
-            ApplyPass(scope, root, pass.detect, usedNames, usedReady, pass.includeParams, enclosingFn, free);
+            ApplyPass(scope, root, pass.detect, usedNames, usedReady, pass.includeParams, enclosingFn, free, touched);
         bool settled = memo && memo->settled(scope);
 
         // Recurse into each nested function as its own scope.
@@ -236,7 +236,7 @@ class ScopeAwareRenamer {
             else
                 CollectNestedFunctions(s, fns);
         for (const auto &fn : fns)
-            if (fn->lpFunctionBody && !ProcessScope(fn->lpFunctionBody->body, root, passes, usedNames, usedReady, fn, memo, true, free))
+            if (fn->lpFunctionBody && !ProcessScope(fn->lpFunctionBody->body, root, passes, usedNames, usedReady, fn, memo, true, free, touched))
                 settled = false;
         if (functionBody && settled)
             memo->inert.insert(&scope);
@@ -246,7 +246,7 @@ class ScopeAwareRenamer {
     static void ApplyPass(
         std::vector<std::shared_ptr<Statement>> &scope, std::vector<std::shared_ptr<Statement>> &root, const Detector &detect,
         boost::unordered_flat_set<std::string> &usedNames, bool &usedReady, bool includeParams, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn,
-        FreeNameMemo &free
+        FreeNameMemo &free, FreeNameMemo &touched
     ) {
         auto candidates = detect(scope);
         if (!candidates.empty()) {
@@ -375,13 +375,14 @@ class ScopeAwareRenamer {
                 usedNames.insert(leaf); // claim it so later scopes don't reuse
             }
             if (!rename.empty()) {
-                // usedNames holds every name of the tree, so a leaf is fresh: only a closure already free in a renamed name changes
-                std::erase_if(free, [&](const auto &entry) {
-                    return std::ranges::any_of(rename, [&](const auto &pair) { return entry.second.second.contains(pair.first); });
-                });
                 std::unordered_set<std::string> shadowed;
                 for (const auto &s : scope)
-                    RenameStmt(s, rename, shadowed);
+                    RenameStmt(s, rename, shadowed, &touched);
+                // usedNames holds every name of the tree, so a leaf is fresh: only a closure that had a renamed name changes
+                for (auto *names : {&free, &touched})
+                    std::erase_if(*names, [&](const auto &entry) {
+                        return std::ranges::any_of(rename, [&](const auto &pair) { return entry.second.second.contains(pair.first); });
+                    });
                 // Rename the enclosing function's parameter declarations too (their body references were
                 // handled by the scope walk above).
                 if (includeParams && enclosingFn)
@@ -668,14 +669,53 @@ class ScopeAwareRenamer {
         return bound;
     }
 
+    // `touched`: per closure, the names a rename from outside it can rewrite, so one that holds none of the renamed names is passed by
     static void RenameStmt(
-        const std::shared_ptr<Statement> &stmt, const std::unordered_map<std::string, std::string> &rename, const std::unordered_set<std::string> &shadowed
+        const std::shared_ptr<Statement> &stmt, const std::unordered_map<std::string, std::string> &rename, const std::unordered_set<std::string> &shadowed,
+        FreeNameMemo *touched = nullptr
     ) {
-        ForEachPart(stmt, [&](const auto &s) { RenameStmt(s, rename, shadowed); }, [&](const auto &e) { RenameExpr(e, rename, shadowed); });
+        ForEachPart(stmt, [&](const auto &s) { RenameStmt(s, rename, shadowed, touched); }, [&](const auto &e) { RenameExpr(e, rename, shadowed, touched); });
+    }
+
+    // what RenameExpr can rewrite inside `fn` when renaming from outside it: its names but those its parameters and locals bind
+    static const std::unordered_set<std::string> &Touched(const std::shared_ptr<FunctionDeclarationNode> &fn, FreeNameMemo &memo) {
+        if (const auto found = memo.find(fn.get()); found != memo.end())
+            return found->second.second;
+        std::unordered_set<std::string> names(fn->capturedNames.begin(), fn->capturedNames.end());
+        std::function<void(const std::shared_ptr<Expression> &)> expression;
+        std::function<void(const std::shared_ptr<Statement> &)> statement = [&](const std::shared_ptr<Statement> &s) { ForEachPart(s, statement, expression); };
+        expression = [&](const std::shared_ptr<Expression> &e) {
+            if (!e)
+                return;
+            if (e->nodeKind == ASTNodeKind::IdentifierExpression) {
+                if (auto *const id = static_cast<IdentifierExpressionNode *>(e.get()); id->identifier)
+                    names.insert(id->identifier->name);
+                return;
+            }
+            if (e->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                const auto inner = std::static_pointer_cast<FunctionDeclarationNode>(e);
+                names.insert(inner->functionName.substr(0, inner->functionName.find_first_of(".:")));
+                const auto &reached = Touched(inner, memo);
+                names.insert(reached.begin(), reached.end());
+                return;
+            }
+            ForEachSubExpression(e, expression);
+        };
+        statement(fn->lpFunctionBody);
+        for (const auto &[idx, arg] : fn->argumentsNames)
+            if (arg)
+                if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
+                    names.erase(id->identifier->name);
+        std::unordered_map<std::string, int> bodyDecls;
+        CountScopeDecls(fn->lpFunctionBody, bodyDecls);
+        for (const auto &[name, _] : bodyDecls)
+            names.erase(name);
+        return memo.try_emplace(fn.get(), fn, std::move(names)).first->second.second;
     }
 
     static void RenameExpr(
-        const std::shared_ptr<Expression> &expr, const std::unordered_map<std::string, std::string> &rename, const std::unordered_set<std::string> &shadowed
+        const std::shared_ptr<Expression> &expr, const std::unordered_map<std::string, std::string> &rename, const std::unordered_set<std::string> &shadowed,
+        FreeNameMemo *touched = nullptr
     ) {
         if (!expr)
             return;
@@ -703,6 +743,8 @@ class ScopeAwareRenamer {
                 if (it != rename.end())
                     fn->functionName.replace(0, receiver.size(), it->second);
             }
+            if (touched && std::ranges::none_of(rename, [&, &reached = Touched(fn, *touched)](const auto &pair) { return reached.contains(pair.first); }))
+                return;
             const std::unordered_set<std::string> bound = FunctionBoundKeys(fn, rename);
             const std::unordered_set<std::string> *use = &shadowed;
             std::unordered_set<std::string> merged;
@@ -719,8 +761,8 @@ class ScopeAwareRenamer {
             fn->capturedNames = std::move(renamedCaptures);
             for (const auto &[idx, arg] : fn->argumentsNames)
                 if (arg)
-                    RenameExpr(arg->argumentName, rename, *use);
-            RenameStmt(fn->lpFunctionBody, rename, *use);
+                    RenameExpr(arg->argumentName, rename, *use, touched);
+            RenameStmt(fn->lpFunctionBody, rename, *use, touched);
             return;
         }
         if (expr->nodeKind == ASTNodeKind::LiteralValue) {
@@ -734,15 +776,15 @@ class ScopeAwareRenamer {
                 for (const auto &element : table->expressions) {
                     if (element && element->nodeKind == ASTNodeKind::BinaryExpression && static_cast<BinaryExpressionNode *>(element.get())->op == "=") {
                         auto *const field = static_cast<BinaryExpressionNode *>(element.get());
-                        RenameExpr(field->right, rename, shadowed);
+                        RenameExpr(field->right, rename, shadowed, touched);
                         continue;
                     }
-                    RenameExpr(element, rename, shadowed);
+                    RenameExpr(element, rename, shadowed, touched);
                 }
                 return;
             }
         }
-        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { RenameExpr(child, rename, shadowed); });
+        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { RenameExpr(child, rename, shadowed, touched); });
     }
 
     template <class F> static void WalkStmt(const std::shared_ptr<Statement> &stmt, F &f) {
