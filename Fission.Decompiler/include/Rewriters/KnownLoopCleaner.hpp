@@ -1608,6 +1608,9 @@ class KnownLoopCleaner {
 
     using LiveSet = boost::unordered_flat_set<const void *>;
     std::unordered_map<const Statement *, LiveSet> m_liveAfterByLoop;
+    // loops recorded inside another loop, whose live-after a change behind them reaches through the back edge
+    boost::unordered_flat_set<const Statement *> m_liveNested;
+    bool m_liveChanged = false;
     LiveSet m_liveFallback;
     const std::vector<std::shared_ptr<Statement>> *m_liveCacheRoot = nullptr;
     bool m_liveCacheReady = false;
@@ -1615,10 +1618,21 @@ class KnownLoopCleaner {
     int m_liveDepth = 0;
     int m_liveFallbackDepth = 100000;
 
-    void InvalidateLiveCache() {
+    void ResetLiveCache() {
         m_liveCacheReady = false;
         m_liveCacheRoot = nullptr;
         m_liveAfterByLoop.clear();
+        m_liveNested.clear();
+        m_liveChanged = false;
+        m_liveSummaries.clear();
+        m_containsLoop.clear();
+        m_liveCaptures.clear();
+    }
+
+    // a change sits at or before the walk, which never rewrites code ahead of it: what is live after a later loop no other
+    // loop encloses still holds, and only the rest is worked out again when asked for
+    void InvalidateLiveCache() {
+        m_liveChanged = true;
         m_liveSummaries.clear();
         m_containsLoop.clear();
         m_liveCaptures.clear();
@@ -1995,8 +2009,11 @@ class KnownLoopCleaner {
     LiveSet AnalyzeStatement(const std::shared_ptr<Statement> &statement, LiveSet liveAfter) {
         if (!statement)
             return liveAfter;
-        if (m_collectLiveAfter && IsLoopStatement(statement))
+        if (m_collectLiveAfter && IsLoopStatement(statement)) {
             m_liveAfterByLoop[statement.get()] = liveAfter;
+            if (m_liveDepth > 0)
+                m_liveNested.insert(statement.get());
+        }
         switch (statement->nodeKind) {
         case ASTNodeKind::VariableDeclaration: {
             const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(statement);
@@ -2218,7 +2235,7 @@ class KnownLoopCleaner {
     void EnsureLiveAfterCache() {
         if (m_liveCacheReady && m_liveCacheRoot == m_functionRoot)
             return;
-        InvalidateLiveCache();
+        ResetLiveCache();
         m_liveCacheRoot = m_functionRoot;
         m_liveCacheReady = true;
         m_liveDepth = 0;
@@ -2243,7 +2260,12 @@ class KnownLoopCleaner {
 
     const LiveSet &LiveAfterFor(const Statement *target) {
         EnsureLiveAfterCache();
-        const auto found = m_liveAfterByLoop.find(target);
+        auto found = m_liveAfterByLoop.find(target);
+        if (m_liveChanged && (found == m_liveAfterByLoop.end() || m_liveNested.contains(target) || m_liveFallbackDepth != 100000)) {
+            ResetLiveCache();
+            EnsureLiveAfterCache();
+            found = m_liveAfterByLoop.find(target);
+        }
         if (found != m_liveAfterByLoop.end())
             return found->second;
         static const LiveSet empty;
