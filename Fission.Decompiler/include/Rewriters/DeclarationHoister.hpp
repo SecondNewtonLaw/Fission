@@ -1045,16 +1045,30 @@ class DeclarationHoister {
         body.insert(position, Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(name)));
     }
 
+    // the earliest order each scope declares a name at
+    static boost::unordered_flat_map<int, size_t> EarliestDeclarations(const std::vector<std::pair<int, size_t>> &declarations) {
+        boost::unordered_flat_map<int, size_t> earliest;
+        for (const auto &[scope, order] : declarations)
+            if (const auto [it, fresh] = earliest.try_emplace(scope, order); !fresh)
+                it->second = (std::min)(it->second, order);
+        return earliest;
+    }
+
+    // a declaration in `scope` or a scope around it comes no later than `order`
+    bool DeclaredBy(const boost::unordered_flat_map<int, size_t> &earliest, int scope, size_t order) const {
+        for (int at = scope; at >= 0 && at < static_cast<int>(m_scopes.size()); at = m_scopes[at].parent)
+            if (const auto it = earliest.find(at); it != earliest.end() && it->second <= order)
+                return true;
+        return false;
+    }
+
     bool AllAccessesCovered(const std::string &name) {
         const auto declarations = m_declSites.find(name);
         if (declarations == m_declSites.end())
             return false;
+        const auto earliest = EarliestDeclarations(declarations->second);
         return std::all_of(m_accessSites[name].begin(), m_accessSites[name].end(), [&](const auto &access) {
-            if (IsWithinScopedBinding(name, access.first))
-                return true;
-            return std::any_of(declarations->second.begin(), declarations->second.end(), [&](const auto &declaration) {
-                return declaration.second <= access.second && IsAncestorOrSelf(declaration.first, access.first);
-            });
+            return IsWithinScopedBinding(name, access.first) || DeclaredBy(earliest, access.first, access.second);
         });
     }
 
@@ -1065,10 +1079,9 @@ class DeclarationHoister {
         const auto declarations = m_declSites.find(name);
         if (declarations == m_declSites.end())
             return false;
+        const auto earliest = EarliestDeclarations(declarations->second);
         const auto covered = [&](const std::pair<int, size_t> &read) {
-            return IsWithinScopedBinding(name, read.first) || std::any_of(declarations->second.begin(), declarations->second.end(), [&](const auto &decl) {
-                       return decl.second <= read.second && IsAncestorOrSelf(decl.first, read.first);
-                   });
+            return IsWithinScopedBinding(name, read.first) || DeclaredBy(earliest, read.first, read.second);
         };
         const auto &reads = m_readSites[name];
         const auto &writes = m_writeSites[name];
