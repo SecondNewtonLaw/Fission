@@ -107,8 +107,8 @@ static void PrintUsage(const char *program) {
         "  --opt <0-2>                  Compiler optimization level for source modes (default 1)\n"
         "  --debug <0-2>                Compiler debug level for source modes (default 2)\n"
         "  --auto-name                  Name variables from usage\n"
-        "  --recover-inline             Recover calls the compiler inlined\n"
-        "  --reroll-loops               Fold loops the compiler unrolled back into a for\n"
+        "  --no-recover-inline          Keep calls the compiler inlined as inlined code (recovered by default)\n"
+        "  --no-reroll-loops            Keep loops the compiler unrolled as unrolled code (rerolled by default)\n"
         "  --infer-types                Annotate types inferred from how values are used\n"
         "  --infer-roblox-types         Annotate Roblox class types of services, instances and constructors\n"
         "  --optimize-ir                Run IR optimizations\n"
@@ -178,7 +178,7 @@ int main(int argc, char **argv) {
     SuppressCrashDialogs();
     Fission::InstallCrashTraceHandler();
     std::vector<CliJob> jobs;
-    auto outputFlags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes;
+    auto outputFlags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
     int testOptimizationLevel = 1, testDebugLevel = 2;
     std::string outputPath;
     std::set<std::string, std::less<>> disabledRewriters;
@@ -225,6 +225,10 @@ int main(int argc, char **argv) {
             if (!path)
                 return fail(arg + " expects a file");
             jobs.push_back({arg, path, {}});
+        } else if (arg == "--no-recover-inline") {
+            outputFlags &= ~DecompilerFlags::RecoverInline;
+        } else if (arg == "--no-reroll-loops") {
+            outputFlags &= ~DecompilerFlags::RerollLoops;
         } else if (const auto flag = OutputFlagFor(arg)) {
             outputFlags |= *flag;
         } else {

@@ -15,8 +15,8 @@ struct DecompileOptions {
     bool inferTypes = false;
     bool inferRobloxTypes = false;
     bool autoNameVariables = false;
-    bool recoverInlinedCalls = false;
-    bool rerollLoops = false;
+    bool recoverInlinedCalls = true;
+    bool rerollLoops = true;
     bool optimizeIR = false;
     bool omitComments = false;
     bool captureCFG = false;

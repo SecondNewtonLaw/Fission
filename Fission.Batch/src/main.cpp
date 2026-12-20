@@ -43,7 +43,8 @@ struct Options {
     InputKind kind = InputKind::Source;
     int optimizationLevel = 1;
     int debugLevel = 1;
-    DecompilerFlags flags = DecompilerFlags::PrintTimingBreakdown | DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline;
+    DecompilerFlags flags =
+        DecompilerFlags::PrintTimingBreakdown | DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
     std::chrono::milliseconds budget{120000};
     std::string extension;
     std::string outPath;
@@ -67,7 +68,7 @@ static void PrintUsage() {
         "  --out FILE                                 write JSONL here instead of stdout\n"
         "  --budget-ms N                              per-input decompile wall-clock budget (default 120000)\n"
         "  --ast --cfg --notes                        also capture AST JSON, CFG DOT, debug notes\n"
-        "  --recover-inline --no-comments --no-names --types --roblox-types --no-ir\n",
+        "  --recover-inline --no-recover-inline --no-reroll-loops --no-comments --no-names --types --roblox-types --no-ir\n",
         stderr
     );
 }
@@ -81,6 +82,10 @@ static bool ApplyFlag(Options &options, std::string_view flag) {
         options.flags |= DecompilerFlags::FissionDebugNotes;
     else if (flag == "--recover-inline")
         options.flags |= DecompilerFlags::RecoverInline;
+    else if (flag == "--no-recover-inline")
+        options.flags &= ~DecompilerFlags::RecoverInline;
+    else if (flag == "--no-reroll-loops")
+        options.flags &= ~DecompilerFlags::RerollLoops;
     else if (flag == "--no-comments")
         options.flags |= DecompilerFlags::OmitFissionComments;
     else if (flag == "--no-names")

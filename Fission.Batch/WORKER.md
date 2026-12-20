@@ -43,7 +43,7 @@ only the existing events. Invalid flag types produce an error on stdout before
 any start event. Start events are independent of stdout record buffering.
 
 Profile `flags` default to an empty array. Supported flags match the file CLI:
-`--ast`, `--cfg`, `--notes`, `--recover-inline`, `--no-comments`, `--no-names`,
+`--ast`, `--cfg`, `--notes`, `--recover-inline`, `--no-recover-inline`, `--no-reroll-loops`, `--no-comments`, `--no-names`,
 `--types`, `--roblox-types`, `--no-ir`. Roblox type profiles normally combine
 `--types` with `--roblox-types`. Unknown flags, unknown fields, wrong types, and
 out-of-range parameters produce an error rather than being ignored or clamped.
