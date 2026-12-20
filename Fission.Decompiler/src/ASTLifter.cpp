@@ -50,6 +50,7 @@ bool ASTLifter::ClassIsLocal(const SSARef &classRef) const {
 #include <functional>
 #include <map>
 #include <numeric>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -2023,6 +2024,34 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             }
             return *growers;
         };
+        // per register, the growers a version's arrival can wake: phis reading it, its own definition, writes feeding it
+        struct CellIndex {
+            boost::unordered_flat_map<int32_t, std::vector<uint32_t>> phisReading;
+            boost::unordered_flat_map<int32_t, std::vector<uint32_t>> growerOf;
+            boost::unordered_flat_map<int32_t, std::vector<uint32_t>> feeding;
+        };
+        std::unordered_map<uint8_t, CellIndex> cellIndexCache;
+        const auto cellIndex = [&](uint8_t reg) -> const CellIndex & {
+            const auto [entry, fresh] = cellIndexCache.try_emplace(reg);
+            if (!fresh)
+                return entry->second;
+            auto &index = entry->second;
+            const auto &growers = cellGrowers(reg);
+            const auto add = [](std::vector<uint32_t> &list, uint32_t at) {
+                if (list.empty() || list.back() != at)
+                    list.push_back(at);
+            };
+            for (uint32_t at = 0; at < growers.size(); ++at) {
+                const auto &[version, definition] = growers[at];
+                add(index.growerOf[version], at);
+                if (definition->operation == LiftedOperation::PHI)
+                    for (auto input = definition->operands.begin() + 1; input != definition->operands.end(); ++input)
+                        add(index.phisReading[input->ssaVersion], at);
+                for (const int32_t target : feedTargets(reg, version))
+                    add(index.feeding[target], at);
+            }
+            return index;
+        };
         // a register's definitions by position, each with its place in the definition map's order
         std::array<std::optional<std::vector<std::pair<int32_t, size_t>>>, 256> definitionsByPositionCache;
         const auto definitionsByPosition = [&](uint8_t reg) -> const std::vector<std::pair<int32_t, size_t>> & {
@@ -2097,39 +2126,44 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     --from;
                 return firstEnding(from, head).has_value();
             };
-            std::vector<std::pair<int32_t, int32_t>> live;
-            if (const int32_t start = DefinitionBlock(&instrs[static_cast<size_t>(captureIndex)]); start >= 0) {
-                std::vector<uint8_t> entered(blocks.size(), 0);
-                std::vector<std::pair<int32_t, int32_t>> pending{{start, captureIndex + 1}};
-                while (!pending.empty()) {
-                    const auto [id, from] = pending.back();
-                    pending.pop_back();
-                    const auto &block = blocks[static_cast<size_t>(id)];
-                    if (!block.lpHead)
-                        continue;
-                    const int32_t end = firstClose(block, from);
-                    live.emplace_back(from, end);
-                    if (end <= block.lpTail->instructionIndex)
-                        continue;
-                    for (const uint32_t next : block.successors)
-                        if (next < blocks.size() && !entered[next] && blocks[next].lpHead && !skipsClose(block.lpTail->instructionIndex, blocks[next].lpHead->instructionIndex)) {
-                            entered[next] = 1;
-                            pending.emplace_back(static_cast<int32_t>(next), blocks[next].lpHead->instructionIndex);
-                        }
-                }
-            }
             std::vector<std::pair<int32_t, int32_t>> spans;
-            {
-                auto sorted = live;
-                std::ranges::sort(sorted);
-                for (const auto &range : sorted)
-                    if (range.first >= range.second)
-                        continue;
-                    else if (!spans.empty() && range.first <= spans.back().second)
-                        spans.back().second = (std::max)(spans.back().second, range.second);
-                    else
-                        spans.push_back(range);
-            }
+            bool spansBuilt = false;
+            // the ranges the cell stays open over; only a write past the close asks
+            const auto buildSpans = [&] {
+                spansBuilt = true;
+                std::vector<std::pair<int32_t, int32_t>> live;
+                if (const int32_t start = DefinitionBlock(&instrs[static_cast<size_t>(captureIndex)]); start >= 0) {
+                    std::vector<uint8_t> entered(blocks.size(), 0);
+                    std::vector<std::pair<int32_t, int32_t>> pending{{start, captureIndex + 1}};
+                    while (!pending.empty()) {
+                        const auto [id, from] = pending.back();
+                        pending.pop_back();
+                        const auto &block = blocks[static_cast<size_t>(id)];
+                        if (!block.lpHead)
+                            continue;
+                        const int32_t end = firstClose(block, from);
+                        live.emplace_back(from, end);
+                        if (end <= block.lpTail->instructionIndex)
+                            continue;
+                        for (const uint32_t next : block.successors)
+                            if (next < blocks.size() && !entered[next] && blocks[next].lpHead && !skipsClose(block.lpTail->instructionIndex, blocks[next].lpHead->instructionIndex)) {
+                                entered[next] = 1;
+                                pending.emplace_back(static_cast<int32_t>(next), blocks[next].lpHead->instructionIndex);
+                            }
+                    }
+                }
+                {
+                    auto sorted = live;
+                    std::ranges::sort(sorted);
+                    for (const auto &range : sorted)
+                        if (range.first >= range.second)
+                            continue;
+                        else if (!spans.empty() && range.first <= spans.back().second)
+                            spans.back().second = (std::max)(spans.back().second, range.second);
+                        else
+                            spans.push_back(range);
+                }
+            };
             const auto reached = [&](int32_t index) {
                 const auto after = std::ranges::upper_bound(spans, index, {}, &std::pair<int32_t, int32_t>::first);
                 return after != spans.begin() && index < std::prev(after)->second;
@@ -2137,13 +2171,20 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             boost::unordered_flat_set<int32_t> versions{capturedVersion};
             {
                 // past both the close and every reached range nothing joins the cell
-                const int32_t bound = (std::max)(closeIndex, spans.empty() ? closeIndex : spans.back().second);
+                int32_t bound = closeIndex;
                 const auto &ordered = definitionsByPosition(reg);
                 std::vector<size_t> picked;
-                for (auto at = std::ranges::upper_bound(ordered, std::pair{captureIndex, std::numeric_limits<size_t>::max()}); at != ordered.end() && at->first < bound; ++at)
+                for (auto at = std::ranges::upper_bound(ordered, std::pair{captureIndex, std::numeric_limits<size_t>::max()}); at != ordered.end(); ++at) {
+                    if (at->first >= closeIndex && !spansBuilt) {
+                        buildSpans();
+                        bound = (std::max)(closeIndex, spans.empty() ? closeIndex : spans.back().second);
+                    }
+                    if (at->first >= bound)
+                        break;
                     if (const auto *definition = definitions[at->second].second;
                         definition->operation != LiftedOperation::PHI && (at->first < closeIndex || reached(at->first)))
                         picked.push_back(at->second);
+                }
                 std::ranges::sort(picked);
                 for (const size_t at : picked)
                     versions.insert(definitions[at].first);
@@ -2160,15 +2201,43 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 return latch && latch->instructionIndex >= closeIndex;
             };
             const auto &growers = cellGrowers(reg);
-            for (bool grew = true; grew;) {
-                grew = false;
-                for (const auto &[version, definition] : growers)
-                    if (definition->operation == LiftedOperation::PHI && !versions.contains(version) && !pastClose(definition) &&
-                        std::any_of(definition->operands.begin() + 1, definition->operands.end(), [&](const LiftedOperand &input) {
-                            return versions.contains(input.ssaVersion);
-                        }))
-                        grew |= versions.insert(version).second;
-            }
+            const auto &index = cellIndex(reg);
+            boost::unordered_flat_map<uint32_t, bool> pastCloseOf;
+            const auto pastCloseAt = [&](uint32_t at) {
+                const auto [known, fresh] = pastCloseOf.try_emplace(at, false);
+                if (fresh)
+                    known->second = pastClose(growers[at].second);
+                return known->second;
+            };
+            // sweeps visit only the growers an arrival woke, in order, so versions arrive as full sweeps would add them
+            std::set<uint32_t> sweep;
+            std::set<uint32_t> nextSweep;
+            const auto wake = [&](const boost::unordered_flat_map<int32_t, std::vector<uint32_t>> &byVersion, int32_t version, int64_t visiting) {
+                if (const auto found = byVersion.find(version); found != byVersion.end())
+                    for (const uint32_t at : found->second)
+                        (static_cast<int64_t>(at) > visiting ? sweep : nextSweep).insert(at);
+            };
+            const auto runSweeps = [&](auto &&visit) {
+                while (!sweep.empty()) {
+                    while (!sweep.empty()) {
+                        const uint32_t at = *sweep.begin();
+                        sweep.erase(sweep.begin());
+                        visit(at);
+                    }
+                    std::swap(sweep, nextSweep);
+                }
+            };
+            for (const int32_t version : versions)
+                wake(index.phisReading, version, -1);
+            runSweeps([&](uint32_t at) {
+                const auto &[version, definition] = growers[at];
+                if (definition->operation == LiftedOperation::PHI && !versions.contains(version) && !pastCloseAt(at) &&
+                    std::any_of(definition->operands.begin() + 1, definition->operands.end(), [&](const LiftedOperand &input) {
+                        return versions.contains(input.ssaVersion);
+                    }) &&
+                    versions.insert(version).second)
+                    wake(index.phisReading, version, at);
+            });
             // The values a merged version was built from are the same cell: a repeat's header phi
             // merges the value written before the loop with the writes inside it, so the initial write
             // has to be recognized as part of the captured local too.
@@ -2178,25 +2247,33 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 return std::ranges::any_of(targets, [&](int32_t target) { return versions.contains(target); });
             };
             // nested merges (an `if` inside an `if`) chain phis, so their inputs expand to a fixpoint
-            for (bool grew = true; grew;) {
-                grew = false;
-                for (const auto &[version, definition] : growers) {
-                    if (definition->operation == LiftedOperation::PHI && versions.contains(version) && !pastClose(definition))
-                        for (size_t i = 1; i < definition->operands.size(); ++i)
-                            if (definition->operands[i].type == LiftedOperandType::Register)
-                                grew |= versions.insert(definition->operands[i].ssaVersion).second;
-                    if (versions.contains(version))
-                        continue;
-                    // `if c then i += 1 end; i += 1`: the arms' merge is the write's operand, so it and its inputs are the cell's too
-                    if (definition->operation == LiftedOperation::PHI) {
-                        const int32_t owner = DefinitionBlock(definition);
-                        if (owner >= 0 && blocks[owner].lpHead && blocks[owner].lpHead->instructionIndex < captureIndex && !pastClose(definition) &&
-                            feedsCell(version))
-                            grew |= versions.insert(version).second;
-                    } else if (definition->instructionIndex < captureIndex && feedsCell(version))
-                        grew |= versions.insert(version).second;
-                }
+            const auto arrive = [&](int32_t version, uint32_t at) {
+                if (!versions.insert(version).second)
+                    return;
+                wake(index.growerOf, version, at);
+                wake(index.feeding, version, at);
+            };
+            for (const int32_t version : versions) {
+                wake(index.growerOf, version, -1);
+                wake(index.feeding, version, -1);
             }
+            runSweeps([&](uint32_t at) {
+                const auto &[version, definition] = growers[at];
+                if (definition->operation == LiftedOperation::PHI && versions.contains(version) && !pastCloseAt(at))
+                    for (size_t i = 1; i < definition->operands.size(); ++i)
+                        if (definition->operands[i].type == LiftedOperandType::Register)
+                            arrive(definition->operands[i].ssaVersion, at);
+                if (versions.contains(version))
+                    return;
+                // `if c then i += 1 end; i += 1`: the arms' merge is the write's operand, so it and its inputs are the cell's too
+                if (definition->operation == LiftedOperation::PHI) {
+                    const int32_t owner = DefinitionBlock(definition);
+                    if (owner >= 0 && blocks[owner].lpHead && blocks[owner].lpHead->instructionIndex < captureIndex && !pastCloseAt(at) &&
+                        feedsCell(version))
+                        arrive(version, at);
+                } else if (definition->instructionIndex < captureIndex && feedsCell(version))
+                    arrive(version, at);
+            });
             return versions;
         };
         // The CLOSEUPVALS that ends each register's current captured cell. Captures that share it
@@ -2495,7 +2572,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             analyzedFunction.ssaOverrides.Emplace(ref, name);
                             // `local t = {}` overwritten before any read is the same local's declaration
                             if (const SSARef previous{reg, version - 1};
-                                version > 1 && !std::ranges::contains(capturedVersions, version - 1) && analyzedFunction.definitionMap.contains(previous))
+                                version > 1 && !capturedVersions.contains(version - 1) && analyzedFunction.definitionMap.contains(previous))
                                 if (const auto *initial = analyzedFunction.definitionMap.at(previous);
                                     initial && initial->operation != LiftedOperation::PHI &&
                                     (!analyzedFunction.users.contains(previous) || analyzedFunction.users.at(previous).empty()))
