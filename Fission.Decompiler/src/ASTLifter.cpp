@@ -9370,36 +9370,18 @@ void ASTLifter::SeedEnclosingNames(AnalyzedFunction &target) {
 
     auto &seed = m_enclosingSeed;
     const auto &enclosing = m_currentFunction->enclosingNames;
-    if (seed.flattenedFrom != enclosing.names || seed.flattenedVersions != enclosing.versions || seed.flattenedLimit != enclosing.limit ||
-        seed.flattenedDefined != enclosing.defined || seed.flattenedOverrides != enclosing.overrides ||
-        seed.flattenedOverridesLimit != enclosing.overridesLimit) {
-        seed.flattenedFrom = enclosing.names;
-        seed.flattenedVersions = enclosing.versions;
-        seed.flattenedLimit = enclosing.limit;
-        seed.flattenedDefined = enclosing.defined;
-        seed.flattenedOverrides = enclosing.overrides;
-        seed.flattenedOverridesLimit = enclosing.overridesLimit;
-        if (enclosing.versions || enclosing.overrides) {
-            auto flattened = enclosing.names ? std::make_shared<boost::unordered_flat_set<std::string>>(*enclosing.names)
-                                             : std::make_shared<boost::unordered_flat_set<std::string>>();
-            for (const auto &[index, limit] : {std::pair{enclosing.versions.get(), enclosing.limit}, std::pair{enclosing.overrides.get(), enclosing.overridesLimit}})
-                if (index)
-                    for (const auto &[name, _] : index->holders)
-                        if (index->Visible(name, enclosing.defined, limit))
-                            flattened->insert(name);
-            seed.flattened = std::move(flattened);
-        } else
-            seed.flattened = enclosing.names;
-        seed.names.reset();
+    if (!seed.outer || !(seed.from == enclosing)) {
+        seed.from = enclosing;
+        seed.outer = enclosing.names || enclosing.versions || enclosing.overrides || enclosing.outer
+                         ? std::make_shared<const AnalyzedFunction::SharedNames>(enclosing)
+                         : std::make_shared<const AnalyzedFunction::SharedNames>();
     }
     if (!seed.names || seed.added != added) {
-        auto names = seed.flattened ? std::make_shared<boost::unordered_flat_set<std::string>>(*seed.flattened)
-                                    : std::make_shared<boost::unordered_flat_set<std::string>>();
-        names->insert(added.begin(), added.end());
+        seed.names = std::make_shared<const boost::unordered_flat_set<std::string>>(added.begin(), added.end());
         seed.added = added;
-        seed.names = std::move(names);
     }
     target.enclosingNames.names = seed.names;
+    target.enclosingNames.outer = seed.outer->names || seed.outer->versions || seed.outer->overrides || seed.outer->outer ? seed.outer : nullptr;
     target.enclosingNames.versions = m_currentFunction->variableNameIndex;
     target.enclosingNames.defined.reset();
     for (const int32_t reg : m_definedRegisters)

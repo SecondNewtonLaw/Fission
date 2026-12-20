@@ -347,10 +347,16 @@ struct AnalyzedFunction {
         // the parent's ssaOverrides, read the same way
         std::shared_ptr<const VariableNameIndex> overrides;
         uint64_t overridesLimit = 0;
+        // what the parent itself saw of the functions around it
+        std::shared_ptr<const SharedNames> outer;
         bool contains(const std::string &name) const {
-            return (names && names->contains(name)) || (versions && versions->Visible(name, defined, limit)) ||
-                   (overrides && overrides->Visible(name, defined, overridesLimit));
+            for (const auto *at = this; at; at = at->outer.get())
+                if ((at->names && at->names->contains(name)) || (at->versions && at->versions->Visible(name, at->defined, at->limit)) ||
+                    (at->overrides && at->overrides->Visible(name, at->defined, at->overridesLimit)))
+                    return true;
+            return false;
         }
+        bool operator==(const SharedNames &) const = default;
     } enclosingNames;
     // Maps suffixed names to their original spelling for diagnostics.
     std::unordered_map<std::string, std::string> disambiguatedNames;
