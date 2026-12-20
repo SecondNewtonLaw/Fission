@@ -616,6 +616,9 @@ struct ASTLifterFunctionState {
     // which blocks the function's entry reaches, for the function it was worked out for
     std::vector<uint8_t> m_entryReachable;
     const AnalyzedFunction *m_entryReachableOf = nullptr;
+    mutable const std::pair<int32_t, uint8_t> *m_closesCheckedAt = nullptr;
+    mutable size_t m_closesCheckedSize = 0;
+    mutable bool m_closesSorted = false;
     // every proto below some child of m_nestedProtosOf, never a direct child unless also reached deeper
     boost::unordered_flat_set<const DeserializedFunction *> m_nestedProtos;
     const DeserializedFunction *m_nestedProtosOf = nullptr;
@@ -947,6 +950,8 @@ class ASTLifter : private ASTLifterFunctionState {
     bool DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const;
     // a CLOSEUPVALS that only precedes a return out of a loop ends no cell for the paths that continue
     bool ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) const;
+    // the current function's upvalue closes from the first at or past `from`; all of them when they are not in position order
+    std::vector<std::pair<int32_t, uint8_t>>::const_iterator ClosesFrom(int32_t from) const;
     const PhiIndex &Phis();
     void CollectCompoundAssignments();
     // Drops compounds whose right-hand side does not fully inline: a part left as a statement would run before the load.

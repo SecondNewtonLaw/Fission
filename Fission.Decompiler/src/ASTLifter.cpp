@@ -2030,31 +2030,51 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             }
             return *ordered;
         };
+        const auto &upvalueCloses = analyzedFunction.lpLiftedFunction->upvalueCloses;
+        const bool closesSorted = std::ranges::is_sorted(upvalueCloses);
+        // the closes from the first at or past `from` on; all of them when they are not in position order
+        const auto closesFrom = [&](int32_t from) {
+            return closesSorted ? std::ranges::lower_bound(upvalueCloses, from, {}, &std::pair<int32_t, uint8_t>::first) : upvalueCloses.begin();
+        };
+        // the first close at or past `from` that closes `reg` and ends its cell before any return
+        const auto cellCloseAfter = [&](uint8_t reg, int32_t from, int32_t captureIndex) {
+            for (auto close = closesFrom(from); close != upvalueCloses.end(); ++close)
+                if (close->first >= from && close->second <= reg && !ClosesBeforeReturn(close->first, captureIndex))
+                    return close->first;
+            return static_cast<int32_t>(instrs.size());
+        };
         // a by-reference captured local's values: the captured version, its register's writes until the CLOSEUPVALS ending its scope, and phis of those
         const auto referenceCapturedVersions = [&](uint8_t reg, int32_t capturedVersion, int32_t captureIndex, size_t capturesEnd) {
             const auto &definitions = registerDefinitions(reg);
-            auto closeIndex = static_cast<int32_t>(instrs.size());
-            for (const auto &[index, lowest] : analyzedFunction.lpLiftedFunction->upvalueCloses)
-                if (index >= static_cast<int32_t>(capturesEnd) && lowest <= reg && !ClosesBeforeReturn(index, captureIndex)) {
-                    closeIndex = index;
-                    break;
-                }
+            const auto closeIndex = cellCloseAfter(reg, static_cast<int32_t>(capturesEnd), captureIndex);
             // a close on a `break` or `continue` path ends the cell only there: a write the capture reaches around every close is the cell's
             const auto &blocks = analyzedFunction.basicBlocks;
-            // the closes that may end the cell, by position; whether one returns first is asked once each
+            // the closes that may end the cell, by position, when the function's are not kept in order
             std::vector<int32_t> closes;
-            for (const auto &[index, lowest] : analyzedFunction.lpLiftedFunction->upvalueCloses)
-                if (index >= static_cast<int32_t>(capturesEnd) && lowest <= reg)
-                    closes.push_back(index);
-            std::ranges::sort(closes);
-            std::vector<int8_t> endsCell(closes.size(), -1);
+            if (!closesSorted) {
+                for (const auto &[index, lowest] : upvalueCloses)
+                    if (index >= static_cast<int32_t>(capturesEnd) && lowest <= reg)
+                        closes.push_back(index);
+                std::ranges::sort(closes);
+            }
+            // whether a close returns first is asked once each
+            boost::unordered_flat_map<int32_t, bool> endsCell;
+            const auto ends = [&](int32_t close) {
+                const auto [known, fresh] = endsCell.try_emplace(close, false);
+                if (fresh)
+                    known->second = !ClosesBeforeReturn(close, captureIndex);
+                return known->second;
+            };
             const auto firstEnding = [&](int32_t from, int32_t to) -> std::optional<int32_t> {
-                for (auto at = static_cast<size_t>(std::ranges::lower_bound(closes, from) - closes.begin()); at < closes.size() && closes[at] < to; ++at) {
-                    if (endsCell[at] < 0)
-                        endsCell[at] = ClosesBeforeReturn(closes[at], captureIndex) ? 0 : 1;
-                    if (endsCell[at])
-                        return closes[at];
+                if (!closesSorted) {
+                    for (auto at = std::ranges::lower_bound(closes, from); at != closes.end() && *at < to; ++at)
+                        if (ends(*at))
+                            return *at;
+                    return std::nullopt;
                 }
+                for (auto close = closesFrom((std::max)(from, static_cast<int32_t>(capturesEnd))); close != upvalueCloses.end() && close->first < to; ++close)
+                    if (close->second <= reg && ends(close->first))
+                        return close->first;
                 return std::nullopt;
             };
             const auto firstClose = [&](const BasicBlock &block, int32_t from) {
@@ -2218,12 +2238,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         // Versions whose value flows *into* an escaped cell: the first capture's version
                         // and the phi inputs feeding it. Later writes share the cell but are assignments,
                         // and later captures in the same cell only alias the binding the first one opened.
-                        int32_t cellClose = static_cast<int32_t>(instrs.size());
-                        for (const auto &[closeAt, lowest] : analyzedFunction.lpLiftedFunction->upvalueCloses)
-                            if (closeAt >= static_cast<int32_t>(capturesEnd) && lowest <= reg && !ClosesBeforeReturn(closeAt, cap.instructionIndex)) {
-                                cellClose = closeAt;
-                                break;
-                            }
+                        const int32_t cellClose = cellCloseAfter(reg, static_cast<int32_t>(capturesEnd), cap.instructionIndex);
                         const auto currentCell = referenceCellClose.find(reg);
                         // a close on a `break`/`continue` path between two captures ends the cell only on that path:
                         // a capture of a value the open cell already holds aliases it
@@ -9288,7 +9303,8 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         // a CLOSEUPVALS just ahead in this block ended the captured local's scope; the register holds a new local
         if (here >= 0 && !readsOld && m_capturedRegisters.contains(current.regIndex)) {
             const int32_t head = m_currentFunction->basicBlocks[here].lpHead->instructionIndex;
-            for (const auto &[closeAt, lowest] : m_currentFunction->lpLiftedFunction->upvalueCloses) {
+            for (auto close = ClosesFrom(head); close != m_currentFunction->lpLiftedFunction->upvalueCloses.end(); ++close) {
+                const auto &[closeAt, lowest] = *close;
                 if (closeAt >= inst.instructionIndex)
                     break;
                 if (closeAt < head || lowest > current.regIndex)

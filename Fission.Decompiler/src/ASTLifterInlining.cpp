@@ -523,6 +523,16 @@ bool ASTLifter::DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand
                                                               BeginsDebugLocal(inst, target.value.reg) || DeclaresLoopLocal(inst, target));
 }
 
+std::vector<std::pair<int32_t, uint8_t>>::const_iterator ASTLifter::ClosesFrom(int32_t from) const {
+    const auto &closes = m_currentFunction->lpLiftedFunction->upvalueCloses;
+    if (m_closesCheckedAt != closes.data() || m_closesCheckedSize != closes.size()) {
+        m_closesCheckedAt = closes.data();
+        m_closesCheckedSize = closes.size();
+        m_closesSorted = std::ranges::is_sorted(closes);
+    }
+    return m_closesSorted ? std::ranges::lower_bound(closes, from, {}, &std::pair<int32_t, uint8_t>::first) : closes.begin();
+}
+
 bool ASTLifter::ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) const {
     const auto &stream = m_currentFunction->lpLiftedFunction->instructions;
     if (closeIndex < 0 || static_cast<size_t>(closeIndex) >= stream.size())
@@ -633,7 +643,8 @@ bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOpe
     // and needs an enclosing declaration instead.
     const auto users = m_currentFunction->users.find(ref);
     int32_t closeIndex = std::numeric_limits<int32_t>::max();
-    for (const auto &[index, lowest] : m_currentFunction->lpLiftedFunction->upvalueCloses) {
+    for (auto close = ClosesFrom(inst.instructionIndex + 1); close != m_currentFunction->lpLiftedFunction->upvalueCloses.end(); ++close) {
+        const auto &[index, lowest] = *close;
         // a close threading left unreachable ends nothing
         if (const int32_t closeBlock = BlockOf(&m_currentFunction->lpLiftedFunction->instructions[index]);
             closeBlock >= 0 && blocks[closeBlock].bType == BlockType::Dead)
