@@ -424,6 +424,8 @@ class DeadArmPruner {
         std::shared_ptr<Statement> pin;
         bool closure = false;
         std::vector<std::string> writes;
+        // the walked block whose writer index counts these facts
+        mutable const std::vector<std::shared_ptr<Statement>> *indexedIn = nullptr;
     };
     mutable boost::unordered_node_map<const Statement *, StatementFacts> m_facts;
     const StatementFacts &FactsOf(const std::shared_ptr<Statement> &statement) const {
@@ -1096,7 +1098,18 @@ class DeadArmPruner {
     // the constructor it then holds, when the run kept track of one
     std::optional<Constant> Forward(const Statements straight, const std::string &name,
                                     std::shared_ptr<TableLiteralNode> *table = nullptr) const {
-        for (size_t index = straight.size(); index-- > 0;) {
+        const auto *indexed = WriterIndex(straight);
+        const std::vector<uint32_t> *starts = nullptr, *writers = nullptr;
+        if (indexed) {
+            if (const auto it = indexed->starts.find(name); it != indexed->starts.end())
+                starts = &it->second;
+            if (const auto it = indexed->writers.find(name); it != indexed->writers.end())
+                writers = &it->second;
+        }
+        const size_t candidates =
+            !indexed ? straight.size() : starts ? static_cast<size_t>(std::ranges::lower_bound(*starts, straight.size()) - starts->begin()) : 0;
+        for (size_t candidate = candidates; candidate-- > 0;) {
+            const size_t index = indexed ? (*starts)[candidate] : candidate;
             const auto declaration = NodeCast<VariableDeclarationNode>(straight[index]);
             const auto write = NodeCast<AssignmentStatementNode>(straight[index]);
             // a plain store to a local no closure holds starts the run as well as its declaration
@@ -1126,11 +1139,16 @@ class DeadArmPruner {
             const auto *outerAnchor = std::exchange(m_anchor, write ? &name : nullptr);
             const auto run = std::span(straight).subspan(index);
             Settle settle{&name, 0};
-            for (size_t at = run.size(); at-- > 0;)
-                if (run[at] && (DeclaresName(run[at], name) || std::ranges::contains(FactsOf(run[at]).writes, name))) {
-                    settle.lastWriter = at;
-                    break;
-                }
+            if (!indexed) {
+                for (size_t at = run.size(); at-- > 0;)
+                    if (run[at] && (DeclaresName(run[at], name) || std::ranges::contains(FactsOf(run[at]).writes, name))) {
+                        settle.lastWriter = at;
+                        break;
+                    }
+            } else if (writers) {
+                if (const auto last = std::ranges::lower_bound(*writers, straight.size()); last != writers->begin() && *(last - 1) >= index)
+                    settle.lastWriter = *(last - 1) - index;
+            }
             const bool ok = Simulate(run, env, budget, false, &settle);
             m_anchor = outerAnchor;
             m_lost = outerLost;
@@ -1438,12 +1456,12 @@ class DeadArmPruner {
                 m_ahead.Forget(owner);
                 m_lastingReads.erase(owner);
                 m_freeNames.Forget(owner);
-                m_facts.erase(owner);
+                ForgetFacts(owner);
             }
             m_walked.Forget(kept[index].get());
             m_lastingReads.erase(kept[index].get());
             m_freeNames.Forget(kept[index].get());
-            m_facts.erase(kept[index].get());
+            ForgetFacts(kept[index].get());
             kept.erase(kept.begin() + static_cast<std::ptrdiff_t>(index));
         }
     }
@@ -1685,7 +1703,7 @@ class DeadArmPruner {
                 m_walked.Forget(kept[index].get());
                 m_lastingReads.erase(kept[index].get());
                 m_freeNames.Forget(kept[index].get());
-                m_facts.erase(kept[index].get());
+                ForgetFacts(kept[index].get());
                 declaration->value = nullptr;
             } else if (ok) {
                 if (base)
@@ -1693,7 +1711,7 @@ class DeadArmPruner {
                 m_walked.Forget(kept[index].get());
                 m_lastingReads.erase(kept[index].get());
                 m_freeNames.Forget(kept[index].get());
-                m_facts.erase(kept[index].get());
+                ForgetFacts(kept[index].get());
                 if (declaration && NameOf(declaration->identifier))
                     dropped.insert(*NameOf(declaration->identifier));
                 kept.erase(kept.begin() + static_cast<std::ptrdiff_t>(index));
@@ -1886,7 +1904,61 @@ class DeadArmPruner {
         size_t counted = 0;
         const Statement *last = nullptr;
         boost::unordered_flat_map<std::string, uint32_t> names;
+        // per name, the positions of the statements that declare it or may write it, and of those a forward run starts at
+        size_t indexed = 0;
+        const Statement *lastIndexed = nullptr;
+        boost::unordered_flat_map<std::string, std::vector<uint32_t>> writers, starts;
     };
+    static void ResetWriters(DeclarationCounts &index) {
+        index.indexed = 0;
+        index.lastIndexed = nullptr;
+        index.writers.clear();
+        index.starts.clear();
+    }
+    void ForgetFacts(const Statement *statement) const {
+        const auto found = m_facts.find(statement);
+        if (found == m_facts.end())
+            return;
+        if (const auto *block = found->second.indexedIn)
+            if (const auto counts = m_declarationCounts.find(block); counts != m_declarationCounts.end())
+                ResetWriters(counts->second);
+        m_facts.erase(found);
+    }
+    // the writer index of the block being decided, brought up to its statements; null when `straight` is not that block
+    const DeclarationCounts *WriterIndex(const Statements straight) const {
+        if (!m_block || straight.data() != m_block->data() || straight.size() > m_block->size())
+            return nullptr;
+        const auto found = m_declarationCounts.find(m_block);
+        if (found == m_declarationCounts.end())
+            return nullptr;
+        auto &index = found->second;
+        const auto &block = *m_block;
+        if (index.indexed > block.size() || (index.indexed && block[index.indexed - 1].get() != index.lastIndexed))
+            ResetWriters(index);
+        std::vector<std::string> names;
+        for (; index.indexed < block.size(); ++index.indexed) {
+            const auto &statement = block[index.indexed];
+            if (!statement)
+                continue;
+            const auto position = static_cast<uint32_t>(index.indexed);
+            if (const auto declaration = NodeCast<VariableDeclarationNode>(statement); declaration && NameOf(declaration->identifier))
+                index.starts[*NameOf(declaration->identifier)].push_back(position);
+            else if (const auto write = NodeCast<AssignmentStatementNode>(statement); write && NameOf(write->left))
+                index.starts[*NameOf(write->left)].push_back(position);
+            names.clear();
+            DeclaredNames(statement, names);
+            const auto &facts = FactsOf(statement);
+            facts.indexedIn = m_block;
+            names.insert(names.end(), facts.writes.begin(), facts.writes.end());
+            std::ranges::sort(names);
+            const auto [first, last] = std::ranges::unique(names);
+            names.erase(first, last);
+            for (const auto &each : names)
+                index.writers[each].push_back(position);
+        }
+        index.lastIndexed = block.empty() ? nullptr : block.back().get();
+        return &index;
+    }
     mutable boost::unordered_flat_map<const std::vector<std::shared_ptr<Statement>> *, DeclarationCounts> m_declarationCounts;
 
     // the names `DeclaresName` holds for
@@ -4528,6 +4600,8 @@ class DeadArmPruner {
         m_walked.ForgetClosure(&function);
         m_ahead.ForgetClosure(&function);
         m_facts.clear();
+        for (auto &[_, counts] : m_declarationCounts)
+            ResetWriters(counts);
         m_scopes.emplace_back();
         for (const auto &[_, argument] : function.argumentsNames)
             if (argument)
@@ -4713,7 +4787,7 @@ class DeadArmPruner {
             m_ahead.Forget(first.get());
             m_lastingReads.erase(first.get());
             m_freeNames.Forget(first.get());
-            m_facts.erase(first.get());
+            ForgetFacts(first.get());
             auto &into = first->thenBranch->body;
             into.insert(into.end(), second->thenBranch->body.begin(), second->thenBranch->body.end());
             body.erase(body.begin() + static_cast<std::ptrdiff_t>(at) + 1);
@@ -4770,7 +4844,7 @@ class DeadArmPruner {
             m_ahead.Forget(statement.get());
             m_lastingReads.erase(statement.get());
             m_freeNames.Forget(statement.get());
-            m_facts.erase(statement.get());
+            ForgetFacts(statement.get());
             m_continuation.emplace_back(std::span(body).subspan(index + 1));
             m_containers.push_back(&statement);
             struct Resume {
