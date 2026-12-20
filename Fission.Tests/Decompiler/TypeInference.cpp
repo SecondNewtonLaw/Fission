@@ -373,3 +373,21 @@ TEST_CASE("Types: a type a branch gives a local ends with the branch", "[Decompi
     CHECK(ContainsRegex(out, std::regex(R"(game:GetService\("Players"\))")));
     CHECK_FALSE(ContainsRegex(out, std::regex(R"(local\s+\w+\s*:\s*Players\s*=\s*\w+\s*\n\s*print\()")));
 }
+
+TEST_CASE("Types: a parameter passed on is typed once the function it reaches is", "[Decompiler][Types][Integration]") {
+    const auto out = DecompileTyped(R"(
+        local function outer(first, second)
+            return inner(first, second)
+        end
+        function inner(count, label)
+            if count > 1 then
+                return inner(count - 1, label)
+            end
+            return label .. "!"
+        end
+        print(outer(3, "go"))
+    )");
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"(function\s+\w+\(\w+\s*:\s*number\s*,\s*\w+\s*:\s*string\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(local function \w+\(\w+\s*:\s*number\s*,\s*\w+\s*:\s*string\))")));
+}

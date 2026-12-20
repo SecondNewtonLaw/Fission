@@ -774,9 +774,18 @@ static void CollectFunctionsFromStatements(const std::vector<std::shared_ptr<Sta
 
 using InferenceFacts = std::unordered_map<FunctionDeclarationNode *, std::vector<TypeFact>>;
 
-static void AddIdentifierUseFact(const std::shared_ptr<Expression> &expr, const std::string &argName, const std::string &type, TypeFact &fact, const bool declared = false) {
-    auto ident = GetSimpleIdentifierName(expr);
-    if (ident && *ident == argName && (declared || !fact.declaredOnly))
+// per parameter name a body is asked about, the uses it makes of that name; and the functions whose parameter types it read
+struct BodyUses {
+    boost::unordered_flat_map<std::string, TypeFact> facts;
+    boost::unordered_flat_set<const FunctionDeclarationNode *> consulted;
+};
+using UseNames = std::vector<const std::string *>;
+
+static void AddIdentifierUseFact(const std::shared_ptr<Expression> &expr, const UseNames &names, const std::string &type, BodyUses &uses, const bool declared = false) {
+    const auto ident = GetSimpleIdentifierName(expr);
+    if (!ident || std::ranges::none_of(names, [&](const std::string *name) { return *name == *ident; }))
+        return;
+    if (auto &fact = uses.facts.at(*ident); declared || !fact.declaredOnly)
         fact.Add(type);
 }
 
@@ -861,111 +870,120 @@ static std::optional<std::pair<std::string, std::string>> LibraryCallee(const st
 }
 
 static void CollectBodyUseFactsFromStatements(
-    const std::vector<std::shared_ptr<Statement>> &stmts, const std::string &argName, TypeFact &fact, const FunctionMap &functions
+    const std::vector<std::shared_ptr<Statement>> &stmts, const UseNames &names, BodyUses &uses, const FunctionMap &functions
 );
 
-// a closure that does not rebind the name reads the same value as an upvalue
-static bool ClosureSeesName(const FunctionDeclarationNode &function, const std::string &name) {
-    return function.lpFunctionBody && function.functionName != name && std::ranges::none_of(function.argumentsNames, [&](const auto &argument) {
-               return argument.second && GetSimpleIdentifierName(argument.second->argumentName) == name;
-           });
+// a closure that does not rebind a name reads the same value as an upvalue
+static UseNames ClosureSeesNames(const FunctionDeclarationNode &function, const UseNames &names) {
+    UseNames seen;
+    if (function.lpFunctionBody)
+        for (const auto *name : names)
+            if (function.functionName != *name && std::ranges::none_of(function.argumentsNames, [&](const auto &argument) {
+                    return argument.second && GetSimpleIdentifierName(argument.second->argumentName) == *name;
+                }))
+                seen.push_back(name);
+    return seen;
 }
 
-static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> &expr, const std::string &argName, TypeFact &fact, const FunctionMap &functions) {
+static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> &expr, const UseNames &names, BodyUses &uses, const FunctionMap &functions) {
     if (!expr)
         return;
     if (const auto closure = NodeCast<FunctionDeclarationNode>(expr)) {
-        if (ClosureSeesName(*closure, argName))
-            CollectBodyUseFactsFromStatements(closure->lpFunctionBody->body, argName, fact, functions);
+        if (const auto seen = ClosureSeesNames(*closure, names); !seen.empty())
+            CollectBodyUseFactsFromStatements(closure->lpFunctionBody->body, seen, uses, functions);
         return;
     }
 
     if (auto binary = NodeCast<BinaryExpressionNode>(expr)) {
         if (binary->op == "+" || binary->op == "-" || binary->op == "*" || binary->op == "/" || binary->op == "//" || binary->op == "%" || binary->op == "^") {
-            AddIdentifierUseFact(binary->left, argName, "number", fact);
-            AddIdentifierUseFact(binary->right, argName, "number", fact);
+            AddIdentifierUseFact(binary->left, names, "number", uses);
+            AddIdentifierUseFact(binary->right, names, "number", uses);
         } else if (binary->op == "..") {
-            AddIdentifierUseFact(binary->left, argName, "string", fact);
-            AddIdentifierUseFact(binary->right, argName, "string", fact);
+            AddIdentifierUseFact(binary->left, names, "string", uses);
+            AddIdentifierUseFact(binary->right, names, "string", uses);
         } else if (binary->op == "<" || binary->op == ">" || binary->op == "<=" || binary->op == ">=" || binary->op == "==" || binary->op == "~=") {
             // a nil test is the source marking the value optional
             const bool nilTest = (binary->op == "==" || binary->op == "~=") && (AsLiteral<NilLiteralNode>(binary->left) || AsLiteral<NilLiteralNode>(binary->right));
-            AddIdentifierUseFact(binary->left, argName, InferExpressionType(binary->right).value_or("unknown"), fact, nilTest);
-            AddIdentifierUseFact(binary->right, argName, InferExpressionType(binary->left).value_or("unknown"), fact, nilTest);
+            AddIdentifierUseFact(binary->left, names, InferExpressionType(binary->right).value_or("unknown"), uses, nilTest);
+            AddIdentifierUseFact(binary->right, names, InferExpressionType(binary->left).value_or("unknown"), uses, nilTest);
         }
     } else if (auto unary = NodeCast<UnaryExpressionNode>(expr)) {
         if (unary->op == "not ")
-            AddIdentifierUseFact(unary->operand, argName, "boolean", fact);
+            AddIdentifierUseFact(unary->operand, names, "boolean", uses);
         else if (unary->op == "-")
-            AddIdentifierUseFact(unary->operand, argName, "number", fact);
+            AddIdentifierUseFact(unary->operand, names, "number", uses);
     } else if (auto index = NodeCast<IndexExpressionNode>(expr)) {
-        AddIdentifierUseFact(index->left, argName, "table", fact);
+        AddIdentifierUseFact(index->left, names, "table", uses);
     } else if (auto member = NodeCast<MemberExpressionNode>(expr)) {
-        AddIdentifierUseFact(member->table, argName, "table", fact);
+        AddIdentifierUseFact(member->table, names, "table", uses);
     } else if (auto nameCall = NodeCast<NameCallExpressionNode>(expr)) {
-        AddIdentifierUseFact(nameCall->calledOn, argName, "table", fact);
+        AddIdentifierUseFact(nameCall->calledOn, names, "table", uses);
         if (GetSimpleIdentifierName(nameCall->calledOn) == "workspace" && GetSimpleIdentifierName(nameCall->callWhat) == "Raycast")
             for (size_t index = 0; index < nameCall->arguments.size() && index < 2; ++index)
-                AddIdentifierUseFact(nameCall->arguments[index], argName, "Vector3", fact);
+                AddIdentifierUseFact(nameCall->arguments[index], names, "Vector3", uses);
     } else if (auto call = NodeCast<CallExpressionNode>(expr); call && call->arguments.size() >= 2 && ParameterRenamer::IsCoroutineFinally(call->callee)) {
-        AddIdentifierUseFact(call->arguments[0], argName, "thread", fact);
-        AddIdentifierUseFact(call->arguments[1], argName, "(string, ...any) -> ()", fact);
+        AddIdentifierUseFact(call->arguments[0], names, "thread", uses);
+        AddIdentifierUseFact(call->arguments[1], names, "(string, ...any) -> ()", uses);
     } else if (auto call = NodeCast<CallExpressionNode>(expr)) {
-        AddIdentifierUseFact(call->callee, argName, "((...any) -> ...any)", fact, true);
+        AddIdentifierUseFact(call->callee, names, "((...any) -> ...any)", uses, true);
         if (const auto callee = LibraryCallee(call->callee))
             for (size_t index = 0; index < call->arguments.size(); ++index)
                 if (const auto type = LibraryParameterType(callee->first, callee->second, index)
                                           .or_else([&] { return RobloxParameterType(callee->first, callee->second, index, call->arguments.size()); }))
-                    AddIdentifierUseFact(call->arguments[index], argName, *type, fact);
+                    AddIdentifierUseFact(call->arguments[index], names, *type, uses);
         const auto name = GetSimpleIdentifierName(call->callee);
         if (name && !call->arguments.empty() && (*name == "rawget" || *name == "rawset" || *name == "rawlen" || *name == "next" || *name == "ipairs"))
-            AddIdentifierUseFact(call->arguments.front(), argName, "{ any }", fact);
+            AddIdentifierUseFact(call->arguments.front(), names, "{ any }", uses);
         if (const auto found = DeclaredCalleeName(call->callee).transform([&](const std::string &declared) { return functions.find(declared); }).value_or(functions.end());
-            found != functions.end() && found->second.size() == 1)
+            found != functions.end() && found->second.size() == 1) {
+            uses.consulted.insert(found->second.front().get());
             for (size_t index = 0; index < call->arguments.size(); ++index)
                 if (const auto parameter = found->second.front()->argumentsNames.find(static_cast<int32_t>(index));
                     parameter != found->second.front()->argumentsNames.end() && parameter->second && parameter->second->type)
                     if (const auto type = GetSimpleIdentifierName(*parameter->second->type); type && *type != "unknown" && *type != "any")
-                        AddIdentifierUseFact(call->arguments[index], argName, *type, fact, true);
+                        AddIdentifierUseFact(call->arguments[index], names, *type, uses, true);
+        }
     }
-    ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectBodyUseFactsFromExpression(child, argName, fact, functions); });
+    ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectBodyUseFactsFromExpression(child, names, uses, functions); });
 }
 
 static void CollectBodyUseFactsFromStatements(
-    const std::vector<std::shared_ptr<Statement>> &stmts, const std::string &argName, TypeFact &fact, const FunctionMap &functions
+    const std::vector<std::shared_ptr<Statement>> &stmts, const UseNames &names, BodyUses &uses, const FunctionMap &functions
 ) {
     for (const auto &stmt : stmts) {
         if (const auto closure = NodeCast<FunctionDeclarationNode>(stmt)) {
-            if (ClosureSeesName(*closure, argName))
-                CollectBodyUseFactsFromStatements(closure->lpFunctionBody->body, argName, fact, functions);
+            if (const auto seen = ClosureSeesNames(*closure, names); !seen.empty())
+                CollectBodyUseFactsFromStatements(closure->lpFunctionBody->body, seen, uses, functions);
             continue;
         }
         if (const auto loop = NodeCast<ForNumericNode>(stmt))
             for (const auto &bound : {loop->startVariable, loop->maxIncreased, loop->increaseBy})
-                AddIdentifierUseFact(bound, argName, "number", fact, true);
+                AddIdentifierUseFact(bound, names, "number", uses, true);
         if (auto ifStmt = NodeCast<IfStatementNode>(stmt))
-            AddIdentifierUseFact(ifStmt->condition, argName, "boolean", fact);
+            AddIdentifierUseFact(ifStmt->condition, names, "boolean", uses);
         else if (auto whileStmt = NodeCast<WhileStatementNode>(stmt))
-            AddIdentifierUseFact(whileStmt->condition, argName, "boolean", fact);
+            AddIdentifierUseFact(whileStmt->condition, names, "boolean", uses);
         else if (auto repeatStmt = NodeCast<RepeatStatementNode>(stmt))
-            AddIdentifierUseFact(repeatStmt->condition, argName, "boolean", fact);
-        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectBodyUseFactsFromExpression(expr, argName, fact, functions); });
+            AddIdentifierUseFact(repeatStmt->condition, names, "boolean", uses);
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectBodyUseFactsFromExpression(expr, names, uses, functions); });
         if (const auto expr = AsExpression(stmt))
-            CollectBodyUseFactsFromExpression(expr, argName, fact, functions);
-        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectBodyUseFactsFromStatements(body, argName, fact, functions); });
+            CollectBodyUseFactsFromExpression(expr, names, uses, functions);
+        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectBodyUseFactsFromStatements(body, names, uses, functions); });
     }
 }
 
-static std::optional<std::string> InferArgumentTypeFromBody(FunctionDeclarationNode *fn, size_t argIndex, const FunctionMap &functions, const bool declaredOnly) {
-    if (!fn->argumentsNames.contains(static_cast<int32_t>(argIndex)) || !fn->lpFunctionBody)
-        return std::nullopt;
-    auto argName = GetSimpleIdentifierName(fn->argumentsNames.at(static_cast<int32_t>(argIndex))->argumentName);
-    if (!argName)
-        return std::nullopt;
-    TypeFact fact;
-    fact.declaredOnly = declaredOnly;
-    CollectBodyUseFactsFromStatements(fn->lpFunctionBody->body, *argName, fact, functions);
-    return fact.Resolve();
+// what `fn`'s body says of each untyped parameter in `indices`, and the functions whose parameter types that read
+static BodyUses InferArgumentTypesFromBody(FunctionDeclarationNode *fn, const std::vector<int32_t> &indices, const FunctionMap &functions, const bool declaredOnly) {
+    BodyUses uses;
+    UseNames names;
+    for (const int32_t index : indices)
+        if (const auto name = GetSimpleIdentifierName(fn->argumentsNames.at(index)->argumentName); name && uses.facts.try_emplace(*name).second) {
+            uses.facts.at(*name).declaredOnly = declaredOnly;
+            names.push_back(&uses.facts.find(*name)->first);
+        }
+    if (fn->lpFunctionBody && !names.empty())
+        CollectBodyUseFactsFromStatements(fn->lpFunctionBody->body, names, uses, functions);
+    return uses;
 }
 
 using ParameterTypes = std::unordered_map<std::string, std::string>;
@@ -1235,16 +1253,42 @@ static void OptimizeStatements(std::vector<std::shared_ptr<Statement>> &stmts) {
 
 static void ApplyFunctionArgumentFacts(const std::vector<std::shared_ptr<Statement>> &statements, const FunctionMap &functions, const bool sourceTyped) {
     // a parameter typed this round types the callers that pass theirs straight into it next round
+    // a body read again finds what it found before unless a function it consulted has typed a parameter since
+    uint64_t typings = 0;
+    boost::unordered_flat_map<const FunctionDeclarationNode *, uint64_t> typedAt;
+    boost::unordered_flat_map<const FunctionDeclarationNode *, std::pair<uint64_t, boost::unordered_flat_set<const FunctionDeclarationNode *>>> readAt;
     for (bool changed = true; changed;) {
         changed = false;
         for (const auto &[_, overloads] : functions)
-            for (const auto &fnPtr : overloads)
+            for (const auto &fnPtr : overloads) {
+                std::vector<int32_t> untyped;
                 for (int32_t i = 0; i < fnPtr->argumentCount; ++i)
                     if (fnPtr->argumentsNames.contains(i) && !fnPtr->argumentsNames.at(i)->type)
-                        if (const auto type = InferArgumentTypeFromBody(fnPtr.get(), i, functions, sourceTyped); type && *type != "table") {
-                            fnPtr->argumentsNames.at(i)->type = MakeTypeAnnotation(*type);
-                            changed = true;
-                        }
+                        untyped.push_back(i);
+                if (untyped.empty())
+                    continue;
+                if (const auto read = readAt.find(fnPtr.get()); read != readAt.end() && std::ranges::none_of(read->second.second, [&](const auto *consulted) {
+                        const auto typed = typedAt.find(consulted);
+                        return typed != typedAt.end() && typed->second > read->second.first;
+                    }))
+                    continue;
+                auto uses = InferArgumentTypesFromBody(fnPtr.get(), untyped, functions, sourceTyped);
+                readAt.insert_or_assign(fnPtr.get(), std::pair{typings, uses.consulted});
+                const bool readsItself = uses.consulted.contains(fnPtr.get());
+                bool typedOwn = false;
+                for (const int32_t i : untyped) {
+                    // a body that reads its own parameter types sees each one typed before the next is asked about
+                    if (typedOwn && readsItself)
+                        uses = InferArgumentTypesFromBody(fnPtr.get(), {i}, functions, sourceTyped);
+                    const auto name = GetSimpleIdentifierName(fnPtr->argumentsNames.at(i)->argumentName);
+                    const auto found = name ? uses.facts.find(*name) : uses.facts.end();
+                    if (const auto type = found == uses.facts.end() ? std::nullopt : found->second.Resolve(); type && *type != "table") {
+                        fnPtr->argumentsNames.at(i)->type = MakeTypeAnnotation(*type);
+                        typedAt.insert_or_assign(fnPtr.get(), ++typings);
+                        typedOwn = changed = true;
+                    }
+                }
+            }
     }
     // with type info shipped, a slot still untyped was untyped in the source
     if (sourceTyped)
