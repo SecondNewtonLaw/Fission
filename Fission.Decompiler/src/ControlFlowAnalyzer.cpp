@@ -2704,9 +2704,14 @@ static bool FoldTwinArms(LiftedFunction &lifted) {
         const int32_t target = from + offsetOf(instruction) + biasOf(instruction);
         return target >= 0 && target < size ? std::optional{target} : std::nullopt;
     };
+    // retargeting changes offsets only, so the instructions that jump stay the same ones
+    std::vector<int32_t> jumps;
+    for (int32_t from = 0; from < size; ++from)
+        if (const auto operand = ControlFlowAnalyzer::JumpOperand(instructions[from].operation); operand && instructions[from].operands.size() > operand->first)
+            jumps.push_back(from);
     // every jump entering the copy at `head` enters `to` instead
     const auto retarget = [&](int32_t head, int32_t to, std::optional<int32_t> keep) {
-        for (int32_t from = 0; from < size; ++from) {
+        for (const int32_t from : jumps) {
             const auto target = targetOf(from);
             if (!target || target == keep || settle(*target) != head)
                 continue;
@@ -2858,7 +2863,7 @@ static bool FoldTwinArms(LiftedFunction &lifted) {
         }
     std::vector<int32_t> candidates;
     boost::unordered_flat_set<int32_t> heads;
-    for (int32_t from = 0; from < size; ++from)
+    for (const int32_t from : jumps)
         if (const auto target = targetOf(from))
             if (const auto head = settle(*target))
                 heads.insert(*head);
