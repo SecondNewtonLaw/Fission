@@ -38,7 +38,7 @@ class ScopeAwareRenamer {
         boost::unordered_node_map<const std::vector<std::shared_ptr<Statement>> *, std::vector<std::shared_ptr<FunctionDeclarationNode>>> nested;
     };
 
-    // per closure, the names `FreeNames` collects; cleared whenever a rename rewrites the tree
+    // per closure, the names `FreeNames` collects
     using FreeNameMemo = std::unordered_map<const FunctionDeclarationNode *, std::pair<std::shared_ptr<FunctionDeclarationNode>, std::unordered_set<std::string>>>;
 
     // `usedNames`/`usedReady`: a caller already holding every name of `root` shares that set instead of a fresh walk
@@ -375,7 +375,10 @@ class ScopeAwareRenamer {
                 usedNames.insert(leaf); // claim it so later scopes don't reuse
             }
             if (!rename.empty()) {
-                free.clear();
+                // usedNames holds every name of the tree, so a leaf is fresh: only a closure already free in a renamed name changes
+                std::erase_if(free, [&](const auto &entry) {
+                    return std::ranges::any_of(rename, [&](const auto &pair) { return entry.second.second.contains(pair.first); });
+                });
                 std::unordered_set<std::string> shadowed;
                 for (const auto &s : scope)
                     RenameStmt(s, rename, shadowed);
