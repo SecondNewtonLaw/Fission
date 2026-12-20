@@ -358,3 +358,18 @@ print(retry(3, function(attempt) return attempt > 1 end))
         CHECK(ContainsRegex(out, std::regex(R"(function retry\(\w+: number, \w+: \(\(\.\.\.any\) -> \.\.\.any\)\))")));
     }
 }
+
+TEST_CASE("Types: a type a branch gives a local ends with the branch", "[Decompiler][Types][Integration]") {
+    const auto out = DecompileTyped(R"(
+        local holder = nil
+        if math.random() > 2 then
+            holder = game:GetService("Players")
+            print(holder.LocalPlayer)
+        end
+        local copy = holder
+        print(copy)
+    )");
+    INFO("decompile:\n" << out);
+    CHECK(ContainsRegex(out, std::regex(R"(game:GetService\("Players"\))")));
+    CHECK_FALSE(ContainsRegex(out, std::regex(R"(local\s+\w+\s*:\s*Players\s*=\s*\w+\s*\n\s*print\()")));
+}

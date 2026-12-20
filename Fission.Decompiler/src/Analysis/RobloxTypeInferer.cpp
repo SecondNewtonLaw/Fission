@@ -328,7 +328,7 @@ void RobloxTypeInferer::AnnotateCallReturn(CallExpressionNode *call, const std::
     if (*type != "table")
         call->retTypes[0] = MakeTypeAnnotation(*type);
     if (auto retName = IdentifierName(call->rets[0]))
-        env[*retName] = *type;
+        env.Set(*retName, *type);
 }
 
 void RobloxTypeInferer::AnnotateCallReturn(NameCallExpressionNode *call, const std::optional<std::string> &type, TypeEnv &env) {
@@ -339,7 +339,7 @@ void RobloxTypeInferer::AnnotateCallReturn(NameCallExpressionNode *call, const s
     if (*type != "table")
         call->retTypes[0] = MakeTypeAnnotation(*type);
     if (auto retName = IdentifierName(call->rets[0]))
-        env[*retName] = *type;
+        env.Set(*retName, *type);
 }
 
 std::optional<std::string> RobloxTypeInferer::ExpressionType(const std::shared_ptr<Expression> &expr, const TypeEnv &env) {
@@ -479,16 +479,14 @@ void RobloxTypeInferer::VisitNode(const std::shared_ptr<ASTNode> &node) {
         node->Accept(this);
 }
 
-void RobloxTypeInferer::VisitStatementList(const std::vector<std::shared_ptr<Statement>> &stmts, const TypeEnv &env) {
-    auto saved = m_env;
-    auto savedRenames = m_renames;
-    m_env = env;
+void RobloxTypeInferer::VisitStatementList(const std::vector<std::shared_ptr<Statement>> &stmts) {
+    const auto types = m_env.Mark(), renames = m_renames.Mark();
     if (m_autoNameVariables)
         RegisterExistingNames(stmts);
     for (const auto &stmt : stmts)
         VisitNode(stmt);
-    m_env = saved;
-    m_renames = savedRenames;
+    m_env.Rollback(types);
+    m_renames.Rollback(renames);
 }
 
 void RobloxTypeInferer::Infer(ASTFunction &ast, bool inferTypes, bool autoNameVariables) {
@@ -501,7 +499,7 @@ void RobloxTypeInferer::Infer(ASTFunction &ast, bool inferTypes, bool autoNameVa
             ScopeAwareRenamer::CollectGlobalNames(statement, globals);
         m_names.insert(globals.begin(), globals.end());
     }
-    VisitStatementList(ast.statements, {});
+    VisitStatementList(ast.statements);
 }
 
 void RobloxTypeInferer::Visit(IntegerLiteralNode *lpNode) { (void)lpNode; }
@@ -530,7 +528,7 @@ void RobloxTypeInferer::Visit(VectorNode *lpNode) { (void)lpNode; }
 
 void RobloxTypeInferer::Visit(FunctionDeclarationNode *lpNode) {
     if (lpNode->lpFunctionBody)
-        VisitStatementList(lpNode->lpFunctionBody->body, m_env);
+        VisitStatementList(lpNode->lpFunctionBody->body);
 }
 
 void RobloxTypeInferer::Visit(ClassDeclarationNode *lpNode) {
@@ -578,7 +576,7 @@ void RobloxTypeInferer::Visit(ExpressionStatementNode *lpNode) {
         if (m_autoNameVariables && call->bIsLocalDeclaration)
             for (const auto &ret : call->rets)
                 if (auto name = IdentifierName(ret))
-                    m_renames.erase(*name);
+                    m_renames.Erase(*name);
         // a store into an existing binding keeps that binding's name; only a declaration may take a new one
         if (m_autoNameVariables && !call->bIsLocalDeclaration)
             for (const auto &ret : call->rets)
@@ -589,9 +587,9 @@ void RobloxTypeInferer::Visit(ExpressionStatementNode *lpNode) {
                     auto resolved = ResolveAutoName(*current, *wanted);
                     RenameIdentifier(call->rets[0], resolved);
                     if (resolved != *current) {
-                        m_renames[*current] = resolved;
+                        m_renames.Set(*current, resolved);
                         if (m_env.contains(*current))
-                            m_env[resolved] = m_env.at(*current);
+                            m_env.Set(resolved, m_env.at(*current));
                     }
                 }
     } else if (auto nameCall = NodeCast<NameCallExpressionNode>(lpNode->expression)) {
@@ -600,7 +598,7 @@ void RobloxTypeInferer::Visit(ExpressionStatementNode *lpNode) {
         if (m_autoNameVariables && nameCall->bIsLocalDeclaration)
             for (const auto &ret : nameCall->rets)
                 if (auto name = IdentifierName(ret))
-                    m_renames.erase(*name);
+                    m_renames.Erase(*name);
         if (m_autoNameVariables && !nameCall->bIsLocalDeclaration)
             for (const auto &ret : nameCall->rets)
                 VisitNode(ret);
@@ -610,35 +608,35 @@ void RobloxTypeInferer::Visit(ExpressionStatementNode *lpNode) {
                     auto resolved = ResolveAutoName(*current, *wanted);
                     RenameIdentifier(nameCall->rets[0], resolved);
                     if (resolved != *current) {
-                        m_renames[*current] = resolved;
+                        m_renames.Set(*current, resolved);
                         if (m_env.contains(*current))
-                            m_env[resolved] = m_env.at(*current);
+                            m_env.Set(resolved, m_env.at(*current));
                     }
                 }
     }
 }
 
-void RobloxTypeInferer::Visit(BlockStatementNode *lpNode) { VisitStatementList(lpNode->body, m_env); }
+void RobloxTypeInferer::Visit(BlockStatementNode *lpNode) { VisitStatementList(lpNode->body); }
 
 void RobloxTypeInferer::Visit(WhileStatementNode *lpNode) {
     VisitNode(lpNode->condition);
     if (lpNode->body)
-        VisitStatementList(lpNode->body->body, m_env);
+        VisitStatementList(lpNode->body->body);
 }
 
 void RobloxTypeInferer::Visit(IfStatementNode *lpNode) {
     VisitNode(lpNode->condition);
     if (lpNode->thenBranch)
-        VisitStatementList(lpNode->thenBranch->body, m_env);
+        VisitStatementList(lpNode->thenBranch->body);
     if (lpNode->elseBranch)
-        VisitStatementList(lpNode->elseBranch->body, m_env);
+        VisitStatementList(lpNode->elseBranch->body);
 }
 
 void RobloxTypeInferer::Visit(AssignmentStatementNode *lpNode) {
     if (m_inferTypes)
         if (auto name = IdentifierName(lpNode->left))
             if (auto type = ExpressionType(lpNode->right, m_env))
-                m_env[*name] = *type;
+                m_env.Set(*name, *type);
     VisitNode(lpNode->left);
     VisitNode(lpNode->right);
     for (const auto &target : lpNode->extraLeft)
@@ -671,20 +669,20 @@ void RobloxTypeInferer::Visit(VariableDeclarationNode *lpNode) {
         if (!lpNode->type && *type != "table")
             lpNode->type = MakeTypeAnnotation(*type);
         if (auto name = IdentifierName(lpNode->identifier))
-            m_env[*name] = *type;
+            m_env.Set(*name, *type);
     }
     // the initializer reads the binding this declaration shadows
     VisitNode(lpNode->value);
     if (m_autoNameVariables)
         if (auto current = IdentifierName(lpNode->identifier)) {
-            m_renames.erase(*current);
+            m_renames.Erase(*current);
             if (auto wanted = ExpressionAutoName(lpNode->value)) {
                 auto resolved = ResolveAutoName(*current, *wanted);
                 RenameIdentifier(lpNode->identifier, resolved);
                 if (resolved != *current) {
-                    m_renames[*current] = resolved;
+                    m_renames.Set(*current, resolved);
                     if (m_env.contains(*current))
-                        m_env[resolved] = m_env.at(*current);
+                        m_env.Set(resolved, m_env.at(*current));
                 }
             }
         }
@@ -701,7 +699,7 @@ void RobloxTypeInferer::Visit(ForNumericNode *lpNode) {
     VisitNode(lpNode->increaseBy);
     VisitNode(lpNode->maxIncreased);
     if (lpNode->lpLoopBody)
-        VisitStatementList(lpNode->lpLoopBody->body, m_env);
+        VisitStatementList(lpNode->lpLoopBody->body);
 }
 
 void RobloxTypeInferer::Visit(ForGeneralNode *lpNode) {
@@ -711,11 +709,11 @@ void RobloxTypeInferer::Visit(ForGeneralNode *lpNode) {
     VisitNode(lpNode->state);
     VisitNode(lpNode->index);
     if (lpNode->body)
-        VisitStatementList(lpNode->body->body, m_env);
+        VisitStatementList(lpNode->body->body);
 }
 
 void RobloxTypeInferer::Visit(RepeatStatementNode *lpNode) {
     if (lpNode->body)
-        VisitStatementList(lpNode->body->body, m_env);
+        VisitStatementList(lpNode->body->body);
     VisitNode(lpNode->condition);
 }

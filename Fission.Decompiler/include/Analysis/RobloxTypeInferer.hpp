@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 class RobloxTypeInferer : public Visitor {
   public:
@@ -53,10 +54,44 @@ class RobloxTypeInferer : public Visitor {
     void Visit(ClassDeclarationNode *lpNode) override;
 
   private:
-    using TypeEnv = std::unordered_map<std::string, std::string>;
+    // names to strings for the scope being visited; a statement list rolls back what it set when it ends
+    class ScopedNames {
+      public:
+        bool contains(const std::string &key) const { return m_values.contains(key); }
+        const std::string &at(const std::string &key) const { return m_values.at(key); }
+        void Set(const std::string &key, std::string value) {
+            Journal(key);
+            m_values.insert_or_assign(key, std::move(value));
+        }
+        void Erase(const std::string &key) {
+            if (!contains(key))
+                return;
+            Journal(key);
+            m_values.erase(key);
+        }
+        size_t Mark() const { return m_journal.size(); }
+        void Rollback(size_t mark) {
+            for (; m_journal.size() > mark; m_journal.pop_back()) {
+                auto &[key, old] = m_journal.back();
+                if (old)
+                    m_values.insert_or_assign(key, std::move(*old));
+                else
+                    m_values.erase(key);
+            }
+        }
+
+      private:
+        void Journal(const std::string &key) {
+            const auto it = m_values.find(key);
+            m_journal.emplace_back(key, it == m_values.end() ? std::nullopt : std::optional{it->second});
+        }
+        std::unordered_map<std::string, std::string> m_values;
+        std::vector<std::pair<std::string, std::optional<std::string>>> m_journal;
+    };
+    using TypeEnv = ScopedNames;
 
     TypeEnv m_env;
-    std::unordered_map<std::string, std::string> m_renames;
+    ScopedNames m_renames;
     std::set<std::string> m_names;
     std::set<std::string> m_autoNames;
     int32_t m_autoNameCounter = 0;
@@ -84,5 +119,5 @@ class RobloxTypeInferer : public Visitor {
     void RenameIdentifier(const std::shared_ptr<Expression> &expr, const std::string &name);
     void RegisterExistingNames(const std::vector<std::shared_ptr<Statement>> &stmts);
     void VisitNode(const std::shared_ptr<ASTNode> &node);
-    void VisitStatementList(const std::vector<std::shared_ptr<Statement>> &stmts, const TypeEnv &env);
+    void VisitStatementList(const std::vector<std::shared_ptr<Statement>> &stmts);
 };
