@@ -218,6 +218,41 @@ BuildInlineSourceMap(const DeserializedBytecode &bytecode, Fission::InstructionD
     for (const auto &source : map->sources)
         if (!source.function->isvararg && source.firstLine >= 0 && source.lastLine == source.firstLine)
             ++oneLiners[source.firstLine];
+    // a parent's instructions split into maximal runs on one source line, per line
+    struct LineRun {
+        bool creates, other;
+        int32_t first, last;
+    };
+    boost::unordered_flat_map<const DeserializedFunction *, boost::unordered_flat_map<int32_t, std::vector<LineRun>>> runsOf;
+    const auto runsOn = [&](const DeserializedFunction &parent, const std::vector<LiftedInstruction> &instructions, int32_t line) -> const std::vector<LineRun> * {
+        auto [runs, fresh] = runsOf.try_emplace(&parent);
+        if (fresh) {
+            const auto lineOf = [&](size_t k) {
+                return instructions[k].instructionIndex >= 0 ? SourceLine(parent, instructions[k].instructionIndex) : std::nullopt;
+            };
+            for (size_t at = 0; at < instructions.size();) {
+                const auto here = lineOf(at);
+                if (!here) {
+                    ++at;
+                    continue;
+                }
+                LineRun run{false, false, instructions[at].instructionIndex, 0};
+                size_t end = at;
+                for (; end < instructions.size() && lineOf(end) == here; ++end) {
+                    const auto operation = instructions[end].operation;
+                    run.creates = run.creates || operation == LiftedOperation::NEWCLOSURE || operation == LiftedOperation::DUPCLOSURE;
+                    run.other = run.other || (operation != LiftedOperation::NEWCLOSURE && operation != LiftedOperation::DUPCLOSURE &&
+                                              operation != LiftedOperation::CAPTURE && operation != LiftedOperation::NOP &&
+                                              operation != LiftedOperation::PREPVARARGS);
+                }
+                run.last = instructions[end - 1].instructionIndex;
+                runs->second[*here].push_back(run);
+                at = end;
+            }
+        }
+        const auto found = runs->second.find(line);
+        return found == runs->second.end() ? nullptr : &found->second;
+    };
     const auto ownsLine = [&](InlineSourceMap::Source &source) {
         if (oneLiners[source.firstLine] != 1 || source.parent < 0)
             return false;
@@ -225,32 +260,14 @@ BuildInlineSourceMap(const DeserializedBytecode &bytecode, Fission::InstructionD
         const auto lifted = map->lifted.find(parent);
         if (lifted == map->lifted.end())
             return false;
-        const auto &instructions = lifted->second->instructions;
-        for (size_t at = 0; at < instructions.size();) {
-            const auto onLine = [&](size_t k) {
-                return instructions[k].instructionIndex >= 0 && SourceLine(*parent, instructions[k].instructionIndex) == source.firstLine;
-            };
-            if (!onLine(at)) {
-                ++at;
-                continue;
-            }
-            size_t end = at;
-            bool creates = false, other = false;
-            for (; end < instructions.size() && onLine(end); ++end) {
-                const auto operation = instructions[end].operation;
-                creates = creates || operation == LiftedOperation::NEWCLOSURE || operation == LiftedOperation::DUPCLOSURE;
-                other = other || (operation != LiftedOperation::NEWCLOSURE && operation != LiftedOperation::DUPCLOSURE &&
-                                  operation != LiftedOperation::CAPTURE && operation != LiftedOperation::NOP &&
-                                  operation != LiftedOperation::PREPVARARGS);
-            }
-            if (creates) {
-                if (other || source.headerFirst >= 0)
-                    return false;
-                source.headerFirst = instructions[at].instructionIndex;
-                source.headerLast = instructions[end - 1].instructionIndex;
-            }
-            at = end;
-        }
+        if (const auto *runs = runsOn(*parent, lifted->second->instructions, source.firstLine))
+            for (const auto &run : *runs)
+                if (run.creates) {
+                    if (run.other || source.headerFirst >= 0)
+                        return false;
+                    source.headerFirst = run.first;
+                    source.headerLast = run.last;
+                }
         return source.headerFirst >= 0;
     };
     std::vector<int32_t> order;
