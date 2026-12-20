@@ -695,6 +695,8 @@ class ControlFlowAnalyzer {
     // is set when a constant-state dispatcher was threaded past or folded, which a rerun can resolve further.
     bool FoldConstantBranches(AnalyzedFunction &func, bool &threaded);
     bool FoldConstantBranchesOnce(AnalyzedFunction &func, bool &threaded);
+    // everything a fold or layout pass reads of one function, the stream and its debug info included
+    [[nodiscard]] std::array<uint64_t, 4> FoldDigest(const LiftedFunction *lifted) const;
     // what each fold that changed nothing was given: asked the same again it finds nothing again
     boost::unordered_flat_set<std::array<uint64_t, 4>, boost::hash<std::array<uint64_t, 4>>> m_idleFolds;
     // state registers of each function a JUMP was threaded past a constant-state dispatcher in; only there do its tests
