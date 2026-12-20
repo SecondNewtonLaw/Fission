@@ -61,9 +61,17 @@ class LocalDeclarationSplitter : public ASTRewriter {
         if (const auto function = NodeCast<FunctionDeclarationNode>(expression)) {
             // `capturedNames` is a broad metadata set; only a real textual read pins the binding.
             if (function->lpFunctionBody)
-                for (const auto &statement : function->lpFunctionBody->body)
-                    if (statement)
-                        Merge(out, statement->nodeKind == ASTNodeKind::ClassDeclaration ? DeclarationHoister::MentionedNames(statement) : m_mentions.Of(statement));
+                for (const auto &statement : function->lpFunctionBody->body) {
+                    if (!statement)
+                        continue;
+                    if (statement->nodeKind == ASTNodeKind::ClassDeclaration)
+                        Merge(out, DeclarationHoister::MentionedNames(statement));
+                    else if (const auto &names = m_mentions.Of(statement); !names)
+                        out.reset();
+                    else if (out)
+                        for (const auto id : *names)
+                            out->insert(m_mentions.Name(id));
+                }
             return;
         }
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectClosureNames(child, out); });

@@ -167,8 +167,8 @@ class TableConstructorRebuilder : public ASTRewriter {
                     if (const auto &names = mentions.Of(stmts[at]); !names)
                         last->anyName = at;
                     else
-                        for (const auto &name : *names)
-                            last->byName.insert_or_assign(name, at);
+                        for (const auto id : *names)
+                            last->byName.insert_or_assign(mentions.Name(id), at);
                 }
             }
             from += last->erased;

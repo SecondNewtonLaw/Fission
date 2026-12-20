@@ -1487,8 +1487,8 @@ class DeadArmPruner {
                 const auto &joined = kept[joinedFrom - 1];
                 ++joinStamp;
                 if (const auto &names = m_walked.Of(joined)) {
-                    for (const auto &name : *names)
-                        laterReaders[name].emplace_back(joinStamp, joined);
+                    for (const auto id : *names)
+                        laterReaders[m_walked.Name(id)].emplace_back(joinStamp, joined);
                 } else
                     laterReadAll.emplace_back(joinStamp, joined);
                 if (LeavesLoop(std::span(&joined, 1)))

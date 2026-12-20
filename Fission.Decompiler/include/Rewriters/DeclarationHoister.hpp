@@ -52,45 +52,85 @@ class DeclarationHoister {
         return std::move(set.names);
     }
 
+    // names as small ids, so the sets a cache composes level by level copy ids rather than strings
+    class NameInterner {
+      public:
+        NameInterner() = default;
+        NameInterner(const NameInterner &) = delete;
+        NameInterner &operator=(const NameInterner &) = delete;
+        NameInterner(NameInterner &&) = default;
+        NameInterner &operator=(NameInterner &&) = default;
+        uint32_t Intern(const std::string &name) {
+            const auto [it, fresh] = m_ids.try_emplace(name, static_cast<uint32_t>(m_names.size()));
+            if (fresh)
+                m_names.push_back(&it->first);
+            return it->second;
+        }
+        std::optional<uint32_t> Find(const std::string &name) const {
+            const auto it = m_ids.find(name);
+            return it == m_ids.end() ? std::nullopt : std::optional{it->second};
+        }
+        const std::string &Name(const uint32_t id) const { return *m_names[id]; }
+
+      private:
+        boost::unordered_node_map<std::string, uint32_t> m_ids;
+        std::vector<const std::string *> m_names;
+    };
+    using IdSet = boost::unordered_flat_set<uint32_t>;
+
     // a closure's reads that none of its own bindings resolve
     struct ClosureReads {
-        NameSet names;
+        IdSet names;
         bool everything = false;
     };
     using ClosureCache = boost::unordered_node_map<std::shared_ptr<FunctionDeclarationNode>, ClosureReads>;
     // a MentionSet that walks each closure once and reuses its reads at every enclosing level
     struct CachedMentionSet {
-        NameSet names;
+        IdSet names;
         bool everything = false;
         ClosureCache *closures = nullptr;
-        void Add(const std::string &name) { names.insert(name); }
+        NameInterner *interner = nullptr;
+        void Add(const std::string &name) { names.insert(interner->Intern(name)); }
     };
 
     // Per-statement mention sets built from the children's cached sets, so a deep tree is walked once rather than once
     // per enclosing level. Keys are node addresses: Forget a statement before it is replaced or freed.
     class MentionCache {
       public:
-        using Names = std::optional<NameSet>; // nullopt: may mention any name
+        using Names = std::optional<IdSet>; // nullopt: may mention any name
 
         bool Mentions(const std::shared_ptr<Statement> &statement, const std::string &name) {
             if (!statement)
                 return false;
-            const auto &names = Of(statement);
-            return !names || names->contains(name);
+            return Holds(Of(statement), name);
         }
+        bool Holds(const Names &names, const std::string &name) const {
+            if (!names)
+                return true;
+            const auto id = m_interner.Find(name);
+            return id && names->contains(*id);
+        }
+        const std::string &Name(const uint32_t id) const { return m_interner.Name(id); }
+        std::optional<uint32_t> Find(const std::string &name) const { return m_interner.Find(name); }
 
         const Names &Of(const std::shared_ptr<Statement> &statement) {
             const auto &names = Compose(statement);
 #ifdef FISSION_VERIFY_MENTION_CACHE
             bool movedOut = false;
             ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { movedOut = movedOut || std::ranges::any_of(body, [](const auto &c) { return !c; }); });
-            if (!movedOut && MentionedNames(statement) != names) {
+            std::optional<NameSet> spelled;
+            if (names) {
+                spelled.emplace();
+                for (const auto id : *names)
+                    spelled->insert(Name(id));
+            }
+            if (!movedOut && MentionedNames(statement) != spelled) {
                 const auto fresh = MentionedNames(statement);
                 size_t nulls = 0, total = 0;
                 ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { for (const auto &c : body) { ++total; nulls += !c; } });
                 std::fprintf(stderr, "mention cache stale at statement kind %d in %s: cached %d/%zu fresh %d/%zu children %zu nulls %zu\n", static_cast<int>(statement->nodeKind), g_verifyPass,
                              (bool)names, names ? names->size() : 0, (bool)fresh, fresh ? fresh->size() : 0, total, nulls);
-                if (names && fresh) { for (const auto &n : *names) if (!fresh->contains(n)) std::fprintf(stderr, " -%s", n.c_str()); for (const auto &n : *fresh) if (!names->contains(n)) std::fprintf(stderr, " +%s", n.c_str()); std::fprintf(stderr, "\n"); }
+                if (spelled && fresh) { for (const auto &n : *spelled) if (!fresh->contains(n)) std::fprintf(stderr, " -%s", n.c_str()); for (const auto &n : *fresh) if (!spelled->contains(n)) std::fprintf(stderr, " +%s", n.c_str()); std::fprintf(stderr, "\n"); }
                 std::abort();
             }
 #endif
@@ -106,7 +146,7 @@ class DeclarationHoister {
                 return cached->second.second;
             Names names;
             if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode || statement->nodeKind == ASTNodeKind::ClassDeclaration) {
-                CachedMentionSet set{{}, false, &m_closures};
+                CachedMentionSet set{{}, false, &m_closures, &m_interner};
                 CollectStatementMentions(statement, set);
                 if (!set.everything)
                     names = std::move(set.names);
@@ -121,7 +161,7 @@ class DeclarationHoister {
                         names->insert(from->begin(), from->end());
                 };
                 ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) {
-                    CachedMentionSet set{{}, false, &m_closures};
+                    CachedMentionSet set{{}, false, &m_closures, &m_interner};
                     CollectExprMentions(expression, set);
                     merge(set.everything ? Names{} : Names{std::move(set.names)});
                 });
@@ -137,6 +177,7 @@ class DeclarationHoister {
         // pinned, so a freed node's address never answers for a new one
         boost::unordered_node_map<const Statement *, std::pair<std::shared_ptr<Statement>, Names>> m_names;
         ClosureCache m_closures;
+        NameInterner m_interner;
     };
 
     // the names WritesName and StatementCapturesNameInClosure answer true for, per statement; Forget a statement before changing it
@@ -448,6 +489,7 @@ class DeclarationHoister {
     };
     boost::unordered_node_map<std::shared_ptr<Statement>, MentionSet> m_mentions;
     ClosureCache m_closures;
+    NameInterner m_interner;
     EffectCache m_effects;
     // name -> the set of scope ids in which it is read or written
     std::unordered_map<std::string, std::unordered_set<int>> m_access;
@@ -1626,9 +1668,13 @@ class DeclarationHoister {
     }
 
     MentionSet CollectCached(const std::shared_ptr<Statement> &s) {
-        CachedMentionSet set{{}, false, &m_closures};
+        CachedMentionSet set{{}, false, &m_closures, &m_interner};
         CollectStatementMentions(s, set);
-        return {std::move(set.names), set.everything};
+        MentionSet spelled{{}, set.everything};
+        spelled.names.reserve(set.names.size());
+        for (const auto id : set.names)
+            spelled.names.insert(m_interner.Name(id));
+        return spelled;
     }
 
     bool StatementMentions(const std::shared_ptr<Statement> &s, const std::string &name) {
@@ -1709,7 +1755,7 @@ class DeclarationHoister {
     static const ClosureReads &InnerReads(const std::shared_ptr<FunctionDeclarationNode> &fn, CachedMentionSet &out) {
         if (const auto known = out.closures->find(fn); known != out.closures->end())
             return known->second;
-        CachedMentionSet inner{{}, false, out.closures};
+        CachedMentionSet inner{{}, false, out.closures, out.interner};
         ScopeChain scopes(1);
         DeclareFunctionArguments(*fn, scopes);
         for (const auto &statement : fn->lpFunctionBody->body)
@@ -1718,9 +1764,9 @@ class DeclarationHoister {
     }
 
     static void AddOuterReads(const ClosureReads &reads, const ScopeChain &scopes, CachedMentionSet &out) {
-        for (const auto &name : reads.names)
-            if (!IsActive(scopes, name))
-                out.Add(name);
+        for (const auto id : reads.names)
+            if (!IsActive(scopes, out.interner->Name(id)))
+                out.names.insert(id);
         out.everything = out.everything || reads.everything;
     }
 

@@ -109,14 +109,16 @@ class ScopeBlockFlattener {
             redeclaredBuilt = true;
             return redeclaredAt;
         }
-        boost::unordered_flat_map<std::string, std::vector<size_t>> redeclaredAt, mentionsAt;
+        boost::unordered_flat_map<std::string, std::vector<size_t>> redeclaredAt;
+        // keyed by the mention cache's name ids
+        boost::unordered_flat_map<uint32_t, std::vector<size_t>> mentionsAt;
         bool redeclaredBuilt = false;
         std::vector<size_t> unknownAt;
         std::vector<const Names *> read;
         // statements past the block being checked are read up to here
         size_t frontier = 0;
         // flattened blocks, which stay in the list as husks: the first one mentioning each name, and those not read yet
-        boost::unordered_flat_map<std::string, size_t> huskFirst;
+        boost::unordered_flat_map<uint32_t, size_t> huskFirst;
         size_t huskUnknown = std::numeric_limits<size_t>::max();
         std::vector<size_t> unreadHusks;
         size_t unreadFront = 0;
@@ -126,8 +128,8 @@ class ScopeBlockFlattener {
                 huskUnknown = std::min(huskUnknown, at);
                 return;
             }
-            for (const auto &name : *names)
-                if (const auto [it, inserted] = huskFirst.try_emplace(name, at); !inserted)
+            for (const auto id : *names)
+                if (const auto [it, inserted] = huskFirst.try_emplace(id, at); !inserted)
                     it->second = std::min(it->second, at);
         }
         void Flattened(const size_t at) {
@@ -183,7 +185,7 @@ class ScopeBlockFlattener {
         const size_t reach = std::ranges::max(rebound);
         const auto hits = [&](const size_t at, const PassIndex::Names &mentioned) {
             for (size_t k = 0; k < declared.size(); ++k)
-                if (at < rebound[k] && (!mentioned || mentioned->contains(declared[k])))
+                if (at < rebound[k] && m_mentions.Holds(mentioned, declared[k]))
                     return true;
             return false;
         };
@@ -192,8 +194,9 @@ class ScopeBlockFlattener {
         if (!reusedNext) {
             size_t first = pass.huskUnknown;
             for (const auto &name : declared)
-                if (const auto found = pass.huskFirst.find(name); found != pass.huskFirst.end())
-                    first = std::min(first, found->second);
+                if (const auto id = m_mentions.Find(name))
+                    if (const auto found = pass.huskFirst.find(*id); found != pass.huskFirst.end())
+                        first = std::min(first, found->second);
             while (pass.unreadFront < pass.unreadHusks.size() && pass.unreadHusks[pass.unreadFront] < first) {
                 const size_t at = pass.unreadHusks[pass.unreadFront++];
                 const auto &mentioned = m_mentions.Of(parent[at]);
@@ -207,9 +210,10 @@ class ScopeBlockFlattener {
                 return false;
         }
         for (size_t k = 0; k < declared.size(); ++k)
-            if (const auto found = pass.mentionsAt.find(declared[k]); found != pass.mentionsAt.end())
-                if (const auto it = std::ranges::upper_bound(found->second, index); it != found->second.end() && *it < rebound[k])
-                    return false;
+            if (const auto id = m_mentions.Find(declared[k]))
+                if (const auto found = pass.mentionsAt.find(*id); found != pass.mentionsAt.end())
+                    if (const auto it = std::ranges::upper_bound(found->second, index); it != found->second.end() && *it < rebound[k])
+                        return false;
         if (const auto it = std::ranges::upper_bound(pass.unknownAt, index); it != pass.unknownAt.end() && *it < reach)
             return false;
         for (size_t other = std::max(pass.frontier, index + 1); other < parent.size(); ++other) {
@@ -221,8 +225,8 @@ class ScopeBlockFlattener {
             if (!mentioned)
                 pass.unknownAt.push_back(other);
             else
-                for (const auto &name : *mentioned)
-                    pass.mentionsAt[name].push_back(other);
+                for (const auto id : *mentioned)
+                    pass.mentionsAt[id].push_back(other);
             if (hits(other, mentioned))
                 return false;
         }
