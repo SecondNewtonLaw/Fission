@@ -9036,7 +9036,7 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         // O1+ hands a dead, uncaptured local's register to the next single `local` of its block whose
         // statement starts after the last read; a write that post-dominates every older value is that local
         // `here` is on the old value's main line: a path that skips it only ever leaves (a guard's return), never rejoins
-        std::optional<std::vector<bool>> afterHere;
+        std::optional<std::vector<bool>> afterHere, rejoins;
         const auto mainLine = [&](int32_t there) {
             if (there == here)
                 return true;
@@ -9066,7 +9066,38 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
             if (!afterHere)
                 afterHere = reach(here, -1, [](int32_t) { return false; }).second;
             // a block reached both skipping `here` and after it rejoins the line
-            return !reach(there, here, [&](int32_t block) { return static_cast<bool>((*afterHere)[block]); }).first;
+            if (!rejoins) {
+                std::vector<uint32_t> start(blocks.size() + 1, 0);
+                for (const auto &block : blocks)
+                    for (const uint32_t next : block.successors)
+                        if (next < blocks.size())
+                            ++start[next + 1];
+                for (size_t b = 0; b < blocks.size(); ++b)
+                    start[b + 1] += start[b];
+                std::vector<int32_t> into(start.back());
+                auto fill = start;
+                for (size_t b = 0; b < blocks.size(); ++b)
+                    for (const uint32_t next : blocks[b].successors)
+                        if (next < blocks.size())
+                            into[fill[next]++] = static_cast<int32_t>(b);
+                rejoins.emplace(blocks.size(), false);
+                std::vector<int32_t> stack;
+                for (size_t b = 0; b < blocks.size(); ++b)
+                    if ((*afterHere)[b] && static_cast<int32_t>(b) != here) {
+                        (*rejoins)[b] = true;
+                        stack.push_back(static_cast<int32_t>(b));
+                    }
+                while (!stack.empty()) {
+                    const int32_t at = stack.back();
+                    stack.pop_back();
+                    for (uint32_t k = start[at]; k < start[at + 1]; ++k)
+                        if (const int32_t from = into[k]; from != here && !(*rejoins)[from]) {
+                            (*rejoins)[from] = true;
+                            stack.push_back(from);
+                        }
+                }
+            }
+            return !(*rejoins)[there];
         };
         const auto &history = OlderValuesOf(current.regIndex);
         const size_t olderCount = static_cast<size_t>(std::ranges::lower_bound(history.versions, current.version) - history.versions.begin());
