@@ -954,6 +954,41 @@ TEST_CASE("A local function's parameter takes the name every call passes it", "[
     CHECK_FALSE(std::regex_search(output, std::regex(R"(function \w+\((width|height)\)\n)")));
     CheckTraceWith(source, 1, 0, flags);
 }
+TEST_CASE("A local or parameter only ever passed to a named parameter takes its name", "[Decompiler][CheckPending][Naming]") {
+    const std::string source = "local function show()\n    print(target)\nend\n"
+                               "local function track(target, speed)\n    return { target = target, speed = speed }\nend\n"
+                               "local function relay(a, b)\n    return track(a, b)\nend\n"
+                               "local Box = {}\nBox.__index = Box\nfunction Box.new()\n    return setmetatable({}, Box)\nend\n"
+                               "function Box:tag(entry)\n    return { item = entry }\nend\n"
+                               "local box = Box.new()\nlocal list = {}\n"
+                               "for i = 1, 3 do\n    local t = tostring(i)\n    local s = i * 2\n    list[i] = relay(t, s)\nend\n"
+                               "local function later()\n    local u = tostring(9)\n    return function()\n        return track(u, 1)\n    end\nend\n"
+                               "local w = tostring(2)\ntrack(w, 1)\nlocal k = tostring(1)\n"
+                               "print(box:tag(k).item, later()().target, list[2].speed, w)\nshow()\n";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto output = DecompileWith(source, 1, 0, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(function \w+\(target, speed\)\n\s+return \w+\(target, speed\))")));
+    CHECK(std::regex_search(output, std::regex(R"((local|const) target(: \w+)? = tostring\(i\))")));
+    CHECK(std::regex_search(output, std::regex(R"((local|const) speed(: \w+)? = i \* 2)")));
+    CHECK(std::regex_search(output, std::regex(R"((local|const) target(: \w+)? = tostring\(9\))")));
+    CHECK(std::regex_search(output, std::regex(R"((local|const) item(: \w+)? = tostring\(1\))")));
+    CHECK_FALSE(std::regex_search(output, std::regex(R"((local|const) target(: \w+)? = tostring\(2\))")));
+    CheckTraceWith(source, 1, 0, flags);
+}
+TEST_CASE("Types cross method calls both ways", "[Decompiler][CheckPending][Types]") {
+    const std::string source = "local Meter = {}\nMeter.__index = Meter\nfunction Meter.new()\n    return setmetatable({ total = 0 }, Meter)\nend\n"
+                               "function Meter:add(amount, label)\n    self.total = self.total + amount\n    return label .. \"!\"\nend\n"
+                               "function Meter:feed(value, tag)\n    return self:add(value, tag)\nend\n"
+                               "function Meter:store(item)\n    self.item = item\nend\n"
+                               "local m = Meter.new()\nm:store(5)\nprint(m.item, m:feed(2, \"x\"))\nreturn Meter\n";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::InferTypes | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto output = DecompileWith(source, 1, 0, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(function \w+[.:]feed\((\w+, )?\w+: number, \w+: string\))")));
+    CHECK(std::regex_search(output, std::regex(R"(function \w+[.:]store\((\w+, )?\w+: number\))")));
+    CheckTraceWith(source, 1, 0, flags);
+}
 TEST_CASE("Blank lines set off runs of calls and compound statements", "[Decompiler][CheckPending][SourceGen]") {
     const std::string source = "local function f(a)\n    a.x = 1\n    a.y = 2\n    print(a.x)\n    print(a.y)\n    if a.x > 0 then\n        print(\"pos\")\n"
                                "    end\n    a.z = 3\n    return a\nend\nreturn f";

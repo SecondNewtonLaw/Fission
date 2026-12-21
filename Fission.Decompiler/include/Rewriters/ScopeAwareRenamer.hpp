@@ -301,6 +301,7 @@ class ScopeAwareRenamer {
         static constexpr uint32_t kNone = UINT32_MAX;
         struct Scope {
             uint32_t parent, end;
+            std::vector<uint32_t> starts; // per statement of the body, the first function nested at or after it
         };
         std::vector<Scope> scopes; // pre-order: the functions nested in scope i are (i, end)
         boost::unordered_flat_map<const std::vector<std::shared_ptr<Statement>> *, uint32_t> ofBody;
@@ -314,12 +315,19 @@ class ScopeAwareRenamer {
             }
         }
 
-        bool Taken(const std::string &name, uint32_t scope) const {
+        // `statement`: the body statement binding the name, `inner` when in a block of it; a function outside the binding's
+        // reach cannot see it
+        bool Taken(const std::string &name, uint32_t scope, size_t statement = 0, bool inner = false) const {
             const auto found = mentions.find(name);
             if (found == mentions.end())
                 return false;
             const auto &at = found->second;
-            if (const auto first = std::ranges::lower_bound(at, scope); first != at.end() && *first < scopes[scope].end)
+            if (std::ranges::binary_search(at, scope))
+                return true;
+            const auto &starts = scopes[scope].starts;
+            const uint32_t from = statement < starts.size() ? starts[statement] : scopes[scope].end;
+            const uint32_t to = inner && statement + 1 < starts.size() ? starts[statement + 1] : scopes[scope].end;
+            if (const auto first = std::ranges::lower_bound(at, from); first != at.end() && *first < to)
                 return true;
             for (uint32_t up = scopes[scope].parent; up != kNone; up = scopes[up].parent)
                 if (std::ranges::binary_search(at, up))
@@ -336,14 +344,17 @@ class ScopeAwareRenamer {
       private:
         uint32_t Enter(const std::vector<std::shared_ptr<Statement>> &body, uint32_t parent, const FunctionDeclarationNode *fn) {
             const auto scope = static_cast<uint32_t>(scopes.size());
-            scopes.push_back({parent, 0});
+            scopes.push_back({parent, 0, {}});
+            scopes[scope].starts.reserve(body.size());
             ofBody.emplace(&body, scope);
             if (fn)
                 for (const auto &[index, argument] : fn->argumentsNames)
                     if (argument)
                         Expression(argument->argumentName, scope);
-            for (const auto &statement : body)
+            for (const auto &statement : body) {
+                scopes[scope].starts.push_back(static_cast<uint32_t>(scopes.size()));
                 Statement(statement, scope);
+            }
             scopes[scope].end = static_cast<uint32_t>(scopes.size());
             return scope;
         }
@@ -605,6 +616,7 @@ class ScopeAwareRenamer {
                     }
                 }
             // a mention before the binding's statement reads an outer binding of the same name
+            std::unordered_map<std::string, std::pair<size_t, bool>> declaredAt; // statement, and whether in a block of it
             {
                 std::unordered_set<std::string> pending;
                 for (const auto &[var, leaf] : candidates)
@@ -614,7 +626,8 @@ class ScopeAwareRenamer {
                         if (arg)
                             if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
                                 pending.erase(id->identifier->name);
-                for (const auto &s : scope) {
+                for (size_t at = 0; at < scope.size(); ++at) {
+                    const auto &s = scope[at];
                     if (pending.empty())
                         break;
                     std::unordered_map<std::string, int> declared;
@@ -622,6 +635,10 @@ class ScopeAwareRenamer {
                     std::unordered_map<std::string, std::string> keys;
                     for (auto it = pending.begin(); it != pending.end();) {
                         if (declared.contains(*it)) {
+                            declaredAt.emplace(
+                                *it, std::pair{at, s->nodeKind != ASTNodeKind::ExpressionStatement && s->nodeKind != ASTNodeKind::VariableDeclaration &&
+                                                       s->nodeKind != ASTNodeKind::FunctionDeclarationNode}
+                            );
                             it = pending.erase(it);
                             continue;
                         }
@@ -671,7 +688,9 @@ class ScopeAwareRenamer {
                     continue;
                 if (leafClaims[leaf] > 1)
                     continue;
-                if (index ? index->Taken(leaf, here) : usedNames.contains(leaf))
+                if (const auto declared = declaredAt.find(var);
+                    index ? index->Taken(leaf, here, declared == declaredAt.end() ? 0 : declared->second.first, declared != declaredAt.end() && declared->second.second)
+                          : usedNames.contains(leaf))
                     continue;
                 rename[var] = leaf;
                 if (index)

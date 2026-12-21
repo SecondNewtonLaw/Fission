@@ -870,8 +870,18 @@ static std::optional<std::pair<std::string, std::string>> LibraryCallee(const st
     return std::nullopt;
 }
 
+// the function a method call reaches and the parameter its first argument fills: `T:m` takes it first, `T.m` after `self`
+static std::optional<std::pair<FunctionDeclarationNode *, int32_t>> MethodCallee(const NameCallExpressionNode &call, const FunctionMap &methods) {
+    const auto key = GetSimpleIdentifierName(call.callWhat);
+    const auto found = key ? methods.find(*key) : methods.end();
+    if (found == methods.end() || found->second.size() != 1)
+        return std::nullopt;
+    auto *const fn = found->second.front().get();
+    return std::pair{fn, fn->functionName.find(':') != std::string::npos ? 0 : 1};
+}
+
 static void CollectBodyUseFactsFromStatements(
-    const std::vector<std::shared_ptr<Statement>> &stmts, const UseNames &names, BodyUses &uses, const FunctionMap &functions
+    const std::vector<std::shared_ptr<Statement>> &stmts, const UseNames &names, BodyUses &uses, const FunctionMap &functions, const FunctionMap &methods
 );
 
 // a closure that does not rebind a name reads the same value as an upvalue
@@ -886,12 +896,12 @@ static UseNames ClosureSeesNames(const FunctionDeclarationNode &function, const 
     return seen;
 }
 
-static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> &expr, const UseNames &names, BodyUses &uses, const FunctionMap &functions) {
+static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> &expr, const UseNames &names, BodyUses &uses, const FunctionMap &functions, const FunctionMap &methods) {
     if (!expr)
         return;
     if (const auto closure = NodeCast<FunctionDeclarationNode>(expr)) {
         if (const auto seen = ClosureSeesNames(*closure, names); !seen.empty())
-            CollectBodyUseFactsFromStatements(closure->lpFunctionBody->body, seen, uses, functions);
+            CollectBodyUseFactsFromStatements(closure->lpFunctionBody->body, seen, uses, functions, methods);
         return;
     }
 
@@ -922,6 +932,14 @@ static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> 
         if (GetSimpleIdentifierName(nameCall->calledOn) == "workspace" && GetSimpleIdentifierName(nameCall->callWhat) == "Raycast")
             for (size_t index = 0; index < nameCall->arguments.size() && index < 2; ++index)
                 AddIdentifierUseFact(nameCall->arguments[index], names, "Vector3", uses);
+        if (const auto method = MethodCallee(*nameCall, methods)) {
+            uses.consulted.insert(method->first);
+            for (size_t index = 0; index < nameCall->arguments.size(); ++index)
+                if (const auto parameter = method->first->argumentsNames.find(static_cast<int32_t>(index) + method->second);
+                    parameter != method->first->argumentsNames.end() && parameter->second && parameter->second->type)
+                    if (const auto type = GetSimpleIdentifierName(*parameter->second->type); type && *type != "unknown" && *type != "any")
+                        AddIdentifierUseFact(nameCall->arguments[index], names, *type, uses, true);
+        }
     } else if (auto call = NodeCast<CallExpressionNode>(expr); call && call->arguments.size() >= 2 && ParameterRenamer::IsCoroutineFinally(call->callee)) {
         AddIdentifierUseFact(call->arguments[0], names, "thread", uses);
         AddIdentifierUseFact(call->arguments[1], names, "(string, ...any) -> ()", uses);
@@ -945,16 +963,16 @@ static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> 
                         AddIdentifierUseFact(call->arguments[index], names, *type, uses, true);
         }
     }
-    ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectBodyUseFactsFromExpression(child, names, uses, functions); });
+    ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectBodyUseFactsFromExpression(child, names, uses, functions, methods); });
 }
 
 static void CollectBodyUseFactsFromStatements(
-    const std::vector<std::shared_ptr<Statement>> &stmts, const UseNames &names, BodyUses &uses, const FunctionMap &functions
+    const std::vector<std::shared_ptr<Statement>> &stmts, const UseNames &names, BodyUses &uses, const FunctionMap &functions, const FunctionMap &methods
 ) {
     for (const auto &stmt : stmts) {
         if (const auto closure = NodeCast<FunctionDeclarationNode>(stmt)) {
             if (const auto seen = ClosureSeesNames(*closure, names); !seen.empty())
-                CollectBodyUseFactsFromStatements(closure->lpFunctionBody->body, seen, uses, functions);
+                CollectBodyUseFactsFromStatements(closure->lpFunctionBody->body, seen, uses, functions, methods);
             continue;
         }
         if (const auto loop = NodeCast<ForNumericNode>(stmt))
@@ -966,15 +984,15 @@ static void CollectBodyUseFactsFromStatements(
             AddIdentifierUseFact(whileStmt->condition, names, "boolean", uses);
         else if (auto repeatStmt = NodeCast<RepeatStatementNode>(stmt))
             AddIdentifierUseFact(repeatStmt->condition, names, "boolean", uses);
-        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectBodyUseFactsFromExpression(expr, names, uses, functions); });
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectBodyUseFactsFromExpression(expr, names, uses, functions, methods); });
         if (const auto expr = AsExpression(stmt))
-            CollectBodyUseFactsFromExpression(expr, names, uses, functions);
-        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectBodyUseFactsFromStatements(body, names, uses, functions); });
+            CollectBodyUseFactsFromExpression(expr, names, uses, functions, methods);
+        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectBodyUseFactsFromStatements(body, names, uses, functions, methods); });
     }
 }
 
 // what `fn`'s body says of each untyped parameter in `indices`, and the functions whose parameter types that read
-static BodyUses InferArgumentTypesFromBody(FunctionDeclarationNode *fn, const std::vector<int32_t> &indices, const FunctionMap &functions, const bool declaredOnly) {
+static BodyUses InferArgumentTypesFromBody(FunctionDeclarationNode *fn, const std::vector<int32_t> &indices, const FunctionMap &functions, const FunctionMap &methods, const bool declaredOnly) {
     BodyUses uses;
     UseNames names;
     for (const int32_t index : indices)
@@ -983,17 +1001,17 @@ static BodyUses InferArgumentTypesFromBody(FunctionDeclarationNode *fn, const st
             names.push_back(&uses.facts.find(*name)->first);
         }
     if (fn->lpFunctionBody && !names.empty())
-        CollectBodyUseFactsFromStatements(fn->lpFunctionBody->body, names, uses, functions);
+        CollectBodyUseFactsFromStatements(fn->lpFunctionBody->body, names, uses, functions, methods);
     return uses;
 }
 
 using ParameterTypes = std::unordered_map<std::string, std::string>;
 
 static void CollectCallFactsFromExpression(
-    const std::shared_ptr<Expression> &expr, const FunctionMap &functions, InferenceFacts &facts, const ParameterTypes &scope
+    const std::shared_ptr<Expression> &expr, const FunctionMap &functions, const FunctionMap &methods, InferenceFacts &facts, const ParameterTypes &scope
 );
 static void CollectCallFactsFromStatements(
-    const std::vector<std::shared_ptr<Statement>> &stmts, const FunctionMap &functions, InferenceFacts &facts, const ParameterTypes &scope
+    const std::vector<std::shared_ptr<Statement>> &stmts, const FunctionMap &functions, const FunctionMap &methods, InferenceFacts &facts, const ParameterTypes &scope
 );
 
 // the parameters a function body sees, with the types already given to them
@@ -1011,7 +1029,7 @@ static ParameterTypes EnterFunction(const FunctionDeclarationNode &fn, const Par
 }
 
 static void CollectCallFactsFromExpression(
-    const std::shared_ptr<Expression> &expr, const FunctionMap &functions, InferenceFacts &facts, const ParameterTypes &scope
+    const std::shared_ptr<Expression> &expr, const FunctionMap &functions, const FunctionMap &methods, InferenceFacts &facts, const ParameterTypes &scope
 ) {
     if (!expr)
         return;
@@ -1036,27 +1054,39 @@ static void CollectCallFactsFromExpression(
                 callback && callback->argumentsNames.contains(0) && !callback->argumentsNames.at(0)->type)
                 callback->argumentsNames.at(0)->type = MakeTypeAnnotation("string");
     }
+    if (expr->nodeKind == ASTNodeKind::MethodCallExpression)
+        if (const auto method = MethodCallee(*std::static_pointer_cast<NameCallExpressionNode>(expr), methods)) {
+            const auto &arguments = std::static_pointer_cast<NameCallExpressionNode>(expr)->arguments;
+            auto &fnFacts = facts[method->first];
+            if (fnFacts.size() < static_cast<size_t>(method->first->argumentCount))
+                fnFacts.resize(method->first->argumentCount);
+            for (size_t i = 0; i < arguments.size() && i + method->second < fnFacts.size(); ++i) {
+                const auto name = GetSimpleIdentifierName(arguments[i]);
+                const auto typed = name ? scope.find(*name) : scope.end();
+                fnFacts[i + method->second].Add(typed != scope.end() ? std::optional{typed->second} : InferExpressionType(arguments[i]));
+            }
+        }
     if (expr->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
         const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
         if (fn->lpFunctionBody)
-            CollectCallFactsFromStatements(fn->lpFunctionBody->body, functions, facts, EnterFunction(*fn, scope));
+            CollectCallFactsFromStatements(fn->lpFunctionBody->body, functions, methods, facts, EnterFunction(*fn, scope));
         else
-            ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectCallFactsFromExpression(child, functions, facts, scope); });
+            ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectCallFactsFromExpression(child, functions, methods, facts, scope); });
     } else
-        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectCallFactsFromExpression(child, functions, facts, scope); });
+        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectCallFactsFromExpression(child, functions, methods, facts, scope); });
 }
 
 static void CollectCallFactsFromStatements(
-    const std::vector<std::shared_ptr<Statement>> &stmts, const FunctionMap &functions, InferenceFacts &facts, const ParameterTypes &scope
+    const std::vector<std::shared_ptr<Statement>> &stmts, const FunctionMap &functions, const FunctionMap &methods, InferenceFacts &facts, const ParameterTypes &scope
 ) {
     for (const auto &stmt : stmts) {
         if (stmt && stmt->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
             const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(stmt);
-            CollectCallFactsFromExpression(fn, functions, facts, scope);
+            CollectCallFactsFromExpression(fn, functions, methods, facts, scope);
             continue;
         }
-        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectCallFactsFromExpression(expr, functions, facts, scope); });
-        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectCallFactsFromStatements(body, functions, facts, scope); });
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectCallFactsFromExpression(expr, functions, methods, facts, scope); });
+        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectCallFactsFromStatements(body, functions, methods, facts, scope); });
     }
 }
 
@@ -1262,7 +1292,7 @@ static void OptimizeStatements(std::vector<std::shared_ptr<Statement>> &stmts) {
     }
 }
 
-static void ApplyFunctionArgumentFacts(const std::vector<std::shared_ptr<Statement>> &statements, const FunctionMap &functions, const bool sourceTyped) {
+static void ApplyFunctionArgumentFacts(const std::vector<std::shared_ptr<Statement>> &statements, const FunctionMap &functions, const FunctionMap &methods, const bool sourceTyped) {
     // a parameter typed this round types the callers that pass theirs straight into it next round
     // a body read again finds what it found before unless a function it consulted has typed a parameter since
     uint64_t typings = 0;
@@ -1283,14 +1313,14 @@ static void ApplyFunctionArgumentFacts(const std::vector<std::shared_ptr<Stateme
                         return typed != typedAt.end() && typed->second > read->second.first;
                     }))
                     continue;
-                auto uses = InferArgumentTypesFromBody(fnPtr.get(), untyped, functions, sourceTyped);
+                auto uses = InferArgumentTypesFromBody(fnPtr.get(), untyped, functions, methods, sourceTyped);
                 readAt.insert_or_assign(fnPtr.get(), std::pair{typings, uses.consulted});
                 const bool readsItself = uses.consulted.contains(fnPtr.get());
                 bool typedOwn = false;
                 for (const int32_t i : untyped) {
                     // a body that reads its own parameter types sees each one typed before the next is asked about
                     if (typedOwn && readsItself)
-                        uses = InferArgumentTypesFromBody(fnPtr.get(), {i}, functions, sourceTyped);
+                        uses = InferArgumentTypesFromBody(fnPtr.get(), {i}, functions, methods, sourceTyped);
                     const auto name = GetSimpleIdentifierName(fnPtr->argumentsNames.at(i)->argumentName);
                     const auto found = name ? uses.facts.find(*name) : uses.facts.end();
                     if (const auto type = found == uses.facts.end() ? std::nullopt : found->second.Resolve(); type && *type != "table") {
@@ -1308,7 +1338,7 @@ static void ApplyFunctionArgumentFacts(const std::vector<std::shared_ptr<Stateme
     for (bool changed = true; changed;) {
         changed = false;
         InferenceFacts facts;
-        CollectCallFactsFromStatements(statements, functions, facts, {});
+        CollectCallFactsFromStatements(statements, functions, methods, facts, {});
         for (const auto &[fn, argumentFacts] : facts)
             for (int32_t i = 0; i < fn->argumentCount && static_cast<size_t>(i) < argumentFacts.size(); ++i)
                 if (fn->argumentsNames.contains(i) && !fn->argumentsNames.at(i)->type)
@@ -1322,8 +1352,14 @@ static void ApplyFunctionArgumentFacts(const std::vector<std::shared_ptr<Stateme
 static void InferTypes(ASTFunction &ast, const bool sourceTyped) {
     FunctionMap functions;
     CollectFunctionsFromStatements(ast.statements, functions);
+    FunctionMap methods;
+    for (const auto &[name, overloads] : functions)
+        if (const size_t receiver = name.find_last_of(".:"); receiver != std::string::npos) {
+            auto &byKey = methods[name.substr(receiver + 1)];
+            byKey.insert(byKey.end(), overloads.begin(), overloads.end());
+        }
 
-    ApplyFunctionArgumentFacts(ast.statements, functions, sourceTyped);
+    ApplyFunctionArgumentFacts(ast.statements, functions, methods, sourceTyped);
     if (!sourceTyped) {
         FunctionReturnTypes returns;
         for (int round = 0; round < 4; ++round) {
@@ -1670,9 +1706,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         if (robloxProgram)
             PatternRenamer::NameEventHandlers(liftedAST.statements);
         ScopeAwareRenamer::Run(liftedAST.statements, passes);
-        PatternRenamer::NameParametersFromCalls(liftedAST.statements);
-        ScopeAwareRenamer::RestoreSplitNames(liftedAST.statements, splitNames);
     });
+    timeRewriter("Call Name Propagation", [&] { PatternRenamer::PropagateCallNames(liftedAST.statements); });
+    ScopeAwareRenamer::RestoreSplitNames(liftedAST.statements, splitNames);
     runRewriterExtensions(Fission::RewriterPhase::AfterNaming);
     // Fold branch assignments before scope blocks separate declarations from their diamonds.
     rewriteStage = "Value Folding";
