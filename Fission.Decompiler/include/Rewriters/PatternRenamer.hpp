@@ -9,10 +9,13 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -49,7 +52,92 @@ class PatternRenamer {
             VisitStatement(statement);
     }
 
+    // Roblox handlers: parameters as the engine API names what is passed, a generated function connected to one event `on<Event>`
+    static void NameEventHandlers(const Statements &root) {
+        std::vector<std::string> order;
+        std::unordered_map<std::string, std::optional<Connection>> connected; // nullopt once two connections disagree
+        std::unordered_map<std::string, std::vector<FunctionDeclarationNode *>> declared;
+        std::unordered_set<std::string> used;
+        const auto connect = [&](const std::shared_ptr<Expression> &argument, const Connection &connection) {
+            if (const auto handler = NodeCast<FunctionDeclarationNode>(argument)) {
+                NameParameters(*handler, connection.parameters);
+                return;
+            }
+            const auto id = NodeCast<IdentifierExpressionNode>(argument);
+            if (!id || !id->identifier)
+                return;
+            const auto [entry, fresh] = connected.try_emplace(id->identifier->name, connection);
+            if (fresh)
+                order.push_back(id->identifier->name);
+            else if (entry->second && (entry->second->handler != connection.handler || entry->second->parameters != connection.parameters))
+                entry->second.reset();
+        };
+        // std::function: Linux clang 18 crashes in codegen on capturing deducing-this lambdas
+        std::function<void(const std::shared_ptr<Statement> &)> statement;
+        std::function<void(const std::shared_ptr<Expression> &)> expression = [&](const std::shared_ptr<Expression> &node) {
+            if (!node)
+                return;
+            if (const auto method = NodeCast<NameCallExpressionNode>(node))
+                if (const auto site = CallbackOf(*method))
+                    connect(method->arguments[site->first], site->second);
+            if (const auto function = NodeCast<FunctionDeclarationNode>(node)) {
+                used.insert(function->functionName.substr(0, function->functionName.find_first_of(".:")));
+                if (function->lpFunctionBody)
+                    for (const auto &inner : function->lpFunctionBody->body)
+                        statement(inner);
+            }
+            ForEachSubExpression(node, expression);
+        };
+        statement = [&](const std::shared_ptr<Statement> &node) {
+            if (!node)
+                return;
+            if (const auto function = NodeCast<FunctionDeclarationNode>(node)) {
+                declared[function->functionName].push_back(function.get());
+                used.insert(function->functionName.substr(0, function->functionName.find_first_of(".:")));
+                if (function->lpFunctionBody)
+                    for (const auto &inner : function->lpFunctionBody->body)
+                        statement(inner);
+            }
+            if (const auto declaration = NodeCast<VariableDeclarationNode>(node))
+                if (const auto id = NodeCast<IdentifierExpressionNode>(declaration->identifier); id && id->identifier)
+                    if (const auto function = NodeCast<FunctionDeclarationNode>(declaration->value))
+                        declared[id->identifier->name].push_back(function.get());
+            if (const auto assignment = NodeCast<AssignmentStatementNode>(node))
+                if (const auto member = NodeCast<MemberExpressionNode>(assignment->left); member && Key(member->key) == "OnServerInvoke")
+                    if (const auto callback = NodeCast<FunctionDeclarationNode>(assignment->right)) {
+                        static const std::vector<std::string_view> kInvoker = {"player"};
+                        NameParameters(*callback, &kInvoker);
+                    }
+            ForEachStatementExpression(node, expression);
+            ForEachChildBlock(node, [&](const Statements &body) {
+                for (const auto &inner : body)
+                    statement(inner);
+            });
+        };
+        for (const auto &node : root)
+            statement(node);
+        for (const auto &node : root)
+            ScopeAwareRenamer::CollectIdentifierNames(node, used);
+        for (const auto &name : order) {
+            const auto &connection = connected.at(name);
+            const auto found = declared.find(name);
+            if (!connection || found == declared.end() || found->second.size() != 1)
+                continue;
+            NameParameters(*found->second.front(), connection->parameters);
+            if (!name.starts_with("anon_") || connection->handler.empty() || used.contains(connection->handler))
+                continue;
+            for (const auto &node : root)
+                ScopeAwareRenamer::RenameInStatement(node, name, connection->handler);
+            used.insert(connection->handler);
+        }
+    }
+
   private:
+    // what a handler connected to a callback site is called and what its parameters are
+    struct Connection {
+        std::string handler;
+        const std::vector<std::string_view> *parameters = nullptr;
+    };
     struct Source {
         int count = 0;
         std::shared_ptr<Expression> value;
@@ -167,8 +255,16 @@ class PatternRenamer {
         }
         if (const auto method = NodeCast<NameCallExpressionNode>(value)) {
             const auto name = NodeCast<IdentifierExpressionNode>(method->callWhat);
-            if (name && name->identifier && (name->identifier->name == "get" || name->identifier->name == "Get"))
+            if (!name || !name->identifier)
+                return "";
+            if (name->identifier->name == "get" || name->identifier->name == "Get")
                 return lookupLiteral(method->arguments);
+            const auto signal = NodeCast<MemberExpressionNode>(method->calledOn);
+            if (name->identifier->name == "Connect" || name->identifier->name == "Once" || name->identifier->name == "ConnectParallel")
+                return "connection";
+            // an event's Wait returns what the event passes its handlers
+            if (const auto parameters = signal && name->identifier->name == "Wait" ? EventParameters(Key(signal->key)) : nullptr)
+                return std::string{parameters->front()};
             return "";
         }
         if (const auto member = NodeCast<MemberExpressionNode>(value); member && Key(member->key) == "Magnitude" && IsDifference(member->table))
@@ -246,6 +342,119 @@ class PatternRenamer {
         };
         for (const auto &statement : scope)
             walk(statement);
+    }
+
+    // what the Roblox engine API calls each parameter of an event's handlers
+    static const std::vector<std::string_view> *EventParameters(std::string_view event) {
+        static const std::unordered_map<std::string_view, std::vector<std::string_view>> kEvents = {
+            {"PlayerAdded", {"player"}},
+            {"PlayerRemoving", {"player"}},
+            {"CharacterAdded", {"character"}},
+            {"CharacterRemoving", {"character"}},
+            {"CharacterAppearanceLoaded", {"character"}},
+            {"Chatted", {"message", "recipient"}},
+            {"Touched", {"otherPart"}},
+            {"ChildAdded", {"child"}},
+            {"ChildRemoved", {"child"}},
+            {"DescendantAdded", {"descendant"}},
+            {"DescendantRemoving", {"descendant"}},
+            {"AncestryChanged", {"child", "parent"}},
+            {"AttributeChanged", {"attribute"}},
+            {"Heartbeat", {"deltaTime"}},
+            {"RenderStepped", {"deltaTime"}},
+            {"Stepped", {"time", "deltaTime"}},
+            {"PreSimulation", {"deltaTimeSim"}},
+            {"PostSimulation", {"deltaTimeSim"}},
+            {"PreAnimation", {"deltaTimeSim"}},
+            {"PreRender", {"deltaTimeRender"}},
+            {"InputBegan", {"input", "gameProcessedEvent"}},
+            {"InputEnded", {"input", "gameProcessedEvent"}},
+            {"InputChanged", {"input", "gameProcessedEvent"}},
+            {"TouchStarted", {"touch", "gameProcessedEvent"}},
+            {"TouchMoved", {"touch", "gameProcessedEvent"}},
+            {"OnServerEvent", {"player"}},
+            {"Triggered", {"playerWhoTriggered"}},
+            {"TriggerEnded", {"playerWhoTriggered"}},
+            {"MouseClick", {"playerWhoClicked"}},
+            {"RightMouseClick", {"playerWhoClicked"}},
+            {"MouseHoverEnter", {"playerWhoHovered"}},
+            {"MouseHoverLeave", {"playerWhoHovered"}},
+            {"HealthChanged", {"health"}},
+            {"Running", {"speed"}},
+            {"StateChanged", {"old", "new"}},
+            {"MoveToFinished", {"reached"}},
+            {"AnimationPlayed", {"animationTrack"}},
+            {"Equipped", {"mouse"}},
+            {"Activated", {"inputObject", "clickCount"}},
+            {"FocusLost", {"enterPressed", "inputThatCausedFocusLoss"}},
+            {"Completed", {"playbackState"}},
+            {"KeyframeReached", {"keyframeName"}},
+        };
+        const auto found = kEvents.find(event);
+        return found == kEvents.end() ? nullptr : &found->second;
+    }
+
+    // the argument a method call hands a callback, with the name and parameters of a handler for it
+    static std::optional<std::pair<size_t, Connection>> CallbackOf(const NameCallExpressionNode &call) {
+        using Site = std::pair<size_t, Connection>;
+        const auto method = NodeCast<IdentifierExpressionNode>(call.callWhat);
+        if (!method || !method->identifier)
+            return std::nullopt;
+        const std::string &name = method->identifier->name;
+        if (name == "BindAction" || name == "BindActionAtPriority" || name == "BindToRenderStep") {
+            static const std::vector<std::string_view> kAction = {"actionName", "inputState", "inputObject"};
+            static const std::vector<std::string_view> kStep = {"deltaTime"};
+            const size_t at = name == "BindToRenderStep" ? 2 : 1;
+            if (call.arguments.size() <= at)
+                return std::nullopt;
+            return Site{at, {"", name == "BindToRenderStep" ? &kStep : &kAction}};
+        }
+        if ((name != "Connect" && name != "Once" && name != "ConnectParallel") || call.arguments.size() != 1)
+            return std::nullopt;
+        if (const auto signal = NodeCast<NameCallExpressionNode>(call.calledOn)) {
+            // a property or attribute changed signal passes nothing
+            const auto getter = NodeCast<IdentifierExpressionNode>(signal->callWhat);
+            const auto key = signal->arguments.size() == 1 ? AsLiteral<StringLiteralNode>(signal->arguments[0]) : nullptr;
+            if (!getter || !getter->identifier || !key || !ScopeAwareRenamer::IsBareIdentifier(key->value) ||
+                (getter->identifier->name != "GetPropertyChangedSignal" && getter->identifier->name != "GetAttributeChangedSignal"))
+                return std::nullopt;
+            return Site{0, {"on" + UpperFirst(key->value) + "Changed", nullptr}};
+        }
+        const auto member = NodeCast<MemberExpressionNode>(call.calledOn);
+        const std::string event = member ? Key(member->key) : "";
+        if (!ScopeAwareRenamer::IsBareIdentifier(event))
+            return std::nullopt;
+        const bool on = event.size() > 2 && event.starts_with("On") && std::isupper(static_cast<unsigned char>(event[2]));
+        return Site{0, {"on" + UpperFirst(on ? event.substr(2) : event), EventParameters(event)}};
+    }
+
+    static std::string UpperFirst(std::string name) {
+        if (!name.empty())
+            name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[0])));
+        return name;
+    }
+
+    // renames each positional parameter to the name at its position, unless the body already mentions that name
+    static void NameParameters(FunctionDeclarationNode &function, const std::vector<std::string_view> *names) {
+        if (!names || !function.lpFunctionBody || function.functionName.find(':') != std::string::npos)
+            return;
+        std::vector<std::pair<int32_t, std::shared_ptr<FunctionArgumentExpression>>> parameters(function.argumentsNames.begin(), function.argumentsNames.end());
+        std::ranges::sort(parameters, {}, &std::pair<int32_t, std::shared_ptr<FunctionArgumentExpression>>::first);
+        std::unordered_set<std::string> used;
+        ScopeAwareRenamer::CollectIdentifierNames(function.lpFunctionBody, used);
+        for (const auto &[_, parameter] : parameters)
+            if (const auto id = parameter ? NodeCast<IdentifierExpressionNode>(parameter->argumentName) : nullptr; id && id->identifier)
+                used.insert(id->identifier->name);
+        for (size_t at = 0; at < names->size() && at < parameters.size(); ++at) {
+            const auto id = parameters[at].second ? NodeCast<IdentifierExpressionNode>(parameters[at].second->argumentName) : nullptr;
+            if (!id || !id->identifier || !IsArgName(id->identifier->name))
+                continue;
+            const std::string from = id->identifier->name, to{(*names)[at]};
+            if (!used.insert(to).second)
+                continue;
+            ScopeAwareRenamer::RenameInStatement(function.lpFunctionBody, from, to);
+            ScopeAwareRenamer::RenameInExpression(parameters[at].second->argumentName, from, to);
+        }
     }
 
     static void NameComparator(const CallExpressionNode &call) {

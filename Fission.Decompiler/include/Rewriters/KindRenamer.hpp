@@ -240,9 +240,14 @@ class KindRenamer {
             return "table";
         case ASTNodeKind::BinaryExpression: {
             const auto binary = std::static_pointer_cast<BinaryExpressionNode>(value);
-            if (binary->op == "and" || binary->op == "or") {
-                const std::string left = KindOf(binary->left);
-                return left == "boolean" ? left : "boolean";
+            // both yield an operand: `and` its guarded right one, `or` either side
+            if (binary->op == "and")
+                return KindOf(binary->right);
+            if (binary->op == "or") {
+                const std::string left = KindOf(binary->left), right = KindOf(binary->right);
+                if (left == right || right.empty() || right == "value")
+                    return left;
+                return left.empty() || left == "value" ? right : std::string{};
             }
             if (binary->op == "..")
                 return "string";

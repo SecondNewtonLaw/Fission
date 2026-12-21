@@ -8988,11 +8988,13 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             bool isNewDef = (!m_definedRegisters.contains(inst.operands[0].value.reg) && !AssignsCapturedOrphan(inst)) ||
                             DeclaresLocal(inst, inst.operands[0]) ||
                             (OnlyBoundsNumericFor(inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg));
-            bool freshLocalWrite = false;
+            bool freshLocalWrite = false, heldWrite = false;
             if (!isNewDef && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty())
                 if (const auto write = ClassifyRegisterWrite(inst); !write.defined && write.fresh) {
                     isNewDef = true;
                     freshLocalWrite = true;
+                    // a value computed above and moved down into the slot a dead local freed: only a `local` statement does that
+                    heldWrite = write.held && inst.operands[1].type == LiftedOperandType::Register && inst.operands[1].value.reg > inst.operands[0].value.reg;
                 }
             if (freshLocalWrite && m_registersShuffled && !m_phiConsumers.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}) &&
                 !m_currentFunction->ssaOverrides.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
@@ -9001,6 +9003,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             m_definedRegisters.insert(inst.operands[0].value.reg);
 
             auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(inst.operands[0])));
+            target->identifier->bHeldRegister = heldWrite;
             auto val = LiftExpression(inst.operands[1], false);
 
             if (auto valId = NodeCast<IdentifierExpressionNode>(val); valId && valId->identifier) {
@@ -9166,9 +9169,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 // when it declares a new one in a dead local's register, `fills` when it fills a bare `local` declared ahead
 ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstruction &inst) {
     if (m_splitBindings.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
-        return {false, true, false};
+        return {false, true, false, false};
     if (m_pinnedBindings.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
-        return {m_definedRegisters.contains(inst.operands[0].value.reg), false, false};
+        return {m_definedRegisters.contains(inst.operands[0].value.reg), false, false, false};
     auto isDefined = m_definedRegisters.contains(inst.operands[0].value.reg);
     // Without debug locals a recycled register keeps its old name. When the previous
     // value is dead and never captured, a fresh constructor is a new binding, not a
@@ -9176,7 +9179,7 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
     // and attaching the following method stores to the stale value. Any value is a new binding when
     // the old one lived in a loop (or drove a `for`) that has ended: its scope freed the register.
     const bool constructor = inst.operation == LiftedOperation::NEWTABLE || inst.operation == LiftedOperation::DUPTABLE;
-    bool freshLocal = false, fillsDeclaration = false;
+    bool freshLocal = false, fillsDeclaration = false, reusesDeadLocal = false;
     if (isDefined) {
         const auto current = SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
         const int32_t here = BlockOf(&inst);
@@ -9441,7 +9444,7 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         if ((startsNewBinding && scopeEnded) ||
             (OnlyBoundsNumericFor(inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg)))
             isDefined = false;
-        freshLocal = startsNewBinding && reusedDeadLocal;
+        freshLocal = reusesDeadLocal = startsNewBinding && reusedDeadLocal;
         // a write assigns an enclosing local only when one of the register's older named values is defined
         // where control always passes first; older values in sibling arms belonged to locals whose scopes closed
         if (here >= 0 && !readsOld && current.regIndex >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams &&
@@ -9506,7 +9509,7 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
             }
         }
     }
-    return {isDefined, freshLocal, fillsDeclaration};
+    return {isDefined, freshLocal, fillsDeclaration, freshLocal && reusesDeadLocal};
 }
 
 bool ASTLifter::CanReach(uint32_t start, uint32_t target, uint32_t stopBlock, const boost::unordered_flat_set<uint32_t> &visitedScopes) {

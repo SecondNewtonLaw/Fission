@@ -405,6 +405,9 @@ std::optional<std::string> RobloxTypeInferer::ExpressionType(const std::shared_p
 }
 
 std::optional<std::string> RobloxTypeInferer::ExpressionAutoName(const std::shared_ptr<Expression> &expr) {
+    // `guard and lookup` and `lookup or fallback` hold the lookup when it is not nil
+    if (auto binary = NodeCast<BinaryExpressionNode>(expr); binary && (binary->op == "and" || binary->op == "or"))
+        return ExpressionAutoName(binary->op == "and" ? binary->right : binary->left);
     if (auto nameCall = NodeCast<NameCallExpressionNode>(expr)) {
         if (auto methodName = IdentifierName(nameCall->callWhat))
             if (auto result = CallAutoName(*methodName, nameCall->arguments, 0))
@@ -689,8 +692,12 @@ void RobloxTypeInferer::Visit(VariableDeclarationNode *lpNode) {
 }
 
 void RobloxTypeInferer::Visit(TableLiteralNode *lpNode) {
+    // a `name = value` field's name is a key, not a binding a rename may rewrite; `[k] = v` is a TableBinaryExpression
     for (const auto &entry : lpNode->expressions)
-        VisitNode(entry);
+        if (const auto field = NodeCast<BinaryExpressionNode>(entry); field && field->op == "=")
+            VisitNode(field->right);
+        else
+            VisitNode(entry);
 }
 
 void RobloxTypeInferer::Visit(ForNumericNode *lpNode) {

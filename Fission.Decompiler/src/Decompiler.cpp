@@ -1639,6 +1639,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // encoder can carry a Roblox program, and embedded hosts may rely on the names). A Roblox program
     // in plain bytecode still has Roblox globals, so it keeps the source-derived names.
     rewriteStage = "Naming";
+    std::unordered_map<std::string, std::string> splitNames;
+    timeRewriter("Redeclaration Splitter", [&] { splitNames = ScopeAwareRenamer::SplitRedeclaredRegisterNames(liftedAST.statements); });
     timeRewriter("Loop Variable Renamer", [&] { LoopVariableRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Name Inference", [&] {
         std::vector<ScopeAwareRenamer::Pass> passes;
@@ -1665,7 +1667,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         passes.push_back({ReverseFieldRenamer::Detect});
         passes.push_back({GlobalAssignmentRenamer::Detect});
         PatternRenamer::NameComparators(liftedAST.statements);
+        if (robloxProgram)
+            PatternRenamer::NameEventHandlers(liftedAST.statements);
         ScopeAwareRenamer::Run(liftedAST.statements, passes);
+        ScopeAwareRenamer::RestoreSplitNames(liftedAST.statements, splitNames);
     });
     runRewriterExtensions(Fission::RewriterPhase::AfterNaming);
     // Fold branch assignments before scope blocks separate declarations from their diamonds.

@@ -1015,7 +1015,8 @@ class ASTLifter : private ASTLifterFunctionState {
     const std::vector<SSARef> &UserRefsOfRegister(uint8_t reg);
     const OlderValues &OlderValuesOf(uint8_t reg);
     struct RegisterWrite {
-        bool defined, fresh, fills;
+        // held: a fresh local in the register a dead local freed
+        bool defined, fresh, fills, held;
     };
     RegisterWrite ClassifyRegisterWrite(const LiftedInstruction &inst);
     void BuildPostDominators();

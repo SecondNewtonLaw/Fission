@@ -867,6 +867,54 @@ TEST_CASE("Automatic names number one placeholder per kind instead of guessing a
     INFO(output);
     CHECK(lifting_semantics_test::Contains(output, "print(flag, flag2, value, value2)"));
 }
+TEST_CASE("Automatic names see through and/or to the operand they yield", "[Decompiler][CheckPending][Naming]") {
+    const std::string source = "local function f(c, x)\n    local a = c and c:FindFirstChildOfClass(\"Folder\")\n"
+                               "    local b = c:FindFirstChild(\"Frame\") or c:WaitForChild(\"Frame\")\n    local d = x and x * 2\n    local e = x or {}\n"
+                               "    print(a, b, d, e)\n    return a, b, d, e\nend\nreturn f(workspace, 1)";
+    const auto output =
+        DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(print\(folder, frame, value\d*, data\))")));
+}
+TEST_CASE("Event handlers take the parameter names the engine API gives the event", "[Decompiler][CheckPending][Naming]") {
+    const std::string source = "local Players = game:GetService(\"Players\")\nlocal RunService = game:GetService(\"RunService\")\n"
+                               "local function added(p)\n    print(p.Name)\n    p.CharacterAdded:Connect(function(c) print(c.Name) end)\nend\n"
+                               "Players.PlayerAdded:Connect(added)\nPlayers.PlayerRemoving:Connect(function(p) print(p, player) end)\n"
+                               "local c = RunService.Heartbeat:Connect(function(dt) print(dt * 2) end)\n"
+                               "local p2 = workspace.ChildAdded:Wait()\nprint(p2, c)\n";
+    const auto output =
+        DecompileWith(source, 1, 0, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(lifting_semantics_test::Contains(output, "local function onPlayerAdded(player)"));
+    CHECK(lifting_semantics_test::Contains(output, "Players.PlayerAdded:Connect(onPlayerAdded)"));
+    CHECK(lifting_semantics_test::Contains(output, "CharacterAdded:Connect(function(character)"));
+    CHECK(std::regex_search(output, std::regex(R"(Heartbeat:Connect\(function\(deltaTime\b)")));
+    CHECK(lifting_semantics_test::Contains(output, "print(child, connection)"));
+    // the body reads a global of that name
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "PlayerRemoving:Connect(function(player)"));
+}
+TEST_CASE("Locals that reuse a dead local's register are named apart and stay locals", "[Decompiler][CheckPending][Naming]") {
+    const std::string source = "local config = { get = function(self, key) return key end }\nlocal a = config:get(\"width\")\nprint(a)\n"
+                               "local b = config:get(\"height\")\nprint(b, config)\n";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto output = DecompileWith(source, 1, 0, flags);
+    INFO(output);
+    CHECK(lifting_semantics_test::Contains(output, "print(width)"));
+    CHECK(lifting_semantics_test::Contains(output, "print(height, "));
+    CheckTraceWith(source, 1, 0, flags);
+}
+TEST_CASE("A lookup name given to a local leaves the constructor key it is stored under alone", "[Decompiler][CheckPending][Naming]") {
+    const std::string source = "local function g(x)\n    local a = x:FindFirstChildOfClass(\"Folder\")\n    print(a)\nend\n"
+                               "local function f(part)\n    local h = part.Parent:FindFirstChildOfClass(\"Folder\")\n    return { target = h }\nend\n"
+                               "return f(workspace), g\n";
+    for (const int debug : {0, 2}) {
+        const auto output = DecompileWith(source, 1, debug,
+                                          DecompilerFlags::AutoNameVariables | DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes |
+                                              DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(std::regex_search(output, std::regex(R"(\{ target = \w+ \})")));
+    }
+}
 TEST_CASE("Blank lines set off runs of calls and compound statements", "[Decompiler][CheckPending][SourceGen]") {
     const std::string source = "local function f(a)\n    a.x = 1\n    a.y = 2\n    print(a.x)\n    print(a.y)\n    if a.x > 0 then\n        print(\"pos\")\n"
                                "    end\n    a.z = 3\n    return a\nend\nreturn f";

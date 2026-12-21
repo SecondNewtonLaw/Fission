@@ -71,6 +71,71 @@ class ScopeAwareRenamer {
 
     static void PruneStaleRenameComments(std::vector<std::shared_ptr<Statement>> &root) { PruneStaleRenameCommentsInScope(root, nullptr); }
 
+    // `v<reg>` names a register, so the locals one register holds share it; each binding after a function's first of such a
+    // name takes a fresh one, so a pass renaming by name sees one binding per name. Returns each fresh name's original.
+    static std::unordered_map<std::string, std::string> SplitRedeclaredRegisterNames(const std::vector<std::shared_ptr<Statement>> &root) {
+        RedeclarationSplit split;
+        for (const auto &statement : root)
+            CollectIdentifierNames(statement, split.names);
+        // a debug name spelled like a register name is held escaped until the end
+        std::vector<std::string> escaped;
+        for (const auto &name : split.names)
+            if (name.starts_with(kReservedNamePrefix))
+                escaped.push_back(name.substr(kReservedNamePrefix.size()));
+        split.names.insert(escaped.begin(), escaped.end());
+        // a closure binding a name it also captures reads two bindings by that name, which RenameExpr cannot tell apart
+        std::function<void(const std::vector<std::shared_ptr<Statement>> &)> unsafe = [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
+            for (const auto &statement : body)
+                CollectNestedFunctions(statement, fns);
+            for (const auto &fn : fns) {
+                std::unordered_map<std::string, std::string> captured;
+                for (const auto &name : fn->capturedNames)
+                    captured.emplace(name, name);
+                for (const auto &name : FunctionBoundKeys(fn, captured))
+                    split.unsafe.insert(name);
+                if (fn->lpFunctionBody)
+                    unsafe(fn->lpFunctionBody->body);
+            }
+        };
+        unsafe(root);
+        SplitFunction(root, nullptr, split);
+        return std::move(split.originals);
+    }
+
+    // a split binding no pass named takes its register name back: later passes read a register's phases from repeated names
+    static void RestoreSplitNames(const std::vector<std::shared_ptr<Statement>> &root, const std::unordered_map<std::string, std::string> &originals) {
+        if (originals.empty())
+            return;
+        const auto restore = [&](const std::shared_ptr<Identifier> &id) {
+            if (const auto found = id ? originals.find(id->name) : originals.end(); found != originals.end())
+                id->name = found->second;
+        };
+        std::function<void(const std::vector<std::shared_ptr<Statement>> &)> functions = [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
+            for (const auto &statement : body)
+                CollectNestedFunctions(statement, fns);
+            for (const auto &fn : fns) {
+                const std::string receiver = fn->functionName.substr(0, fn->functionName.find_first_of(".:"));
+                if (const auto found = originals.find(receiver); found != originals.end())
+                    fn->functionName.replace(0, receiver.size(), found->second);
+                std::vector<std::string> restored;
+                for (auto it = fn->capturedNames.begin(); it != fn->capturedNames.end();)
+                    if (const auto found = originals.find(*it); found != originals.end()) {
+                        restored.push_back(found->second);
+                        it = fn->capturedNames.erase(it);
+                    } else
+                        ++it;
+                fn->capturedNames.insert(restored.begin(), restored.end());
+                if (fn->lpFunctionBody)
+                    functions(fn->lpFunctionBody->body);
+            }
+        };
+        for (const auto &statement : root)
+            WalkStmt(statement, restore);
+        functions(root);
+    }
+
     // the lifter's name for a captured local with no debug name (`captured1_3_17`)
     static bool IsCapturedPlaceholder(const std::string &s) {
         return s.size() > 8 && s.starts_with("captured") && std::isdigit(static_cast<unsigned char>(s[8]));
@@ -225,6 +290,110 @@ class ScopeAwareRenamer {
     }
 
   private:
+    struct RedeclarationSplit {
+        boost::unordered_flat_set<std::string> names;
+        std::unordered_map<std::string, std::string> originals;
+        std::unordered_set<std::string> unsafe;
+        FreeNameMemo touched;
+        size_t next = 0;
+        std::string Fresh() {
+            std::string name;
+            do
+                name = "v" + std::to_string(next++);
+            while (names.contains(name));
+            names.insert(name);
+            return name;
+        }
+    };
+    using Renames = std::unordered_map<std::string, std::string>;
+
+    static bool IsRegisterName(const std::string &name) {
+        if (name.size() < 2 || name[0] != 'v' || !std::isdigit(static_cast<unsigned char>(name[1])))
+            return false;
+        return std::ranges::all_of(name.begin() + 1, name.end(), [](char c) { return c == '_' || std::isdigit(static_cast<unsigned char>(c)); });
+    }
+
+    static void SplitFunction(const std::vector<std::shared_ptr<Statement>> &body, const FunctionDeclarationNode *fn, RedeclarationSplit &split) {
+        std::unordered_set<std::string> seen;
+        if (fn)
+            for (const auto &[index, argument] : fn->argumentsNames)
+                if (const auto id = argument ? NodeCast<IdentifierExpressionNode>(argument->argumentName) : nullptr; id && id->identifier)
+                    seen.insert(id->identifier->name);
+        SplitBlock(body, {}, seen, split);
+        std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
+        for (const auto &statement : body)
+            CollectNestedFunctions(statement, fns);
+        for (const auto &inner : fns)
+            if (inner->lpFunctionBody)
+                SplitFunction(inner->lpFunctionBody->body, inner.get(), split);
+    }
+
+    // the names `statement` itself declares in its block
+    template <class Visit> static void ForEachDeclarationTarget(const std::shared_ptr<Statement> &statement, Visit &&visit) {
+        const auto target = [&](const std::shared_ptr<Expression> &expression) {
+            if (const auto id = NodeCast<IdentifierExpressionNode>(expression); id && id->identifier)
+                visit(*id);
+        };
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
+            target(declaration->identifier);
+            for (const auto &extra : declaration->extraIdentifiers)
+                target(extra);
+        } else if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
+            if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+                for (const auto &ret : call->rets)
+                    target(ret);
+            if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
+                for (const auto &ret : call->rets)
+                    target(ret);
+        }
+    }
+
+    // renames the reads in `block` to the bindings `renames` holds, giving each redeclared register name a fresh one; returns the
+    // renames in force at the block's end
+    static Renames SplitBlock(const std::vector<std::shared_ptr<Statement>> &block, Renames renames, std::unordered_set<std::string> &seen, RedeclarationSplit &split) {
+        static const std::unordered_set<std::string> none;
+        const auto rename = [&](const Renames &in, const std::shared_ptr<Expression> &expression) {
+            if (!in.empty())
+                RenameExpr(expression, in, none, &split.touched);
+        };
+        const auto bind = [&](Renames &in, IdentifierExpressionNode &id, const std::string &original) {
+            if (!IsRegisterName(original) || split.unsafe.contains(original) || seen.insert(original).second)
+                return;
+            auto renamed = Fission::MakeShared<Identifier>(*id.identifier);
+            renamed->name = split.Fresh();
+            split.originals.emplace(renamed->name, original);
+            in[original] = renamed->name;
+            id.identifier = std::move(renamed);
+        };
+        for (const auto &statement : block) {
+            if (!statement)
+                continue;
+            if (statement->nodeKind == ASTNodeKind::RepeatStatement) {
+                // `until` reads the body's bindings
+                const auto *repeat = static_cast<RepeatStatementNode *>(statement.get());
+                const Renames inner = repeat->body ? SplitBlock(repeat->body->body, renames, seen, split) : renames;
+                rename(inner, repeat->condition);
+                continue;
+            }
+            std::vector<std::pair<IdentifierExpressionNode *, std::string>> targets, loop;
+            ForEachDeclarationTarget(statement, [&](IdentifierExpressionNode &id) { targets.emplace_back(&id, id.identifier->name); });
+            ForEachLoopBinding(statement, [&](const std::shared_ptr<Expression> &binding) {
+                if (const auto id = NodeCast<IdentifierExpressionNode>(binding); id && id->identifier)
+                    loop.emplace_back(id.get(), id->identifier->name);
+            });
+            ForEachPart(statement, [](const auto &) {}, [&](const std::shared_ptr<Expression> &expression) { rename(renames, expression); });
+            for (const auto &[id, original] : targets)
+                bind(renames, *id, original);
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+                Renames inner = renames;
+                for (const auto &[id, original] : loop)
+                    bind(inner, *id, original);
+                SplitBlock(body, std::move(inner), seen, split);
+            });
+        }
+        return renames;
+    }
+
     static void PruneStaleRenameCommentsInScope(std::vector<std::shared_ptr<Statement>> &scope, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn) {
         std::unordered_map<std::string, int> bindings;
         for (const auto &statement : scope)
