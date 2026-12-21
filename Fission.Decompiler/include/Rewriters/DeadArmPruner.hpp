@@ -4599,9 +4599,6 @@ class DeadArmPruner {
     void WalkFunction(FunctionDeclarationNode &function) {
         m_walked.ForgetClosure(&function);
         m_ahead.ForgetClosure(&function);
-        m_facts.clear();
-        for (auto &[_, counts] : m_declarationCounts)
-            ResetWriters(counts);
         m_scopes.emplace_back();
         for (const auto &[_, argument] : function.argumentsNames)
             if (argument)
