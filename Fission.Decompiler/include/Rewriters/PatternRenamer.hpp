@@ -10,6 +10,7 @@
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
 #include <cctype>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -223,7 +224,8 @@ class PatternRenamer {
         if (mentions.empty())
             return;
         std::unordered_set<std::string> proposed;
-        const auto fields = [&](this const auto &self, const std::shared_ptr<Expression> &expression) -> void {
+        // std::function: Linux clang 18 crashes in codegen on capturing deducing-this lambdas
+        std::function<void(const std::shared_ptr<Expression> &)> fields = [&](const std::shared_ptr<Expression> &expression) {
             if (const auto table = AsLiteral<TableLiteralNode>(expression))
                 for (const auto &entry : table->expressions)
                     if (const auto field = NodeCast<BinaryExpressionNode>(entry); field && field->op == "=")
@@ -233,13 +235,13 @@ class PatternRenamer {
                                 if (const auto found = mentions.find(name); found != mentions.end() && found->second == 1 && proposed.insert(name).second)
                                     candidates.emplace_back(name, ScopeAwareRenamer::LowerFirst(key->identifier->name));
                             }
-            ForEachSubExpression(expression, self);
+            ForEachSubExpression(expression, fields);
         };
-        const auto walk = [&](this const auto &self, const std::shared_ptr<Statement> &statement) -> void {
+        std::function<void(const std::shared_ptr<Statement> &)> walk = [&](const std::shared_ptr<Statement> &statement) {
             ForEachStatementExpression(statement, fields);
             ForEachChildBlock(statement, [&](const Statements &body) {
                 for (const auto &inner : body)
-                    self(inner);
+                    walk(inner);
             });
         };
         for (const auto &statement : scope)
