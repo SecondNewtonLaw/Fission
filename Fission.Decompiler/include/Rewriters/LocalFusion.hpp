@@ -1125,6 +1125,9 @@ class LocalFusion : public ASTRewriter {
         return false;
     }
 
+    // which register a value sits in says nothing once the allocator shuffles them
+    bool HeldByRegister(const std::shared_ptr<Identifier> &identifier) const { return identifier && identifier->bHeldRegister && !m_allowShuffledTemporaries; }
+
     bool TryFuseAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t index) {
         std::string name;
         std::shared_ptr<Expression> sourceValue;
@@ -1140,7 +1143,7 @@ class LocalFusion : public ASTRewriter {
             // definition, but never move a source binding.
             name = IdentifierName(assignment->left);
             // a store filling a bare `local` the bytecode declared is that local's value, not a temporary
-            if (const auto target = NodeCast<IdentifierExpressionNode>(assignment->left); target && target->identifier && target->identifier->bHeldRegister)
+            if (const auto target = NodeCast<IdentifierExpressionNode>(assignment->left); target && HeldByRegister(target->identifier))
                 return false;
             sourceValue = assignment->right;
             fromAssignment = true;
@@ -1153,7 +1156,7 @@ class LocalFusion : public ASTRewriter {
                 (m_allowShuffledTemporaries || stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric) && call && call->bIsLocalDeclaration &&
                 call->rets.size() == 1 && !call->bSpreadsVarArgs) {
                 if (const auto result = NodeCast<IdentifierExpressionNode>(call->rets.front());
-                    result && result->identifier && result->identifier->bHeldRegister)
+                    result && HeldByRegister(result->identifier))
                     return false;
                 name = IdentifierName(call->rets.front());
                 auto value = Fission::MakeShared<CallExpressionNode>(*call);
@@ -1167,7 +1170,7 @@ class LocalFusion : public ASTRewriter {
                            if (!method || !method->bIsLocalDeclaration || method->rets.size() != 1)
                                return false;
                            if (const auto result = NodeCast<IdentifierExpressionNode>(method->rets.front());
-                               result && result->identifier && result->identifier->bHeldRegister)
+                               result && HeldByRegister(result->identifier))
                                return false;
                            name = IdentifierName(method->rets.front());
                            auto value = Fission::MakeShared<NameCallExpressionNode>(*method);
@@ -1190,7 +1193,7 @@ class LocalFusion : public ASTRewriter {
         const auto declaredIdentifier = declared ? NodeCast<IdentifierExpressionNode>(declared->identifier) : nullptr;
         if (!IsGeneratedTemp(name) && !(declaredIdentifier && declaredIdentifier->identifier && declaredIdentifier->identifier->bSynthetic))
             return false;
-        if (declaredIdentifier && declaredIdentifier->identifier && (declaredIdentifier->identifier->bHeldRegister || declaredIdentifier->identifier->bCopiedMerge))
+        if (declaredIdentifier && (HeldByRegister(declaredIdentifier->identifier) || (declaredIdentifier->identifier && declaredIdentifier->identifier->bCopiedMerge && !m_allowShuffledTemporaries)))
             return false;
         // a for header takes a call bound, or the copy of a local it stages anyway; other computed bounds read better as their own local
         if (stmts[index + 1]->nodeKind == ASTNodeKind::ForNumeric && sourceValue->nodeKind != ASTNodeKind::CallExpression &&

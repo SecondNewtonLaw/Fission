@@ -396,6 +396,8 @@ class VariableDeclarationNode : public Declaration {
     // the register the lifter declared it in, and the register its call ran in above the statement's other targets
     int16_t declRegister = -1, listTemp = -1;
     std::optional<std::shared_ptr<Expression>> type = std::nullopt;
+    // `type` was inferred from the value; the bytecode declared none
+    bool bInferredType = false;
     // the names and values after the first of `local a, b = x, y`
     std::vector<std::shared_ptr<Expression>> extraIdentifiers, extraValues;
     // per extra name, its annotation or null; empty when none is typed

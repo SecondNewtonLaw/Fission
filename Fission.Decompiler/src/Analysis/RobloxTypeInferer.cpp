@@ -670,8 +670,10 @@ void RobloxTypeInferer::Visit(CompoundBinaryExpressionNode *lpNode) {
 void RobloxTypeInferer::Visit(VariableDeclarationNode *lpNode) {
     auto type = ExpressionType(lpNode->value, m_env);
     if (m_inferTypes && type) {
-        if (!lpNode->type && *type != "table")
+        if (!lpNode->type && *type != "table") {
             lpNode->type = MakeTypeAnnotation(*type);
+            lpNode->bInferredType = true;
+        }
         if (auto name = IdentifierName(lpNode->identifier))
             m_env.Set(*name, *type);
     }

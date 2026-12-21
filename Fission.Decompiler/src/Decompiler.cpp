@@ -53,6 +53,7 @@
 #include "Rewriters/PatternRenamer.hpp"
 #include "Rewriters/PcallResultRenamer.hpp"
 #include "Rewriters/PropertyRenamer.hpp"
+#include "Rewriters/RepeatedGuardMerger.hpp"
 #include "Rewriters/RequireRenamer.hpp"
 #include "Rewriters/ReverseFieldRenamer.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
@@ -1199,8 +1200,10 @@ static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &s
             if (const auto name = GetSimpleIdentifierName(decl->identifier); !decl->type && (!decl->value || AsLiteral<NilLiteralNode>(decl->value)) && name &&
                 onlyTablesStored(at, *name))
                 type = "{ any }";
-            if (type && *type != "nil" && *type != "table")
+            if (type && *type != "nil" && *type != "table") {
                 decl->type = MakeTypeAnnotation(*type);
+                decl->bInferredType = true;
+            }
             if (const auto name = GetSimpleIdentifierName(decl->identifier); name && decl->type)
                 if (const auto declared = GetSimpleIdentifierName(*decl->type); declared && *declared != "nil" && *declared != "table" && *declared != "unknown" &&
                                                                              *declared != "any")
@@ -1650,6 +1653,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Hoisting must run while names still identify registers and before later passes reshape scopes.
     timeRewriter("Pcall Result Renamer", [&] { PcallResultRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 1", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
+    // an allocator that moves registers around re-tests a condition to split one arm in pieces
+    if (shuffledAllocator)
+        timeRewriter("Repeated Guard Merger", [&] { RepeatedGuardMerger{}.Run(liftedAST.statements); });
     // Fuse single-use generated temporaries before the short-circuit passes look for value diamonds.
     timeRewriter("Local Fusion", [&] { LocalFusion{shuffledAllocator}.Run(liftedAST.statements); });
 

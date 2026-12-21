@@ -58,6 +58,9 @@ class MultipleAssignmentFolder : public ASTRewriter {
         std::string temporary;
     };
 
+    // an annotated local is one the source declared, not a compiler temporary
+    static bool HasDeclaredType(const VariableDeclarationNode &declaration) { return declaration.type && !declaration.bInferredType; }
+
     const std::string *LocalName(const std::shared_ptr<Expression> &expression) const {
         const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
         if (!identifier || !identifier->identifier || identifier->identifier->bIsGlobal)
@@ -160,7 +163,7 @@ class MultipleAssignmentFolder : public ASTRewriter {
     // a prep `[local] name = value` over a local name
     std::optional<Prep> AsPrep(const std::shared_ptr<Statement> &statement) const {
         if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
-            const auto *name = declaration->value && !declaration->type && !declaration->bExported && declaration->extraIdentifiers.empty()
+            const auto *name = declaration->value && !HasDeclaredType(*declaration) && !declaration->bExported && declaration->extraIdentifiers.empty()
                                    ? LocalName(declaration->identifier)
                                    : nullptr;
             if (!name)
@@ -528,13 +531,13 @@ class MultipleAssignmentFolder : public ASTRewriter {
 
     void Fold(std::vector<std::shared_ptr<Statement>> &stmts, size_t start) {
         const auto first = NodeCast<VariableDeclarationNode>(stmts[start]);
-        if (!first || !first->value || first->type || first->bExported || !first->extraIdentifiers.empty() || !LocalName(first->identifier))
+        if (!first || !first->value || HasDeclaredType(*first) || first->bExported || !first->extraIdentifiers.empty() || !LocalName(first->identifier))
             return;
         std::vector<Entry> entries;
         size_t at = start;
         for (; at < stmts.size(); ++at) {
             if (const auto declaration = NodeCast<VariableDeclarationNode>(stmts[at])) {
-                const auto *name = declaration->value && !declaration->type && !declaration->bExported && declaration->extraIdentifiers.empty()
+                const auto *name = declaration->value && !HasDeclaredType(*declaration) && !declaration->bExported && declaration->extraIdentifiers.empty()
                                        ? LocalName(declaration->identifier)
                                        : nullptr;
                 if (!name)

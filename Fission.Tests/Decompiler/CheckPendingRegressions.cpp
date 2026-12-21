@@ -989,6 +989,122 @@ TEST_CASE("Types cross method calls both ways", "[Decompiler][CheckPending][Type
     CHECK(std::regex_search(output, std::regex(R"(function \w+[.:]store\((\w+, )?\w+: number\))")));
     CheckTraceWith(source, 1, 0, flags);
 }
+TEST_CASE("One arm split over repeats of its test joins back into one if", "[Decompiler][CheckPending][ControlFlow]") {
+    const std::string source = R"LUA(local function measure(n, xs, s)
+	local a, b, w
+	local r0 = #xs + n
+	local r1 = r0
+	local c = r1
+	if 3 < c then
+		local r = string.len(s)
+		local q = r
+		local p = q
+		w = p
+	end
+	if c > 3 then
+		local r = w
+		local q = r
+		local p = q
+		b = p
+	end
+	if 3 < c then
+		local r = b
+		local q = r
+		local p = q
+		a = p
+	end
+	if not (3 < c) then
+		return c
+	end
+	local r = a * 2
+	local q = r
+	local p = q
+	return c, p
+end
+local function keep(n)
+	local a, b
+	local r0 = n
+	local r1 = r0
+	local c = r1
+	if c > 3 then
+		local r = c - 5
+		local q = r
+		local p = q
+		c = p
+	end
+	if c > 3 then
+		local r = c * 2
+		local q = r
+		local p = q
+		a = p
+	end
+	if c > 3 then
+		local r = a
+		local q = r
+		local p = q
+		b = p
+	end
+	return c, a, b
+end
+local calls = 0
+local Rank = { __lt = function(l, r) calls = calls + 1 return l.v < r.v end }
+local function order(x, y)
+	local a, b
+	local r0 = x
+	local l = r0
+	local r1 = y
+	local h = r1
+	if l < h then
+		local r = l.v
+		local q = r
+		local p = q
+		a = p
+	end
+	if l < h then
+		local r = a
+		local q = r
+		local p = q
+		b = p
+	end
+	return b
+end
+print(order(setmetatable({ v = 1 }, Rank), setmetatable({ v = 2 }, Rank)), calls)
+print(measure(1, { 1, 2, 3 }, "abcd"))
+print(measure(1, {}, "abcd"))
+print(keep(9))
+print(keep(5))
+print(keep(1))
+)LUA";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto output = DecompileWith(source, 0, 0, flags);
+    INFO(output);
+    const auto body = [&](size_t index) {
+        size_t at = 0;
+        for (size_t seen = 0; seen <= index; ++seen)
+            at = output.find("local function", at) + 1;
+        return output.substr(at, output.find("\nend\n", at) - at);
+    };
+    static const std::regex ifLine(R"(\n\s+(else)?if )");
+    const auto tests = [](const std::string &text) { return std::distance(std::sregex_iterator(text.begin(), text.end(), ifLine), std::sregex_iterator()); };
+    CHECK(tests(body(0)) == 1);
+    // the first arm writes the tested local, the other two join
+    CHECK(tests(body(1)) == 2);
+    // two unknown operands may compare through a metamethod, once per test
+    CHECK(tests(body(2)) == 2);
+    CheckTraceWith(source, 0, 0, flags);
+}
+TEST_CASE("An inferred type does not keep the temporary of a swap", "[Decompiler][CheckPending][Locals]") {
+    const std::string source = "local function gcd(n, m)\n    local a, b = n * 3 + 7, m * 5 + 2\n    local x0, x1 = 1, 0\n    while b ~= 0 do\n"
+                               "        local q = a // b\n        a, b = b, a - q * b\n        x0, x1 = x1, x0 - q * x1\n    end\n    return a, x0\nend\n"
+                               "local function turn(n)\n    local a, b, c = n + 1, n + 2, n + 3\n    for i = 1, n do\n        a, b, c = c, a, b\n    end\n"
+                               "    return a, b, c\nend\nprint(gcd(4, 6))\nprint(turn(2))\n";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::InferTypes | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto output = DecompileWith(source, 1, 0, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"((\w+), (\w+) = \2, \1 - \w+ \* \2\n\s+(\w+), (\w+) = \4, \3 - \w+ \* \4\n)")));
+    CHECK(std::regex_search(output, std::regex(R"((\w+), (\w+), (\w+) = \3, \1, \2\n)")));
+    CheckTraceWith(source, 1, 0, flags);
+}
 TEST_CASE("Blank lines set off runs of calls and compound statements", "[Decompiler][CheckPending][SourceGen]") {
     const std::string source = "local function f(a)\n    a.x = 1\n    a.y = 2\n    print(a.x)\n    print(a.y)\n    if a.x > 0 then\n        print(\"pos\")\n"
                                "    end\n    a.z = 3\n    return a\nend\nreturn f";
