@@ -6,10 +6,13 @@
 #include "../../Fission.Fuzzing/include/FuzzOracle.hpp"
 #include "../../Fission.Fuzzing/include/SemanticOracle.hpp"
 #include "ReplayDivergenceTestSupport.hpp"
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <format>
 #include <regex>
 #include <string>
 #include <utility>
+#include <vector>
 
 using replay_divergence::CheckSemanticParity;
 using replay_divergence::CompileLevels;
@@ -546,6 +549,70 @@ TEST_CASE("Compiler audit: inlined calls inside a larger expression are recovere
     const auto output = fuzz::FullDecompile(source).output;
     INFO(output);
     CHECK(output.find("* amount() * scale()") != std::string::npos);
+}
+
+TEST_CASE("Compiler audit: one-line closure factories inlined into each other recover as calls", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
+    // every body shares its line with the closure it returns, so no line names it; each closure it creates still does
+    const CompileLevels recover(fuzz::optimizationLevel, fuzz::debugLevel, DecompilerFlags::RecoverInline);
+    std::string chain = "local function f0(x) return function() return x end end\n";
+    for (int level = 1; level < 8; ++level)
+        chain += std::format("local function f{0}(x) return function() local a, b = f{1}(x), f{1}(x + 1) return a() or b() end end\n", level, level - 1);
+    chain += "print(f7(1)()())";
+    auto minified = chain;
+    std::ranges::replace(minified, '\n', ' ');
+    const std::vector<std::string> shapes{
+        chain,
+        minified,
+        "local function counter(n) return function() n = n + 1 return n end end\n"
+        "local function pair() local a, b = counter(1), counter(10) return a() + b() + a() end\nprint(pair(), pair())",
+        "local function mk(a, b) local s = a * b + 1 return function(y) return s + y end end\n"
+        "local function use(v) local f, g = mk(v, 2), mk(3, v) return f(1) - g(2) end\nprint(use(4), use(-1))",
+    };
+    for (const auto &shape : shapes)
+        for (const int debug : {0, 1, 2})
+            CheckSemanticParity(shape, 2, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    // each inlined copy printed the closures of the copies inside it: the output doubled with every level
+    for (const auto &shape : {chain, minified}) {
+        const auto output = fuzz::FullDecompile(shape).output;
+        INFO(output);
+        CHECK(std::regex_search(output, std::regex(R"(= f0\(\w+\)\n)")));
+        CHECK(std::regex_search(output, std::regex(R"(= f6\(\w+ \+ 1\)\n)")));
+        CHECK(output.size() < 16384);
+    }
+    const auto counters = fuzz::FullDecompile(shapes[2]).output;
+    INFO(counters);
+    CHECK(std::regex_search(counters, std::regex(R"(= counter\(1\), counter\(10\)|= counter\(1\)\n)")));
+}
+
+TEST_CASE("Compiler audit: closures a function creates of its own stay where it creates them", "[Decompiler][ReplayRegress][Semantics][Inlining]") {
+    // the closure-creation evidence of a one-line body must not claim a function's own closures, nor bodies its lines already name
+    const CompileLevels recover(fuzz::optimizationLevel, fuzz::debugLevel, DecompilerFlags::RecoverInline);
+    const auto unrolled = "local function run() local t = {} for i = 1, 3 do t[i] = function() return i * 2 end end return t end\n"
+                          "local t = run()\nprint(t[1](), t[2](), t[3]())";
+    const auto escaping = "local mk = function(x) return function() return x end end\nlocal list = { mk, mk(1), mk(2) }\n"
+                          "print(list[1](3)(), list[2](), list[3]())";
+    const auto lined = "local function f0(x)\n    return function()\n        return x\n    end\nend\n"
+                       "local function f1(x)\n    return function()\n        local a, b = f0(x), f0(x + 1)\n        return a() or b()\n    end\nend\n"
+                       "print(f1(1)())";
+    for (const auto *shape : {unrolled, escaping, lined})
+        for (const int debug : {0, 1, 2})
+            CheckSemanticParity(shape, 2, debug);
+
+    fuzz::EnableLuauFlags();
+    const CompileLevels levels(2, 1);
+    const auto loops = fuzz::FullDecompile(unrolled).output;
+    INFO(loops);
+    CHECK(loops.find("recovered from its inlined body") == std::string::npos);
+    const auto values = fuzz::FullDecompile(escaping).output;
+    INFO(values);
+    CHECK(values.find("recovered from its inlined body") == std::string::npos);
+    const auto calls = fuzz::FullDecompile(lined).output;
+    INFO(calls);
+    CHECK(calls.find("-- Fission: INFO: call to 'f0' recovered from its inlined body\n") != std::string::npos);
+    CHECK(std::regex_search(calls, std::regex(R"(= f0\(\w+\)\n)")));
 }
 
 TEST_CASE("Compiler audit: a short-circuit value of calls stays one expression", "[Decompiler][ReplayRegress][Semantics]") {

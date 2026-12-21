@@ -2645,6 +2645,135 @@ static void Splice(LiftedFunction &function, const std::vector<Recovery> &recove
     function.recoveredCallAt = std::move(callAt);
 }
 
+static std::vector<int32_t> LiteralIds(const LiftedInstruction &instruction, const DeserializedFunction &owner, RecoveryState &state) {
+    std::vector<int32_t> ids;
+    ids.reserve(instruction.operands.size());
+    for (size_t index = 0; index < instruction.operands.size(); ++index) {
+        const auto key = OperandKey(instruction, index, owner);
+        ids.push_back(key ? state.literalIds.emplace(*key, static_cast<int32_t>(state.literalIds.size())).first->second : -1);
+    }
+    return ids;
+}
+
+// The callee's work as an alignment must find it in a caller; none when it has no work of its own, which is no evidence of a call anywhere.
+static std::optional<RecoveryState::Candidate> AlignmentCandidate(RecoveryCache &cache, const LiftedFunction &lifted, int32_t source, RecoveryState &state) {
+    const auto *callee = lifted.lpDeserialized;
+    const auto &body = CalleeScan(cache, lifted).body;
+    RecoveryState::Candidate candidate{source, body, {}, {}, {}};
+    const bool straight = std::ranges::none_of(body, [](const LiftedInstruction *instruction) { return JumpTarget(*instruction).has_value(); });
+    std::bitset<256> constant;
+    for (int32_t parameter = 0; parameter < callee->numparams; ++parameter)
+        constant.set(parameter);
+    for (const auto *instruction : body) {
+        bool known = straight && Evaluates(instruction->operation) && !instruction->operands.empty() &&
+                     instruction->operands[0].type == LiftedOperandType::Register;
+        for (size_t index = 1; known && index < instruction->operands.size(); ++index)
+            known = instruction->operands[index].type != LiftedOperandType::Register || constant.test(instruction->operands[index].value.reg);
+        if (Works(*instruction)) {
+            candidate.work.push_back(instruction);
+            candidate.literals.push_back(LiteralIds(*instruction, *callee, state));
+            candidate.foldable.push_back(known || instruction->operation == LiftedOperation::SETUPVAL);
+        }
+        constant &= ~Writes(*instruction);
+        if (known)
+            constant.set(instruction->operands[0].value.reg);
+    }
+    // work that could all fold away is no evidence on its own: then all of it must show
+    if (std::ranges::all_of(candidate.foldable, std::identity{}))
+        std::ranges::fill(candidate.foldable, false);
+    if (candidate.work.empty())
+        return std::nullopt;
+    return candidate;
+}
+
+// The caller's side of aligning callee bodies against it: literal ids and the jumps entering each pc.
+struct AlignmentSite {
+    const AnalyzedFunction &analyzed;
+    RecoveryCache &cache;
+    std::span<const LiftedFunction *const> chain;
+    const InlineSourceMap &map;
+    RecoveryState &state;
+    std::vector<std::vector<int32_t>> literals;
+    std::vector<std::vector<int32_t>> incoming;
+    int32_t frame;
+
+    AlignmentSite(const AnalyzedFunction &analyzed, RecoveryCache &cache, std::span<const LiftedFunction *const> chain, const InlineSourceMap &map,
+                  RecoveryState &state)
+        : analyzed(analyzed), cache(cache), chain(chain), map(map), state(state) {
+        const auto &function = *analyzed.lpLiftedFunction;
+        const auto &instructions = function.instructions;
+        const auto size = static_cast<int32_t>(instructions.size());
+        incoming.resize(static_cast<size_t>(size) + 1);
+        for (const auto &instruction : instructions)
+            if (const auto target = JumpTarget(instruction); target && *target >= 0 && *target <= size)
+                incoming[*target].push_back(instruction.instructionIndex);
+        frame = function.lpDeserialized ? function.lpDeserialized->maxstacksize : 255;
+        literals.resize(instructions.size());
+        for (size_t at = 0; at < instructions.size(); ++at)
+            literals[at] = LiteralIds(instructions[at], *function.lpDeserialized, state);
+    }
+
+    // as the alignment pairs them: the same operation or the negated test of a guard, with equal literals where both have one
+    bool Aligns(const RecoveryState::Candidate &candidate, size_t index, int32_t at) const {
+        const auto &instructions = analyzed.lpLiftedFunction->instructions;
+        const auto &work = *candidate.work[index];
+        const auto calleeOperation = BaseOperation(work.operation), bodyOperation = BaseOperation(instructions[at].operation);
+        if (!(InlinesAs(calleeOperation, bodyOperation) || NegatedTest(calleeOperation) == bodyOperation) ||
+            AlignedOperands(work) != AlignedOperands(instructions[at]))
+            return false;
+        for (size_t operand = 0; operand < work.operands.size(); ++operand)
+            if (work.operands[operand].type == LiftedOperandType::ImmediateConstant && candidate.literals[index][operand] >= 0 &&
+                literals[at][operand] >= 0 && candidate.literals[index][operand] != literals[at][operand])
+                return false;
+        return true;
+    }
+
+    // the first region opening in [start, lo] and ending by `ceiling` that shows all the candidate's work in order and recovers
+    std::optional<Recovery> Recover(const RecoveryState::Candidate &candidate, int32_t start, int32_t lo, int32_t ceiling) const {
+        const auto &instructions = analyzed.lpLiftedFunction->instructions;
+        const auto size = static_cast<int32_t>(instructions.size());
+        for (int32_t from = start; from <= lo; ++from) {
+            const int32_t limit = (std::min)({size - 1, ceiling, from + 4 * static_cast<int32_t>(candidate.body.size()) + 16});
+            size_t next = 0;
+            int32_t covered = from;
+            // foldable work may be gone; it only needs aligning when present
+            const auto required = [&] {
+                while (next < candidate.work.size() && candidate.foldable[next] && !Aligns(candidate, next, covered))
+                    ++next;
+            };
+            for (; covered <= limit && next < candidate.work.size(); ++covered) {
+                required();
+                if (next < candidate.work.size() && Aligns(candidate, next, covered))
+                    ++next;
+            }
+            while (next < candidate.work.size() && candidate.foldable[next])
+                ++next;
+            if (next < candidate.work.size())
+                continue;
+            // the tightest region first: a wider one lets the alignment pair the callee with the caller's later code
+            const auto [tight, widest] = ClosedEnd(instructions, incoming, from, (std::max)(lo, covered - 1), limit);
+            for (const int32_t hi : {tight, widest}) {
+                if (hi < lo)
+                    continue;
+                if (auto recovery = RecoverRegion(analyzed, cache, chain, map, state, candidate.source, from, hi, frame))
+                    return recovery;
+                if (widest == tight)
+                    break;
+            }
+        }
+        return std::nullopt;
+    }
+};
+
+// the operations an inlined body can open with: its first operations can fold away under constant arguments, so any of its first three
+static void ForEachOpening(const RecoveryState::Candidate &candidate, const std::function<void(LiftedOperation)> &visit) {
+    for (const auto *instruction : candidate.body | std::views::take(3))
+        for (const auto operation : {instruction->operation, LiftedOperation::MOVE, LiftedOperation::GETTABLEN, LiftedOperation::GETTABLEKS,
+                                     LiftedOperation::SETTABLEN, LiftedOperation::SETTABLEKS})
+            if (InlinesAs(instruction->operation, operation))
+                visit(operation);
+}
+
 // Without line info no instruction names its callee: a body is found by aligning each dead callee in scope against the code at
 // every place one of its first operations appears.
 static void InferRecoveries(
@@ -2682,15 +2811,6 @@ static void InferRecoveries(
         }
         return *built;
     };
-    const auto literalsOf = [&](const LiftedInstruction &instruction, const DeserializedFunction &owner) {
-        std::vector<int32_t> ids;
-        ids.reserve(instruction.operands.size());
-        for (size_t index = 0; index < instruction.operands.size(); ++index) {
-            const auto key = OperandKey(instruction, index, owner);
-            ids.push_back(key ? state.literalIds.emplace(*key, static_cast<int32_t>(state.literalIds.size())).first->second : -1);
-        }
-        return ids;
-    };
     std::vector<std::pair<int32_t, int32_t>> folding;
     for (const auto *owner : chain)
         if (const auto callees = state.foldingCallees.find(owner); callees != state.foldingCallees.end())
@@ -2709,41 +2829,15 @@ static void InferRecoveries(
                 const auto source = state.sourceOf.find(callee);
                 if (source == state.sourceOf.end())
                     continue;
-                const auto &body = CalleeScan(cache(), *map.lifted.find(callee)->second).body;
-                RecoveryState::Candidate candidate{source->second, body, {}, {}, {}};
-                const bool straight = std::ranges::none_of(body, [](const LiftedInstruction *instruction) { return JumpTarget(*instruction).has_value(); });
-                std::bitset<256> constant;
-                for (int32_t parameter = 0; parameter < callee->numparams; ++parameter)
-                    constant.set(parameter);
-                for (const auto *instruction : body) {
-                    bool known = straight && Evaluates(instruction->operation) && !instruction->operands.empty() &&
-                                 instruction->operands[0].type == LiftedOperandType::Register;
-                    for (size_t index = 1; known && index < instruction->operands.size(); ++index)
-                        known = instruction->operands[index].type != LiftedOperandType::Register || constant.test(instruction->operands[index].value.reg);
-                    if (Works(*instruction)) {
-                        candidate.work.push_back(instruction);
-                        candidate.literals.push_back(literalsOf(*instruction, *callee));
-                        candidate.foldable.push_back(known || instruction->operation == LiftedOperation::SETUPVAL);
-                    }
-                    constant &= ~Writes(*instruction);
-                    if (known)
-                        constant.set(instruction->operands[0].value.reg);
-                }
-                // work that could all fold away is no evidence on its own: then all of it must show
-                if (std::ranges::all_of(candidate.foldable, std::identity{}))
-                    std::ranges::fill(candidate.foldable, false);
-                // a body without work of its own is no evidence of a call anywhere
-                if (candidate.work.empty())
+                auto candidate = AlignmentCandidate(cache(), *map.lifted.find(callee)->second, source->second, state);
+                if (!candidate)
                     continue;
                 const size_t at = index.bodies.size();
-                index.bodies.push_back(std::move(candidate));
-                // the first operations can fold away under constant arguments, so a body may open with any of its first three
-                for (const auto *instruction : body | std::views::take(3))
-                    for (const auto operation : {instruction->operation, LiftedOperation::MOVE, LiftedOperation::GETTABLEN, LiftedOperation::GETTABLEKS,
-                                                 LiftedOperation::SETTABLEN, LiftedOperation::SETTABLEKS})
-                        if (InlinesAs(instruction->operation, operation))
-                            if (auto &opens = index.opening[operation]; opens.empty() || opens.back() != at)
-                                opens.push_back(at);
+                index.bodies.push_back(std::move(*candidate));
+                ForEachOpening(index.bodies.back(), [&](LiftedOperation operation) {
+                    if (auto &opens = index.opening[operation]; opens.empty() || opens.back() != at)
+                        opens.push_back(at);
+                });
             }
         }
         if (!index.bodies.empty())
@@ -2754,27 +2848,8 @@ static void InferRecoveries(
     const auto &function = *analyzed.lpLiftedFunction;
     const auto &instructions = function.instructions;
     const auto size = static_cast<int32_t>(instructions.size());
-    std::vector<std::vector<int32_t>> incoming(static_cast<size_t>(size) + 1);
-    for (const auto &instruction : instructions)
-        if (const auto target = JumpTarget(instruction); target && *target >= 0 && *target <= size)
-            incoming[*target].push_back(instruction.instructionIndex);
-    const int32_t frame = function.lpDeserialized ? function.lpDeserialized->maxstacksize : 255;
-    std::vector<std::vector<int32_t>> literals(instructions.size());
-    for (size_t at = 0; at < instructions.size(); ++at)
-        literals[at] = literalsOf(instructions[at], *function.lpDeserialized);
-    // as the alignment pairs them: the same operation or the negated test of a guard, with equal literals where both have one
-    const auto aligns = [&](const RecoveryState::Candidate &candidate, size_t index, int32_t at) {
-        const auto &work = *candidate.work[index];
-        const auto calleeOperation = BaseOperation(work.operation), bodyOperation = BaseOperation(instructions[at].operation);
-        if (!(InlinesAs(calleeOperation, bodyOperation) || NegatedTest(calleeOperation) == bodyOperation) ||
-            AlignedOperands(work) != AlignedOperands(instructions[at]))
-            return false;
-        for (size_t operand = 0; operand < work.operands.size(); ++operand)
-            if (work.operands[operand].type == LiftedOperandType::ImmediateConstant && candidate.literals[index][operand] >= 0 &&
-                literals[at][operand] >= 0 && candidate.literals[index][operand] != literals[at][operand])
-                return false;
-        return true;
-    };
+    const AlignmentSite site(analyzed, cache(), chain, map, state);
+    const int32_t frame = site.frame;
     // a number the caller loads and then computes with as no constant: the compiler folds constant operands, so the value was not one
     const auto numberLoad = [&](const LiftedInstruction *instruction) {
         return instruction && instruction->operation == LiftedOperation::LOAD && instruction->operands.size() > 1 &&
@@ -2843,7 +2918,6 @@ static void InferRecoveries(
                 if (map.sources[source].function == chain.back()->lpDeserialized)
                     continue;
                 const auto &candidate = indexes[owner]->bodies[entry];
-                const auto &body = candidate.body;
                 // a constant argument bound to a copied or captured parameter is loaded just ahead of the first operation
                 const int32_t floor = recoveries.empty() ? 0 : recoveries.back().hi + 1;
                 const auto loadsArgument = [&](int32_t at) {
@@ -2853,41 +2927,12 @@ static void InferRecoveries(
                 int32_t start = lo;
                 for (int32_t loads = 0; start > floor && loads < map.sources[source].function->numparams && loadsArgument(start - 1); ++loads)
                     --start;
-                for (int32_t from = start; from <= lo && !recovered; ++from) {
-                    const int32_t limit = (std::min)(size - 1, from + 4 * static_cast<int32_t>(body.size()) + 16);
-                    size_t next = 0;
-                    int32_t covered = from;
-                    // foldable work may be gone; it only needs aligning when present
-                    const auto required = [&] {
-                        while (next < candidate.work.size() && candidate.foldable[next] && !aligns(candidate, next, covered))
-                            ++next;
-                    };
-                    for (; covered <= limit && next < candidate.work.size(); ++covered) {
-                        required();
-                        if (next < candidate.work.size() && aligns(candidate, next, covered))
-                            ++next;
-                    }
-                    while (next < candidate.work.size() && candidate.foldable[next])
-                        ++next;
-                    if (next < candidate.work.size())
-                        continue;
-                    // the tightest region first: a wider one lets the alignment pair the callee with the caller's later code
-                    const auto [tight, widest] = ClosedEnd(instructions, incoming, from, (std::max)(lo, covered - 1), limit);
-                    for (const int32_t hi : {tight, widest}) {
-                        if (hi < lo)
-                            continue;
-                        if (auto recovery = RecoverRegion(analyzed, cache(), chain, map, state, source, from, hi, frame)) {
-                            lo = recovery->hi + 1;
-                            recoveries.push_back(std::move(*recovery));
-                            recovered = true;
-                            break;
-                        }
-                        if (widest == tight)
-                            break;
-                    }
-                }
-                if (recovered)
+                if (auto recovery = site.Recover(candidate, start, lo, size - 1)) {
+                    lo = recovery->hi + 1;
+                    recoveries.push_back(std::move(*recovery));
+                    recovered = true;
                     break;
+                }
             }
         }
         if (!recovered)
@@ -2934,6 +2979,88 @@ static void InferRecoveries(
             ++lo;
     }
     std::ranges::inplace_merge(recoveries, recoveries.begin() + static_cast<std::ptrdiff_t>(found), {}, &Recovery::lo);
+}
+
+// A function creating a proto nested in another function holds that function's body inlined around the creation. When the body shares
+// its source line with other bodies no line names it, so it is found by aligning the creator against the code around each creation.
+static void RecoverWitnessedBodies(
+    AnalyzedFunction &analyzed, std::span<const LiftedFunction *const> chain, const InlineSourceMap &map, RecoveryState &state,
+    std::vector<Recovery> &recoveries
+) {
+    const auto &function = *analyzed.lpLiftedFunction;
+    const auto &instructions = function.instructions;
+    const auto size = static_cast<int32_t>(instructions.size());
+    if (state.sourceOf.empty())
+        for (int32_t index = 0; index < static_cast<int32_t>(map.sources.size()); ++index)
+            state.sourceOf.emplace(map.sources[index].function, index);
+    std::vector<std::pair<int32_t, int32_t>> witnesses;
+    for (const auto &instruction : instructions) {
+        const auto *proto = ClosureProto(instruction, function, state, map);
+        const auto child = proto ? state.sourceOf.find(proto) : state.sourceOf.end();
+        if (child == state.sourceOf.end())
+            continue;
+        const int32_t parent = map.sources[child->second].parent;
+        if (parent < 0)
+            continue;
+        const auto &source = map.sources[parent];
+        // a creator its own lines name recovers by them
+        if (source.oneLine || source.lastLine > source.firstLine || source.function->isvararg || !map.lifted.contains(source.function) ||
+            std::ranges::any_of(chain, [&](const LiftedFunction *owner) { return owner->lpDeserialized == source.function; }))
+            continue;
+        witnesses.emplace_back(instruction.instructionIndex, parent);
+    }
+    if (witnesses.empty())
+        return;
+    // a region may not swallow another recovery, nor the captures a nested function's recovered calls add to its creation
+    std::vector<uint8_t> taken(static_cast<size_t>(size), 0);
+    for (const auto &recovery : recoveries)
+        for (int32_t pc = (std::max)(recovery.lo, 0); pc <= recovery.hi && pc < size; ++pc)
+            taken[pc] = 1;
+    if (const auto insertions = state.insertions.find(&function); insertions != state.insertions.end())
+        for (const auto &insertion : insertions->second)
+            for (const int32_t pc : {insertion.lo - 1, insertion.lo})
+                if (pc >= 0 && pc < size)
+                    taken[pc] = 1;
+    auto cache = BuildRecoveryCache(analyzed);
+    cache.inferred = true;
+    std::optional<AlignmentSite> site;
+    boost::unordered_flat_map<int32_t, std::optional<RecoveryState::Candidate>> candidates;
+    const auto loadsArgument = [&](int32_t at) {
+        const auto operation = instructions[at].operation;
+        return operation == LiftedOperation::LOAD || operation == LiftedOperation::MOVE || operation == LiftedOperation::NOP;
+    };
+    for (const auto &[witness, parent] : witnesses) {
+        if (taken[witness])
+            continue;
+        auto [found, fresh] = candidates.try_emplace(parent);
+        if (fresh)
+            found->second = AlignmentCandidate(cache, *map.lifted.find(map.sources[parent].function)->second, parent, state);
+        if (!found->second)
+            continue;
+        const auto &candidate = *found->second;
+        std::vector<LiftedOperation> opening;
+        ForEachOpening(candidate, [&](LiftedOperation operation) { opening.push_back(operation); });
+        if (!site)
+            site.emplace(analyzed, cache, chain, map, state);
+        const int32_t reach = 4 * static_cast<int32_t>(candidate.body.size()) + 16;
+        int32_t floor = witness, ceiling = witness;
+        while (floor > 0 && !taken[floor - 1] && witness - floor < reach)
+            --floor;
+        while (ceiling + 1 < size && !taken[ceiling + 1])
+            ++ceiling;
+        for (int32_t lo = floor; lo <= witness; ++lo) {
+            if (!std::ranges::contains(opening, instructions[lo].operation))
+                continue;
+            int32_t start = lo;
+            for (int32_t loads = 0; start > floor && loads < map.sources[parent].function->numparams && loadsArgument(start - 1); ++loads)
+                --start;
+            if (auto recovery = site->Recover(candidate, start, lo, ceiling)) {
+                std::fill(taken.begin() + recovery->lo, taken.begin() + recovery->hi + 1, uint8_t{1});
+                recoveries.push_back(std::move(*recovery));
+                break;
+            }
+        }
+    }
 }
 
 static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const LiftedFunction *> &chain, const InlineSourceMap &map, RecoveryState &state) {
@@ -3170,6 +3297,8 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
     }
     if (!map.hasLineInfo)
         InferRecoveries(analyzed, chain, map, state, recoveries);
+    else
+        RecoverWitnessedBodies(analyzed, chain, map, state, recoveries);
     if (const auto insertions = state.insertions.find(&function); insertions != state.insertions.end()) {
         recoveries.insert(recoveries.end(), insertions->second.begin(), insertions->second.end());
         std::ranges::stable_sort(recoveries, [](const Recovery &a, const Recovery &b) { return a.lo != b.lo ? a.lo<b.lo : (a.hi < a.lo)>(b.hi < b.lo); });
