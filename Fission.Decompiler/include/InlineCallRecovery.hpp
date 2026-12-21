@@ -43,6 +43,8 @@ struct InlineSourceMap {
     // an import or a constant-operand opcode: compiled at O1+, where `x or K` is ORK rather than a test and a load
     bool constantOperands = false;
     std::unordered_map<const DeserializedFunction *, const LiftedFunction *> lifted;
+    // upvalue counts as compiled: recovery appends captures past them
+    std::unordered_map<const DeserializedFunction *, uint8_t> upvalues;
 };
 
 std::shared_ptr<const InlineSourceMap> BuildInlineSourceMap(const DeserializedBytecode &bytecode, Fission::InstructionDecoder *decoder, const LiftedFunction &root);

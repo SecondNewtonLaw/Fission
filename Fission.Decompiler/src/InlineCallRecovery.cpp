@@ -195,6 +195,7 @@ BuildInlineSourceMap(const DeserializedBytecode &bytecode, Fission::InstructionD
                     lastLine = (std::max)(lastLine, *line);
         }
         map->sources.push_back({&function, -1, static_cast<int32_t>(function.lineDefined), lastLine});
+        map->upvalues.emplace(&function, function.nups);
     }
     // an inlined copy of a body re-creates its closures from the caller; the lexical parent is the narrowest creator spanning the child
     const auto spans = [&](int32_t parent, int32_t line) {
@@ -766,6 +767,23 @@ static const DeserializedFunction *ClosureProto(const LiftedInstruction &instruc
     return found == state.protoById.end() ? nullptr : found->second;
 }
 
+// The creation a capture an earlier recovery appended belongs to; none for the captures the compiler emitted.
+static std::optional<size_t> AddedCaptureCreation(const LiftedFunction &function, size_t pc, RecoveryState &state, const InlineSourceMap &map) {
+    const auto &instructions = function.instructions;
+    if (pc >= instructions.size() || instructions[pc].operation != LiftedOperation::CAPTURE)
+        return std::nullopt;
+    size_t first = pc;
+    while (first > 0 && instructions[first - 1].operation == LiftedOperation::CAPTURE)
+        --first;
+    if (first == 0)
+        return std::nullopt;
+    const auto *proto = ClosureProto(instructions[first - 1], function, state, map);
+    const auto compiled = proto ? map.upvalues.find(proto) : map.upvalues.end();
+    if (compiled == map.upvalues.end() || pc - first < compiled->second)
+        return std::nullopt;
+    return first - 1;
+}
+
 static bool ReadsUpvalue(const LiftedFunction &function, int32_t upvalue) {
     return std::ranges::any_of(function.instructions, [&](const LiftedInstruction &instruction) {
         if (instruction.operation == LiftedOperation::GETUPVAL || instruction.operation == LiftedOperation::SETUPVAL)
@@ -934,7 +952,7 @@ static RecoveryCache BuildRecoveryCache(const AnalyzedFunction &analyzed) {
     return cache;
 }
 
-static const RecoveryCache::Callee &CalleeScan(RecoveryCache &cache, const LiftedFunction &callee) {
+static const RecoveryCache::Callee &CalleeScan(RecoveryCache &cache, const LiftedFunction &callee, RecoveryState &state, const InlineSourceMap &map) {
     if (const auto at = cache.callees.find(&callee); at != cache.callees.end())
         return at->second;
     auto &scan = cache.callees[&callee];
@@ -944,8 +962,10 @@ static const RecoveryCache::Callee &CalleeScan(RecoveryCache &cache, const Lifte
             break;
         }
     scan.body.reserve(callee.instructions.size());
-    for (const auto &instruction : callee.instructions)
-        if (instruction.operation != LiftedOperation::NOP && instruction.operation != LiftedOperation::PREPVARARGS)
+    // the copies inlined before a recovery added a capture to a closure the callee creates lack it
+    for (size_t at = 0; at < callee.instructions.size(); ++at)
+        if (const auto &instruction = callee.instructions[at];
+            instruction.operation != LiftedOperation::NOP && instruction.operation != LiftedOperation::PREPVARARGS && !AddedCaptureCreation(callee, at, state, map))
             scan.body.push_back(&instruction);
     return scan;
 }
@@ -1228,7 +1248,7 @@ static std::optional<Recovery> RecoverRegion(
     const auto &instructions = function.instructions;
 
     // a callee that inlines other functions leaves their bodies beside this one as regions of their own, unless recovered as calls
-    const auto &calleeScan = CalleeScan(cache, *liftedCallee->second);
+    const auto &calleeScan = CalleeScan(cache, *liftedCallee->second, state, map);
     if (calleeScan.nested)
         return std::nullopt;
 
@@ -1766,8 +1786,13 @@ static std::optional<Recovery> RecoverRegion(
     const auto callerCopy = [&](size_t b) {
         return b >= matchedEnd && !tailSetsUpvalue && body[b]->operation == LiftedOperation::MOVE && capturedLocals.test(body[b]->operands[0].value.reg);
     };
+    // a capture a recovery added to a closure the body creates goes with the body
+    const auto addedCapture = [&](size_t b) {
+        const auto creation = AddedCaptureCreation(function, static_cast<size_t>(body[b]->instructionIndex), state, map);
+        return creation && static_cast<int32_t>(*creation) >= lo;
+    };
     for (size_t b = 0; b < n; ++b)
-        if (!bodyMatched[b] && !foldedExit(*body[b]) && (callerCopy(b) || (body[b]->operation != LiftedOperation::MOVE && body[b]->operation != LiftedOperation::JUMP &&
+        if (!bodyMatched[b] && !foldedExit(*body[b]) && !addedCapture(b) && (callerCopy(b) || (body[b]->operation != LiftedOperation::MOVE && body[b]->operation != LiftedOperation::JUMP &&
                                                   body[b]->operation != LiftedOperation::LOAD && body[b]->operation != LiftedOperation::LOADNJUMP))) {
             // the caller's own work after an inlined call in the same expression keeps the callee's line; it is not body
             // a call rebuilt from a body nested in this one is this body's own work while the callee still lacks one of its calls
@@ -2656,9 +2681,10 @@ static std::vector<int32_t> LiteralIds(const LiftedInstruction &instruction, con
 }
 
 // The callee's work as an alignment must find it in a caller; none when it has no work of its own, which is no evidence of a call anywhere.
-static std::optional<RecoveryState::Candidate> AlignmentCandidate(RecoveryCache &cache, const LiftedFunction &lifted, int32_t source, RecoveryState &state) {
+static std::optional<RecoveryState::Candidate>
+AlignmentCandidate(RecoveryCache &cache, const LiftedFunction &lifted, int32_t source, RecoveryState &state, const InlineSourceMap &map) {
     const auto *callee = lifted.lpDeserialized;
-    const auto &body = CalleeScan(cache, lifted).body;
+    const auto &body = CalleeScan(cache, lifted, state, map).body;
     RecoveryState::Candidate candidate{source, body, {}, {}, {}};
     const bool straight = std::ranges::none_of(body, [](const LiftedInstruction *instruction) { return JumpTarget(*instruction).has_value(); });
     std::bitset<256> constant;
@@ -2829,7 +2855,7 @@ static void InferRecoveries(
                 const auto source = state.sourceOf.find(callee);
                 if (source == state.sourceOf.end())
                     continue;
-                auto candidate = AlignmentCandidate(cache(), *map.lifted.find(callee)->second, source->second, state);
+                auto candidate = AlignmentCandidate(cache(), *map.lifted.find(callee)->second, source->second, state, map);
                 if (!candidate)
                     continue;
                 const size_t at = index.bodies.size();
@@ -3034,7 +3060,7 @@ static void RecoverWitnessedBodies(
             continue;
         auto [found, fresh] = candidates.try_emplace(parent);
         if (fresh)
-            found->second = AlignmentCandidate(cache, *map.lifted.find(map.sources[parent].function)->second, parent, state);
+            found->second = AlignmentCandidate(cache, *map.lifted.find(map.sources[parent].function)->second, parent, state, map);
         if (!found->second)
             continue;
         const auto &candidate = *found->second;

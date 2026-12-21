@@ -578,9 +578,10 @@ TEST_CASE("Compiler audit: one-line closure factories inlined into each other re
     for (const auto &shape : {chain, minified}) {
         const auto output = fuzz::FullDecompile(shape).output;
         INFO(output);
-        CHECK(std::regex_search(output, std::regex(R"(= f0\(\w+\)\n)")));
-        CHECK(std::regex_search(output, std::regex(R"(= f6\(\w+ \+ 1\)\n)")));
-        CHECK(output.size() < 16384);
+        // a recovery adds a capture to the closure its callee creates, which the copies inlined into the next level lack
+        for (int level = 0; level < 7; ++level)
+            CHECK(std::regex_search(output, std::regex(std::format(R"(= f{}\(\w+ \+ 1\)\n)", level))));
+        CHECK(output.size() < 12288);
     }
     const auto counters = fuzz::FullDecompile(shapes[2]).output;
     INFO(counters);
