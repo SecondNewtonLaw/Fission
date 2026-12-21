@@ -388,6 +388,7 @@ add_library(Fission.Decompiler STATIC
         Fission.Decompiler/include/Rewriters/ClassMethodRewriter.hpp
         Fission.Decompiler/include/Rewriters/GetterRenamer.hpp
         Fission.Decompiler/include/Rewriters/IfChainSimplifier.hpp
+        Fission.Decompiler/include/Rewriters/PatternRenamer.hpp
         Fission.Decompiler/include/Rewriters/PropertyRenamer.hpp
         Fission.Decompiler/include/Rewriters/RequireRenamer.hpp
         Fission.Decompiler/include/Rewriters/ReverseFieldRenamer.hpp
