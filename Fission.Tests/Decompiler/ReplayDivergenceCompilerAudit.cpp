@@ -1563,7 +1563,7 @@ print(step({ mode = 1, x = 0, range = 2 }, 0.5, far).mode))LUA";
     const auto output = fuzz::FullDecompile(source).output;
     INFO(output);
     CHECK(output.find("if not target or not target.alive then") != std::string::npos);
-    CHECK(output.find(" = arg2(arg0, target)\n") != std::string::npos);
+    CHECK(output.find(" = far(arg0, target)\n") != std::string::npos);
 }
 TEST_CASE("Compiler audit: an and-chain test keeps its body first", "[Decompiler][ReplayRegress][Semantics]") {
     const auto source = R"LUA(local api = { a = true, b = true }

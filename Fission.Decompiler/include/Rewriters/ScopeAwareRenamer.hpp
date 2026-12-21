@@ -294,6 +294,7 @@ class ScopeAwareRenamer {
     }
 
   private:
+    friend class PatternRenamer;
     // where each name is mentioned, by function: a name is free for a binding in one function unless that function, one nested
     // in it or one enclosing it mentions it
     struct NameIndex {

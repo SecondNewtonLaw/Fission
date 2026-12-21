@@ -942,6 +942,18 @@ TEST_CASE("Sibling functions share an inferred name that a nested closure readin
     CHECK_FALSE(lifting_semantics_test::Contains(output, "print(width, width)"));
     CheckTraceWith(source, 1, 0, flags);
 }
+TEST_CASE("A local function's parameter takes the name every call passes it", "[Decompiler][CheckPending][Naming]") {
+    const std::string source = "local config = { get = function(self, key) return #key end }\n"
+                               "local function show(a, b)\n    print(a, b)\nend\nlocal function mix(c)\n    print(c)\nend\n"
+                               "local width = config:get(\"width\")\nlocal height = config:get(\"height\")\n"
+                               "show(width, config.Scale)\nshow(width, config.Scale)\nmix(width)\nmix(height)\n";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto output = DecompileWith(source, 1, 0, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(function \w+\(width, scale\))")));
+    CHECK_FALSE(std::regex_search(output, std::regex(R"(function \w+\((width|height)\)\n)")));
+    CheckTraceWith(source, 1, 0, flags);
+}
 TEST_CASE("Blank lines set off runs of calls and compound statements", "[Decompiler][CheckPending][SourceGen]") {
     const std::string source = "local function f(a)\n    a.x = 1\n    a.y = 2\n    print(a.x)\n    print(a.y)\n    if a.x > 0 then\n        print(\"pos\")\n"
                                "    end\n    a.z = 3\n    return a\nend\nreturn f";

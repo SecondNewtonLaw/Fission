@@ -1670,6 +1670,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         if (robloxProgram)
             PatternRenamer::NameEventHandlers(liftedAST.statements);
         ScopeAwareRenamer::Run(liftedAST.statements, passes);
+        PatternRenamer::NameParametersFromCalls(liftedAST.statements);
         ScopeAwareRenamer::RestoreSplitNames(liftedAST.statements, splitNames);
     });
     runRewriterExtensions(Fission::RewriterPhase::AfterNaming);

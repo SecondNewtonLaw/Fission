@@ -132,6 +132,98 @@ class PatternRenamer {
         }
     }
 
+    // a parameter every call of a local function passes the same named value takes that value's name
+    static void NameParametersFromCalls(const Statements &root) {
+        struct Callee {
+            FunctionDeclarationNode *function = nullptr;
+            int declarations = 0;
+            bool escapes = false, called = false;
+            std::vector<std::string> arguments; // "" where calls disagree or pass no name
+        };
+        std::vector<std::string> order;
+        std::unordered_map<std::string, Callee> callees;
+        const auto callee = [&](const std::string &name) -> Callee & {
+            const auto [entry, fresh] = callees.try_emplace(name);
+            if (fresh)
+                order.push_back(name);
+            return entry->second;
+        };
+        const auto argumentName = [](const std::shared_ptr<Expression> &argument) -> std::string {
+            std::string name;
+            if (const auto id = NodeCast<IdentifierExpressionNode>(argument); id && id->identifier)
+                name = id->identifier->name;
+            else if (const auto member = NodeCast<MemberExpressionNode>(argument))
+                name = ScopeAwareRenamer::LowerFirst(Key(member->key));
+            if (!ScopeAwareRenamer::IsBareIdentifier(name) || IsAutoName(name) || IsArgName(name) || name == "self" || ScopeAwareRenamer::IsBuiltinGlobal(name))
+                return "";
+            return name;
+        };
+        // std::function: Linux clang 18 crashes in codegen on capturing deducing-this lambdas
+        std::function<void(const std::shared_ptr<Statement> &)> statement;
+        std::function<void(const std::shared_ptr<Expression> &)> expression = [&](const std::shared_ptr<Expression> &node) {
+            if (!node)
+                return;
+            if (const auto id = NodeCast<IdentifierExpressionNode>(node)) {
+                if (id->identifier)
+                    callee(id->identifier->name).escapes = true;
+                return;
+            }
+            if (const auto call = NodeCast<CallExpressionNode>(node))
+                if (const auto target = NodeCast<IdentifierExpressionNode>(call->callee); target && target->identifier) {
+                    auto &entry = callee(target->identifier->name);
+                    std::vector<std::string> names;
+                    for (const auto &argument : call->arguments)
+                        names.push_back(argumentName(argument));
+                    if (!entry.called)
+                        entry.arguments = std::move(names);
+                    else
+                        for (size_t at = 0; at < entry.arguments.size(); ++at)
+                            if (at >= names.size() || names[at] != entry.arguments[at])
+                                entry.arguments[at].clear();
+                    entry.called = true;
+                    for (const auto &argument : call->arguments)
+                        expression(argument);
+                    for (const auto &ret : call->rets)
+                        expression(ret);
+                    return;
+                }
+            if (const auto function = NodeCast<FunctionDeclarationNode>(node)) {
+                if (function->lpFunctionBody)
+                    for (const auto &inner : function->lpFunctionBody->body)
+                        statement(inner);
+                return;
+            }
+            ForEachSubExpression(node, expression);
+        };
+        statement = [&](const std::shared_ptr<Statement> &node) {
+            if (!node)
+                return;
+            if (const auto function = NodeCast<FunctionDeclarationNode>(node)) {
+                if (function->bIsLocalDeclaration && ScopeAwareRenamer::IsBareIdentifier(function->functionName)) {
+                    auto &entry = callee(function->functionName);
+                    entry.function = function.get();
+                    ++entry.declarations;
+                }
+                if (function->lpFunctionBody)
+                    for (const auto &inner : function->lpFunctionBody->body)
+                        statement(inner);
+                return;
+            }
+            ForEachStatementExpression(node, expression);
+            ForEachChildBlock(node, [&](const Statements &body) {
+                for (const auto &inner : body)
+                    statement(inner);
+            });
+        };
+        for (const auto &node : root)
+            statement(node);
+        for (const auto &name : order)
+            if (const auto &entry = callees.at(name); entry.function && entry.declarations == 1 && entry.called && !entry.escapes) {
+                const std::vector<std::string_view> names(entry.arguments.begin(), entry.arguments.end());
+                NameParameters(*entry.function, &names);
+            }
+    }
+
   private:
     // what a handler connected to a callback site is called and what its parameters are
     struct Connection {
@@ -450,7 +542,7 @@ class PatternRenamer {
             if (!id || !id->identifier || !IsArgName(id->identifier->name))
                 continue;
             const std::string from = id->identifier->name, to{(*names)[at]};
-            if (!used.insert(to).second)
+            if (to.empty() || !used.insert(to).second)
                 continue;
             ScopeAwareRenamer::RenameInStatement(function.lpFunctionBody, from, to);
             ScopeAwareRenamer::RenameInExpression(parameters[at].second->argumentName, from, to);
