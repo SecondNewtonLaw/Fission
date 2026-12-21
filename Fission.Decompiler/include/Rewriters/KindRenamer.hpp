@@ -166,21 +166,14 @@ class KindRenamer {
                 occupiedReady = true;
             }
             for (const auto &[name, kind] : kinds) {
-                const std::vector<std::string> leaves = LeavesFor(kind == "mixed" ? "value" : kind);
-                bool chosen = false;
-                for (const std::string &leaf : leaves) {
-                    if (occupied.contains(leaf) || claimed.contains(leaf))
-                        continue;
-                    claimed.insert(leaf);
+                const std::string leaf = LeafFor(kind);
+                if (!occupied.contains(leaf) && claimed.insert(leaf).second) {
                     candidates.emplace_back(name, leaf);
-                    chosen = true;
-                    break;
-                }
-                if (chosen || leaves.empty())
                     continue;
-                auto &next = firstFreeSuffix.try_emplace(leaves.front(), 2).first->second;
+                }
+                auto &next = firstFreeSuffix.try_emplace(leaf, 2).first->second;
                 for (; next < 1000; ++next) {
-                    std::string candidate = leaves.front() + std::to_string(next);
+                    std::string candidate = leaf + std::to_string(next);
                     if (occupied.contains(candidate) || claimed.contains(candidate))
                         continue;
                     claimed.insert(candidate);
@@ -197,13 +190,7 @@ class KindRenamer {
     struct LeafShaped {
         boost::unordered_flat_set<std::string> &names;
         void insert(const std::string &name) {
-            static const boost::unordered_flat_set<std::string> leaves = [] {
-                boost::unordered_flat_set<std::string> all;
-                for (const char *kind : {"boolean", "number", "string", "table", "value"})
-                    for (auto &leaf : LeavesFor(kind))
-                        all.insert(std::move(leaf));
-                return all;
-            }();
+            static const boost::unordered_flat_set<std::string> leaves = {LeafFor("boolean"), LeafFor("string"), LeafFor("table"), LeafFor("value")};
             size_t end = name.size();
             while (end > 0 && std::isdigit(static_cast<unsigned char>(name[end - 1])))
                 --end;
@@ -224,21 +211,15 @@ class KindRenamer {
         return true;
     }
 
-    static std::vector<std::string> LeavesFor(const std::string &kind) {
-        std::vector<std::string> leaves;
+    // one placeholder per kind, numbered past the first: a kind says nothing about what the value means
+    static std::string LeafFor(const std::string &kind) {
         if (kind == "boolean")
-            leaves = {"flag", "enabled", "condition", "active", "state", "ready", "valid", "ok", "success", "result"};
-        else if (kind == "number")
-            leaves = {"value", "amount", "count", "size", "index", "total", "number", "length", "position", "offset", "width", "height"};
-        else if (kind == "string")
-            leaves = {"text", "message", "format", "output", "string", "value", "label", "line"};
-        else if (kind == "table")
-            leaves = {"data", "object", "source", "target", "items", "list", "map", "set", "args", "props", "options", "config"};
-        for (const std::string &common : {"value",  "result", "data",    "item",    "entry",  "node",    "record",  "output",   "input", "source",
-                                          "target", "state",  "content", "payload", "object", "element", "current", "previous", "next",  "first"})
-            if (std::ranges::find(leaves, common) == leaves.end())
-                leaves.emplace_back(common);
-        return leaves;
+            return "flag";
+        if (kind == "string")
+            return "text";
+        if (kind == "table")
+            return "data";
+        return "value";
     }
 
     static std::string KindOf(const std::shared_ptr<Expression> &value) {

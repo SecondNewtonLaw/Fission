@@ -50,17 +50,17 @@ class ParameterRenamer {
 
     static std::vector<std::string> PreferredNames(const std::string &type) {
         if (type == "boolean")
-            return {"flag", "enabled", "condition", "active", "state"};
+            return {"flag"};
         if (type == "number")
-            return {"value", "amount", "count", "size", "index"};
+            return {"value"};
         if (type == "string")
-            return {"text", "message", "format"};
+            return {"text"};
         if (type == "table")
-            return {"data", "object", "source", "target"};
+            return {"data"};
         if (type == "thread")
             return {"co", "thread"};
         if (type == "any")
-            return {"value", "object", "data"};
+            return {"value"};
         return {};
     }
 

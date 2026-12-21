@@ -859,6 +859,14 @@ TEST_CASE("Automatic names keep services PascalCase and camelCase looked-up inst
     CHECK(lifting_semantics_test::Contains(output, "const ui = workspace:FindFirstChild(\"UI\")"));
     CHECK(lifting_semantics_test::Contains(output, "const hudFrame = workspace:WaitForChild(\"HUDFrame\")"));
 }
+TEST_CASE("Automatic names number one placeholder per kind instead of guessing a meaning", "[Decompiler][CheckPending][Naming]") {
+    const std::string source = "local function f(x, y)\n    local a = x > 1\n    local b = y < 2\n    local c = x * 2\n    local d = y * 3\n"
+                               "    print(a, b, c, d)\n    return a, b, c, d\nend\nreturn f";
+    const auto output =
+        DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(lifting_semantics_test::Contains(output, "print(flag, flag2, value, value2)"));
+}
 TEST_CASE("Blank lines set off runs of calls and compound statements", "[Decompiler][CheckPending][SourceGen]") {
     const std::string source = "local function f(a)\n    a.x = 1\n    a.y = 2\n    print(a.x)\n    print(a.y)\n    if a.x > 0 then\n        print(\"pos\")\n"
                                "    end\n    a.z = 3\n    return a\nend\nreturn f";
