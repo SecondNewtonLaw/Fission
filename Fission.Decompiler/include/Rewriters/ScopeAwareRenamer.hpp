@@ -6,6 +6,7 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 
 #include <algorithm>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <boost/unordered/unordered_node_map.hpp>
 #include <cctype>
@@ -63,10 +64,11 @@ class ScopeAwareRenamer {
         bool usedReady = false;
         boost::unordered_flat_set<std::string> usedNames; // computed lazily: only if some scope has candidates
         FreeNameMemo free, touched;
+        NameIndex index;
         if (sharedUsed && sharedReady)
-            ProcessScope(root, root, passes, *sharedUsed, *sharedReady, enclosingFn, memo, false, free, touched);
+            ProcessScope(root, root, passes, *sharedUsed, *sharedReady, enclosingFn, memo, false, free, touched, nullptr);
         else
-            ProcessScope(root, root, passes, usedNames, usedReady, enclosingFn, memo, false, free, touched);
+            ProcessScope(root, root, passes, usedNames, usedReady, enclosingFn, memo, false, free, touched, &index);
     }
 
     static void PruneStaleRenameComments(std::vector<std::shared_ptr<Statement>> &root) { PruneStaleRenameCommentsInScope(root, nullptr); }
@@ -292,6 +294,93 @@ class ScopeAwareRenamer {
     }
 
   private:
+    // where each name is mentioned, by function: a name is free for a binding in one function unless that function, one nested
+    // in it or one enclosing it mentions it
+    struct NameIndex {
+        static constexpr uint32_t kNone = UINT32_MAX;
+        struct Scope {
+            uint32_t parent, end;
+        };
+        std::vector<Scope> scopes; // pre-order: the functions nested in scope i are (i, end)
+        boost::unordered_flat_map<const std::vector<std::shared_ptr<Statement>> *, uint32_t> ofBody;
+        boost::unordered_flat_map<std::string, std::vector<uint32_t>> mentions; // sorted scope ids
+
+        void Build(const std::vector<std::shared_ptr<Statement>> &root) {
+            Enter(root, kNone, {});
+            for (auto &[name, at] : mentions) {
+                std::ranges::sort(at);
+                at.erase(std::unique(at.begin(), at.end()), at.end());
+            }
+        }
+
+        bool Taken(const std::string &name, uint32_t scope) const {
+            const auto found = mentions.find(name);
+            if (found == mentions.end())
+                return false;
+            const auto &at = found->second;
+            if (const auto first = std::ranges::lower_bound(at, scope); first != at.end() && *first < scopes[scope].end)
+                return true;
+            for (uint32_t up = scopes[scope].parent; up != kNone; up = scopes[up].parent)
+                if (std::ranges::binary_search(at, up))
+                    return true;
+            return false;
+        }
+
+        void Claim(const std::string &name, uint32_t scope) {
+            auto &at = mentions[name];
+            if (const auto where = std::ranges::lower_bound(at, scope); where == at.end() || *where != scope)
+                at.insert(where, scope);
+        }
+
+      private:
+        uint32_t Enter(const std::vector<std::shared_ptr<Statement>> &body, uint32_t parent, const FunctionDeclarationNode *fn) {
+            const auto scope = static_cast<uint32_t>(scopes.size());
+            scopes.push_back({parent, 0});
+            ofBody.emplace(&body, scope);
+            if (fn)
+                for (const auto &[index, argument] : fn->argumentsNames)
+                    if (argument)
+                        Expression(argument->argumentName, scope);
+            for (const auto &statement : body)
+                Statement(statement, scope);
+            scopes[scope].end = static_cast<uint32_t>(scopes.size());
+            return scope;
+        }
+        void Mention(const std::string &name, uint32_t scope) {
+            auto &at = mentions[name];
+            if (at.empty() || at.back() != scope)
+                at.push_back(scope);
+        }
+        void Statement(const std::shared_ptr<::Statement> &statement, uint32_t scope) {
+            ForEachPart(statement, [&](const auto &inner) { Statement(inner, scope); }, [&](const auto &expression) { Expression(expression, scope); });
+        }
+        void Expression(const std::shared_ptr<::Expression> &expression, uint32_t scope) {
+            if (!expression)
+                return;
+            if (expression->nodeKind == ASTNodeKind::IdentifierExpression) {
+                if (const auto &id = static_cast<IdentifierExpressionNode *>(expression.get())->identifier)
+                    Mention(id->name, scope);
+                return;
+            }
+            if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                const auto *fn = static_cast<FunctionDeclarationNode *>(expression.get());
+                Mention(fn->functionName.substr(0, fn->functionName.find_first_of(".:")), scope);
+                if (fn->lpFunctionBody)
+                    Enter(fn->lpFunctionBody->body, scope, fn);
+                return;
+            }
+            if (const auto table = AsLiteral<TableLiteralNode>(expression)) {
+                for (const auto &element : table->expressions)
+                    if (element && element->nodeKind == ASTNodeKind::BinaryExpression && static_cast<BinaryExpressionNode *>(element.get())->op == "=")
+                        Expression(static_cast<BinaryExpressionNode *>(element.get())->right, scope);
+                    else
+                        Expression(element, scope);
+                return;
+            }
+            ForEachSubExpression(expression, [&](const std::shared_ptr<::Expression> &sub) { Expression(sub, scope); });
+        }
+    };
+
     struct RedeclarationSplit {
         boost::unordered_flat_set<std::string> names;
         std::unordered_map<std::string, std::string> originals;
@@ -426,13 +515,13 @@ class ScopeAwareRenamer {
     static bool ProcessScope(
         std::vector<std::shared_ptr<Statement>> &scope, std::vector<std::shared_ptr<Statement>> &root, std::span<const Pass> passes,
         boost::unordered_flat_set<std::string> &usedNames, bool &usedReady, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn, ScopeMemo *memo,
-        bool functionBody, FreeNameMemo &free, FreeNameMemo &touched
+        bool functionBody, FreeNameMemo &free, FreeNameMemo &touched, NameIndex *index
     ) {
         // only a function body: a root block may carry statements appended for this run alone
         if (functionBody && memo && memo->inert.contains(&scope))
             return true;
         for (const auto &pass : passes)
-            ApplyPass(scope, root, pass.detect, usedNames, usedReady, pass.includeParams, enclosingFn, free, touched);
+            ApplyPass(scope, root, pass.detect, usedNames, usedReady, pass.includeParams, enclosingFn, free, touched, index);
         bool settled = memo && memo->settled(scope);
 
         // Recurse into each nested function as its own scope.
@@ -443,7 +532,7 @@ class ScopeAwareRenamer {
             else
                 CollectNestedFunctions(s, fns);
         for (const auto &fn : fns)
-            if (fn->lpFunctionBody && !ProcessScope(fn->lpFunctionBody->body, root, passes, usedNames, usedReady, fn, memo, true, free, touched))
+            if (fn->lpFunctionBody && !ProcessScope(fn->lpFunctionBody->body, root, passes, usedNames, usedReady, fn, memo, true, free, touched, index))
                 settled = false;
         if (functionBody && settled)
             memo->inert.insert(&scope);
@@ -453,19 +542,24 @@ class ScopeAwareRenamer {
     static void ApplyPass(
         std::vector<std::shared_ptr<Statement>> &scope, std::vector<std::shared_ptr<Statement>> &root, const Detector &detect,
         boost::unordered_flat_set<std::string> &usedNames, bool &usedReady, bool includeParams, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn,
-        FreeNameMemo &free, FreeNameMemo &touched
+        FreeNameMemo &free, FreeNameMemo &touched, NameIndex *index
     ) {
         auto candidates = detect(scope);
         if (!candidates.empty()) {
             if (!usedReady) { // first scope with candidates: collect every identifier name once
-                auto collect = [&](const std::shared_ptr<Identifier> &id) {
-                    if (id)
-                        usedNames.insert(id->name);
-                };
-                for (const auto &s : root)
-                    WalkStmt(s, collect);
+                if (index)
+                    index->Build(root);
+                else {
+                    auto collect = [&](const std::shared_ptr<Identifier> &id) {
+                        if (id)
+                            usedNames.insert(id->name);
+                    };
+                    for (const auto &s : root)
+                        WalkStmt(s, collect);
+                }
                 usedReady = true;
             }
+            const uint32_t here = index ? index->ofBody.at(&scope) : 0;
 
             std::unordered_map<std::string, int> scopeDecls;
             for (const auto &s : scope)
@@ -576,16 +670,19 @@ class ScopeAwareRenamer {
                     continue;
                 if (leafClaims[leaf] > 1)
                     continue;
-                if (usedNames.contains(leaf))
+                if (index ? index->Taken(leaf, here) : usedNames.contains(leaf))
                     continue;
                 rename[var] = leaf;
-                usedNames.insert(leaf); // claim it so later scopes don't reuse
+                if (index)
+                    index->Claim(leaf, here);
+                else
+                    usedNames.insert(leaf); // claim it so later scopes don't reuse
             }
             if (!rename.empty()) {
                 std::unordered_set<std::string> shadowed;
                 for (const auto &s : scope)
                     RenameStmt(s, rename, shadowed, &touched);
-                // usedNames holds every name of the tree, so a leaf is fresh: only a closure that had a renamed name changes
+                // a leaf is fresh in this scope and every closure under it: only a closure that had a renamed name changes
                 for (auto *names : {&free, &touched})
                     std::erase_if(*names, [&](const auto &entry) {
                         return std::ranges::any_of(rename, [&](const auto &pair) { return entry.second.second.contains(pair.first); });

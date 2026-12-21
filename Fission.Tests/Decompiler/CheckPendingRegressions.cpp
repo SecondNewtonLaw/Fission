@@ -928,6 +928,20 @@ TEST_CASE("Loop variables take a getter's element name and an unread key is a di
     CHECK(std::regex_search(output, std::regex(R"(for k, v in pairs\()")));
     CheckTraceWith(source, 1, 0, flags);
 }
+TEST_CASE("Sibling functions share an inferred name that a nested closure reading it does not reuse", "[Decompiler][CheckPending][Naming]") {
+    const std::string source = "local function a(x)\n    local p = x:get(\"width\")\n    print(p)\nend\n"
+                               "local function b(y)\n    local q = y:get(\"width\")\n    print(q)\nend\n"
+                               "local function c(z)\n    local r = z:get(\"width\")\n    return function()\n        local s = z:get(\"width\")\n"
+                               "        print(r, s)\n    end\nend\nreturn a, b, c\n";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto output = DecompileWith(source, 1, 0, flags);
+    INFO(output);
+    const std::regex declared(R"((local|const) width = )");
+    CHECK(std::distance(std::sregex_iterator(output.begin(), output.end(), declared), std::sregex_iterator()) == 3);
+    CHECK(std::regex_search(output, std::regex(R"(print\(width, \w+\))")));
+    CHECK_FALSE(lifting_semantics_test::Contains(output, "print(width, width)"));
+    CheckTraceWith(source, 1, 0, flags);
+}
 TEST_CASE("Blank lines set off runs of calls and compound statements", "[Decompiler][CheckPending][SourceGen]") {
     const std::string source = "local function f(a)\n    a.x = 1\n    a.y = 2\n    print(a.x)\n    print(a.y)\n    if a.x > 0 then\n        print(\"pos\")\n"
                                "    end\n    a.z = 3\n    return a\nend\nreturn f";

@@ -429,7 +429,8 @@ std::string RobloxTypeInferer::ResolveAutoName(const std::string &currentName, c
     auto clean = SanitizeIdentifier(wantedName);
     if (clean.empty())
         return currentName;
-    if (currentName == clean && !m_autoNames.contains(clean)) {
+    // a binding already called that was named where its scope was checked; a shadow is the shadow renamer's to split
+    if (currentName == clean) {
         m_autoNames.insert(clean);
         return currentName;
     }
