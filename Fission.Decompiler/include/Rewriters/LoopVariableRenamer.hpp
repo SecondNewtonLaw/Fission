@@ -27,7 +27,12 @@ class LoopVariableRenamer {
     // a picked name, optionally with a numeric suffix: the only names a body is asked about
     struct PickShaped {
         Names &names;
+        std::string_view key = {};
         void insert(const std::string &name) {
+            if (name == "_" || (!key.empty() && name == key)) {
+                names.insert(name);
+                return;
+            }
             size_t end = name.size();
             while (end > 0 && std::isdigit(static_cast<unsigned char>(name[end - 1])))
                 --end;
@@ -125,7 +130,22 @@ class LoopVariableRenamer {
                 collection = fallback->left;
         }
         std::string name;
-        if (const auto member = NodeCast<MemberExpressionNode>(collection)) {
+        // `x:GetItems()` and `getItems()` return items
+        const auto getter = [](const std::string &callee) {
+            return callee.size() > 3 && (callee.starts_with("Get") || callee.starts_with("get")) && std::isupper(static_cast<unsigned char>(callee[3]))
+                       ? callee.substr(3)
+                       : std::string{};
+        };
+        if (const auto method = NodeCast<NameCallExpressionNode>(collection)) {
+            if (const auto callee = NodeCast<IdentifierExpressionNode>(method->callWhat); callee && callee->identifier)
+                name = getter(callee->identifier->name);
+        } else if (const auto call = NodeCast<CallExpressionNode>(collection)) {
+            if (const auto member = NodeCast<MemberExpressionNode>(call->callee))
+                if (const auto key = AsLiteral<StringLiteralNode>(member->key))
+                    name = getter(key->value);
+            if (const auto callee = NodeCast<IdentifierExpressionNode>(call->callee); callee && callee->identifier)
+                name = getter(callee->identifier->name);
+        } else if (const auto member = NodeCast<MemberExpressionNode>(collection)) {
             if (const auto key = AsLiteral<StringLiteralNode>(member->key))
                 name = key->value;
         } else if (const auto id = NodeCast<IdentifierExpressionNode>(collection); id && id->identifier && !IsLoopAutoName(id->identifier->name) &&
@@ -225,18 +245,21 @@ class LoopVariableRenamer {
             const auto fg = std::static_pointer_cast<ForGeneralNode>(stmt);
             std::vector<std::string> picked;
             Names bodyNames;
+            const size_t n = fg->loopVariables.size();
+            const std::string key = n > 1 ? AutoName(fg->loopVariables[0]) : "";
             if (fg->body) {
-                PickShaped shaped{bodyNames};
+                PickShaped shaped{bodyNames, key};
                 ScopeAwareRenamer::CollectIdentifierNames(fg->body, shaped);
             }
             const bool ipairsIter = IsCallTo(fg->generator, "ipairs");
-            const size_t n = fg->loopVariables.size();
             const std::string element = ElementOf(fg->generator);
             for (size_t idx = 0; idx < n; ++idx) {
                 const std::string from = AutoName(fg->loopVariables[idx]);
                 if (from.empty())
                     continue;
-                if (const std::string to = PickGeneric(idx, n, ipairsIter, element, active, bodyNames, picked); !to.empty()) {
+                // a key the body never reads
+                const bool unread = idx == 0 && !key.empty() && !bodyNames.contains(key) && !bodyNames.contains("_");
+                if (const std::string to = unread ? "_" : PickGeneric(idx, n, ipairsIter, element, active, bodyNames, picked); !to.empty()) {
                     ScopeAwareRenamer::RenameInStatement(fg->loopVariables[idx], from, to);
                     ScopeAwareRenamer::RenameInStatement(fg->body, from, to);
                     picked.push_back(to);

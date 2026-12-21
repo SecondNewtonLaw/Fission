@@ -103,7 +103,8 @@ class ShadowRenamer {
         const std::string &name, const std::unordered_set<std::string> &taken, std::span<const std::shared_ptr<Statement>> region,
         const std::shared_ptr<Expression> &trailing = nullptr
     ) {
-        if (!taken.contains(name))
+        // `_` is the discard: nested loops each declare their own
+        if (!taken.contains(name) || name == "_")
             return name;
         Names trailingNames;
         auto nested = [&](const std::shared_ptr<Statement> &child) {

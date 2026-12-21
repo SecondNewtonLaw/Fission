@@ -590,7 +590,7 @@ TEST_CASE("Lift: rename comments only describe surviving suffixed locals", "[Dec
     REQUIRE(result.resultCode == DecompileResult::Success);
     INFO("decompile:\n" << result.decompilationOutput);
 
-    CHECK(Contains(result.decompilationOutput, "const ok, result = pcall(require, v)"));
+    CHECK(Contains(result.decompilationOutput, "const ok, result = pcall(require, descendant)"));
     CHECK_FALSE(Contains(result.decompilationOutput, "has been suffixed to avoid shadowing"));
 }
 

@@ -164,7 +164,9 @@ class ScopeAwareRenamer {
     // the singular of a plural name, lower-first; "" when `s` does not read as a plural
     static std::string Singular(const std::string &s) {
         std::string out;
-        if (s.size() > 3 && s.ends_with("ies"))
+        if (s == "children" || s == "Children")
+            out = "child";
+        else if (s.size() > 3 && s.ends_with("ies"))
             out = s.substr(0, s.size() - 3) + "y";
         else if (s.size() > 2 && s.ends_with('s') && !s.ends_with("ss") && !s.ends_with("us") && !s.ends_with("is"))
             out = s.substr(0, s.size() - 1);

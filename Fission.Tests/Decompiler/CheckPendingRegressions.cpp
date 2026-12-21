@@ -915,6 +915,19 @@ TEST_CASE("A lookup name given to a local leaves the constructor key it is store
         CHECK(std::regex_search(output, std::regex(R"(\{ target = \w+ \})")));
     }
 }
+TEST_CASE("Loop variables take a getter's element name and an unread key is a discard", "[Decompiler][CheckPending][Naming]") {
+    const std::string source = "local M = {}\nfunction M.getItems() return { {1}, {2} } end\nfunction M:GetChildren() return {} end\n"
+                               "for _, x in pairs(M.getItems()) do\n    for _, y in ipairs(x) do\n        print(y)\n    end\nend\n"
+                               "for _, c in M:GetChildren() do print(c) end\nfor k, v in pairs(M) do print(k, v) end\nreturn M\n";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto output = DecompileWith(source, 1, 0, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(for _, item in pairs\()")));
+    CHECK(std::regex_search(output, std::regex(R"(\n\s+for _, \w+ in ipairs\(item\))")));
+    CHECK(std::regex_search(output, std::regex(R"(for _, child in \w+:GetChildren\(\))")));
+    CHECK(std::regex_search(output, std::regex(R"(for k, v in pairs\()")));
+    CheckTraceWith(source, 1, 0, flags);
+}
 TEST_CASE("Blank lines set off runs of calls and compound statements", "[Decompiler][CheckPending][SourceGen]") {
     const std::string source = "local function f(a)\n    a.x = 1\n    a.y = 2\n    print(a.x)\n    print(a.y)\n    if a.x > 0 then\n        print(\"pos\")\n"
                                "    end\n    a.z = 3\n    return a\nend\nreturn f";
