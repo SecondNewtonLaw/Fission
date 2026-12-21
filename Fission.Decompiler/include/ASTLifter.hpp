@@ -385,6 +385,14 @@ struct ASTLifterFunctionState {
     mutable std::vector<int32_t> m_emHeldMaxDef;
     mutable std::array<std::vector<int32_t>, 256> m_emDefInstructions;
     mutable const void *m_emHeldOf = nullptr;
+    // the registers an unread nil load declares a bare local in
+    std::bitset<256> m_nilDeclared;
+    // per register, the instructions reading it into a register above it
+    std::array<std::vector<int32_t>, 256> m_temporaryReaders;
+    const void *m_registerWitnessesOf = nullptr;
+    // ClassifyRegisterWrite: the blocks from which control reaches the code after `m_rejoinsOf` around it
+    std::vector<bool> m_rejoins;
+    int32_t m_rejoinsOf = -1;
     // ReachingDefinition: the registers each block defines, so a chain step past a block defining none skips its lookup
     std::vector<std::bitset<256>> m_emBlockDefines;
     // ReachingDefinition: per register, the nearest defining block up each block's dominator chain and preorder for building it
@@ -946,6 +954,7 @@ class ASTLifter : private ASTLifterFunctionState {
     bool OnlyBoundsNumericFor(const LiftedOperand &target);
     // whether `def` is the nil a bare `local x` loads, read by nothing but merges nothing reads
     bool UnreadNilDeclaration(const LiftedInstruction *def) const;
+    void IndexRegisterWitnesses();
     // whether `object.key` names a builtin of a library alias that no FASTCALL in scope invokes, so the source indexed it with brackets
     bool UnresolvedBuiltinMember(const LiftedInstruction *object, const std::string &key) const;
     bool RegisterHeldAfterUse(int32_t reg, const LiftedInstruction *user, const std::function<bool(const LiftedInstruction *)> &inlined) const;

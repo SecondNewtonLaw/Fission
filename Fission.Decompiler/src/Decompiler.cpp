@@ -1143,39 +1143,70 @@ static LastStores LastStoresIn(const std::vector<std::shared_ptr<Statement>> &st
     return last;
 }
 
-static VariableTypes EnterLocalScope(const FunctionDeclarationNode &fn, const VariableTypes &outer) {
-    auto scope = outer;
-    for (const auto &[_, argument] : fn.argumentsNames) {
-        const auto name = argument ? GetSimpleIdentifierName(argument->argumentName) : std::nullopt;
-        if (!name)
-            continue;
-        scope.erase(*name);
-        if (argument->type)
-            if (const auto type = GetSimpleIdentifierName(*argument->type); type && *type != "unknown" && *type != "any")
-                scope.emplace(*name, *type);
+// the types of the names in view; a Block puts back what was changed inside it
+class TypeScope {
+  public:
+    struct Block {
+        TypeScope &scope;
+        size_t mark = scope.m_changes.size();
+        ~Block() {
+            for (auto &changes = scope.m_changes; changes.size() > mark; changes.pop_back()) {
+                auto &[name, before] = changes.back();
+                if (before)
+                    scope.m_types[name] = std::move(*before);
+                else
+                    scope.m_types.erase(name);
+            }
+        }
+    };
+
+    const VariableTypes *Types() const { return &m_types; }
+
+    void Set(const std::string &name, const std::optional<std::string> &type) {
+        const auto held = m_types.find(name);
+        if (held == m_types.end() ? !type : type == held->second)
+            return;
+        m_changes.emplace_back(name, held == m_types.end() ? std::nullopt : std::optional{held->second});
+        if (type)
+            m_types[name] = *type;
+        else
+            m_types.erase(held);
     }
-    return scope;
-}
+
+    void EnterFunction(const FunctionDeclarationNode &fn) {
+        for (const auto &[_, argument] : fn.argumentsNames)
+            if (const auto name = argument ? GetSimpleIdentifierName(argument->argumentName) : std::nullopt) {
+                const auto type = argument->type ? GetSimpleIdentifierName(*argument->type) : std::nullopt;
+                Set(*name, type && *type != "unknown" && *type != "any" ? type : std::nullopt);
+            }
+    }
+
+  private:
+    VariableTypes m_types;
+    std::vector<std::pair<std::string, std::optional<std::string>>> m_changes;
+};
 
 static std::optional<std::string> InferFunctionReturnType(const FunctionDeclarationNode &fn, const FunctionReturnTypes &returns) {
     std::optional<std::string> result;
     bool mismatch = false;
-    const std::function<void(const std::vector<std::shared_ptr<Statement>> &, VariableTypes &)> walk =
-        [&](const std::vector<std::shared_ptr<Statement>> &body, VariableTypes &scope) {
+    TypeScope scope;
+    const std::function<void(const std::vector<std::shared_ptr<Statement>> &)> walk =
+        [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            const TypeScope::Block block{scope};
             for (const auto &stmt : body) {
                 if (NodeCast<FunctionDeclarationNode>(stmt))
                     continue;
                 if (const auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
-                    auto type = decl->type ? GetSimpleIdentifierName(*decl->type) : InferExpressionType(decl->value, &scope, &returns);
+                    auto type = decl->type ? GetSimpleIdentifierName(*decl->type) : InferExpressionType(decl->value, scope.Types(), &returns);
                     if (type && *type != "nil" && *type != "table" && *type != "unknown" && *type != "any")
                         if (const auto name = GetSimpleIdentifierName(decl->identifier))
-                            scope[*name] = *type;
+                            scope.Set(*name, type);
                 } else if (const auto ret = NodeCast<ReturnStatementNode>(stmt)) {
                     if (ret->returnValues.empty()) {
                         mismatch = true;
                         continue;
                     }
-                    const auto type = InferExpressionType(ret->returnValues.front(), &scope, &returns);
+                    const auto type = InferExpressionType(ret->returnValues.front(), scope.Types(), &returns);
                     if (!type || *type == "nil" || *type == "table" || *type == "unknown" || *type == "any")
                         mismatch = true;
                     else if (!result)
@@ -1183,35 +1214,40 @@ static std::optional<std::string> InferFunctionReturnType(const FunctionDeclarat
                     else if (*result != *type)
                         mismatch = true;
                 }
-                ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &child) {
-                    auto childScope = scope;
-                    walk(child, childScope);
-                });
+                ForEachChildBlock(stmt, walk);
             }
         };
     if (fn.lpFunctionBody) {
-        auto scope = EnterLocalScope(fn, {});
-        walk(fn.lpFunctionBody->body, scope);
+        scope.EnterFunction(fn);
+        walk(fn.lpFunctionBody->body);
     }
     if (mismatch)
         return std::nullopt;
     return result;
 }
 
-static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &stmts, const FunctionReturnTypes &returns, VariableTypes scope);
+static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &stmts, const FunctionReturnTypes &returns, TypeScope &scope);
 
-static void AnnotateFunctionExpressions(const std::shared_ptr<Expression> &expr, const FunctionReturnTypes &returns, const VariableTypes &scope) {
+static void AnnotateFunction(const FunctionDeclarationNode &fn, const FunctionReturnTypes &returns, TypeScope &scope) {
+    if (!fn.lpFunctionBody)
+        return;
+    const TypeScope::Block block{scope};
+    scope.EnterFunction(fn);
+    AnnotateLocalDeclarations(fn.lpFunctionBody->body, returns, scope);
+}
+
+static void AnnotateFunctionExpressions(const std::shared_ptr<Expression> &expr, const FunctionReturnTypes &returns, TypeScope &scope) {
     if (!expr)
         return;
     if (const auto fn = NodeCast<FunctionDeclarationNode>(expr)) {
-        if (fn->lpFunctionBody)
-            AnnotateLocalDeclarations(fn->lpFunctionBody->body, returns, EnterLocalScope(*fn, scope));
+        AnnotateFunction(*fn, returns, scope);
         return;
     }
     ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { AnnotateFunctionExpressions(child, returns, scope); });
 }
 
-static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &stmts, const FunctionReturnTypes &returns, VariableTypes scope) {
+static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &stmts, const FunctionReturnTypes &returns, TypeScope &scope) {
+    const TypeScope::Block block{scope};
     std::optional<LastStores> stores;
     // every store past the declaration puts a table constructor there, and one does
     const auto onlyTablesStored = [&](size_t at, const std::string &name) {
@@ -1223,12 +1259,11 @@ static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &s
     for (size_t at = 0; at < stmts.size(); ++at) {
         auto &stmt = stmts[at];
         if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
-            if (fn->lpFunctionBody)
-                AnnotateLocalDeclarations(fn->lpFunctionBody->body, returns, EnterLocalScope(*fn, scope));
+            AnnotateFunction(*fn, returns, scope);
             continue;
         }
         if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
-            auto type = decl->type ? std::nullopt : InferExpressionType(decl->value, &scope, &returns);
+            auto type = decl->type ? std::nullopt : InferExpressionType(decl->value, scope.Types(), &returns);
             if (const auto name = GetSimpleIdentifierName(decl->identifier); !decl->type && (!decl->value || AsLiteral<NilLiteralNode>(decl->value)) && name &&
                 onlyTablesStored(at, *name))
                 type = "{ any }";
@@ -1239,7 +1274,7 @@ static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &s
             if (const auto name = GetSimpleIdentifierName(decl->identifier); name && decl->type)
                 if (const auto declared = GetSimpleIdentifierName(*decl->type); declared && *declared != "nil" && *declared != "table" && *declared != "unknown" &&
                                                                              *declared != "any")
-                    scope[*name] = *declared;
+                    scope.Set(*name, declared);
         } else if (const auto wrapped = NodeCast<ExpressionStatementNode>(stmt);
                    const auto call = NodeCast<CallExpressionNode>(wrapped ? wrapped->expression : AsExpression(stmt))) {
             if (call->bIsLocalDeclaration && !call->rets.empty() && (call->retTypes.empty() || !call->retTypes.front()))
@@ -1250,8 +1285,7 @@ static void AnnotateLocalDeclarations(std::vector<std::shared_ptr<Statement>> &s
         }
         ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { AnnotateFunctionExpressions(expr, returns, scope); });
         ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
-            auto childScope = scope;
-            AnnotateLocalDeclarations(body, returns, std::move(childScope));
+            AnnotateLocalDeclarations(body, returns, scope);
         });
     }
 }
@@ -1413,7 +1447,8 @@ static void InferTypes(ASTFunction &ast, const bool sourceTyped) {
             if (!changed)
                 break;
         }
-        AnnotateLocalDeclarations(ast.statements, returns, {});
+        TypeScope scope;
+        AnnotateLocalDeclarations(ast.statements, returns, scope);
     }
 }
 
@@ -1546,7 +1581,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         deserializedBytecode->lpMainFunction = target;
     }
     NamePrivateMembers(*deserializedBytecode, decoder);
-    auto bytecodeLifter = BytecodeLifter{decoder};
+    const auto wants = [&](DecompilerFlags flag) { return (flags & flag) == flag; };
+    const bool irOutput = !wants(DecompilerFlags::OmitIR) || wants(DecompilerFlags::PrintIR) || wants(DecompilerFlags::WriteIRToFile) ||
+                          wants(DecompilerFlags::GenerateIRGraph) || wants(DecompilerFlags::GenerateSSAIRGraph) || wants(DecompilerFlags::CaptureCFGGraph);
+    auto bytecodeLifter = BytecodeLifter{decoder, irOutput};
     const auto bytecodeLiftStart = std::chrono::steady_clock::now();
     auto liftedBytecode = bytecodeLifter.LiftDeserializedBytecode(*deserializedBytecode);
     const auto bytecodeLiftEnd = std::chrono::steady_clock::now();
@@ -1636,9 +1674,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const bool vanillaEnvironment = (flags & DecompilerFlags::VanillaEnvironment) == DecompilerFlags::VanillaEnvironment;
     const bool robloxProgram = !vanillaEnvironment || ProgramUsesRobloxGlobals(liftedBytecode);
     // the rewriters read only the AST, so the IR and SSA go now unless an output below renders them
-    const auto wants = [&](DecompilerFlags flag) { return (flags & flag) == flag; };
-    if (wants(DecompilerFlags::OmitIR) && !wants(DecompilerFlags::PrintIR) && !wants(DecompilerFlags::WriteIRToFile) &&
-        !wants(DecompilerFlags::GenerateIRGraph) && !wants(DecompilerFlags::GenerateSSAIRGraph) && !wants(DecompilerFlags::CaptureCFGGraph)) {
+    if (!irOutput) {
         controlFlowAnalyzedFunction = {};
         liftedBytecode = {};
     }

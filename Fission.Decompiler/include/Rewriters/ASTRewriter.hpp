@@ -36,6 +36,9 @@ class ASTRewriter {
     // a metamethod can mutate an upvalue but not another frame's local.
     std::vector<const FunctionDeclarationNode *> m_functionStack;
 
+    // no closure is left to find in the function being rewritten
+    bool m_holdsNoFunction = false;
+
     // the statement owning the block being rewritten; null at a function's top level
     const Statement *m_enclosingStatement = nullptr;
     // shared keys keep every walked statement alive for the pass, so an address is never reused for another
@@ -146,15 +149,18 @@ class ASTRewriter {
                 fn && fn->lpFunctionBody) {
                 m_functionStack.push_back(fn);
                 const auto *enclosing = std::exchange(m_enclosingStatement, nullptr);
+                const bool holdsNone = std::exchange(m_holdsNoFunction, fn->lpFunctionBody->bHoldsNoFunction);
                 RewriteBlock(fn->lpFunctionBody->body);
+                m_holdsNoFunction = holdsNone;
                 m_enclosingStatement = enclosing;
                 m_functionStack.pop_back();
                 continue;
             }
-            ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) {
-                if (MayHoldFunction(expr))
-                    RewriteExpression(expr);
-            });
+            if (!m_holdsNoFunction)
+                ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) {
+                    if (MayHoldFunction(expr))
+                        RewriteExpression(expr);
+                });
             const auto repeat = stmt && stmt->nodeKind == ASTNodeKind::RepeatStatement ? std::static_pointer_cast<RepeatStatementNode>(stmt) : nullptr;
             const bool loop = IsLoopStatement(stmt);
             ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
@@ -190,7 +196,9 @@ class ASTRewriter {
         if (auto *fn = expr->nodeKind == ASTNodeKind::FunctionDeclarationNode ? static_cast<FunctionDeclarationNode *>(expr.get()) : nullptr;
             fn && fn->lpFunctionBody) {
             m_functionStack.push_back(fn);
+            const bool holdsNone = std::exchange(m_holdsNoFunction, fn->lpFunctionBody->bHoldsNoFunction);
             RewriteBlock(fn->lpFunctionBody->body);
+            m_holdsNoFunction = holdsNone;
             m_functionStack.pop_back();
         } else
             ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) {

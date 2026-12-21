@@ -2058,8 +2058,8 @@ namespace fission::bn {
             const uint64_t index = (addr - proto->address) / kInstructionSize;
             if (index < proto->lifted->instructions.size()) {
                 const auto &remarks = proto->lifted->instructions[index].instructionRemarks;
-                if (remarks && !remarks->empty()) {
-                    std::string text = *remarks;
+                if (remarks && !(*remarks).empty()) {
+                    std::string text{*remarks};
                     for (char &character : text) {
                         if (character == '\n' || character == '\r' || character == '\t')
                             character = ' ';

@@ -1085,6 +1085,28 @@ bool ASTLifter::UnreadNilDeclaration(const LiftedInstruction *def) const {
            });
 }
 
+void ASTLifter::IndexRegisterWitnesses() {
+    if (m_registerWitnessesOf == m_currentFunction)
+        return;
+    m_registerWitnessesOf = m_currentFunction;
+    m_nilDeclared.reset();
+    for (const auto &[ref, definition] : m_currentFunction->definitionMap)
+        if (UnreadNilDeclaration(definition))
+            m_nilDeclared.set(ref.regIndex);
+    for (auto &readers : m_temporaryReaders)
+        readers.clear();
+    const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+    for (size_t index = 0; index < instructions.size(); ++index) {
+        const auto &operands = instructions[index].operands;
+        if (operands.empty() || operands[0].type != LiftedOperandType::Register || SSABuilder::GetRegisterAccess(instructions[index], 0) != AccessType::Write)
+            continue;
+        for (size_t i = 1; i < operands.size(); ++i)
+            if (operands[i].type == LiftedOperandType::Register && operands[i].value.reg < operands[0].value.reg)
+                if (auto &readers = m_temporaryReaders[operands[i].value.reg]; readers.empty() || readers.back() != static_cast<int32_t>(index))
+                    readers.push_back(static_cast<int32_t>(index));
+    }
+}
+
 bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     if (inst->operands[0].type == LiftedOperandType::Register &&
         m_currentFunction->typedLocalInitializers.contains({inst->instructionIndex, inst->operands[0].value.reg}))
@@ -1168,8 +1190,9 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         return true;
     }
 
+    IndexRegisterWitnesses();
     // a write over an unread nil load fills the bare `local` that load declared
-    if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && ownDef.version > 1 && !knownInlined(inst) &&
+    if (m_nilDeclared.test(ownDef.regIndex) && inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && ownDef.version > 1 && !knownInlined(inst) &&
         SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
         if (const auto *previous = ReachingDefinition(ownDef, BlockOf(inst))) {
             bool fills = UnreadNilDeclaration(previous);
@@ -1245,6 +1268,11 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             SSABuilder::GetRegisterAccess(*writer, 0) != AccessType::Write || knownInlined(writer))
             return nullptr;
         const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+        // the walk stays ahead of the write in its block, so without such a reader there it finds nothing
+        const auto &readers = m_temporaryReaders[written.regIndex];
+        const auto past = std::ranges::lower_bound(readers, writer->instructionIndex);
+        if (past == readers.begin() || BlockOf(&instructions[*std::prev(past)]) != BlockOf(writer))
+            return nullptr;
         if (m_oldValueSeen.size() < instructions.size())
             m_oldValueSeen.assign(instructions.size(), 0);
         if (++m_oldValueStamp == 0) {
@@ -1295,7 +1323,10 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         // follow the value through the single-use temporaries that carry it to whatever writes its register back
         const int32_t block = BlockOf(inst);
         const auto users = m_currentFunction->users.find(ownDef);
-        if (users != m_currentFunction->users.end())
+        const auto &temporaryReaders = m_temporaryReaders[ownDef.regIndex];
+        const auto firstReader = std::ranges::lower_bound(temporaryReaders, block >= 0 ? m_currentFunction->basicBlocks[block].lpHead->instructionIndex : 0);
+        if (users != m_currentFunction->users.end() && firstReader != temporaryReaders.end() &&
+            (block < 0 || *firstReader <= m_currentFunction->basicBlocks[block].lpTail->instructionIndex))
             for (const auto *user : users->second) {
                 const auto *at = user;
                 for (int steps = 0; at && steps < 64 && BlockOf(at) == block; ++steps) {
@@ -1532,13 +1563,21 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         if (m_referenceCapturedValues.contains(defRef) && !beforeCell)
             return true;
         if (auto it = m_currentFunction->users.find(defRef); it != m_currentFunction->users.end()) {
-            auto &captured = m_capturedByUser[defRef];
-            if (captured.first != it->second.size() + 1)
-                captured = {it->second.size() + 1, std::ranges::any_of(it->second, [](const auto *user) {
-                                return user && user->operation == LiftedOperation::CAPTURE && user->operands.size() >= 1 && user->operands[0].value.imm.n <= 1;
-                            })};
-            if (captured.second)
-                return true;
+            const auto capturedByUser = [&] {
+                return std::ranges::any_of(it->second, [](const auto *user) {
+                    return user && user->operation == LiftedOperation::CAPTURE && user->operands.size() >= 1 && user->operands[0].value.imm.n <= 1;
+                });
+            };
+            if (it->second.size() <= 16) {
+                if (capturedByUser())
+                    return true;
+            } else {
+                auto &captured = m_capturedByUser[defRef];
+                if (captured.first != it->second.size() + 1)
+                    captured = {it->second.size() + 1, capturedByUser()};
+                if (captured.second)
+                    return true;
+            }
         }
     }
 
@@ -2953,7 +2992,8 @@ bool ASTLifter::RendersAfter(const LiftedInstruction &inst, const SSARef &value,
 }
 
 bool ASTLifter::ReadLocationChanged(const LiftedInstruction *def) {
-    if (def->operands.size() < 2 || def->operands[0].type != LiftedOperandType::Register)
+    if (def->operands.size() < 2 || def->operands[0].type != LiftedOperandType::Register ||
+        (def->operation == LiftedOperation::LOAD && def->operands[1].type != LiftedOperandType::Register))
         return false;
     const auto &reads = CollectReads(def);
     if (reads.incomplete)

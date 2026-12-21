@@ -416,7 +416,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             if (instr.operands[1].value.imm.k < 0 || static_cast<size_t>(instr.operands[1].value.imm.k) >= function->constants.size())
                 throw Fission::DecompilerError("malformed bytecode: LOADK constant index outside the constant pool");
 
-            std::stringstream finalComment;
+            RemarkText finalComment{m_remarks};
             auto &k0 = function->constants.at(instr.operands[1].value.imm.k);
 
             switch (k0.kType) {
@@ -481,7 +481,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 !IsGlobalNameConstant(function->constants[instr.operands[1].value.imm.k]))
                 throw Fission::DecompilerError(std::format("malformed bytecode: global name K{} is not a valid identifier", instr.operands[1].value.imm.k));
 
-            std::stringstream finalComment;
+            RemarkText finalComment{m_remarks};
             auto &k0 = function->constants.at(instr.operands[1].value.imm.k);
 
             if (k0.kType == LUA_TSTRING) {
@@ -506,7 +506,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 !IsGlobalNameConstant(function->constants[instr.operands[1].value.imm.k]))
                 throw Fission::DecompilerError(std::format("malformed bytecode: global name K{} is not a valid identifier", instr.operands[1].value.imm.k));
 
-            std::stringstream finalComment;
+            RemarkText finalComment{m_remarks};
             auto &k0 = function->constants.at(instr.operands[1].value.imm.k);
 
             if (k0.kType == LUA_TSTRING) {
@@ -534,7 +534,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 throw Fission::DecompilerError("malformed bytecode: GETUPVAL index outside the upvalue array");
 
             instr.instructionRemarks =
-                std::format("INFO: Loading upvalue at index {} of the function into R{}.", instr.operands[1].value.imm.n, instr.operands[0].value.reg);
+                Remark("INFO: Loading upvalue at index {} of the function into R{}.", instr.operands[1].value.imm.n, instr.operands[0].value.reg);
             break;
         }
         case LOP_SETUPVAL: {
@@ -578,7 +578,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                     throw Fission::DecompilerError("malformed bytecode: GETIMPORT path component is not a valid identifier");
             }
 
-            std::stringstream finalComment;
+            RemarkText finalComment{m_remarks};
             finalComment << "INFO: Index Chain '";
             if (indexCount-- > 0) {
                 auto &k0 = function->constants.at(id0);
@@ -612,7 +612,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
             instr.operands[2].type = LiftedOperandType::Register;
             instr.operands[2].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::C);
-            instr.instructionRemarks = std::format(
+            instr.instructionRemarks = Remark(
                 "INFO: Getting the index (which is present at R{}) of a table at R{} into R{}", instr.operands[2].value.reg, instr.operands[1].value.reg,
                 instr.operands[0].value.reg
             );
@@ -631,7 +631,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             std::string additionalRemark = "";
             if (instr.operands[0].value.reg == instr.operands[1].value.reg)
                 additionalRemark = ". Instruction self references table and value. Potential polymorphic pattern";
-            instr.instructionRemarks = std::format(
+            instr.instructionRemarks = Remark(
                 "INFO: Setting the index (which is present at R{}) of a table at R{} to R{}{}", instr.operands[2].value.reg, instr.operands[1].value.reg,
                 instr.operands[0].value.reg, additionalRemark
             );
@@ -647,7 +647,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[2].type = LiftedOperandType::ImmediateConstant;
             instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex);
 
-            std::stringstream finalComment;
+            RemarkText finalComment{m_remarks};
             const long nameIndex = instr.operands[2].value.imm.k;
             if (nameIndex < 0 || static_cast<size_t>(nameIndex) >= function->constants.size() || function->constants[nameIndex].kType != LUA_TSTRING)
                 throw Fission::DecompilerError("malformed bytecode: table field name is not a string constant");
@@ -676,7 +676,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[2].type = LiftedOperandType::ImmediateConstant;
             instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex);
 
-            std::stringstream finalComment;
+            RemarkText finalComment{m_remarks};
             const long nameIndex = instr.operands[2].value.imm.k;
             if (nameIndex < 0 || static_cast<size_t>(nameIndex) >= function->constants.size() || function->constants[nameIndex].kType != LUA_TSTRING)
                 throw Fission::DecompilerError("malformed bytecode: table field name is not a string constant");
@@ -709,7 +709,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
             instr.operands[2].type = LiftedOperandType::ImmediateInteger;
             instr.operands[2].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::C);
-            instr.instructionRemarks = std::format(
+            instr.instructionRemarks = Remark(
                 "INFO: Get the value of the numeric index '{}' of the table present at R{} and save it to R{}", instr.operands[2].value.imm.n + 1,
                 instr.operands[1].value.reg, instr.operands[0].value.reg
             );
@@ -724,7 +724,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
             instr.operands[2].type = LiftedOperandType::ImmediateInteger;
             instr.operands[2].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::C);
-            instr.instructionRemarks = std::format(
+            instr.instructionRemarks = Remark(
                 "INFO: Set the value of the numeric index '{}' of the table present at R{} to the value of R{}", instr.operands[2].value.imm.n + 1,
                 instr.operands[1].value.reg, instr.operands[0].value.reg
             );
@@ -780,7 +780,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 throw Fission::DecompilerError(std::format("malformed bytecode: namecall method K{} is not a string", instr.operands[2].value.imm.k));
 
             instr.instructionRemarks =
-                std::format("INFO: Setting up namecall: '{}'", std::get<std::string>(function->constants[instr.operands[2].value.imm.k].constantData));
+                Remark("INFO: Setting up namecall: '{}'", std::get<std::string>(function->constants[instr.operands[2].value.imm.k].constantData));
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
@@ -838,7 +838,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 }
             }
 
-            instr.instructionRemarks = std::format("INFO: Calling function at R{} with {}, expecting {}.", instr.operands[0].value.reg, argsText, retsText);
+            instr.instructionRemarks = Remark("INFO: Calling function at R{} with {}, expecting {}.", instr.operands[0].value.reg, argsText, retsText);
 
             break;
         }
@@ -872,7 +872,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 instr.operands[0].value.imm.n = instruction.GetD();
             }
             instr.operands[0].value.imm.n++; // JUMP(X/BACK) instructions needs to jump one further, else we have to compensate at analysis time.
-            instr.instructionRemarks = std::format("INFO: Jump PC to {}", currentIndex + instr.operands[0].value.imm.n);
+            instr.instructionRemarks = Remark("INFO: Jump PC to {}", currentIndex + instr.operands[0].value.imm.n);
 
             if (opCode == LOP_JUMPBACK) { // Jump back leaks information that the next instruction following it is actually the beginning of a loop. Jumpback
                                           // signifies the end of the loop. Thanks compiler.
@@ -1191,7 +1191,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[4].value.reg = LUAU_INSN_AUX_B(aux);
 
             instr.instructionRemarks =
-                std::format("INFO: Perform FastCall3 of '{}'", GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(instr.operands[0].value.imm.n)));
+                Remark("INFO: Perform FastCall3 of '{}'", GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(instr.operands[0].value.imm.n)));
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
@@ -1230,7 +1230,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[2].type = LiftedOperandType::ImmediateInteger;
             instr.operands[2].value.imm.n = duplicatedProto->bytecodeId; // Bytecode Identifier
 
-            instr.instructionRemarks = std::format(
+            instr.instructionRemarks = Remark(
                 "INFO: Attempt to create a duplicate of the closure at K{} (bytecode id of {}, with name '{}').", instruction.GetD(),
                 instr.operands[2].value.imm.n, duplicatedProto->debugName.value_or("anonymous closure")
             );
@@ -1252,7 +1252,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::C);
 
             instr.instructionRemarks =
-                std::format("INFO: Perform FastCall of '{}'", GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(instr.operands[0].value.imm.n)));
+                Remark("INFO: Perform FastCall of '{}'", GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(instr.operands[0].value.imm.n)));
             break;
         }
         case LOP_FASTPCALL: {
@@ -1264,7 +1264,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
             instr.operands[2].type = LiftedOperandType::ImmediateInteger;
             instr.operands[2].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::C);
-            instr.instructionRemarks = std::format(
+            instr.instructionRemarks = Remark(
                 "INFO: Perform fast protected {} with {} explicit arguments.", instr.operands[0].value.imm.n == 0 ? "pcall" : "xpcall",
                 instr.operands[1].value.imm.n
             );
@@ -1307,7 +1307,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[2].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::C);
 
             instr.instructionRemarks =
-                std::format("INFO: Perform FastCall1 of '{}'", GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(instr.operands[0].value.imm.n)));
+                Remark("INFO: Perform FastCall1 of '{}'", GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(instr.operands[0].value.imm.n)));
             break;
         }
         case LOP_FASTCALL2: {
@@ -1323,7 +1323,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[3].value.reg = LUAU_INSN_AUX_A(ReadAuxWord(function, currentIndex));
 
             instr.instructionRemarks =
-                std::format("INFO: Perform FastCall2 of '{}'", GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(instr.operands[0].value.imm.n)));
+                Remark("INFO: Perform FastCall2 of '{}'", GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(instr.operands[0].value.imm.n)));
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
@@ -1341,7 +1341,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[3].value.imm.k = ReadAuxWord(function, currentIndex);
 
             instr.instructionRemarks =
-                std::format("INFO: Perform FastCall2K of '{}'", GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(instr.operands[0].value.imm.n)));
+                Remark("INFO: Perform FastCall2K of '{}'", GetLuauBuiltinName(static_cast<LuauBuiltinFunction>(instr.operands[0].value.imm.n)));
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
@@ -1405,7 +1405,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             auto equal = instr.operands[3].value.imm.b ? " not" : "";
 
             instr.instructionRemarks =
-                std::format("INFO: Jump PC to {} if the value at register {} is{} equal to '{}'.", jumpTarget, targetRegister, equal, constantAsString);
+                Remark("INFO: Jump PC to {} if the value at register {} is{} equal to '{}'.", jumpTarget, targetRegister, equal, constantAsString);
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
@@ -1458,7 +1458,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 break;
             }
 
-            instr.instructionRemarks = std::format(
+            instr.instructionRemarks = Remark(
                 "INFO: Jump PC to {} if the value at register {} is{} equal to the number/string '{}'.", jumpTarget, targetRegister, equal, constantAsString
             );
 
@@ -1471,7 +1471,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             if (instruction.GetABCOperand(LuauInstruction::LuauOperand::A) > function->maxstacksize)
                 throw Fission::DecompilerError("malformed bytecode: CLOSEUPVALS register is outside the frame");
             auto &ins = liftedFunction.instructions.emplace_back(LiftedOperation::NOP);
-            ins.instructionRemarks = std::format(
+            ins.instructionRemarks = Remark(
                 "WARNING: Op Code simplified, it was previously CLOSEUPVALS, but in decompilation, this doesn't really provide significant information. This "
                 "opcode migrates upvalues from the function's uv list to the heap from register R{} downward.",
                 instruction.GetABCOperand(LuauInstruction::LuauOperand::A)
@@ -1493,7 +1493,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[2].type = LiftedOperandType::ImmediateConstant;
             instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex) & 0xFFFF;
 
-            std::stringstream finalComment;
+            RemarkText finalComment{m_remarks};
             auto &k0 = function->constants.at(instr.operands[2].value.imm.k);
             if (k0.kType == LUA_TSTRING) {
                 finalComment << "INFO: Userdata-accelerated GET of field '" << std::get<std::string>(k0.constantData) << "' from R"
@@ -1517,7 +1517,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[2].type = LiftedOperandType::ImmediateConstant;
             instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex) & 0xFFFF;
 
-            std::stringstream finalComment;
+            RemarkText finalComment{m_remarks};
             auto &k0 = function->constants.at(instr.operands[2].value.imm.k);
             if (k0.kType == LUA_TSTRING) {
                 finalComment << "INFO: Userdata-accelerated SET of field '" << std::get<std::string>(k0.constantData) << "' on R"
@@ -1544,7 +1544,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             if (static_cast<size_t>(instr.operands[2].value.imm.k) >= function->constants.size() ||
                 function->constants[instr.operands[2].value.imm.k].kType != LUA_TSTRING)
                 throw Fission::DecompilerError(std::format("malformed bytecode: namecall method K{} is not a string", instr.operands[2].value.imm.k));
-            instr.instructionRemarks = std::format(
+            instr.instructionRemarks = Remark(
                 "INFO: Userdata-accelerated namecall: '{}'", std::get<std::string>(function->constants[instr.operands[2].value.imm.k].constantData)
             );
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
@@ -1564,7 +1564,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[3].type = LiftedOperandType::ImmediateBool;
             instr.operands[3].value.imm.b = instruction.GetABCOperand(LuauInstruction::LuauOperand::B) == LCMV_PRIVATE;
 
-            std::stringstream finalComment;
+            RemarkText finalComment{m_remarks};
             auto &k0 = function->constants.at(instr.operands[2].value.imm.k);
             if (k0.kType == LUA_TSTRING) {
                 finalComment << "INFO: Register class member '" << std::get<std::string>(k0.constantData) << "' on class at R"
@@ -1598,7 +1598,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             const auto &shape = function->constants.at(instr.operands[3].value.imm.k);
             if (!shape.IsClassShape())
                 throw Fission::DecompilerError("malformed NEWCLASS: AUX is not a class-shape constant");
-            instr.instructionRemarks = std::format(
+            instr.instructionRemarks = Remark(
                 "INFO: Reify class '{}'{}.", std::get<LuauClassShape>(shape.constantData).className, instr.operands[2].value.imm.b ? " (open)" : ""
             );
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
@@ -1647,7 +1647,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
             instr.operands[2].type = LiftedOperandType::ImmediateInteger;
             instr.operands[2].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::C);
-            instr.instructionRemarks = std::format("INFO: Calling function at R{} (with runtime feedback collection).", instr.operands[0].value.reg);
+            instr.instructionRemarks = Remark("INFO: Calling function at R{} (with runtime feedback collection).", instr.operands[0].value.reg);
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;

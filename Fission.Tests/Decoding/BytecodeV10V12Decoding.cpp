@@ -1,5 +1,6 @@
 // Pin constant and proto framing for Luau bytecode versions 9 through 14 using hand-built fixtures.
 
+#include "../ScopedClassFormat.hpp"
 #include "../Decompiler/IntegrationTestSupport.hpp"
 #include "Decompiler.hpp"
 #include "Deserializer.hpp"
@@ -260,9 +261,7 @@ TEST_CASE("Deser: v14 per-proto size prefix and INLINABLE cost varint resync cor
     EnableLuauFFlagsOnce();
     // Class tests enable Luau's user-defined-class bytecode format process-wide; the compiler then
     // emits version 100 instead of 14. This test decodes version 14, so force that format off.
-    for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
-        if (std::strcmp(flag->name, "DebugLuauUserDefinedClasses") == 0 || std::strcmp(flag->name, "DebugLuauUserDefinedClassesRuntime") == 0)
-            flag->value = false;
+    const ScopedClassFormat withoutClasses{false};
 
     Luau::BytecodeBuilder bb{};
 

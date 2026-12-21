@@ -2,11 +2,16 @@
 
 #include "InstructionDecoder.hpp"
 #include "Luau/Bytecode.h"
+#include "OperandList.hpp"
 
 #include <cstddef>
+#include <format>
 #include <libassert/assert.hpp>
+#include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -121,11 +126,33 @@ struct LiftedOperand {
     int32_t ssaVersion = -1;
 };
 
+using OperandList = InlineList<LiftedOperand, 4>;
+
+// An IR note printed beside an instruction: a string literal, or text it owns.
+class InstructionRemark {
+  public:
+    InstructionRemark() = default;
+    template <size_t Size> InstructionRemark(const char (&literal)[Size]) : m_literal(literal) {}
+    InstructionRemark(std::string text) : m_owned(std::make_unique<std::string>(std::move(text))) {}
+    InstructionRemark(const InstructionRemark &other) : m_literal(other.m_literal), m_owned(other.m_owned ? std::make_unique<std::string>(*other.m_owned) : nullptr) {}
+    InstructionRemark(InstructionRemark &&) noexcept = default;
+    InstructionRemark &operator=(const InstructionRemark &other) { return *this = InstructionRemark{other}; }
+    InstructionRemark &operator=(InstructionRemark &&) noexcept = default;
+
+    explicit operator bool() const { return m_literal || m_owned; }
+    std::string_view operator*() const { return m_owned ? std::string_view{*m_owned} : std::string_view{m_literal}; }
+    void reset() { *this = InstructionRemark{}; }
+
+  private:
+    const char *m_literal = nullptr;
+    std::unique_ptr<std::string> m_owned;
+};
+
 struct LiftedInstruction {
     LiftedOperation operation;
     int32_t instructionIndex;
-    std::vector<LiftedOperand> operands{};
-    std::optional<std::string> instructionRemarks = std::nullopt;
+    OperandList operands{};
+    InstructionRemark instructionRemarks{};
 };
 
 // CAPTURE carries the bytecode's mode in operands[0]; operands[2], when set, marks a by-reference cell nothing writes once captured,
@@ -173,10 +200,33 @@ class BytecodeLifter {
     bool ChildWritesUpvalue(const DeserializedFunction *child, uint32_t upvalue, int depth) const;
     void DemoteFrozenReferenceCaptures(const DeserializedFunction *function, LiftedFunction &lifted) const;
 
+    // text for a remark, written only when remarks are kept
+    class RemarkText {
+      public:
+        explicit RemarkText(bool keep) {
+            if (keep)
+                m_stream.emplace();
+        }
+        template <typename T> RemarkText &operator<<(const T &value) {
+            if (m_stream)
+                *m_stream << value;
+            return *this;
+        }
+        InstructionRemark str() const { return m_stream ? InstructionRemark{m_stream->str()} : InstructionRemark{}; }
+
+      private:
+        std::optional<std::ostringstream> m_stream;
+    };
+    template <typename... Args> InstructionRemark Remark(std::format_string<Args...> format, Args &&...args) const {
+        return m_remarks ? InstructionRemark{std::format(format, std::forward<Args>(args)...)} : InstructionRemark{};
+    }
+
     Fission::InstructionDecoder *lpDecoder = nullptr;
+    bool m_remarks = true;
 
   public:
-    BytecodeLifter(Fission::InstructionDecoder *decoder) {
+    // `remarks`: note what each instruction does, for printed IR
+    BytecodeLifter(Fission::InstructionDecoder *decoder, bool remarks = true) : m_remarks(remarks) {
         lpDecoder = decoder;
         ASSERT(lpDecoder != nullptr, "Instruction decoder cannot be nullptr", lpDecoder);
     }

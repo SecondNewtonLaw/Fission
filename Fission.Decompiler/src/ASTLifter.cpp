@@ -1035,6 +1035,9 @@ static void RunPendingChildLift(size_t index) {
     if (rewrite != t_lambdaBoxRewrite.end() && item.ownsBox)
         t_currentBoxNames = rewrite->second;
     item.body->body = child.LiftBody(*item.function).statements;
+    item.body->bHoldsNoFunction = std::ranges::none_of(item.function->lpLiftedFunction->instructions, [](const LiftedInstruction &instruction) {
+        return instruction.operation == LiftedOperation::NEWCLOSURE || instruction.operation == LiftedOperation::DUPCLOSURE;
+    });
     pending[index].shuffled = child.HadShuffledRegisters();
     if (item.prologue)
         item.body->body.insert(item.body->body.begin(), item.prologue);
@@ -1062,6 +1065,7 @@ static void RunPendingChildLift(size_t index) {
         clones.mirrors.erase(first, last);
         for (auto &mirror : mirrored) {
             mirror->body.clear();
+            mirror->bHoldsNoFunction = source->bHoldsNoFunction;
             for (const auto &statement : source->body)
                 mirror->body.push_back(CloneStatement(statement));
             clones.unfilled.erase(mirror.get());
@@ -3014,6 +3018,39 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         }
     }
 
+    // where each value is last read once inlined along its single readers; the walks share their tails
+    constexpr int32_t onThisWalk = (std::numeric_limits<int32_t>::min)();
+    boost::unordered_flat_map<SSARef, int32_t, std::hash<SSARef>> lastReads;
+    std::vector<std::pair<SSARef, int32_t>> walk;
+    const auto lastRead = [&](SSARef current) {
+        walk.clear();
+        int32_t last = -1;
+        while (true) {
+            const auto [known, fresh] = lastReads.try_emplace(current, onThisWalk);
+            if (!fresh) {
+                last = known->second;
+                // every value on a cycle is read wherever the cycle reads
+                if (last == onThisWalk)
+                    for (size_t at = walk.size(); at-- > 0 && (last = std::max(last, walk[at].second), !(walk[at].first == current));) {
+                    }
+                break;
+            }
+            const auto users = analyzedFunction.users.find(current);
+            if (users == analyzedFunction.users.end() || users->second.size() != 1) {
+                walk.emplace_back(current, -1);
+                break;
+            }
+            auto *user = users->second.front();
+            walk.emplace_back(current, user->instructionIndex);
+            const auto outputs = m_defsByInstruction.find(user);
+            if (!ShouldInline(user) || outputs == m_defsByInstruction.end() || outputs->second.size() != 1)
+                break;
+            current = outputs->second.front();
+        }
+        for (const auto &[ref, read] : walk | std::views::reverse)
+            lastReads[ref] = last = std::max(last, read);
+        return last;
+    };
     std::unordered_map<int32_t, std::vector<std::pair<SSARef, LiftedInstruction *>>> definitionsByRegister;
     for (const auto &[ref, definition] : analyzedFunction.definitionMap)
         if (definition && definition->operation != LiftedOperation::PHI)
@@ -3024,7 +3061,6 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             continue;
         std::ranges::sort(definitions, [](const auto &left, const auto &right) { return left.second->instructionIndex < right.second->instructionIndex; });
         std::vector<size_t> nextInBlock;
-        boost::unordered_flat_set<SSARef, std::hash<SSARef>> seen;
         // A nested function restarts SSA numbering, so `v<reg>_<version>` can spell an enclosing
         // function's local and shadow it. Suffix until it no longer collides.
         const auto temporaryName = [&](int32_t reg, int32_t version) {
@@ -3050,20 +3086,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     }))
                     analyzedFunction.ssaOverrides.Set(ref, temporaryName(reg, ref.version));
             }
-            auto current = ref;
-            int32_t lastUse = definition->instructionIndex;
-            seen.clear();
-            while (seen.insert(current).second) {
-                const auto users = analyzedFunction.users.find(current);
-                if (users == analyzedFunction.users.end() || users->second.size() != 1)
-                    break;
-                auto *user = users->second.front();
-                lastUse = std::max(lastUse, user->instructionIndex);
-                const auto outputs = m_defsByInstruction.find(user);
-                if (!ShouldInline(user) || outputs == m_defsByInstruction.end() || outputs->second.size() != 1)
-                    break;
-                current = outputs->second.front();
-            }
+            const int32_t lastUse = std::max(definition->instructionIndex, lastRead(ref));
             const auto block = BlockOf(definition);
             if (block < 0)
                 continue;
@@ -9250,37 +9273,27 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         // O1+ hands a dead, uncaptured local's register to the next single `local` of its block whose
         // statement starts after the last read; a write that post-dominates every older value is that local
         // `here` is on the old value's main line: a path that skips it only ever leaves (a guard's return), never rejoins
-        std::optional<std::vector<bool>> afterHere, rejoins;
         const auto mainLine = [&](int32_t there) {
             if (there == here)
                 return true;
             const auto &blocks = m_currentFunction->basicBlocks;
             if (blocks.size() > 4096)
                 return false;
-            // floods from `from` avoiding `avoid`; stops early once `hit` accepts a reached block
-            const auto reach = [&](int32_t from, int32_t avoid, const auto &hit) {
-                std::vector<bool> seen(blocks.size(), false);
-                std::vector<int32_t> stack{from};
-                seen[from] = true;
-                if (hit(from))
-                    return std::pair{true, std::move(seen)};
+            // a block reached both skipping `here` and after it rejoins the line
+            if (m_rejoinsOf != here) {
+                m_rejoinsOf = here;
+                std::vector<bool> afterHere(blocks.size(), false);
+                std::vector<int32_t> stack{here};
+                afterHere[here] = true;
                 while (!stack.empty()) {
                     const int32_t at = stack.back();
                     stack.pop_back();
                     for (const uint32_t next : blocks[at].successors)
-                        if (next < blocks.size() && static_cast<int32_t>(next) != avoid && !seen[next]) {
-                            seen[next] = true;
-                            if (hit(static_cast<int32_t>(next)))
-                                return std::pair{true, std::move(seen)};
+                        if (next < blocks.size() && !afterHere[next]) {
+                            afterHere[next] = true;
                             stack.push_back(static_cast<int32_t>(next));
                         }
                 }
-                return std::pair{false, std::move(seen)};
-            };
-            if (!afterHere)
-                afterHere = reach(here, -1, [](int32_t) { return false; }).second;
-            // a block reached both skipping `here` and after it rejoins the line
-            if (!rejoins) {
                 std::vector<uint32_t> start(blocks.size() + 1, 0);
                 for (const auto &block : blocks)
                     for (const uint32_t next : block.successors)
@@ -9294,24 +9307,23 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
                     for (const uint32_t next : blocks[b].successors)
                         if (next < blocks.size())
                             into[fill[next]++] = static_cast<int32_t>(b);
-                rejoins.emplace(blocks.size(), false);
-                std::vector<int32_t> stack;
+                m_rejoins.assign(blocks.size(), false);
                 for (size_t b = 0; b < blocks.size(); ++b)
-                    if ((*afterHere)[b] && static_cast<int32_t>(b) != here) {
-                        (*rejoins)[b] = true;
+                    if (afterHere[b] && static_cast<int32_t>(b) != here) {
+                        m_rejoins[b] = true;
                         stack.push_back(static_cast<int32_t>(b));
                     }
                 while (!stack.empty()) {
                     const int32_t at = stack.back();
                     stack.pop_back();
                     for (uint32_t k = start[at]; k < start[at + 1]; ++k)
-                        if (const int32_t from = into[k]; from != here && !(*rejoins)[from]) {
-                            (*rejoins)[from] = true;
+                        if (const int32_t from = into[k]; from != here && !m_rejoins[from]) {
+                            m_rejoins[from] = true;
                             stack.push_back(from);
                         }
                 }
             }
-            return !(*rejoins)[there];
+            return !m_rejoins[there];
         };
         const auto &history = OlderValuesOf(current.regIndex);
         const size_t olderCount = static_cast<size_t>(std::ranges::lower_bound(history.versions, current.version) - history.versions.begin());

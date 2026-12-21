@@ -1221,6 +1221,10 @@ class DeadArmPruner {
     // `Free({statement}, name)` for every statement under the one asked about, each walked once however deep the asks go
     struct FreeMemo {
         const std::string &name;
+        // set while the statement asked about encloses the walk: `m_containers[level]` is the only one below it that is still changing,
+        // and any other beside it answers from earlier asks
+        const DeadArmPruner *walk = nullptr;
+        size_t level = 0;
         boost::unordered_flat_map<const Statement *, bool> known{};
         boost::unordered_flat_map<const Statement *, bool> reads{};
 
@@ -1228,7 +1232,10 @@ class DeadArmPruner {
         bool Reads(const std::shared_ptr<Statement> &statement) {
             if (const auto it = reads.find(statement.get()); it != reads.end())
                 return it->second;
+            if (walk && !walk->Encloses(level, statement))
+                return walk->LastingRead(statement, name);
             bool result = Of(statement) && !Overwrites(statement, name);
+            level += walk != nullptr;
             if (result)
                 switch (statement->nodeKind) {
                 case ASTNodeKind::IfStatement:
@@ -1244,6 +1251,7 @@ class DeadArmPruner {
                 default:
                     break;
                 }
+            level -= walk != nullptr;
             reads.emplace(statement.get(), result);
             return result;
         }
@@ -1263,6 +1271,9 @@ class DeadArmPruner {
         bool Of(const std::shared_ptr<Statement> &statement) {
             if (const auto it = known.find(statement.get()); it != known.end())
                 return it->second;
+            if (walk && !walk->Encloses(level, statement))
+                return walk->FreeOf(statement, name);
+            level += walk != nullptr;
             const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
             const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : statement;
             bool free = false;
@@ -1285,6 +1296,7 @@ class DeadArmPruner {
                 if (!shadowed)
                     ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { free = free || Body(nested); });
             }
+            level -= walk != nullptr;
             known.emplace(statement.get(), free);
             return free;
         }
@@ -1300,57 +1312,34 @@ class DeadArmPruner {
         return std::ranges::any_of(body, [&](const std::shared_ptr<Statement> &statement) { return statement && memo.Reads(statement); });
     }
 
-    // what `Free` and `ReadsIn` answered per name for a statement beside the walk's spine; forgotten where m_ahead is
+    // what `ReadsIn` answered per name for a statement beside the walk; forgotten where m_ahead is
     struct LastingReads {
         std::shared_ptr<Statement> pin;
-        boost::unordered_flat_map<std::string, std::pair<std::optional<bool>, std::optional<bool>>> names;
+        boost::unordered_flat_map<std::string, bool> names;
     };
     mutable boost::unordered_flat_map<const Statement *, LastingReads> m_lastingReads;
 
-    // `ReadsIn({*m_containers[level]}, name)`, the statements in the spine's blocks answered from earlier asks
+    bool LastingRead(const std::shared_ptr<Statement> &statement, const std::string &name) const {
+        if (!FreeOf(statement, name))
+            return false;
+        auto &lasting = m_lastingReads[statement.get()];
+        if (lasting.pin != statement)
+            lasting = LastingReads{statement, {}};
+        const auto [known, fresh] = lasting.names.try_emplace(name, false);
+        if (fresh)
+            known->second = ReadsIn(std::span(&statement, 1), name);
+        return known->second;
+    }
+
+    // `statement` is the one the walk is inside of at `level`
+    bool Encloses(const size_t level, const std::shared_ptr<Statement> &statement) const {
+        return level < m_containers.size() && m_containers[level] && *m_containers[level] == statement;
+    }
+
+    // `ReadsIn({*m_containers[level]}, name)`
     bool LoopReads(const size_t level, const std::string &name) const {
-        boost::unordered_flat_set<const Statement *> spine;
-        for (const auto *container : m_containers)
-            if (container && *container)
-                spine.insert(container->get());
-        std::vector<const std::shared_ptr<Statement> *> beside;
-        for (size_t at = level; at < m_containers.size() && m_containers[at] && *m_containers[at]; ++at)
-            ForEachChildBlock(*m_containers[at], [&](const std::vector<std::shared_ptr<Statement>> &body) {
-                for (const auto &child : body)
-                    if (child && !spine.contains(child.get()))
-                        beside.push_back(&child);
-            });
-        FreeMemo memo{name};
-        for (const auto *child : beside) {
-            if (!FreeOf(*child, name)) {
-                memo.known.emplace(child->get(), false);
-                memo.reads.emplace(child->get(), false);
-                continue;
-            }
-            if (const auto it = m_lastingReads.find(child->get()); it != m_lastingReads.end() && it->second.pin == *child)
-                if (const auto known = it->second.names.find(name); known != it->second.names.end()) {
-                    if (known->second.first)
-                        memo.known.emplace(child->get(), *known->second.first);
-                    if (known->second.second)
-                        memo.reads.emplace(child->get(), *known->second.second);
-                }
-        }
-        const bool reads = ReadsIn(std::span(m_containers[level], 1), memo);
-        for (const auto *child : beside) {
-            const auto free = memo.known.find(child->get());
-            const auto read = memo.reads.find(child->get());
-            if (free == memo.known.end() && read == memo.reads.end())
-                continue;
-            auto &lasting = m_lastingReads[child->get()];
-            if (lasting.pin != *child)
-                lasting = LastingReads{*child, {}};
-            auto &facts = lasting.names[name];
-            if (free != memo.known.end())
-                facts.first = free->second;
-            if (read != memo.reads.end())
-                facts.second = read->second;
-        }
-        return reads;
+        FreeMemo memo{name, this, level};
+        return memo.Reads(*m_containers[level]);
     }
 
     // whether `body` may read the value `name` held before it, and whether every way through it stores over that value

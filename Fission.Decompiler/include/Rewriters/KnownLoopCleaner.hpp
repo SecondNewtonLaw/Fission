@@ -143,9 +143,32 @@ class KnownLoopCleaner {
         TransformBlock(statements);
         m_scopes.clear();
         m_functionRoot = nullptr;
+        if (m_addsFunction)
+            for (const auto &statement : statements)
+                ForgetFunctionless(statement);
     }
 
   private:
+    // a loop became a function here, in a body marked as holding none
+    bool m_addsFunction = false;
+    static void ForgetFunctionless(const std::shared_ptr<Statement> &statement) {
+        const std::function<void(const std::shared_ptr<Expression> &)> expression = [&](const std::shared_ptr<Expression> &value) {
+            if (const auto function = NodeCast<FunctionDeclarationNode>(value)) {
+                if (function->lpFunctionBody) {
+                    function->lpFunctionBody->bHoldsNoFunction = false;
+                    ForgetFunctionless(function->lpFunctionBody);
+                }
+            } else if (value)
+                ForEachSubExpression(value, expression);
+        };
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement))
+            expression(function);
+        else if (statement) {
+            ForEachStatementExpression(statement, expression);
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { std::ranges::for_each(body, ForgetFunctionless); });
+        }
+    }
+
     struct TableData;
     using Value = std::variant<std::monostate, bool, double, std::string, std::shared_ptr<TableData>>;
     struct TableData {
@@ -3258,6 +3281,7 @@ class KnownLoopCleaner {
             );
             noopReturnFunction->bAnonymousInline = true;
             noopBody->body.push_back(Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{noopReturnFunction}));
+            m_addsFunction = true;
             auto noopHandler = Fission::MakeShared<FunctionDeclarationNode>(
                 "", 0, std::unordered_map<int32_t, std::shared_ptr<FunctionArgumentExpression>>{}, false, noopBody, false
             );
@@ -3277,6 +3301,7 @@ class KnownLoopCleaner {
                 "", 0, std::unordered_map<int32_t, std::shared_ptr<FunctionArgumentExpression>>{}, false, arm.block, false
             );
             function->bAnonymousInline = true;
+            m_addsFunction = true;
             std::unordered_set<std::string> mentioned;
             CollectMentionedStatement(arm.block, mentioned);
             for (const auto &name : mentioned)
@@ -3802,6 +3827,7 @@ class KnownLoopCleaner {
         auto function = Fission::MakeShared<FunctionDeclarationNode>(
             loopName, 0, std::unordered_map<int32_t, std::shared_ptr<FunctionArgumentExpression>>{}, false, loop->body, true
         );
+        m_addsFunction = true;
         for (const auto &name : mentioned)
             if (outerNames.contains(name))
                 function->capturedNames.insert(name);

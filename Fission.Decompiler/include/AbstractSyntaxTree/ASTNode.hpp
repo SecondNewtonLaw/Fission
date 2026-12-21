@@ -227,6 +227,8 @@ class BlockStatementNode : public Statement {
     std::vector<std::shared_ptr<Statement>> body;
     // Emit an explicit scope for register-reuse phases.
     bool bEmitAsDoBlock = false;
+    // the body of a function whose bytecode creates no closure
+    bool bHoldsNoFunction = false;
     BlockStatementNode() { this->nodeKind = ASTNodeKind::BlockStatement; }
     void Accept(Visitor *visitor) override { visitor->Visit(this); }
 };

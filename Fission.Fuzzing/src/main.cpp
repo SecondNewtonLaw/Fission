@@ -132,7 +132,7 @@ namespace {
                         }
                     }
                     if (instruction.instructionRemarks)
-                        signature << ' ' << instruction.instructionRemarks->size() << ':' << *instruction.instructionRemarks;
+                        signature << ' ' << (*instruction.instructionRemarks).size() << ':' << *instruction.instructionRemarks;
                     signature << '\n';
                 }
                 for (const auto &child : function.subfunctions)

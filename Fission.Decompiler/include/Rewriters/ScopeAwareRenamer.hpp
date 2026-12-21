@@ -96,7 +96,7 @@ class ScopeAwareRenamer {
                     captured.emplace(name, name);
                 for (const auto &name : FunctionBoundKeys(fn, captured))
                     split.unsafe.insert(name);
-                if (fn->lpFunctionBody)
+                if (fn->lpFunctionBody && !fn->lpFunctionBody->bHoldsNoFunction)
                     unsafe(fn->lpFunctionBody->body);
             }
         };
@@ -129,7 +129,7 @@ class ScopeAwareRenamer {
                     } else
                         ++it;
                 fn->capturedNames.insert(restored.begin(), restored.end());
-                if (fn->lpFunctionBody)
+                if (fn->lpFunctionBody && !fn->lpFunctionBody->bHoldsNoFunction)
                     functions(fn->lpFunctionBody->body);
             }
         };
@@ -423,6 +423,8 @@ class ScopeAwareRenamer {
                 if (const auto id = argument ? NodeCast<IdentifierExpressionNode>(argument->argumentName) : nullptr; id && id->identifier)
                     seen.insert(id->identifier->name);
         SplitBlock(body, {}, seen, split);
+        if (fn && fn->lpFunctionBody->bHoldsNoFunction)
+            return;
         std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
         for (const auto &statement : body)
             CollectNestedFunctions(statement, fns);
@@ -538,7 +540,7 @@ class ScopeAwareRenamer {
 
         // Recurse into each nested function as its own scope.
         std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
-        for (const auto &s : scope)
+        for (const auto &s : functionBody && enclosingFn->lpFunctionBody->bHoldsNoFunction ? std::span(scope).first(0) : std::span(scope))
             if (memo)
                 CollectNestedFunctions(s, fns, *memo);
             else
@@ -618,9 +620,9 @@ class ScopeAwareRenamer {
             // a mention before the binding's statement reads an outer binding of the same name
             std::unordered_map<std::string, std::pair<size_t, bool>> declaredAt; // statement, and whether in a block of it
             {
-                std::unordered_set<std::string> pending;
+                std::unordered_map<std::string, std::string> pending;
                 for (const auto &[var, leaf] : candidates)
-                    pending.insert(var);
+                    pending.emplace(var, var);
                 if (includeParams && enclosingFn)
                     for (const auto &[idx, arg] : enclosingFn->argumentsNames)
                         if (arg)
@@ -632,23 +634,16 @@ class ScopeAwareRenamer {
                         break;
                     std::unordered_map<std::string, int> declared;
                     CountScopeDecls(s, declared);
-                    std::unordered_map<std::string, std::string> keys;
-                    for (auto it = pending.begin(); it != pending.end();) {
-                        if (declared.contains(*it)) {
+                    for (const auto &[name, count] : declared)
+                        if (pending.erase(name) != 0)
                             declaredAt.emplace(
-                                *it, std::pair{at, s->nodeKind != ASTNodeKind::ExpressionStatement && s->nodeKind != ASTNodeKind::VariableDeclaration &&
-                                                       s->nodeKind != ASTNodeKind::FunctionDeclarationNode}
+                                name, std::pair{at, s->nodeKind != ASTNodeKind::ExpressionStatement && s->nodeKind != ASTNodeKind::VariableDeclaration &&
+                                                        s->nodeKind != ASTNodeKind::FunctionDeclarationNode}
                             );
-                            it = pending.erase(it);
-                            continue;
-                        }
-                        keys.emplace(*it, *it);
-                        ++it;
-                    }
-                    if (keys.empty())
+                    if (pending.empty())
                         continue;
                     std::unordered_set<std::string> mentioned;
-                    FreeMentions(s, keys, mentioned, &free);
+                    FreeMentions(s, pending, mentioned, &free);
                     for (const auto &name : mentioned) {
                         selfShadowing.insert(name);
                         pending.erase(name);
@@ -839,6 +834,12 @@ class ScopeAwareRenamer {
             }
             if (e->nodeKind == ASTNodeKind::FunctionDeclarationNode && free) {
                 const auto &names = FreeNames(std::static_pointer_cast<FunctionDeclarationNode>(e), *free);
+                if (names.size() < keys.size()) {
+                    for (const auto &name : names)
+                        if (keys.contains(name))
+                            found.insert(name);
+                    return;
+                }
                 for (const auto &[key, _] : keys)
                     if (names.contains(key))
                         found.insert(key);

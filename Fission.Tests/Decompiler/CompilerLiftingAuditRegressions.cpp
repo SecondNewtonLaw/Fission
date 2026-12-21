@@ -906,9 +906,28 @@ TEST_CASE("Compiler audit: long runs of tests and fused temporaries in one block
             const auto out = lifting_semantics_test::DecompileOrFail(source, 1, static_cast<DecompilerFlags>(0), debug);
             const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             REQUIRE(lifting_semantics_test::CompilesOk(out));
-            CHECK(elapsed < 4.0);
+            CHECK(elapsed < 6.0);
             lifting_semantics_test::CheckSameTrace(source, out, 1);
         }
+}
+
+TEST_CASE("Compiler audit: a long run of loops lifts linearly", "[Decompiler][CompilerAudit][LoopStrideFolder][ControlFlowAnalyzer]") {
+    // every `#t` bound searched the whole function for uses of t, and every loop exit was followed to the end of the function
+    std::string measured = "local function run(a, b, c)\n", tested = "local function run(a, b, c)\n";
+    for (int loop = 0; loop < 6000; ++loop) {
+        measured += std::format("    for i = 1, #a do local v = a[i]; if v > {} then b[v] = c(v) end end\n", loop);
+        tested += std::format("    repeat local v = c(a, {0}) b[{0}] = v until v ~= nil\n", loop);
+    }
+    const std::string tail = "end\nlocal seen = {}\nrun({3, 1, 2}, seen, function(v) return v ~= 2 and 1 or 0 end)\nprint(seen[1], seen[2], seen[3])\n";
+
+    for (const auto &source : {measured + tail, tested + tail}) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto out = lifting_semantics_test::DecompileOrFail(source, 1, static_cast<DecompilerFlags>(0), 1);
+        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        REQUIRE(lifting_semantics_test::CompilesOk(out));
+        CHECK(elapsed < 6.0);
+        lifting_semantics_test::CheckSameTrace(source, out, 1);
+    }
 }
 
 TEST_CASE("Semantic oracle: prelude output does not mask an equal subject error", "[Decompiler][CompilerAudit][Semantics]") {

@@ -256,7 +256,7 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
             return Fission::MakeShared<BooleanLiteralNode>(false);
         const LiftedInstruction branch{
             static_cast<LiftedOperation>(def->operands[def->operands.size() - 3].value.imm.n), def->instructionIndex,
-            std::vector<LiftedOperand>(def->operands.begin() + 1, def->operands.end() - 3)
+            OperandList(def->operands.begin() + 1, def->operands.end() - 3)
         };
         auto condition = LiftCondition(&branch);
         const auto &whenTaken = def->operands[def->operands.size() - 2], &otherwise = def->operands.back();

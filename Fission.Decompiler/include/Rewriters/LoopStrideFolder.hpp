@@ -23,7 +23,7 @@
 
 class LoopStrideFolder : private LibraryIdiomFolder {
   public:
-    void Run(std::vector<std::shared_ptr<Statement>> &statements) { WalkBlock(statements, statements); }
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) { WalkFunction(statements); }
 
   private:
     // `#t + offset` over a sealed local table t, or the integer `offset` when there is no length
@@ -69,56 +69,71 @@ class LoopStrideFolder : private LibraryIdiomFolder {
         return (!lhs.length && !rhs.length) || (left && right && *left == *right);
     }
 
-    // a local only ever indexed or measured, declared once from a constructor and held by no closure: it has no metatable,
-    // and nothing but a store into it can change its length
-    static bool Sealed(const std::string &name, const std::vector<std::shared_ptr<Statement>> &scope) {
-        int declared = 0;
-        bool ok = true;
-        std::function<void(const std::shared_ptr<Expression> &)> expression = [&](const std::shared_ptr<Expression> &node) {
-            if (!ok || !node)
+    struct Scope {
+        std::vector<std::shared_ptr<Statement>> &body;
+        struct Uses {
+            int constructed = 0;
+            bool exposed = false;
+        };
+        struct Index {
+            boost::unordered_flat_map<std::string, Uses> names;
+            bool everythingExposed = false;
+        };
+        std::optional<Index> index = std::nullopt;
+    };
+
+    static Scope::Index IndexUses(const std::vector<std::shared_ptr<Statement>> &scope) {
+        Scope::Index out;
+        const auto expose = [&](const std::shared_ptr<Expression> &node) {
+            if (const auto *named = NameOf(node))
+                out.names[*named].exposed = true;
+        };
+        const std::function<void(const std::shared_ptr<Expression> &)> expression = [&](const std::shared_ptr<Expression> &node) {
+            if (!node)
                 return;
-            if (const auto *named = NameOf(node); named && *named == name) {
-                ok = false;
-                return;
-            }
+            expose(node);
             if (const auto closure = NodeCast<FunctionDeclarationNode>(node)) {
                 if (closure->lpFunctionBody)
-                    for (const auto &statement : closure->lpFunctionBody->body)
-                        ok = ok && !DeclarationHoister::Mentions(statement, name);
+                    for (const auto &statement : closure->lpFunctionBody->body) {
+                        const auto mentioned = DeclarationHoister::MentionedNames(statement);
+                        out.everythingExposed = out.everythingExposed || !mentioned;
+                        if (mentioned)
+                            for (const auto &name : *mentioned)
+                                out.names[name].exposed = true;
+                    }
                 return;
             }
-            if (const auto index = NodeCast<IndexExpressionNode>(node); index && NameOf(index->left) && *NameOf(index->left) == name) {
+            if (const auto index = NodeCast<IndexExpressionNode>(node); index && NameOf(index->left)) {
                 expression(index->right);
                 return;
             }
-            if (const auto member = NodeCast<MemberExpressionNode>(node); member && NameOf(member->table) && *NameOf(member->table) == name)
+            if (const auto member = NodeCast<MemberExpressionNode>(node); member && NameOf(member->table)) {
+                if (const auto *key = NameOf(member->key); !key || *key != *NameOf(member->table))
+                    expression(member->key);
                 return;
-            if (const auto length = NodeCast<UnaryExpressionNode>(node); length && length->op == "#" && NameOf(length->operand) &&
-                                                                         *NameOf(length->operand) == name)
+            }
+            if (const auto length = NodeCast<UnaryExpressionNode>(node); length && length->op == "#" && NameOf(length->operand))
                 return;
             ForEachSubExpression(node, expression);
         };
-        std::function<void(const std::vector<std::shared_ptr<Statement>> &)> block = [&](const std::vector<std::shared_ptr<Statement>> &body) {
+        const std::function<void(const std::vector<std::shared_ptr<Statement>> &)> block = [&](const std::vector<std::shared_ptr<Statement>> &body) {
             for (const auto &statement : body) {
-                if (!ok || !statement)
+                if (!statement)
                     return;
                 if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
-                    if (const auto *own = NameOf(declaration->identifier); own && *own == name) {
-                        ++declared;
-                        ok = ok && AsLiteral<TableLiteralNode>(declaration->value) != nullptr;
-                    }
-                    for (const auto &extra : declaration->extraIdentifiers)
-                        ok = ok && !(NameOf(extra) && *NameOf(extra) == name);
+                    if (AsLiteral<TableLiteralNode>(declaration->value) && NameOf(declaration->identifier))
+                        ++out.names[*NameOf(declaration->identifier)].constructed;
+                    else
+                        expose(declaration->identifier);
+                    std::ranges::for_each(declaration->extraIdentifiers, expose);
                     expression(declaration->value);
-                    for (const auto &value : declaration->extraValues)
-                        expression(value);
+                    std::ranges::for_each(declaration->extraValues, expression);
                     continue;
                 }
                 if (const auto generic = NodeCast<ForGeneralNode>(statement))
-                    for (const auto &variable : generic->loopVariables)
-                        ok = ok && !(NameOf(variable) && *NameOf(variable) == name);
+                    std::ranges::for_each(generic->loopVariables, expose);
                 if (const auto numeric = NodeCast<ForNumericNode>(statement))
-                    ok = ok && !(NameOf(numeric->loopVariable) && *NameOf(numeric->loopVariable) == name);
+                    expose(numeric->loopVariable);
                 ForEachStatementExpression(statement, expression);
                 if (const auto standalone = AsExpression(statement))
                     expression(standalone);
@@ -126,7 +141,18 @@ class LoopStrideFolder : private LibraryIdiomFolder {
             }
         };
         block(scope);
-        return ok && declared == 1;
+        return out;
+    }
+
+    // a local only ever indexed or measured, declared once from a constructor and held by no closure: it has no metatable,
+    // and nothing but a store into it can change its length. Folding a loop removes uses and adds none, so the index stays sound.
+    bool Sealed(const std::string &name) const {
+        if (!m_scope->index)
+            m_scope->index = IndexUses(m_scope->body);
+        if (m_scope->index->everythingExposed)
+            return false;
+        const auto uses = m_scope->index->names.find(name);
+        return uses != m_scope->index->names.end() && !uses->second.exposed && uses->second.constructed == 1;
     }
 
     // `statement` stores into `name` itself, or into one of its fields
@@ -159,7 +185,7 @@ class LoopStrideFolder : private LibraryIdiomFolder {
         if (const auto value = Integer(expression))
             return Affine{nullptr, *value};
         if (const auto length = NodeCast<UnaryExpressionNode>(expression); length && length->op == "#" && NameOf(length->operand)) {
-            if (!Sealed(*NameOf(length->operand), *m_scope))
+            if (!Sealed(*NameOf(length->operand)))
                 return std::nullopt;
             return Affine{expression, 0};
         }
@@ -269,15 +295,15 @@ class LoopStrideFolder : private LibraryIdiomFolder {
         if (!index || !stepValue || std::fabs(*stepValue) != 1 || body.empty())
             return;
         const int step = static_cast<int>(*stepValue);
-        auto start = ParseAffine(loop.startVariable), limit = ParseAffine(loop.maxIncreased);
-        if (!start || !limit)
-            return;
         // `if c then B end`, or `if c then continue end; B`
         const auto guard = NodeCast<IfStatementNode>(body.front());
         if (!guard || !guard->thenBranch || (guard->elseBranch && !guard->elseBranch->body.empty()))
             return;
         const bool skips = body.size() > 1 && guard->thenBranch->body.size() == 1 && NodeCast<ContinueStatementNode>(guard->thenBranch->body.front());
         if (!skips && body.size() != 1)
+            return;
+        auto start = ParseAffine(loop.startVariable), limit = ParseAffine(loop.maxIncreased);
+        if (!start || !limit)
             return;
         std::vector<std::shared_ptr<Statement>> kept = skips ? std::vector(body.begin() + 1, body.end()) : guard->thenBranch->body;
         std::vector<Constraint> constraints;
@@ -349,15 +375,21 @@ class LoopStrideFolder : private LibraryIdiomFolder {
     void WalkExpression(const std::shared_ptr<Expression> &expression) {
         if (const auto closure = NodeCast<FunctionDeclarationNode>(expression); closure && closure->lpFunctionBody) {
             auto path = std::exchange(m_path, {});
-            WalkBlock(closure->lpFunctionBody->body, closure->lpFunctionBody->body);
+            WalkFunction(closure->lpFunctionBody->body);
             m_path = std::move(path);
             return;
         }
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { WalkExpression(child); });
     }
 
-    void WalkBlock(std::vector<std::shared_ptr<Statement>> &statements, const std::vector<std::shared_ptr<Statement>> &scope) {
-        const auto *outer = std::exchange(m_scope, &scope);
+    void WalkFunction(std::vector<std::shared_ptr<Statement>> &body) {
+        Scope scope{body};
+        auto *outer = std::exchange(m_scope, &scope);
+        WalkBlock(body);
+        m_scope = outer;
+    }
+
+    void WalkBlock(std::vector<std::shared_ptr<Statement>> &statements) {
         for (size_t index = 0; index < statements.size(); ++index) {
             Fission::CheckDecompileDeadline();
             const auto &statement = statements[index];
@@ -367,13 +399,12 @@ class LoopStrideFolder : private LibraryIdiomFolder {
             ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { WalkExpression(slot); });
             if (const auto standalone = AsExpression(statement))
                 WalkExpression(standalone);
-            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &nested) { WalkBlock(nested, scope); });
+            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &nested) { WalkBlock(nested); });
             if (const auto loop = NodeCast<ForNumericNode>(statement); loop && loop->lpLoopBody)
                 Fold(*loop, m_path);
             m_path.pop_back();
         }
-        m_scope = outer;
     }
 
-    const std::vector<std::shared_ptr<Statement>> *m_scope = nullptr;
+    Scope *m_scope = nullptr;
 };

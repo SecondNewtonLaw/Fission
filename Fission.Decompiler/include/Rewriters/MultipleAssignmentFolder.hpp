@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -41,9 +42,14 @@ class MultipleAssignmentFolder : public ASTRewriter {
             stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(index), body.begin(), body.end());
             index += body.size() - 1;
         }
+        size_t next = 0;
         for (size_t index = 0; index < stmts.size(); ++index) {
+            const auto before = stmts.size();
             FoldLocals(stmts, index);
-            Fold(stmts, index);
+            if (stmts.size() != before)
+                next = index;
+            if (index >= next)
+                next = Fold(stmts, index);
         }
         LaterMentions mentions{&stmts};
         for (size_t index = 0; index < stmts.size(); ++index)
@@ -393,17 +399,6 @@ class MultipleAssignmentFolder : public ASTRewriter {
             }
             if (m_tailScopeExpr && DeclarationHoister::ExpressionMentions(m_tailScopeExpr, name))
                 return resume;
-            // an assigned temporary is dead past this list only when the list declares it and no closure holds it
-            if (!preps[index].declared) {
-                size_t declaration = start;
-                while (declaration-- > 0 && !DeclaresName(stmts[declaration], name)) {
-                }
-                if (declaration >= start)
-                    return resume;
-                for (size_t at = declaration; at < start; ++at)
-                    if (DeclarationHoister::StatementCapturesNameInClosure(stmts[at], name))
-                        return resume;
-            }
         }
         if (temporaries == 0)
             return resume;
@@ -519,6 +514,22 @@ class MultipleAssignmentFolder : public ASTRewriter {
             if (var.local && var.moved != std::ranges::contains(conflicts, var.name))
                 return resume;
 
+        // an assigned temporary is dead past this list only when the list declares it and no closure holds it; checked last,
+        // since it scans back over the block
+        for (size_t index = 0; index < preps.size(); ++index) {
+            if (roles[index] == Role::Direct || preps[index].declared)
+                continue;
+            const auto &name = preps[index].name;
+            size_t declaration = start;
+            while (declaration-- > 0 && !DeclaresName(stmts[declaration], name)) {
+            }
+            if (declaration >= start)
+                return resume;
+            for (size_t at = declaration; at < start; ++at)
+                if (DeclarationHoister::StatementCapturesNameInClosure(stmts[at], name))
+                    return resume;
+        }
+
         // a temporary's next write declares it again; nothing may read it before that
         std::vector<std::pair<size_t, std::shared_ptr<Statement>>> redeclare;
         for (size_t index = 0; index < preps.size(); ++index) {
@@ -555,11 +566,24 @@ class MultipleAssignmentFolder : public ASTRewriter {
 
     std::unordered_set<const Statement *> m_folded;
 
-    void Fold(std::vector<std::shared_ptr<Statement>> &stmts, size_t start) {
+    // returns the next statement a fold can start at: a run no move ends, or one that ends in another local's move, fails from
+    // every declaration it passes
+    size_t Fold(std::vector<std::shared_ptr<Statement>> &stmts, size_t start) {
+        const auto resume = start + 1;
         const auto first = NodeCast<VariableDeclarationNode>(stmts[start]);
         if (!first || !first->value || HasDeclaredType(*first) || first->bExported || !first->extraIdentifiers.empty() || !LocalName(first->identifier))
-            return;
+            return resume;
         std::vector<Entry> entries;
+        boost::unordered_flat_map<std::string_view, size_t> temporaries;
+        size_t indexed = 0;
+        // where the run first declares `name`
+        const auto declared = [&](const std::string &name) -> std::optional<size_t> {
+            for (; indexed < entries.size(); ++indexed)
+                if (!entries[indexed].temporary.empty())
+                    temporaries.try_emplace(*LocalName(NodeCast<VariableDeclarationNode>(stmts[start + indexed])->identifier), start + indexed);
+            const auto found = temporaries.find(name);
+            return found == temporaries.end() ? std::nullopt : std::optional{found->second};
+        };
         size_t at = start;
         for (; at < stmts.size(); ++at) {
             if (const auto declaration = NodeCast<VariableDeclarationNode>(stmts[at])) {
@@ -567,18 +591,23 @@ class MultipleAssignmentFolder : public ASTRewriter {
                                        ? LocalName(declaration->identifier)
                                        : nullptr;
                 if (!name)
-                    return;
+                    return at;
                 entries.push_back({nullptr, declaration->value, *name});
                 continue;
             }
             const auto assignment = NodeCast<AssignmentStatementNode>(stmts[at]);
             if (!assignment || !assignment->extraLeft.empty() || !LocalName(assignment->left))
-                return;
-            if (const auto *moved = LocalName(assignment->right);
-                moved && std::ranges::any_of(entries, [&](const Entry &entry) { return entry.temporary == *moved; }))
-                break;
+                return at;
+            if (const auto *moved = LocalName(assignment->right))
+                if (const auto declaration = declared(*moved)) {
+                    if (*declaration != start)
+                        return *declaration;
+                    break;
+                }
             entries.push_back({assignment->left, assignment->right, {}});
         }
+        if (at == stmts.size())
+            return at;
         size_t end = at;
         for (auto &entry : entries) {
             if (entry.temporary.empty())
@@ -586,18 +615,18 @@ class MultipleAssignmentFolder : public ASTRewriter {
             const auto assignment = end < stmts.size() ? NodeCast<AssignmentStatementNode>(stmts[end]) : nullptr;
             const auto *moved = assignment && assignment->extraLeft.empty() && LocalName(assignment->left) ? LocalName(assignment->right) : nullptr;
             if (!moved || *moved != entry.temporary)
-                return;
+                return resume;
             entry.target = assignment->left;
             ++end;
         }
         if (entries.size() < 2)
-            return;
+            return resume;
 
         std::vector<std::string> targets;
         for (const auto &entry : entries) {
             const auto &name = *LocalName(entry.target);
             if (std::ranges::contains(targets, name))
-                return;
+                return resume;
             targets.push_back(name);
         }
         for (const auto &entry : entries) {
@@ -609,7 +638,7 @@ class MultipleAssignmentFolder : public ASTRewriter {
                     return DeclarationHoister::Mentions(later, entry.temporary);
                 }) ||
                 (m_tailScopeExpr && DeclarationHoister::ExpressionMentions(m_tailScopeExpr, entry.temporary)))
-                return;
+                return resume;
         }
         // the compiler's own choice: a local takes a temporary exactly when a later value reads it
         for (size_t index = 0; index < entries.size(); ++index) {
@@ -617,7 +646,7 @@ class MultipleAssignmentFolder : public ASTRewriter {
                 return DeclarationHoister::ExpressionMentions(later.value, targets[index]);
             });
             if (read == entries[index].temporary.empty())
-                return;
+                return resume;
         }
 
         auto folded = Fission::MakeShared<AssignmentStatementNode>(entries.front().target, entries.front().value);
@@ -627,5 +656,6 @@ class MultipleAssignmentFolder : public ASTRewriter {
         }
         stmts[start] = folded;
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(start + 1), stmts.begin() + static_cast<std::ptrdiff_t>(end));
+        return resume;
     }
 };

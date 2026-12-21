@@ -27,7 +27,7 @@ class LocalFusion : public ASTRewriter {
         m_root = &statements;
         m_settled.clear();
         m_nameIds.clear();
-        m_reuseSettled = !SharesNode(statements, NextVisitStamp());
+        m_reuseSettled.reset();
         ASTRewriter::Run(statements);
         m_settled.clear();
     }
@@ -41,23 +41,7 @@ class LocalFusion : public ASTRewriter {
         // a block with no temporary to fuse from leaves its names to the parent, which collects them on demand
         if (stmts.size() < 2 || std::none_of(stmts.begin(), stmts.end() - 1, MayStartFusion))
             return;
-        m_names.clear();
-        m_ids.clear();
-        m_mentions.clear();
-        m_droppedMentions.clear();
-        m_declarations.clear();
-        m_names.reserve(stmts.size());
-        m_ids.reserve(stmts.size());
-        for (const auto &statement : stmts) {
-            const auto id = static_cast<uint32_t>(m_ids.size());
-            m_ids.push_back(id);
-            auto &names = m_names.emplace_back();
-            CollectNames(statement, names);
-            for (const auto &name : names)
-                m_mentions[name].insert(id);
-            if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
-                ++m_declarations[IdentifierName(declaration->identifier)];
-        }
+        m_indexed = false;
         // a fusion rewrites only its consumer, so the scan resumes at the statement now feeding that consumer
         bool changed = true;
         while (changed) {
@@ -71,7 +55,7 @@ class LocalFusion : public ASTRewriter {
                 }
             }
         }
-        if (m_reuseSettled)
+        if (m_indexed && *m_reuseSettled)
             for (size_t i = 0; i < stmts.size() && i < m_ids.size(); ++i)
                 if (stmts[i])
                     m_settled.insert_or_assign(stmts[i], std::move(m_names[m_ids[i]]));
@@ -80,14 +64,14 @@ class LocalFusion : public ASTRewriter {
   private:
     bool m_allowShuffledTemporaries = false;
     const std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
-    // the block being fused: per statement a stable id (ids ascend in block order) and, by id, every name it may mention;
+    // the block being fused, indexed when a definition passes every check its consumer alone answers; per statement a stable id (ids ascend in block order) and, by id, every name it may mention;
     // per name the ids of the statements that mention it and its declaration count
     // names are interned per run; sets hold the ids
     using NameIds = boost::unordered_flat_set<uint32_t>;
     boost::unordered_flat_map<std::string, uint32_t> m_nameIds;
     std::vector<NameIds> m_names;
     std::vector<uint32_t> m_ids;
-    boost::unordered_flat_map<uint32_t, std::multiset<uint32_t>> m_mentions;
+    boost::unordered_flat_map<uint32_t, std::vector<uint32_t>> m_mentions;
     // a statement mentioning a name again counts once more for each time it mentioned it before
     boost::unordered_flat_map<uint64_t, size_t> m_droppedMentions;
     boost::unordered_flat_map<std::string, size_t> m_declarations;
@@ -96,7 +80,33 @@ class LocalFusion : public ASTRewriter {
     boost::unordered_flat_map<std::shared_ptr<Statement>, NameIds> m_settled;
 
     uint32_t Intern(const std::string &name) { return m_nameIds.try_emplace(name, static_cast<uint32_t>(m_nameIds.size())).first->second; }
-    bool m_reuseSettled = false;
+    bool m_indexed = false;
+    // set by the first block indexed: nothing is fused before that
+    std::optional<bool> m_reuseSettled;
+
+    void Index(const std::vector<std::shared_ptr<Statement>> &stmts) {
+        if (std::exchange(m_indexed, true))
+            return;
+        if (!m_reuseSettled)
+            m_reuseSettled = !SharesNode(*m_root, NextVisitStamp());
+        m_names.clear();
+        m_ids.clear();
+        m_mentions.clear();
+        m_droppedMentions.clear();
+        m_declarations.clear();
+        m_names.reserve(stmts.size());
+        m_ids.reserve(stmts.size());
+        for (const auto &statement : stmts) {
+            const auto id = static_cast<uint32_t>(m_ids.size());
+            m_ids.push_back(id);
+            auto &names = m_names.emplace_back();
+            CollectNames(statement, names);
+            for (const auto &name : names)
+                m_mentions[name].push_back(id);
+            if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
+                ++m_declarations[IdentifierName(declaration->identifier)];
+        }
+    }
 
     static bool SharesNode(const std::shared_ptr<Expression> &expression, uint32_t seen) {
         if (!expression || expression->nodeKind == ASTNodeKind::IdentifierExpression)
@@ -196,7 +206,7 @@ class LocalFusion : public ASTRewriter {
         ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CollectNames(expression, names); });
         ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
             for (const auto &child : body)
-                if (const auto settled = m_reuseSettled && child ? m_settled.find(child) : m_settled.end(); settled != m_settled.end())
+                if (const auto settled = *m_reuseSettled && child ? m_settled.find(child) : m_settled.end(); settled != m_settled.end())
                     names.insert(settled->second.begin(), settled->second.end());
                 else
                     CollectNames(child, names);
@@ -212,8 +222,8 @@ class LocalFusion : public ASTRewriter {
         if (list == m_mentions.end() || from >= to || from >= m_ids.size())
             return true;
         const auto &ids = list->second;
-        const auto first = ids.lower_bound(m_ids[from]);
-        const auto last = to >= m_ids.size() ? ids.end() : ids.lower_bound(m_ids[to]);
+        const auto first = std::ranges::lower_bound(ids, m_ids[from]);
+        const auto last = to >= m_ids.size() ? ids.end() : std::ranges::lower_bound(ids, m_ids[to]);
         const auto at = [&](uint32_t id) { return MentionAt(interned->second, id); };
         if (backward) {
             for (auto it = last; it != first;)
@@ -234,6 +244,12 @@ class LocalFusion : public ASTRewriter {
         return m_names[id].contains(name) ? std::optional(static_cast<size_t>(slot - m_ids.begin())) : std::nullopt;
     }
     static uint64_t MentionKey(uint32_t name, uint32_t id) { return static_cast<uint64_t>(name) << 32 | id; }
+    static size_t DropMention(std::vector<uint32_t> &ids, uint32_t id) {
+        const auto held = std::ranges::equal_range(ids, id);
+        const auto copies = held.size();
+        ids.erase(held.begin(), held.end());
+        return copies;
+    }
     void Fused(const std::vector<std::shared_ptr<Statement>> &stmts, size_t index) {
         if (index + 1 >= m_ids.size())
             return;
@@ -252,17 +268,16 @@ class LocalFusion : public ASTRewriter {
                     copies += dropped->second;
                     m_droppedMentions.erase(dropped);
                 }
-                for (; copies; --copies)
-                    ids.insert(consumer);
+                ids.insert(std::ranges::lower_bound(ids, consumer), copies, consumer);
             }
         for (const auto &name : previous)
             if (!names.contains(name))
                 if (const auto list = m_mentions.find(name); list != m_mentions.end())
-                    if (const auto copies = list->second.erase(consumer))
+                    if (const auto copies = DropMention(list->second, consumer))
                         m_droppedMentions[MentionKey(name, consumer)] += copies;
         for (const auto &name : m_names[m_ids[index]])
             if (const auto list = m_mentions.find(name); list != m_mentions.end())
-                list->second.erase(m_ids[index]);
+                DropMention(list->second, m_ids[index]);
         m_ids.erase(m_ids.begin() + static_cast<std::ptrdiff_t>(index));
     }
     // fusion moves closures within a body but never drops one, so a body's capture answer stays valid
@@ -1159,6 +1174,8 @@ class LocalFusion : public ASTRewriter {
                     result && HeldByRegister(result->identifier))
                     return false;
                 name = IdentifierName(call->rets.front());
+                if (!IsGeneratedTemp(name))
+                    return false;
                 auto value = Fission::MakeShared<CallExpressionNode>(*call);
                 value->rets.clear();
                 value->bIsLocalDeclaration = false;
@@ -1173,6 +1190,8 @@ class LocalFusion : public ASTRewriter {
                                result && HeldByRegister(result->identifier))
                                return false;
                            name = IdentifierName(method->rets.front());
+                           if (!IsGeneratedTemp(name))
+                               return false;
                            auto value = Fission::MakeShared<NameCallExpressionNode>(*method);
                            value->rets.clear();
                            value->bIsLocalDeclaration = false;
@@ -1211,22 +1230,6 @@ class LocalFusion : public ASTRewriter {
         // nothing observable before it.
         if (!movable && !IsFirstEvaluatedRead(stmts[index + 1], name))
             return false;
-        // statements that may mention the name besides the definition and its consumer
-        if (fromAssignment) {
-            // An assignment to a temp that still has a declaration in this block is a rebind of that
-            // local, not a fresh temporary: the source declared it and the store is its use.
-            if (const auto declarations = m_declarations.find(name); declarations != m_declarations.end() && declarations->second != 0)
-                return false;
-            // a value read before this write in the block (or by the write itself) is carried, e.g. across loop iterations
-            Usage before;
-            CountExpression(sourceValue, name, before, true);
-            ForEachMention(name, 0, index, true, [&](size_t other) {
-                CountStatement(stmts[other], name, before);
-                return before.reads == 0;
-            });
-            if (before.reads != 0)
-                return false;
-        }
         // An exported chunk is `local T = {...}; return table.freeze(T)`; inlining the table erases
         // the shape the export rewriter reconstructs `export` declarations from.
         if (AsLiteral<TableLiteralNode>(sourceValue) && ReturnValuesTableFreeze(stmts[index + 1]))
@@ -1246,6 +1249,23 @@ class LocalFusion : public ASTRewriter {
         if (nextUsage.reads != 1 || (nextUsage.writes != 0 && !consumerRedeclares) || nextUsage.captured)
             return false;
 
+        Index(stmts);
+        // statements that may mention the name besides the definition and its consumer
+        if (fromAssignment) {
+            // An assignment to a temp that still has a declaration in this block is a rebind of that
+            // local, not a fresh temporary: the source declared it and the store is its use.
+            if (const auto declarations = m_declarations.find(name); declarations != m_declarations.end() && declarations->second != 0)
+                return false;
+            // a value read before this write in the block (or by the write itself) is carried, e.g. across loop iterations
+            Usage before;
+            CountExpression(sourceValue, name, before, true);
+            ForEachMention(name, 0, index, true, [&](size_t other) {
+                CountStatement(stmts[other], name, before);
+                return before.reads == 0;
+            });
+            if (before.reads != 0)
+                return false;
+        }
         // Moving a value that can invoke a metamethod (index, arithmetic, concat, compare, call) into
         // the consumer would place it after anything the consumer evaluates first. `return calls,
         // result.value` must read `calls` only after the arithmetic ran, so refuse that placement.

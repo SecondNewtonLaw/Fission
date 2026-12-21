@@ -611,6 +611,33 @@ void ControlFlowAnalyzer::OptimiseGraphInternal(std::vector<BasicBlock> &blocks)
     }
 }
 
+// whether a depth-first back edge enters a block that does not dominate its source
+template <class Dominates> static bool Irreducible(const std::vector<BasicBlock> &blocks, const Dominates &dominates) {
+    if (blocks.empty())
+        return false;
+    std::vector<uint8_t> state(blocks.size(), 0); // 0 unseen, 1 on the DFS stack, 2 done
+    std::vector<std::pair<uint32_t, size_t>> stack{{0, 0}};
+    state[0] = 1;
+    while (!stack.empty()) {
+        auto &[id, next] = stack.back();
+        if (next == blocks[id].successors.size()) {
+            state[id] = 2;
+            stack.pop_back();
+            continue;
+        }
+        const uint32_t succ = blocks[id].successors[next++];
+        if (succ >= blocks.size())
+            continue;
+        if (state[succ] == 1 && !dominates(static_cast<int32_t>(succ), static_cast<int32_t>(id)))
+            return true;
+        if (state[succ] == 0) {
+            state[succ] = 1;
+            stack.emplace_back(succ, 0);
+        }
+    }
+    return false;
+}
+
 void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
     auto &blocks = func.basicBlocks;
     if (blocks.empty())
@@ -1132,6 +1159,29 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
         return sole && !several && !onlyReturnsFrom(*sole, body) ? sole : std::nullopt;
     };
 
+    const bool irreducible = Irreducible(blocks, dominates);
+    VisitMarks loopMarks;
+    int64_t markedLoop = -1;
+    // whether `id` lies on a cycle through `header` made of blocks the header dominates
+    const auto inNaturalLoop = [&](uint32_t id, const BasicBlock &header) {
+        if (markedLoop != static_cast<int64_t>(header.dwBlockId)) {
+            markedLoop = static_cast<int64_t>(header.dwBlockId);
+            loopMarks.Begin(blocks.size());
+            loopMarks.Mark(header.dwBlockId);
+            std::vector<uint32_t> pending{header.dwBlockId};
+            while (!pending.empty()) {
+                const uint32_t current = pending.back();
+                pending.pop_back();
+                for (const uint32_t pred : blocks[current].predecessors)
+                    if (pred < blocks.size() && !loopMarks.Seen(pred) && dominates(header.dwBlockId, pred)) {
+                        loopMarks.Mark(pred);
+                        pending.push_back(pred);
+                    }
+            }
+        }
+        return loopMarks.Seen(id);
+    };
+
     std::vector<uint8_t> loopHeaderCandidate(blocks.size(), 0);
     for (const BasicBlock &block : blocks)
         for (const uint32_t succ : block.successors)
@@ -1222,6 +1272,13 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
                 return false;
             if (exit == header.dwBlockId)
                 return true;
+            // where every cycle has one entry, a way back that leaves the header's subtree passes an enclosing header
+            if (!irreducible) {
+                if (dominates(header.dwBlockId, exit))
+                    return inNaturalLoop(exit, header);
+                if (std::ranges::any_of(blocks[exit].predecessors, [&](uint32_t pred) { return dominates(header.dwBlockId, pred); }))
+                    return false;
+            }
             const auto outerHeader = [&](uint32_t id) {
                 return id != header.dwBlockId && loopHeaderCandidate[id] && dominates(id, header.dwBlockId);
             };
@@ -3758,7 +3815,7 @@ bool ControlFlowAnalyzer::FoldConditionValues(AnalyzedFunction &func) {
             continue;
         }
 
-        std::vector<LiftedOperand> operands{falseLoad->operands[0]};
+        OperandList operands{falseLoad->operands[0]};
         operands.insert(operands.end(), branch->operands.begin(), branch->operands.end());
         operands.emplace_back().type = LiftedOperandType::ImmediateInteger;
         operands.back().value.imm.n = static_cast<int32_t>(branch->operation);
@@ -4863,26 +4920,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
         const auto dominators = ImmediateDominators(func);
         const DominatorIntervals intervals(dominators);
         const auto dominates = [&](int32_t ancestor, int32_t block) { return intervals.Dominates(ancestor, block); };
-        std::vector<uint8_t> state(blocks.size(), 0); // 0 unseen, 1 on the DFS stack, 2 done
-        std::vector<std::pair<uint32_t, size_t>> stack{{0, 0}};
-        state[0] = 1;
-        while (!stack.empty() && !irreducible) {
-            auto &[id, next] = stack.back();
-            if (next == blocks[id].successors.size()) {
-                state[id] = 2;
-                stack.pop_back();
-                continue;
-            }
-            const uint32_t succ = blocks[id].successors[next++];
-            if (succ >= blocks.size())
-                continue;
-            if (state[succ] == 1)
-                irreducible = !dominates(static_cast<int32_t>(succ), static_cast<int32_t>(id));
-            else if (state[succ] == 0) {
-                state[succ] = 1;
-                stack.emplace_back(succ, 0);
-            }
-        }
+        irreducible = Irreducible(blocks, dominates);
         if (!irreducible && stateRegisters.none() && std::ranges::none_of(blocks, testsCandidates) && std::ranges::none_of(blocks, testsArithmetic))
             return false;
     }
@@ -9043,7 +9081,7 @@ std::string GraphVisualizer::GenerateNodeHtml(const BasicBlock &block, const Lif
             }
 
             if (current->instructionRemarks) {
-                std::string cmt = *current->instructionRemarks;
+                std::string cmt{*current->instructionRemarks};
                 if (cmt.find("INFO: ") == 0)
                     cmt = cmt.substr(6);
                 line << "  <FONT COLOR=\"#005500\">; " << EscapeHtml(cmt) << "</FONT>";

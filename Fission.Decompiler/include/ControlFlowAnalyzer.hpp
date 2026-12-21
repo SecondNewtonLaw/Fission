@@ -120,6 +120,98 @@ namespace std {
     };
 } // namespace std
 
+// A map over SSA values. Versions are dense per register, so once nothing is added or removed for a while a lookup is a table read.
+template <typename T> class SSAValueMap {
+    using Map = boost::unordered_flat_map<SSARef, T, std::hash<SSARef>>;
+
+  public:
+    using iterator = typename Map::iterator;
+    using const_iterator = typename Map::const_iterator;
+
+    SSAValueMap() = default;
+    SSAValueMap(const SSAValueMap &other) : m_map(other.m_map) {}
+    SSAValueMap(SSAValueMap &&other) noexcept : m_map(std::move(other.m_map)) { other.Changed(); }
+    SSAValueMap &operator=(const SSAValueMap &other) {
+        m_map = other.m_map;
+        Changed();
+        return *this;
+    }
+    SSAValueMap &operator=(SSAValueMap &&other) noexcept {
+        m_map = std::move(other.m_map);
+        Changed();
+        other.Changed();
+        return *this;
+    }
+
+    iterator begin() { return m_map.begin(); }
+    iterator end() { return m_map.end(); }
+    const_iterator begin() const { return m_map.begin(); }
+    const_iterator end() const { return m_map.end(); }
+    [[nodiscard]] size_t size() const { return m_map.size(); }
+    [[nodiscard]] bool empty() const { return m_map.empty(); }
+
+    iterator find(const SSARef &ref) { return Locate(ref); }
+    const_iterator find(const SSARef &ref) const { return Locate(ref); }
+    [[nodiscard]] bool contains(const SSARef &ref) const { return Locate(ref) != m_map.end(); }
+    const T &at(const SSARef &ref) const { return m_map.at(ref); }
+
+    T &operator[](const SSARef &ref) {
+        const size_t before = m_map.size();
+        T &value = m_map[ref];
+        if (m_map.size() != before)
+            Changed();
+        return value;
+    }
+    void erase(const SSARef &ref) {
+        if (m_map.erase(ref) != 0)
+            Changed();
+    }
+    void erase(iterator at) {
+        m_map.erase(at);
+        Changed();
+    }
+    void clear() {
+        m_map.clear();
+        Changed();
+    }
+
+  private:
+    mutable Map m_map;
+    mutable std::vector<iterator> m_table;
+    mutable std::vector<uint32_t> m_offsets;
+    mutable size_t m_lookups = 0;
+
+    void Changed() {
+        m_lookups = 0;
+        m_offsets.clear();
+    }
+
+    iterator Locate(const SSARef &ref) const {
+        if (m_offsets.empty()) {
+            if (++m_lookups * 4 < m_map.size())
+                return m_map.find(ref);
+            Index();
+        }
+        const uint32_t first = m_offsets[ref.regIndex];
+        if (ref.version < 0 || static_cast<uint32_t>(ref.version) >= m_offsets[ref.regIndex + 1] - first)
+            return ref.version < 0 ? m_map.find(ref) : m_map.end();
+        return m_table[first + static_cast<uint32_t>(ref.version)];
+    }
+
+    void Index() const {
+        m_offsets.assign(257, 0);
+        for (const auto &[ref, value] : m_map)
+            if (ref.version >= 0)
+                m_offsets[ref.regIndex + 1] = (std::max)(m_offsets[ref.regIndex + 1], static_cast<uint32_t>(ref.version) + 1);
+        for (size_t reg = 0; reg < 256; ++reg)
+            m_offsets[reg + 1] += m_offsets[reg];
+        m_table.assign(m_offsets[256], m_map.end());
+        for (auto at = m_map.begin(); at != m_map.end(); ++at)
+            if (at->first.version >= 0)
+                m_table[m_offsets[at->first.regIndex] + static_cast<uint32_t>(at->first.version)] = at;
+    }
+};
+
 struct AnalyzedFunction {
     LiftedFunction *lpLiftedFunction; // not owned by structure.
     std::vector<BasicBlock> basicBlocks;
@@ -129,7 +221,7 @@ struct AnalyzedFunction {
 
     std::vector<AnalyzedFunction> innerFunctions;
 
-    boost::unordered_flat_map<SSARef, int32_t, std::hash<SSARef>> useCounts;
+    SSAValueMap<int32_t> useCounts;
     // definitionMap laid out per register by version, for GetDefinition
     mutable std::vector<LiftedInstruction *> m_definitionIndex;
     mutable std::array<uint32_t, 257> m_definitionOffsets{};
@@ -593,7 +685,7 @@ struct AnalyzedFunction {
         }
     }
 
-    boost::unordered_flat_map<SSARef, std::vector<LiftedInstruction *>, std::hash<SSARef>> users;
+    SSAValueMap<std::vector<LiftedInstruction *>> users;
 
     // Parent-forced register names apply to every version, including method receivers.
     std::unordered_map<uint8_t, std::string> receiverNameOverrides{};
