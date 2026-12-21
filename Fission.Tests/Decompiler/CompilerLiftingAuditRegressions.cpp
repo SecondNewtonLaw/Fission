@@ -888,6 +888,29 @@ TEST_CASE("Compiler audit: closures capturing one changing local lift linearly",
     }
 }
 
+TEST_CASE("Compiler audit: long runs of tests and fused temporaries in one block lift linearly", "[Decompiler][CompilerAudit][ASTLifter]") {
+    // a loopless function found its loop headers again per threaded jump, a read-only parameter was searched for back to the block
+    // start per test, each fusion walked every temporary fused before it and each write scanned every merge of its register
+    std::string tests = "local function run(a)\n    local s = 0\n";
+    for (int test = 0; test < 12000; ++test)
+        tests += std::format("    if a == {} then s = s + 1 else s = s - 1 end\n", test);
+    tests += "    return s\nend\nprint(run(3), run(-1))\n";
+    std::string values = "local function run(a, b, c)\n    local t = {}\n";
+    for (int value = 0; value < 12000; ++value)
+        values += std::format("    t[{}] = (a > {} and b) or c\n", value, value % 9);
+    values += "    return t\nend\nlocal t = run(3, 4, 5)\nprint(#t, t[1], t[8])\n";
+
+    for (const auto &source : {tests, values})
+        for (const int debug : {1, 2}) {
+            const auto start = std::chrono::steady_clock::now();
+            const auto out = lifting_semantics_test::DecompileOrFail(source, 1, static_cast<DecompilerFlags>(0), debug);
+            const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            REQUIRE(lifting_semantics_test::CompilesOk(out));
+            CHECK(elapsed < 4.0);
+            lifting_semantics_test::CheckSameTrace(source, out, 1);
+        }
+}
+
 TEST_CASE("Semantic oracle: prelude output does not mask an equal subject error", "[Decompiler][CompilerAudit][Semantics]") {
     // Prelude prints are harness setup, not subject behavior. They must not make two identical
     // subject errors look like a judged execution.

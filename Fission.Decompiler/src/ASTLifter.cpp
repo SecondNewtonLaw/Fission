@@ -1800,6 +1800,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
 
     // a merge only joins its inputs into one variable when something reads it; unread merges leave sibling arms independent
     m_livePhis.clear();
+    m_mergeSpansOf = nullptr;
     {
         std::vector<const LiftedInstruction *> pending;
         for (const auto &block : analyzedFunction.basicBlocks)
@@ -9313,29 +9314,8 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         // a live merge of an older value with one written here or below: the paths that skip this write rejoin it as one variable
         std::optional<bool> spans;
         const auto mergesAcross = [&] {
-            if (!spans) {
-                spans = false;
-                if (const auto merges = Phis().byOutput.find(current.regIndex); merges != Phis().byOutput.end())
-                    for (const auto &entry : merges->second) {
-                        const auto &phi = *entry.second;
-                        if (!m_livePhis.contains(&phi))
-                            continue;
-                        bool older = false, below = false;
-                        for (size_t k = 1; k < phi.operands.size(); ++k) {
-                            const auto &input = phi.operands[k];
-                            if (input.type != LiftedOperandType::Register || input.ssaVersion == 0)
-                                continue;
-                            if (input.ssaVersion < current.version)
-                                older = true;
-                            else if (const auto *definition = m_currentFunction->GetDefinition(input))
-                                below = below || BlockDominates(here, DefinitionBlock(definition));
-                        }
-                        if (older && below) {
-                            spans = true;
-                            break;
-                        }
-                    }
-            }
+            if (!spans)
+                spans = MergeSpansWrite(current.regIndex, here, current.version);
             return *spans;
         };
         bool reusedDeadLocal = !constructor && here >= 0 && (!readsOld || shuffledReuse);
@@ -9456,27 +9436,8 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
                 });
         // a merge joining an older value with one written here or below spans this write: the constructor
         // assigns that variable (e.g. a loop accumulator) rather than declaring a new one
-        if (startsNewBinding && constructor && here >= 0)
-            if (const auto merges = Phis().byOutput.find(current.regIndex); merges != Phis().byOutput.end())
-                for (const auto &entry : merges->second) {
-                    const auto &phi = *entry.second;
-                    if (!m_livePhis.contains(&phi))
-                        continue;
-                    bool older = false, below = false;
-                    for (size_t k = 1; k < phi.operands.size(); ++k) {
-                        const auto &input = phi.operands[k];
-                        if (input.type != LiftedOperandType::Register || input.ssaVersion == 0)
-                            continue;
-                        if (input.ssaVersion < current.version)
-                            older = true;
-                        else if (const auto *definition = m_currentFunction->GetDefinition(input))
-                            below = below || BlockDominates(here, DefinitionBlock(definition));
-                    }
-                    if (older && below) {
-                        startsNewBinding = false;
-                        break;
-                    }
-                }
+        if (startsNewBinding && constructor && here >= 0 && MergeSpansWrite(current.regIndex, here, current.version))
+            startsNewBinding = false;
         if ((startsNewBinding && scopeEnded) ||
             (OnlyBoundsNumericFor(inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg)))
             isDefined = false;

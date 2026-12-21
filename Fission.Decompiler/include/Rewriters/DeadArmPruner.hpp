@@ -351,7 +351,22 @@ class DeadArmPruner {
             return result;
         };
         std::optional<Constant> stored;
+        const auto lastBefore = [](const std::vector<uint32_t> &positions, size_t end) -> std::optional<size_t> {
+            const auto found = std::ranges::lower_bound(positions, end);
+            return found == positions.begin() ? std::nullopt : std::optional<size_t>{*std::prev(found)};
+        };
         for (auto it = straight->rbegin(); it != straight->rend(); ++it) {
+            // a deep run reads past all but the statements that declare the local, may write it or build a closure
+            if (const auto *indexed = m_deep ? WriterIndex(*straight) : nullptr) {
+                const auto end = static_cast<size_t>(straight->rend() - it);
+                const auto writers = indexed->writers.find(name);
+                const auto writer = writers == indexed->writers.end() ? std::nullopt : lastBefore(writers->second, end);
+                const auto closure = lastBefore(indexed->closures, end);
+                if (!writer && !closure)
+                    break;
+                const auto next = (std::max)(writer.value_or(0), closure.value_or(0));
+                it = straight->rbegin() + static_cast<std::ptrdiff_t>(straight->size() - 1 - next);
+            }
             const auto &statement = *it;
             if (!statement || !m_walked.Mentions(statement, name))
                 continue;
@@ -1908,12 +1923,14 @@ class DeadArmPruner {
         size_t indexed = 0;
         const Statement *lastIndexed = nullptr;
         boost::unordered_flat_map<std::string, std::vector<uint32_t>> writers, starts;
+        std::vector<uint32_t> closures;
     };
     static void ResetWriters(DeclarationCounts &index) {
         index.indexed = 0;
         index.lastIndexed = nullptr;
         index.writers.clear();
         index.starts.clear();
+        index.closures.clear();
     }
     void ForgetFacts(const Statement *statement) const {
         const auto found = m_facts.find(statement);
@@ -1949,6 +1966,8 @@ class DeadArmPruner {
             DeclaredNames(statement, names);
             const auto &facts = FactsOf(statement);
             facts.indexedIn = m_block;
+            if (facts.closure)
+                index.closures.push_back(position);
             names.insert(names.end(), facts.writes.begin(), facts.writes.end());
             std::ranges::sort(names);
             const auto [first, last] = std::ranges::unique(names);

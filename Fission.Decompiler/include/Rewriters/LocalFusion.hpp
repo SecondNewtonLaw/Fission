@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -43,6 +44,7 @@ class LocalFusion : public ASTRewriter {
         m_names.clear();
         m_ids.clear();
         m_mentions.clear();
+        m_droppedMentions.clear();
         m_declarations.clear();
         m_names.reserve(stmts.size());
         m_ids.reserve(stmts.size());
@@ -52,7 +54,7 @@ class LocalFusion : public ASTRewriter {
             auto &names = m_names.emplace_back();
             CollectNames(statement, names);
             for (const auto &name : names)
-                m_mentions[name].push_back(id);
+                m_mentions[name].insert(id);
             if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
                 ++m_declarations[IdentifierName(declaration->identifier)];
         }
@@ -70,22 +72,24 @@ class LocalFusion : public ASTRewriter {
             }
         }
         if (m_reuseSettled)
-            for (size_t i = 0; i < stmts.size() && i < m_names.size(); ++i)
+            for (size_t i = 0; i < stmts.size() && i < m_ids.size(); ++i)
                 if (stmts[i])
-                    m_settled.insert_or_assign(stmts[i], std::move(m_names[i]));
+                    m_settled.insert_or_assign(stmts[i], std::move(m_names[m_ids[i]]));
     }
 
   private:
     bool m_allowShuffledTemporaries = false;
     const std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
-    // the block being fused: per statement every name it may mention and a stable id (ids ascend in block order);
-    // per name the ids of statements that mentioned it (erased and stale ids are filtered on visit) and its declaration count
+    // the block being fused: per statement a stable id (ids ascend in block order) and, by id, every name it may mention;
+    // per name the ids of the statements that mention it and its declaration count
     // names are interned per run; sets hold the ids
     using NameIds = boost::unordered_flat_set<uint32_t>;
     boost::unordered_flat_map<std::string, uint32_t> m_nameIds;
     std::vector<NameIds> m_names;
     std::vector<uint32_t> m_ids;
-    boost::unordered_flat_map<uint32_t, std::vector<uint32_t>> m_mentions;
+    boost::unordered_flat_map<uint32_t, std::multiset<uint32_t>> m_mentions;
+    // a statement mentioning a name again counts once more for each time it mentioned it before
+    boost::unordered_flat_map<uint64_t, size_t> m_droppedMentions;
     boost::unordered_flat_map<std::string, size_t> m_declarations;
     // names of statements in finished child blocks: children are fused before their parent and a fusion rewrites only the
     // consumer's own expressions, so these stay exact while no node is reachable from two places
@@ -208,15 +212,9 @@ class LocalFusion : public ASTRewriter {
         if (list == m_mentions.end() || from >= to || from >= m_ids.size())
             return true;
         const auto &ids = list->second;
-        const auto first = std::lower_bound(ids.begin(), ids.end(), m_ids[from]);
-        const auto last = to >= m_ids.size() ? ids.end() : std::lower_bound(ids.begin(), ids.end(), m_ids[to]);
-        const auto at = [&](uint32_t id) -> std::optional<size_t> {
-            const auto slot = std::lower_bound(m_ids.begin(), m_ids.end(), id);
-            if (slot == m_ids.end() || *slot != id)
-                return std::nullopt;
-            const auto index = static_cast<size_t>(slot - m_ids.begin());
-            return m_names[index].contains(interned->second) ? std::optional(index) : std::nullopt;
-        };
+        const auto first = ids.lower_bound(m_ids[from]);
+        const auto last = to >= m_ids.size() ? ids.end() : ids.lower_bound(m_ids[to]);
+        const auto at = [&](uint32_t id) { return MentionAt(interned->second, id); };
         if (backward) {
             for (auto it = last; it != first;)
                 if (const auto index = at(*--it); index && !visit(*index))
@@ -229,20 +227,42 @@ class LocalFusion : public ASTRewriter {
         return true;
     }
 
+    std::optional<size_t> MentionAt(uint32_t name, uint32_t id) const {
+        const auto slot = std::lower_bound(m_ids.begin(), m_ids.end(), id);
+        if (slot == m_ids.end() || *slot != id)
+            return std::nullopt;
+        return m_names[id].contains(name) ? std::optional(static_cast<size_t>(slot - m_ids.begin())) : std::nullopt;
+    }
+    static uint64_t MentionKey(uint32_t name, uint32_t id) { return static_cast<uint64_t>(name) << 32 | id; }
     void Fused(const std::vector<std::shared_ptr<Statement>> &stmts, size_t index) {
-        if (index + 1 >= m_names.size())
+        if (index + 1 >= m_ids.size())
             return;
         if (const auto declaration = NodeCast<VariableDeclarationNode>(stmts[index]))
             --m_declarations[IdentifierName(declaration->identifier)];
-        auto previous = std::move(m_names[index + 1]);
-        m_names[index + 1].clear();
-        CollectNames(stmts[index + 1], m_names[index + 1]);
-        for (const auto &name : m_names[index + 1])
+        const auto consumer = m_ids[index + 1];
+        auto &names = m_names[consumer];
+        auto previous = std::move(names);
+        names.clear();
+        CollectNames(stmts[index + 1], names);
+        for (const auto &name : names)
             if (!previous.contains(name)) {
                 auto &ids = m_mentions[name];
-                ids.insert(std::lower_bound(ids.begin(), ids.end(), m_ids[index + 1]), m_ids[index + 1]);
+                size_t copies = 1;
+                if (const auto dropped = m_droppedMentions.find(MentionKey(name, consumer)); dropped != m_droppedMentions.end()) {
+                    copies += dropped->second;
+                    m_droppedMentions.erase(dropped);
+                }
+                for (; copies; --copies)
+                    ids.insert(consumer);
             }
-        m_names.erase(m_names.begin() + static_cast<std::ptrdiff_t>(index));
+        for (const auto &name : previous)
+            if (!names.contains(name))
+                if (const auto list = m_mentions.find(name); list != m_mentions.end())
+                    if (const auto copies = list->second.erase(consumer))
+                        m_droppedMentions[MentionKey(name, consumer)] += copies;
+        for (const auto &name : m_names[m_ids[index]])
+            if (const auto list = m_mentions.find(name); list != m_mentions.end())
+                list->second.erase(m_ids[index]);
         m_ids.erase(m_ids.begin() + static_cast<std::ptrdiff_t>(index));
     }
     // fusion moves closures within a body but never drops one, so a body's capture answer stays valid

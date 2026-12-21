@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <functional>
 #include <limits>
 #include <span>
@@ -2251,6 +2252,76 @@ const ASTLifter::PhiIndex &ASTLifter::Phis() {
         }
     m_phiIndexOf = m_currentFunction;
     return m_phiIndex;
+}
+
+bool ASTLifter::MergeSpansWrite(uint8_t reg, int32_t here, int32_t version) {
+    if (m_mergeSpansOf != m_currentFunction) {
+        m_mergeSpans.clear();
+        m_mergeSpansOf = m_currentFunction;
+    }
+    const auto [found, fresh] = m_mergeSpans.try_emplace(reg);
+    auto &spans = found->second;
+    if (fresh) {
+        struct Merge {
+            int32_t oldest, newest;
+            const LiftedInstruction *phi;
+        };
+        std::vector<Merge> live;
+        if (const auto merges = Phis().byOutput.find(reg); merges != Phis().byOutput.end())
+            for (const auto &[_, phi] : merges->second) {
+                if (!m_livePhis.contains(phi))
+                    continue;
+                std::optional<Merge> range;
+                for (size_t k = 1; k < phi->operands.size(); ++k)
+                    if (const auto &input = phi->operands[k]; input.type == LiftedOperandType::Register && input.ssaVersion != 0)
+                        range = range ? Merge{(std::min)(range->oldest, input.ssaVersion), (std::max)(range->newest, input.ssaVersion), phi}
+                                      : Merge{input.ssaVersion, input.ssaVersion, phi};
+                if (range)
+                    live.push_back(*range);
+            }
+        std::ranges::sort(live, {}, &Merge::oldest);
+        const size_t size = std::bit_ceil((std::max)(live.size(), size_t{1}));
+        spans.newest.assign(2 * size, INT32_MIN);
+        for (size_t at = 0; at < live.size(); ++at) {
+            spans.oldest.push_back(live[at].oldest);
+            spans.merges.push_back(live[at].phi);
+            spans.newest[size + at] = live[at].newest;
+        }
+        for (size_t node = size - 1; node > 0; --node)
+            spans.newest[node] = (std::max)(spans.newest[2 * node], spans.newest[2 * node + 1]);
+    }
+    const auto joins = [&](const LiftedInstruction &phi) {
+        bool older = false, below = false;
+        for (size_t k = 1; k < phi.operands.size(); ++k) {
+            const auto &input = phi.operands[k];
+            if (input.type != LiftedOperandType::Register || input.ssaVersion == 0)
+                continue;
+            if (input.ssaVersion < version)
+                older = true;
+            else if (const auto *definition = m_currentFunction->GetDefinition(input))
+                below = below || BlockDominates(here, DefinitionBlock(definition));
+        }
+        return older && below;
+    };
+    // only a merge with an input older than the write and one at least as new can join across it
+    const auto prefix = static_cast<size_t>(std::ranges::lower_bound(spans.oldest, version) - spans.oldest.begin());
+    const size_t size = spans.newest.size() / 2;
+    std::vector<std::tuple<size_t, size_t, size_t>> pending{{1, 0, size}};
+    while (!pending.empty()) {
+        const auto [node, low, high] = pending.back();
+        pending.pop_back();
+        if (low >= prefix || spans.newest[node] < version)
+            continue;
+        if (node >= size) {
+            if (joins(*spans.merges[node - size]))
+                return true;
+            continue;
+        }
+        const size_t middle = (low + high) / 2;
+        pending.emplace_back(2 * node + 1, middle, high);
+        pending.emplace_back(2 * node, low, middle);
+    }
+    return false;
 }
 
 bool ASTLifter::DominatesMerges(const LiftedInstruction &def, const LiftedOperand &value) {

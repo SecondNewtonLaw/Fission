@@ -6116,8 +6116,9 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
         // a jump landing partway round a loop it is not in would rotate that loop; only a dispatcher's own loop, whose state the
         // walk matched there and which goes away with the threading, may be entered there
         std::vector<uint32_t> headers;
+        bool headersFound = false;
         const auto entersMidLoop = [&](uint32_t source, uint32_t landing, const std::vector<uint32_t> &dispatch) {
-            if (headers.empty())
+            if (!std::exchange(headersFound, true))
                 for (uint32_t id = 0; id < blocks.size(); ++id)
                     if (rank[id] != UINT32_MAX && std::ranges::any_of(blocks[id].predecessors, [&](uint32_t pred) {
                             return pred < blocks.size() && rank[pred] != UINT32_MAX && rank[pred] >= rank[id];

@@ -367,6 +367,14 @@ struct ASTLifterFunctionState {
     };
     PhiIndex m_phiIndex;
     const void *m_phiIndexOf = nullptr;
+    // per register its live merges ordered by their oldest input version, over a max tree of their newest
+    struct MergeSpans {
+        std::vector<int32_t> oldest;
+        std::vector<const LiftedInstruction *> merges;
+        std::vector<int32_t> newest;
+    };
+    boost::unordered_flat_map<uint8_t, MergeSpans> m_mergeSpans;
+    const void *m_mergeSpansOf = nullptr;
     // ValueReader per SSA value; `users` lists are settled once lifting starts
     mutable boost::unordered_flat_map<SSARef, const LiftedInstruction *, std::hash<SSARef>> m_valueReaders;
     mutable const void *m_valueReadersOf = nullptr;
@@ -963,6 +971,8 @@ class ASTLifter : private ASTLifterFunctionState {
     // the current function's upvalue closes from the first at or past `from`; all of them when they are not in position order
     std::vector<std::pair<int32_t, uint8_t>>::const_iterator ClosesFrom(int32_t from) const;
     const PhiIndex &Phis();
+    // a live merge of `reg` joins a version older than `version` with one defined where `here` dominates
+    bool MergeSpansWrite(uint8_t reg, int32_t here, int32_t version);
     void CollectCompoundAssignments();
     // Drops compounds whose right-hand side does not fully inline: a part left as a statement would run before the load.
     void KeepOrderedCompoundAssignments();
