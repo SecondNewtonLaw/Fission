@@ -76,6 +76,37 @@ class ScopeAwareRenamer {
         return s.size() > 8 && s.starts_with("captured") && std::isdigit(static_cast<unsigned char>(s[8]));
     }
 
+    // a constant-case name in camel case; "" unless `s` is one
+    static std::string CamelFromConstant(const std::string &s) {
+        if (s.empty() || !std::isupper(static_cast<unsigned char>(s[0])))
+            return "";
+        for (const char c : s)
+            if (!std::isupper(static_cast<unsigned char>(c)) && !std::isdigit(static_cast<unsigned char>(c)) && c != '_')
+                return "";
+        std::string out;
+        bool upper = false;
+        for (const char c : s) {
+            if (c == '_') {
+                upper = !out.empty();
+                continue;
+            }
+            out += upper ? c : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            upper = false;
+        }
+        return IsValidIdentifierKey(out) ? out : "";
+    }
+
+    // the singular of a plural name, lower-first; "" when `s` does not read as a plural
+    static std::string Singular(const std::string &s) {
+        std::string out;
+        if (s.size() > 3 && s.ends_with("ies"))
+            out = s.substr(0, s.size() - 3) + "y";
+        else if (s.size() > 2 && s.ends_with('s') && !s.ends_with("ss") && !s.ends_with("us") && !s.ends_with("is"))
+            out = s.substr(0, s.size() - 1);
+        out = LowerFirst(out);
+        return IsValidIdentifierKey(out) ? out : "";
+    }
+
     static bool IsBareIdentifier(const std::string &s) {
         if (s.empty())
             return false;

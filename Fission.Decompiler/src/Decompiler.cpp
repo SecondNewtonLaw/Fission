@@ -50,6 +50,7 @@
 #include "Rewriters/LoopVariableWriteFolder.hpp"
 #include "Rewriters/NameFieldRenamer.hpp"
 #include "Rewriters/ParameterRenamer.hpp"
+#include "Rewriters/PatternRenamer.hpp"
 #include "Rewriters/PcallResultRenamer.hpp"
 #include "Rewriters/PropertyRenamer.hpp"
 #include "Rewriters/RequireRenamer.hpp"
@@ -1656,12 +1657,14 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
             passes.push_back({PropertyRenamer::Detect});
             passes.push_back({NameFieldRenamer::Detect});
         }
+        passes.push_back({PatternRenamer::For(liftedAST.statements), true});
         passes.push_back({ConstructorResultRenamer::Detect});
         passes.push_back({LengthCountRenamer::Detect});
         // Assignment-based naming is weakest and runs after source-based naming; a field or global still names a
         // local better than its value's kind.
         passes.push_back({ReverseFieldRenamer::Detect});
         passes.push_back({GlobalAssignmentRenamer::Detect});
+        PatternRenamer::NameComparators(liftedAST.statements);
         ScopeAwareRenamer::Run(liftedAST.statements, passes);
     });
     runRewriterExtensions(Fission::RewriterPhase::AfterNaming);

@@ -374,15 +374,62 @@ print(a, b))LUA");
 }
 
 TEST_CASE("Naming: a require by string path names its local after the path even when captured", "[Decompiler][Naming][Regression]") {
-    const auto out = DecompileOrFail(R"LUA(local Abilities = require("./Bots/Abilities")
-local Economy = require("./Economy")
+    const auto out = DecompileOrFail(R"LUA(local Config = require("./Shared/Config")
+local Util = require("./Util")
 local M = {}
-function M.economy() return Economy end
-print(Abilities, M.economy())
-return M.economy())LUA",
+function M.util() return Util end
+print(Config, M.util())
+return M.util())LUA",
                                      1, 1);
     INFO(out);
-    CHECK(ContainsRegex(out, std::regex(R"(\bAbilities = require\("\./Bots/Abilities"\))")));
-    CHECK(ContainsRegex(out, std::regex(R"(\bEconomy = require\("\./Economy"\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(\bConfig = require\("\./Shared/Config"\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(\bUtil = require\("\./Util"\))")));
     CHECK_FALSE(Contains(out, "captured"));
+}
+
+TEST_CASE("Naming: value and use patterns name what the debug info left unnamed", "[Decompiler][Naming][Regression]") {
+    const std::string source = R"LUA(local M = {}
+M.LIMIT = 3
+M.SCALES = { 2, 4, 8 }
+M.WEIGHTS = { 5, 7 }
+local registry = { get = function(key) return { size = #key } end }
+local entry = registry.get("primary")
+function M.scaled(level)
+    local scale = M.SCALES[level] or 1
+    return scale * M.LIMIT + entry.size
+end
+function M.total()
+    local cap = M.LIMIT
+    local n = 0
+    for _, w in M.WEIGHTS do
+        n += w * cap
+    end
+    return n, cap
+end
+function M.gaps(points, origin)
+    local out = {}
+    for _, p in points do
+        local gap = vector.magnitude(p - origin)
+        table.insert(out, gap)
+    end
+    table.sort(out, function(x, y) return x > y end)
+    return out
+end
+function M.wrap(items)
+    return { items = items }
+end
+return M
+)LUA";
+    const std::string driver = "local m = __integration_subject(); print(m.scaled(2), m.scaled(9), m.total(), "
+                               "table.concat(m.gaps({ vector.create(3, 4, 0), vector.create(0, 1, 0) }, vector.create(0, 0, 0)), ','), #m.wrap({ 1, 2 }).items)";
+    const auto out = DecompileOrFail(source, 1, 1, driver);
+    INFO(out);
+    CHECK(ContainsRegex(out, std::regex(R"(\bmodule = \{)")));
+    CHECK(ContainsRegex(out, std::regex(R"(\bprimary = \w+\.get\("primary"\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(\bscale = module\.SCALES\[)")));
+    CHECK(ContainsRegex(out, std::regex(R"(\blimit = module\.LIMIT\b)")));
+    CHECK(ContainsRegex(out, std::regex(R"(for \w+, weight in module\.WEIGHTS)")));
+    CHECK(ContainsRegex(out, std::regex(R"(\bdistance = vector\.magnitude\()")));
+    CHECK(Contains(out, "function(a, b)"));
+    CHECK(Contains(out, "function module.wrap(items"));
 }

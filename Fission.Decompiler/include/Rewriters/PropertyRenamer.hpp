@@ -47,13 +47,17 @@ class PropertyRenamer {
 
     // (isPropertyRead, decapitalized leaf) for a value expression.
     static std::pair<bool, std::string> PropLeaf(const std::shared_ptr<Expression> &value) {
+        const auto leaf = [](const std::string &key) {
+            const std::string constant = ScopeAwareRenamer::CamelFromConstant(key);
+            return constant.empty() ? Decapitalize(key) : constant;
+        };
         if (auto mem = NodeCast<MemberExpressionNode>(value)) {
             if (auto key = AsLiteral<StringLiteralNode>(mem->key))
-                return {true, Decapitalize(key->value)};
+                return {true, leaf(key->value)};
         }
         if (auto idx = NodeCast<IndexExpressionNode>(value)) {
             if (auto key = AsLiteral<StringLiteralNode>(idx->right))
-                return {true, Decapitalize(key->value)};
+                return {true, leaf(key->value)};
         }
         return {false, ""};
     }

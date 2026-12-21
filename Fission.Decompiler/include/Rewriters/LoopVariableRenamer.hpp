@@ -81,9 +81,12 @@ class LoopVariableRenamer {
     }
 
     // Convention name for generic-for variable `idx` of `numVars`; bumped (v -> v2 ...) until free.
-    static std::string
-    PickGeneric(size_t idx, size_t numVars, bool ipairsIter, const Names &active, const Names &bodyNames, const std::vector<std::string> &picked) {
+    static std::string PickGeneric(
+        size_t idx, size_t numVars, bool ipairsIter, const std::string &element, const Names &active, const Names &bodyNames, const std::vector<std::string> &picked
+    ) {
         std::string base;
+        if (idx == 1 && !element.empty() && !Taken(element, active, bodyNames, picked))
+            return element;
         if (numVars == 1)
             base = "v";
         else if (idx == 0)
@@ -108,6 +111,29 @@ class LoopVariableRenamer {
             return false;
         const auto id = std::static_pointer_cast<IdentifierExpressionNode>(call->callee);
         return id && id->identifier && id->identifier->name == name;
+    }
+
+    // a generic for's value over a plural-named collection takes the singular
+    static std::string ElementOf(const std::shared_ptr<Expression> &generator) {
+        std::shared_ptr<Expression> collection = generator;
+        if (const auto fallback = NodeCast<BinaryExpressionNode>(collection); fallback && fallback->op == "or")
+            collection = fallback->left;
+        if (IsCallTo(collection, "pairs") || IsCallTo(collection, "ipairs")) {
+            const auto call = std::static_pointer_cast<CallExpressionNode>(collection);
+            collection = call->arguments.size() == 1 ? call->arguments[0] : nullptr;
+            if (const auto fallback = NodeCast<BinaryExpressionNode>(collection); fallback && fallback->op == "or")
+                collection = fallback->left;
+        }
+        std::string name;
+        if (const auto member = NodeCast<MemberExpressionNode>(collection)) {
+            if (const auto key = AsLiteral<StringLiteralNode>(member->key))
+                name = key->value;
+        } else if (const auto id = NodeCast<IdentifierExpressionNode>(collection); id && id->identifier && !IsLoopAutoName(id->identifier->name) &&
+                                                                                    !ScopeAwareRenamer::IsCapturedPlaceholder(id->identifier->name))
+            name = id->identifier->name;
+        if (const std::string constant = ScopeAwareRenamer::CamelFromConstant(name); !constant.empty())
+            name = constant;
+        return name.empty() ? "" : ScopeAwareRenamer::Singular(name);
     }
 
     static std::string AutoName(const std::shared_ptr<Expression> &var) {
@@ -205,11 +231,12 @@ class LoopVariableRenamer {
             }
             const bool ipairsIter = IsCallTo(fg->generator, "ipairs");
             const size_t n = fg->loopVariables.size();
+            const std::string element = ElementOf(fg->generator);
             for (size_t idx = 0; idx < n; ++idx) {
                 const std::string from = AutoName(fg->loopVariables[idx]);
                 if (from.empty())
                     continue;
-                if (const std::string to = PickGeneric(idx, n, ipairsIter, active, bodyNames, picked); !to.empty()) {
+                if (const std::string to = PickGeneric(idx, n, ipairsIter, element, active, bodyNames, picked); !to.empty()) {
                     ScopeAwareRenamer::RenameInStatement(fg->loopVariables[idx], from, to);
                     ScopeAwareRenamer::RenameInStatement(fg->body, from, to);
                     picked.push_back(to);
