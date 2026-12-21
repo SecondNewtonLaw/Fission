@@ -2078,8 +2078,21 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     return close->first;
             return static_cast<int32_t>(instrs.size());
         };
-        // a by-reference captured local's values: the captured version, its register's writes until the CLOSEUPVALS ending its scope, and phis of those
-        const auto referenceCapturedVersions = [&](uint8_t reg, int32_t capturedVersion, int32_t captureIndex, size_t capturesEnd) {
+        // a loop header ahead of the capture whose back edge leaves after the close merges a later iteration's cell
+        const auto mergesPastClose = [&](const LiftedInstruction *phi, int32_t captureIndex, int32_t closeIndex) {
+            const int32_t owner = DefinitionBlock(phi);
+            if (owner < 0)
+                return false;
+            const auto &header = analyzedFunction.basicBlocks[owner];
+            if (!header.loopLatch || !header.lpHead || header.lpHead->instructionIndex > captureIndex)
+                return false;
+            const auto *latch = analyzedFunction.basicBlocks[*header.loopLatch].lpTail;
+            return latch && latch->instructionIndex >= closeIndex;
+        };
+        // a by-reference captured local's values: the captured version, its register's writes until the CLOSEUPVALS ending its scope, and phis of
+        // those; `merged` receives the versions the forward phase reached
+        const auto referenceCapturedVersions = [&](uint8_t reg, int32_t capturedVersion, int32_t captureIndex, size_t capturesEnd,
+                                                   boost::unordered_flat_set<int32_t> *merged) {
             const auto &definitions = registerDefinitions(reg);
             const auto closeIndex = cellCloseAfter(reg, static_cast<int32_t>(capturesEnd), captureIndex);
             // a close on a `break` or `continue` path ends the cell only there: a write the capture reaches around every close is the cell's
@@ -2189,17 +2202,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 for (const size_t at : picked)
                     versions.insert(definitions[at].first);
             }
-            // a loop header ahead of the capture whose back edge leaves after the close merges a later iteration's cell
-            const auto pastClose = [&](const LiftedInstruction *phi) {
-                const int32_t owner = DefinitionBlock(phi);
-                if (owner < 0)
-                    return false;
-                const auto &header = analyzedFunction.basicBlocks[owner];
-                if (!header.loopLatch || !header.lpHead || header.lpHead->instructionIndex > captureIndex)
-                    return false;
-                const auto *latch = analyzedFunction.basicBlocks[*header.loopLatch].lpTail;
-                return latch && latch->instructionIndex >= closeIndex;
-            };
+            const auto pastClose = [&](const LiftedInstruction *phi) { return mergesPastClose(phi, captureIndex, closeIndex); };
             const auto &growers = cellGrowers(reg);
             const auto &index = cellIndex(reg);
             boost::unordered_flat_map<uint32_t, bool> pastCloseOf;
@@ -2238,6 +2241,8 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     versions.insert(version).second)
                     wake(index.phisReading, version, at);
             });
+            if (merged)
+                *merged = versions;
             // The values a merged version was built from are the same cell: a repeat's header phi
             // merges the value written before the loop with the writes inside it, so the initial write
             // has to be recognized as part of the captured local too.
@@ -2289,6 +2294,54 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         };
         boost::unordered_flat_map<uint8_t, int32_t> referenceCellClose;
         boost::unordered_flat_map<uint8_t, boost::unordered_flat_set<int32_t>> referenceCellVersions;
+        // per register, the cell its last by-reference capture worked out, and which naming pass recorded all its versions under which name
+        struct HeldCell {
+            bool valid = false;
+            int32_t close = 0, at = 0;
+            boost::unordered_flat_set<int32_t> merged, versions;
+            int pass = -1;
+            std::string name;
+        };
+        std::unordered_map<uint8_t, HeldCell> heldCells;
+        // per register, its phis by the head of the block each merges at
+        std::array<std::optional<std::vector<std::pair<int32_t, uint32_t>>>, 256> phisByHeadCache;
+        const auto phisByHead = [&](uint8_t reg) -> const std::vector<std::pair<int32_t, uint32_t>> & {
+            auto &phis = phisByHeadCache[reg];
+            if (!phis) {
+                phis.emplace();
+                const auto &growers = cellGrowers(reg);
+                for (uint32_t at = 0; at < growers.size(); ++at)
+                    if (growers[at].second->operation == LiftedOperation::PHI)
+                        if (const int32_t owner = DefinitionBlock(growers[at].second); owner >= 0 && analyzedFunction.basicBlocks[owner].lpHead)
+                            phis->emplace_back(analyzedFunction.basicBlocks[owner].lpHead->instructionIndex, at);
+                std::ranges::sort(*phis);
+            }
+            return *phis;
+        };
+        // A later capture in the held cell reaches no version outside it: its seed is in the forward phase's result, a later capture only
+        // drops rules, and the rules it adds are the phis merging between the two captures, none of which feeds the cell from outside it.
+        const auto holdsCapture = [&](const HeldCell &held, uint8_t reg, int32_t version, int32_t captureIndex, int32_t close) {
+            if (!held.valid || held.close != close || held.at >= captureIndex || !held.merged.contains(version))
+                return false;
+            // a write past the close joins only where the capture's reach goes, which differs between the captures
+            if (const auto &ordered = definitionsByPosition(reg); !ordered.empty() && ordered.back().first >= close)
+                return false;
+            const auto &growers = cellGrowers(reg);
+            const auto &phis = phisByHead(reg);
+            for (auto at = std::ranges::lower_bound(phis, std::pair{held.at, uint32_t{0}}); at != phis.end() && at->first < captureIndex; ++at) {
+                const auto &[phiVersion, phi] = growers[at->second];
+                if (!held.versions.contains(phiVersion) && !mergesPastClose(phi, captureIndex, close) &&
+                    std::ranges::any_of(feedTargets(reg, phiVersion), [&](int32_t target) { return held.versions.contains(target); }))
+                    return false;
+            }
+            return true;
+        };
+        // per register, the debug local ranges already named for its by-reference captures, under the name it last set
+        struct LocalSweep {
+            std::string name;
+            boost::unordered_flat_set<size_t> locals;
+        };
+        std::unordered_map<uint8_t, LocalSweep> localSweeps;
         for (size_t i = 0; i < instrs.size(); ++i) {
             Fission::CheckDecompileDeadline();
             const auto &inst = instrs[i];
@@ -2312,24 +2365,44 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     m_capturedRegisters.insert(cap.operands[1].value.reg);
                     const uint8_t reg = static_cast<uint8_t>(cap.operands[1].value.reg);
                     boost::unordered_flat_set<int32_t> capturedVersions;
-                    if (mode == 1) {
-                        capturedVersions = referenceCapturedVersions(reg, cap.operands[1].ssaVersion, cap.instructionIndex, capturesEnd);
-                        if (const auto [first, fresh] = m_firstReferenceCapture.try_emplace(reg, cap.instructionIndex); !fresh)
-                            first->second = (std::min)(first->second, cap.instructionIndex);
+                    // a capture the held cell holds leaves every set its versions go into as the held capture left it
+                    bool held = false;
+                    const int32_t cellClose = mode == 1 ? cellCloseAfter(reg, static_cast<int32_t>(capturesEnd), cap.instructionIndex) : 0;
+                    auto &heldCell = heldCells[reg];
+                    const auto takeVersions = [&] {
+                        capturedVersions = referenceCapturedVersions(reg, cap.operands[1].ssaVersion, cap.instructionIndex, capturesEnd, &heldCell.merged);
+                        heldCell.versions = capturedVersions;
+                        heldCell.valid = true;
+                        heldCell.close = cellClose;
+                        heldCell.at = cap.instructionIndex;
+                        heldCell.pass = -1;
+                        held = false;
                         for (const int32_t version : capturedVersions)
                             m_referenceCapturedValues.insert({reg, version});
+                    };
+                    if (mode == 1) {
+                        if (holdsCapture(heldCell, reg, cap.operands[1].ssaVersion, cap.instructionIndex, cellClose)) {
+                            held = true;
+                            heldCell.at = cap.instructionIndex;
+                        } else {
+                            takeVersions();
+                        }
+                        if (const auto [first, fresh] = m_firstReferenceCapture.try_emplace(reg, cap.instructionIndex); !fresh)
+                            first->second = (std::min)(first->second, cap.instructionIndex);
                         // Versions whose value flows *into* an escaped cell: the first capture's version
                         // and the phi inputs feeding it. Later writes share the cell but are assignments,
                         // and later captures in the same cell only alias the binding the first one opened.
-                        const int32_t cellClose = cellCloseAfter(reg, static_cast<int32_t>(capturesEnd), cap.instructionIndex);
                         const auto currentCell = referenceCellClose.find(reg);
                         // a close on a `break`/`continue` path between two captures ends the cell only on that path:
                         // a capture of a value the open cell already holds aliases it
                         auto &cellVersions = referenceCellVersions[reg];
                         if (currentCell != referenceCellClose.end() &&
                             (currentCell->second == cellClose || cellVersions.contains(cap.operands[1].ssaVersion))) {
-                            cellVersions.insert(capturedVersions.begin(), capturedVersions.end());
+                            if (!held)
+                                cellVersions.insert(capturedVersions.begin(), capturedVersions.end());
                         } else {
+                            if (held)
+                                takeVersions();
                             referenceCellClose[reg] = cellClose;
                             cellVersions = {capturedVersions.begin(), capturedVersions.end()};
                             boost::unordered_flat_set<int32_t> starts{cap.operands[1].ssaVersion};
@@ -2511,27 +2584,37 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             for (int suffix = 2; collidesWithLiveLocal(name) || captureNameOwners.contains(name) || (suffix > 2 && m_globalNames.contains(name)); ++suffix)
                                 name = std::format("{}_{}", base, suffix);
                         }
+                        if (held && (heldCell.pass != 0 || heldCell.name != name))
+                            takeVersions();
                         captureNameOwners.try_emplace(name, ref);
                         captureNameRoots[name].insert(VariableOf(ref));
-                        if (mode == 1)
+                        if (mode == 1 && !held)
                             for (const int32_t version : capturedVersions)
                                 captureNameRoots[name].insert(VariableOf(SSARef{reg, version}));
                         analyzedFunction.ssaOverrides.Set(ref, name);
-                        if (mode == 1)
+                        auto &sweep = localSweeps[reg];
+                        if (sweep.name != name) {
+                            sweep.name = name;
+                            sweep.locals.clear();
+                        }
+                        if (mode == 1 && !held)
                             for (const int32_t version : capturedVersions)
                                 referenceCaptureNames.try_emplace(SSARef{reg, version}, name);
                         // a parameter is one local for the whole body; reads before the capture must agree
                         if (cap.operands[1].value.reg < analyzedFunction.lpLiftedFunction->lpDeserialized->numparams && IsValidLuauIdent(name))
                             analyzedFunction.SetGlobalName(cap.operands[1].value.reg, name);
-                        if (mode == 1)
-                            for (const auto &local : analyzedFunction.lpLiftedFunction->lpDeserialized->locvars)
-                                if (local.reg == cap.operands[1].value.reg && local.startpc <= static_cast<int32_t>(capturesEnd) &&
-                                    cap.instructionIndex < local.endpc)
+                        // a range already named under this name keeps it: only a capture setting another name changes what it holds
+                        if (mode == 1) {
+                            const auto &locals = analyzedFunction.lpLiftedFunction->lpDeserialized->locvars;
+                            for (size_t at = 0; at < locals.size(); ++at)
+                                if (const auto &local = locals[at]; local.reg == cap.operands[1].value.reg && local.startpc <= static_cast<int32_t>(capturesEnd) &&
+                                                                     cap.instructionIndex < local.endpc && sweep.locals.insert(at).second)
                                     for (const auto &[version, definition] : registerDefinitions(static_cast<uint8_t>(local.reg)))
                                         if (local.startpc <= definition->instructionIndex && definition->instructionIndex < local.endpc)
                                             analyzedFunction.ssaOverrides.Set(SSARef{static_cast<uint8_t>(local.reg), version}, name);
+                        }
                         // with no debug range covering it, a later write to the cell would otherwise open a new local
-                        if (mode == 1)
+                        if (mode == 1 && !held)
                             for (const int32_t version : capturedVersions)
                                 if (const auto definition = analyzedFunction.definitionMap.find(SSARef{reg, version});
                                     definition != analyzedFunction.definitionMap.end() && definition->second &&
@@ -2539,7 +2622,17 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                     m_capturedVariableWrites.insert(SSARef{reg, version});
                                     analyzedFunction.ssaOverrides.Emplace(SSARef{reg, version}, name);
                                 }
+                        if (mode == 1) {
+                            heldCell.pass = 0;
+                            heldCell.name = name;
+                        }
+                    } else if (mode == 1 && proto->upvalueNames.size() <= capIdx && reg >= analyzedFunction.lpLiftedFunction->numparams && held &&
+                               heldCell.pass == 1) {
+                        // every version of a held cell already holds the name a capture emplaced, so each emplace here would be a no-op
                     } else if (mode == 1 && proto->upvalueNames.size() <= capIdx && reg >= analyzedFunction.lpLiftedFunction->numparams) {
+                        if (held)
+                            takeVersions();
+                        heldCell.pass = 1;
                         // no debug locals: every value of the captured variable is one local
                         const auto className = m_hasClasses ? HoistedClassName(analyzedFunction, SSARef{reg, cap.operands[1].ssaVersion}) : std::nullopt;
                         // `local f` declared ahead of `function f()`: the closure stored into it names it

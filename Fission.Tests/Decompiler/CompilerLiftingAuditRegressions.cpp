@@ -15,6 +15,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cstdint>
+#include <format>
 #include <string>
 #include <vector>
 
@@ -868,6 +869,23 @@ TEST_CASE("Compiler audit: known loop cleanup stays linear over a long run of sm
     REQUIRE(lifting_semantics_test::CompilesOk(out));
     CHECK(elapsed < 2.5);
     lifting_semantics_test::CheckSameTrace(source, out, 1);
+}
+
+TEST_CASE("Compiler audit: closures capturing one changing local lift linearly", "[Decompiler][CompilerAudit][ASTLifter]") {
+    // every by-reference capture worked out the whole cell again and re-recorded each of its versions, closures x writes
+    std::string source = "local function run(a)\n    local x = 0\n    local t = {}\n";
+    for (int closure = 0; closure < 3000; ++closure)
+        source += std::format("    if a > {0} then x = x + {0} end\n    t[{1}] = function() return x end\n", closure, closure + 1);
+    source += "    return t, x\nend\nlocal t, x = run(700)\nprint(x, t[1](), t[3000]())\n";
+
+    for (const int debug : {1, 2}) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto out = lifting_semantics_test::DecompileOrFail(source, 1, static_cast<DecompilerFlags>(0), debug);
+        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        REQUIRE(lifting_semantics_test::CompilesOk(out));
+        CHECK(elapsed < 3.0);
+        lifting_semantics_test::CheckSameTrace(source, out, 1);
+    }
 }
 
 TEST_CASE("Semantic oracle: prelude output does not mask an equal subject error", "[Decompiler][CompilerAudit][Semantics]") {
