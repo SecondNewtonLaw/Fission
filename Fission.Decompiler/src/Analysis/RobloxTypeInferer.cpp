@@ -173,8 +173,10 @@ std::optional<std::string> RobloxTypeInferer::LibraryFunctionType(const std::str
         return "number";
     }
     if (library == "coroutine") {
-        if (methodName == "create" || methodName == "wrap")
+        if (methodName == "create")
             return "thread";
+        if (methodName == "wrap")
+            return "(...any) -> ...any";
         if (methodName == "resume" || methodName == "isyieldable")
             return "boolean";
         if (methodName == "status")
@@ -235,15 +237,13 @@ RobloxTypeInferer::CallAutoName(const std::string &methodName, const std::vector
 }
 
 std::optional<std::string> RobloxTypeInferer::GlobalFunctionType(const std::string &name, const std::vector<std::shared_ptr<Expression>> &args) {
-    if (name == "assert")
-        return "boolean";
     if (name == "type" || name == "typeof")
         return "string";
     if (name == "tostring")
         return "string";
     if (name == "tonumber")
         return "number";
-    if (name == "rawequal" || name == "rawget")
+    if (name == "rawequal")
         return "boolean";
     if (name == "rawlen")
         return "number";

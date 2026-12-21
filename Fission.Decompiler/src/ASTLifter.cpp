@@ -8068,6 +8068,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 for (size_t k = 0; k < operands.size(); ++k)
                     elements.push_back(LiftSetListElement(inst, k, false));
                 auto target = tableName();
+                target->identifier->bHeldRegister = m_heldRegisterDefs.contains(table);
                 if (prior.empty())
                     statements.push_back(Fission::MakeShared<VariableDeclarationNode>(target, Fission::MakeShared<TableLiteralNode>(elements)));
                 else

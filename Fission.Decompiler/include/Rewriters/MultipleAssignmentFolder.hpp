@@ -193,6 +193,26 @@ class MultipleAssignmentFolder : public ASTRewriter {
         return {};
     }
 
+    // whether `value` reads a field `target` may be
+    static bool StoresOver(const std::shared_ptr<Expression> &target, const std::shared_ptr<Expression> &value) {
+        if (!value)
+            return false;
+        const auto key = [](const std::shared_ptr<Expression> &expression) -> std::shared_ptr<Expression> {
+            if (const auto member = NodeCast<MemberExpressionNode>(expression))
+                return member->key;
+            const auto index = NodeCast<IndexExpressionNode>(expression);
+            return index ? index->right : nullptr;
+        };
+        if (const auto stored = key(target), read = key(value); stored && read) {
+            const auto storedName = AsLiteral<StringLiteralNode>(stored), readName = AsLiteral<StringLiteralNode>(read);
+            if (!storedName || !readName || storedName->value == readName->value)
+                return true;
+        }
+        bool found = false;
+        ForEachSubExpression(value, [&](const std::shared_ptr<Expression> &child) { found = found || StoresOver(target, child); });
+        return found;
+    }
+
     static bool DeclaresName(const std::shared_ptr<Statement> &statement, const std::string &name) {
         if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
             return IsName(declaration->identifier, name) || std::ranges::any_of(declaration->extraIdentifiers, [&](const auto &extra) { return IsName(extra, name); });
@@ -387,6 +407,12 @@ class MultipleAssignmentFolder : public ASTRewriter {
         }
         if (temporaries == 0)
             return resume;
+        // one value held over stores that leave it alone is a local; one of them overwriting what it read makes the swap
+        if (temporaries == 1 && moves.empty()) {
+            const auto held = std::ranges::find(roles, Role::Value) - roles.begin();
+            if (std::ranges::none_of(stores, [&](const auto &store) { return StoresOver(store->left, preps[static_cast<size_t>(held)].value); }))
+                return resume;
+        }
 
         // every slot temporary precedes every value, in store order
         size_t lastSlot = 0, firstValue = preps.size();

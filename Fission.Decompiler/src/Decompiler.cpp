@@ -633,6 +633,36 @@ static std::optional<std::string> CallResultType(const CallExpressionNode &call,
     return type;
 }
 
+static bool IsArithmetic(const std::string &op) { return op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%" || op == "^"; }
+
+// a vector, CFrame or other value whose arithmetic is not on numbers; `depth` keeps a long operator chain linear to type
+static bool HoldsEngineValue(const std::shared_ptr<Expression> &expr, const VariableTypes *scope, int depth = 6) {
+    if (AsLiteral<VectorNode>(expr))
+        return true;
+    if (const auto name = GetSimpleIdentifierName(expr); name && scope)
+        if (const auto found = scope->find(*name); found != scope->end())
+            return std::isupper(static_cast<unsigned char>(found->second[0])) || found->second == "vector";
+    if (const auto unary = NodeCast<UnaryExpressionNode>(expr))
+        return unary->op == "-" && depth > 0 && HoldsEngineValue(unary->operand, scope, depth - 1);
+    if (const auto binary = NodeCast<BinaryExpressionNode>(expr))
+        return depth > 0 && IsArithmetic(binary->op) && (HoldsEngineValue(binary->left, scope, depth - 1) || HoldsEngineValue(binary->right, scope, depth - 1));
+    if (const auto call = NodeCast<CallExpressionNode>(expr))
+        if (const auto callee = LibraryCallee(call->callee)) {
+            if (callee->first == "vector")
+                return callee->second != "magnitude" && callee->second != "dot" && callee->second != "angle";
+            const auto type = RobloxTypeInferer::LibraryFunctionType(callee->first, callee->second);
+            return type && std::isupper(static_cast<unsigned char>((*type)[0]));
+        }
+    // datatype-valued members under the names the engine gives them
+    static const std::unordered_set<std::string_view> members = {
+        "CFrame", "WorldCFrame", "Position", "WorldPosition", "LookVector", "RightVector", "UpVector", "XVector", "YVector", "ZVector", "Unit", "MoveDirection",
+        "AbsolutePosition", "AbsoluteSize", "ViewportSize", "AssemblyLinearVelocity", "AssemblyAngularVelocity"
+    };
+    const auto member = NodeCast<MemberExpressionNode>(expr);
+    const auto key = member ? AsLiteral<StringLiteralNode>(member->key) : nullptr;
+    return key && members.contains(key->value);
+}
+
 static std::optional<std::string> InferExpressionType(
     const std::shared_ptr<Expression> &expr, const VariableTypes *scope = nullptr, const FunctionReturnTypes *returns = nullptr
 ) {
@@ -666,8 +696,8 @@ static std::optional<std::string> InferExpressionType(
             return "boolean";
         if (binary->op == "..")
             return "string";
-        if (binary->op == "+" || binary->op == "-" || binary->op == "*" || binary->op == "/" || binary->op == "//" || binary->op == "%" || binary->op == "^")
-            return "number";
+        if (IsArithmetic(binary->op))
+            return HoldsEngineValue(expr, scope) ? std::nullopt : std::optional<std::string>{"number"};
     }
     if (const auto choice = NodeCast<IfExpressionNode>(expr)) {
         const auto thenType = InferExpressionType(choice->thenExpr, scope, returns);
@@ -907,9 +937,11 @@ static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> 
     }
 
     if (auto binary = NodeCast<BinaryExpressionNode>(expr)) {
-        if (binary->op == "+" || binary->op == "-" || binary->op == "*" || binary->op == "/" || binary->op == "//" || binary->op == "%" || binary->op == "^") {
-            AddIdentifierUseFact(binary->left, names, "number", uses);
-            AddIdentifierUseFact(binary->right, names, "number", uses);
+        if (IsArithmetic(binary->op)) {
+            if (!HoldsEngineValue(expr, nullptr)) {
+                AddIdentifierUseFact(binary->left, names, "number", uses);
+                AddIdentifierUseFact(binary->right, names, "number", uses);
+            }
         } else if (binary->op == "..") {
             AddIdentifierUseFact(binary->left, names, "string", uses);
             AddIdentifierUseFact(binary->right, names, "string", uses);
@@ -1713,7 +1745,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
             PatternRenamer::NameEventHandlers(liftedAST.statements);
         ScopeAwareRenamer::Run(liftedAST.statements, passes);
     });
-    timeRewriter("Call Name Propagation", [&] { PatternRenamer::PropagateCallNames(liftedAST.statements); });
+    timeRewriter("Call Name Propagation", [&] {
+        PatternRenamer::PropagateCallNames(liftedAST.statements);
+        PatternRenamer::NameFromUses(liftedAST.statements);
+    });
     ScopeAwareRenamer::RestoreSplitNames(liftedAST.statements, splitNames);
     runRewriterExtensions(Fission::RewriterPhase::AfterNaming);
     // Fold branch assignments before scope blocks separate declarations from their diamonds.

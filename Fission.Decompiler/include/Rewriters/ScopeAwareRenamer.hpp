@@ -672,9 +672,16 @@ class ScopeAwareRenamer {
                 selfShadowing.insert(unbound.begin(), unbound.end());
             }
 
-            std::unordered_map<std::string, int> leafClaims;
-            for (const auto &[var, leaf] : candidates)
-                leafClaims[leaf]++;
+            // bindings after one name are numbered in declaration order
+            if (std::unordered_set<std::string> leaves; std::ranges::any_of(candidates, [&](const auto &candidate) { return !leaves.insert(candidate.second).second; })) {
+                std::unordered_map<std::string, size_t> order;
+                for (const auto &s : scope)
+                    OrderScopeDecls(s, order);
+                std::ranges::stable_sort(candidates, {}, [&](const auto &candidate) {
+                    const auto at = order.find(candidate.first);
+                    return std::pair(at == order.end() ? 0 : at->second + 1, candidate.first);
+                });
+            }
 
             std::unordered_map<std::string, std::string> rename;
             for (const auto &[var, leaf] : candidates) {
@@ -686,17 +693,21 @@ class ScopeAwareRenamer {
                     continue;
                 if (scopeDecls[var] != 1 || selfShadowing.contains(var))
                     continue;
-                if (leafClaims[leaf] > 1)
+                const auto declared = declaredAt.find(var);
+                const auto taken = [&](const std::string &name) {
+                    return index ? index->Taken(name, here, declared == declaredAt.end() ? 0 : declared->second.first, declared != declaredAt.end() && declared->second.second)
+                                 : usedNames.contains(name);
+                };
+                std::string name = leaf;
+                for (int number = 2; number <= kNumberedNames && taken(name); ++number)
+                    name = leaf + (std::isdigit(static_cast<unsigned char>(leaf.back())) ? "_" : "") + std::to_string(number);
+                if (taken(name))
                     continue;
-                if (const auto declared = declaredAt.find(var);
-                    index ? index->Taken(leaf, here, declared == declaredAt.end() ? 0 : declared->second.first, declared != declaredAt.end() && declared->second.second)
-                          : usedNames.contains(leaf))
-                    continue;
-                rename[var] = leaf;
+                rename[var] = name;
                 if (index)
-                    index->Claim(leaf, here);
+                    index->Claim(name, here);
                 else
-                    usedNames.insert(leaf); // claim it so later scopes don't reuse
+                    usedNames.insert(name); // claim it so later scopes don't reuse
             }
             if (!rename.empty()) {
                 std::unordered_set<std::string> shadowed;
@@ -921,6 +932,24 @@ class ScopeAwareRenamer {
             out.push_back(std::static_pointer_cast<FunctionDeclarationNode>(expr)); // a new scope; do NOT descend (recursion handles it)
         else if (expr)
             ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectNestedFunctionsExpr(child, out); });
+    }
+
+    static constexpr int kNumberedNames = 64;
+
+    // numbers what a scope's statements declare, blocks inside included, in source order
+    static void OrderScopeDecls(const std::shared_ptr<Statement> &stmt, std::unordered_map<std::string, size_t> &order) {
+        if (!stmt)
+            return;
+        const auto number = [&](const std::shared_ptr<Expression> &binding) {
+            if (const auto id = NodeCast<IdentifierExpressionNode>(binding); id && id->identifier)
+                order.try_emplace(id->identifier->name, order.size());
+        };
+        ForEachDeclarationTarget(stmt, [&](const IdentifierExpressionNode &id) { order.try_emplace(id.identifier->name, order.size()); });
+        ForEachLoopBinding(stmt, number);
+        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &inner : body)
+                OrderScopeDecls(inner, order);
+        });
     }
 
     static void CountScopeDecls(const std::shared_ptr<Statement> &stmt, std::unordered_map<std::string, int> &out) {

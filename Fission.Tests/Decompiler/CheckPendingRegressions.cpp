@@ -1105,6 +1105,166 @@ TEST_CASE("An inferred type does not keep the temporary of a swap", "[Decompiler
     CHECK(std::regex_search(output, std::regex(R"((\w+), (\w+), (\w+) = \3, \1, \2\n)")));
     CheckTraceWith(source, 1, 0, flags);
 }
+static constexpr auto kNamingFlags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes | DecompilerFlags::OmitFissionComments;
+
+TEST_CASE("A name two locals share is numbered in declaration order", "[Decompiler][Naming]") {
+    const std::string source = R"LUA(
+local a, b = ...
+local first = a.speed
+local second = b.speed
+a.go()
+b.go()
+print(first, second, first + second)
+)LUA";
+    const auto output = DecompileWith(source, 1, 0, kNamingFlags);
+    INFO(output);
+    CHECK(output.find("speed = ") < output.find("speed2 = "));
+    CHECK(output.find("speed + speed2") != std::string::npos);
+}
+
+TEST_CASE("A class's functions on an instance become methods on self", "[Decompiler][Naming][ClassMethods]") {
+    const std::string source = R"LUA(
+local Counter = {}
+Counter.__index = Counter
+function Counter.new(start)
+    local object = setmetatable({}, Counter)
+    object.total = start
+    return object
+end
+function Counter.add(object, amount)
+    object.total = object.total + amount
+    return object
+end
+function Counter.describe(label)
+    return "counter " .. label
+end
+local c = Counter.new(2)
+print(c:add(3).total, Counter.describe("x"))
+return Counter
+)LUA";
+    const auto output = DecompileWith(source, 1, 0, kNamingFlags);
+    INFO(output);
+    CHECK(output.find(":add(") != std::string::npos);
+    CHECK(output.find("self.total") != std::string::npos);
+    CHECK(output.find("return self") != std::string::npos);
+    // nothing ties the parameter to an instance
+    CHECK(output.find(":describe(") == std::string::npos);
+    CheckTraceWith(source, 1, 0, kNamingFlags);
+}
+
+TEST_CASE("A named local keeps the list the register shows it held", "[Decompiler][Inlining][Naming]") {
+    const std::string source = R"LUA(
+local M = {}
+function M.join(r)
+    local out = { tostring(r.id), tostring(r.name) }
+    return table.concat(out, ",")
+end
+function M.direct(r)
+    return table.concat({ tostring(r.id), tostring(r.name) }, ";")
+end
+return M
+)LUA";
+    const auto output = DecompileWith(source, 1, 0, kNamingFlags);
+    INFO(output);
+    CHECK(output.find("table.concat(parts, \",\")") != std::string::npos);
+    CHECK(output.find("table.concat({ tostring(") != std::string::npos);
+}
+
+TEST_CASE("Independent stores of one value stay separate statements", "[Decompiler][MultipleAssignment]") {
+    const std::string source = R"LUA(
+local folder, part = ...
+local held = folder.Name
+part.Parent = folder
+part.Label = held
+print(part)
+)LUA";
+    const auto output = DecompileWith(source, 1, 1, kNamingFlags);
+    INFO(output);
+    CHECK(output.find(".Parent = ") != std::string::npos);
+    CHECK(output.find(".Label = ") != std::string::npos);
+    CHECK(output.find(".Parent, ") == std::string::npos);
+}
+
+TEST_CASE("Locals and parameters take the role the program gives them", "[Decompiler][Naming]") {
+    const std::string source = R"LUA(
+local signal, list, wanted = ...
+local held = signal:Connect(print)
+local at = table.find(list, wanted)
+if at then
+    table.remove(list, at)
+end
+local begun = os.clock()
+local function each(run)
+    for _ = 1, 3 do
+        run()
+    end
+end
+each(function() print(list) end)
+each(function() print(wanted) end)
+print(os.clock() - begun)
+local function pressed(event)
+    print(event.UserInputType, event.Position)
+    return event.UserInputType == wanted
+end
+signal:Connect(pressed)
+held:Disconnect()
+if game:GetService("RunService"):IsServer() then
+    print(held)
+end
+)LUA";
+    const auto output = DecompileWith(source, 1, 0, kNamingFlags);
+    INFO(output);
+    CHECK(output.find("connection:Disconnect()") != std::string::npos);
+    CHECK(std::regex_search(output, std::regex(R"(table\.remove\(\w+, index\))")));
+    CHECK(output.find("os.clock() - startTime") != std::string::npos);
+    CHECK(output.find("callback()") != std::string::npos);
+    CHECK(output.find("input.UserInputType") != std::string::npos);
+}
+
+TEST_CASE("A role two uses disagree on names nothing", "[Decompiler][Naming]") {
+    const std::string source = R"LUA(
+local function odd(value)
+    print(value.KeyCode)
+    value:Disconnect()
+end
+odd(...)
+odd(nil)
+)LUA";
+    const auto output = DecompileWith(source, 1, 0, kNamingFlags);
+    INFO(output);
+    CHECK(output.find("connection") == std::string::npos);
+    CHECK(output.find("input") == std::string::npos);
+}
+
+TEST_CASE("Arithmetic on vectors and frames is not typed as a number", "[Decompiler][Types]") {
+    const std::string source = R"LUA(
+local part, scale = ...
+local turned = part.CFrame * CFrame.Angles(0, scale, 0)
+local offset = Vector3.new(1, 2, 3) * scale
+local plain = scale * 2
+print(turned, offset, plain)
+print(turned, offset, plain)
+)LUA";
+    const auto output = DecompileWith(source, 1, 0, kNamingFlags);
+    INFO(output);
+    CHECK_FALSE(std::regex_search(output, std::regex(R"(: number = [^\n]*(CFrame|Vector3))")));
+    CHECK(std::regex_search(output, std::regex(R"(: number = \w+ \* 2)")));
+}
+
+TEST_CASE("A checked or raw read keeps the type of the value it returns", "[Decompiler][Types]") {
+    const std::string source = R"LUA(
+local input = ...
+local checked = assert(input)
+local raw = rawget(checked, "k")
+local step = coroutine.wrap(print)
+print(checked, raw, step, checked, raw, step)
+)LUA";
+    const auto output = DecompileWith(source, 1, 0, kNamingFlags);
+    INFO(output);
+    CHECK_FALSE(std::regex_search(output, std::regex(R"(: boolean = (assert|rawget))")));
+    CHECK(output.find(": thread = coroutine.wrap") == std::string::npos);
+}
+
 TEST_CASE("Blank lines set off runs of calls and compound statements", "[Decompiler][CheckPending][SourceGen]") {
     const std::string source = "local function f(a)\n    a.x = 1\n    a.y = 2\n    print(a.x)\n    print(a.y)\n    if a.x > 0 then\n        print(\"pos\")\n"
                                "    end\n    a.z = 3\n    return a\nend\nreturn f";

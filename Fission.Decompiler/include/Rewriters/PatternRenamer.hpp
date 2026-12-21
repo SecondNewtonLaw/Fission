@@ -43,6 +43,11 @@ class PatternRenamer {
                     candidates.emplace_back(name, std::move(named));
         if (chunk)
             ModuleTable(scope, sources, candidates);
+        for (const auto &statement : scope)
+            if (const auto expression = NodeCast<ExpressionStatementNode>(statement))
+                if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && !call->bIsLocalDeclaration && IsInstanceCall(*call))
+                    if (const auto id = NodeCast<IdentifierExpressionNode>(call->arguments[0]); id && id->identifier && IsAutoName(id->identifier->name))
+                        candidates.emplace_back(id->identifier->name, "self");
         FieldParameters(scope, candidates);
         return candidates;
     }
@@ -152,8 +157,163 @@ class PatternRenamer {
         }
     }
 
+    // a local or parameter nothing else named takes the name of what the program does with it, where every telling use agrees
+    static void NameFromUses(Statements &root) {
+        std::unordered_map<const Statements *, ScopeUses> scopes;
+        std::vector<std::pair<const FunctionDeclarationNode *, ScopeUses *>> functions{{nullptr, &scopes[&root]}};
+        const auto use = [&](const std::shared_ptr<Expression> &node) -> NameUse * {
+            const auto id = NodeCast<IdentifierExpressionNode>(node);
+            if (!id || !id->identifier || (!IsAutoName(id->identifier->name) && !IsArgName(id->identifier->name)))
+                return nullptr;
+            const std::string &name = id->identifier->name;
+            size_t binder = functions.size() - 1;
+            while (binder > 0 && functions[binder].first->capturedNames.contains(name))
+                --binder;
+            ScopeUses &scope = *functions[binder].second;
+            const auto [entry, fresh] = scope.uses.try_emplace(name);
+            if (fresh)
+                scope.order.push_back(name);
+            return &entry->second;
+        };
+        std::vector<std::pair<const NameUse *, NameUse *>> differences;
+        const auto tell = [&](const std::shared_ptr<Expression> &node, std::string_view leaf) {
+            if (NameUse *found = use(node))
+                found->Tell(leaf);
+        };
+        // std::function: Linux clang 18 crashes in codegen on capturing deducing-this lambdas
+        std::function<void(const std::shared_ptr<Statement> &)> statement;
+        std::function<void(const std::shared_ptr<Expression> &)> expression = [&](const std::shared_ptr<Expression> &node) {
+            if (!node)
+                return;
+            if (const auto function = NodeCast<FunctionDeclarationNode>(node)) {
+                if (function->lpFunctionBody) {
+                    functions.emplace_back(function.get(), &scopes[&function->lpFunctionBody->body]);
+                    for (const auto &inner : function->lpFunctionBody->body)
+                        statement(inner);
+                    functions.pop_back();
+                }
+                return;
+            }
+            if (const auto method = NodeCast<NameCallExpressionNode>(node)) {
+                if (const auto name = NodeCast<IdentifierExpressionNode>(method->callWhat); name && name->identifier && name->identifier->name == "Disconnect")
+                    tell(method->calledOn, "connection");
+            } else if (const auto call = NodeCast<CallExpressionNode>(node)) {
+                if (const auto id = NodeCast<IdentifierExpressionNode>(call->callee); id && id->identifier && IsArgName(id->identifier->name))
+                    tell(call->callee, "callback");
+                else if (const std::string function = LibraryFunction(call->callee); !function.empty())
+                    for (const auto &[library, at, count, leaf] : kArgumentNames)
+                        if (function == library && call->arguments.size() == count)
+                            tell(call->arguments[at], leaf);
+            } else if (const auto member = NodeCast<MemberExpressionNode>(node)) {
+                if (const std::string *key = KeyOf(member->key); key && (*key == "UserInputType" || *key == "UserInputState" || *key == "KeyCode"))
+                    tell(member->table, "input");
+            } else if (const auto binary = NodeCast<BinaryExpressionNode>(node); binary && binary->op == "-") {
+                if (NameUse *from = use(binary->right)) {
+                    if (IsClockReading(binary->left))
+                        from->elapsedFrom = true;
+                    else if (const NameUse *to = use(binary->left))
+                        differences.emplace_back(to, from);
+                }
+            }
+            ForEachSubExpression(node, expression);
+        };
+        statement = [&](const std::shared_ptr<Statement> &node) {
+            if (const auto declaration = NodeCast<VariableDeclarationNode>(node); declaration && IsClockReading(declaration->value)) {
+                if (NameUse *found = use(declaration->identifier))
+                    found->clock = true;
+            } else if (const auto assignment = NodeCast<AssignmentStatementNode>(node)) {
+                if (NameUse *found = use(assignment->left))
+                    found->rewritten = true;
+            } else if (const auto held = NodeCast<ExpressionStatementNode>(node); held && IsClockReading(held->expression)) {
+                const auto &rets = NodeCast<CallExpressionNode>(held->expression) ? NodeCast<CallExpressionNode>(held->expression)->rets
+                                                                                 : NodeCast<NameCallExpressionNode>(held->expression)->rets;
+                if (NameUse *found = rets.size() == 1 ? use(rets[0]) : nullptr)
+                    found->clock = true;
+            }
+            ScopeAwareRenamer::ForEachPart(node, statement, expression);
+        };
+        for (const auto &node : root)
+            statement(node);
+        for (const auto &[to, from] : differences)
+            from->elapsedFrom |= to->clock && from->clock;
+        std::unordered_map<const Statements *, Candidates> candidates;
+        for (const auto &[scope, uses] : scopes)
+            for (const auto &name : uses.order)
+                if (std::string leaf{uses.uses.at(name).Leaf()}; !leaf.empty())
+                    candidates[scope].emplace_back(name, std::move(leaf));
+        if (!candidates.empty())
+            ScopeAwareRenamer::Run(root, [&candidates](const Statements &scope) {
+                const auto found = candidates.find(&scope);
+                return found == candidates.end() ? Candidates{} : found->second;
+            }, true);
+    }
+
   private:
     static constexpr int kCallNameRounds = 8;
+
+    struct NameUse {
+        std::string_view leaf;
+        bool disagree = false;
+        bool clock = false, elapsedFrom = false, rewritten = false;
+
+        void Tell(std::string_view told) {
+            disagree |= !leaf.empty() && leaf != told;
+            leaf = told;
+        }
+        std::string_view Leaf() const {
+            if (disagree || !leaf.empty())
+                return disagree ? std::string_view{} : leaf;
+            if (elapsedFrom)
+                return rewritten ? "lastTime" : "startTime";
+            return clock && !rewritten ? "now" : std::string_view{};
+        }
+    };
+    struct ScopeUses {
+        std::vector<std::string> order;
+        std::unordered_map<std::string, NameUse> uses;
+    };
+
+    // what a library function's parameter is, by position and argument count
+    struct ArgumentRole {
+        std::string_view function;
+        size_t at, count;
+        std::string_view leaf;
+    };
+    static constexpr ArgumentRole kArgumentNames[] = {
+        {"table.remove", 1, 2, "index"},     {"table.concat", 0, 1, "parts"},    {"table.concat", 0, 2, "parts"},  {"table.unpack", 0, 1, "args"},
+        {"unpack", 0, 1, "args"},            {"task.cancel", 0, 1, "thread"},    {"coroutine.close", 0, 1, "thread"}, {"coroutine.status", 0, 1, "thread"},
+        {"coroutine.resume", 0, 1, "thread"},
+    };
+
+    // `f` for a global, `library.f` for a library's member
+    static std::string LibraryFunction(const std::shared_ptr<Expression> &callee) {
+        if (const auto id = NodeCast<IdentifierExpressionNode>(callee))
+            return id->identifier && id->identifier->bIsGlobal ? id->identifier->name : "";
+        const auto member = NodeCast<MemberExpressionNode>(callee);
+        const auto library = member ? NodeCast<IdentifierExpressionNode>(member->table) : nullptr;
+        const std::string *key = library && library->identifier && library->identifier->bIsGlobal ? KeyOf(member->key) : nullptr;
+        return key ? library->identifier->name + "." + *key : "";
+    }
+
+    static bool IsClockReading(const std::shared_ptr<Expression> &node) {
+        if (const auto call = NodeCast<CallExpressionNode>(node)) {
+            const std::string function = call->arguments.empty() ? LibraryFunction(call->callee) : "";
+            return function == "os.clock" || function == "os.time" || function == "tick" || function == "time";
+        }
+        const auto method = NodeCast<NameCallExpressionNode>(node);
+        const auto name = method && method->arguments.empty() ? NodeCast<IdentifierExpressionNode>(method->callWhat) : nullptr;
+        return name && name->identifier && name->identifier->name == "GetServerTimeNow";
+    }
+
+    // what a library function returns
+    static std::string ResultName(const std::shared_ptr<Expression> &callee) {
+        static const std::unordered_map<std::string_view, std::string_view> kResults = {
+            {"table.find", "index"},        {"table.clone", "copy"},  {"table.pack", "packed"},  {"coroutine.running", "thread"}, {"coroutine.create", "thread"},
+            {"task.spawn", "thread"},       {"task.defer", "thread"}, {"task.delay", "thread"},  {"debug.traceback", "trace"},    {"getmetatable", "metatable"},
+        };
+        const auto found = kResults.find(LibraryFunction(callee));
+        return found == kResults.end() ? "" : std::string{found->second};
+    }
 
     // the function a call reaches, and its parameter index less the argument's
     struct CallTarget {
@@ -517,6 +677,13 @@ class PatternRenamer {
         return ScopeAwareRenamer::Singular(name);
     }
 
+    // `setmetatable(t, Class)`: what a class's constructors call its instance
+    static bool IsInstanceCall(const CallExpressionNode &call) {
+        const auto callee = NodeCast<IdentifierExpressionNode>(call.callee);
+        return callee && callee->identifier && callee->identifier->bIsGlobal && callee->identifier->name == "setmetatable" && call.arguments.size() == 2 &&
+               NodeCast<IdentifierExpressionNode>(call.arguments[1]);
+    }
+
     static std::string FromValue(const std::shared_ptr<Expression> &value) {
         // `get`/`Get` with one literal key names the result after the key
         const auto lookupLiteral = [](const std::vector<std::shared_ptr<Expression>> &arguments) -> std::string {
@@ -526,12 +693,14 @@ class PatternRenamer {
             return literal && ScopeAwareRenamer::IsBareIdentifier(literal->value) ? ScopeAwareRenamer::LowerFirst(literal->value) : "";
         };
         if (const auto call = NodeCast<CallExpressionNode>(value)) {
+            if (IsInstanceCall(*call))
+                return "self";
             if (const auto member = NodeCast<MemberExpressionNode>(call->callee); member && (Key(member->key) == "get" || Key(member->key) == "Get"))
                 return lookupLiteral(call->arguments);
             // the magnitude of a difference is a distance
             if (IsMember(call->callee, "vector", "magnitude") && call->arguments.size() == 1 && IsDifference(call->arguments[0]))
                 return "distance";
-            return "";
+            return ResultName(call->callee);
         }
         if (const auto method = NodeCast<NameCallExpressionNode>(value)) {
             const auto name = NodeCast<IdentifierExpressionNode>(method->callWhat);
@@ -545,6 +714,11 @@ class PatternRenamer {
             // an event's Wait returns what the event passes its handlers
             if (const auto parameters = signal && name->identifier->name == "Wait" ? EventParameters(Key(signal->key)) : nullptr)
                 return std::string{parameters->front()};
+            // a question asked without arguments names its answer
+            for (const std::string_view question : {"Is", "Has"})
+                if (const std::string &asked = name->identifier->name; method->arguments.empty() && asked.size() > question.size() && asked.starts_with(question) &&
+                                                                       std::isupper(static_cast<unsigned char>(asked[question.size()])))
+                    return ScopeAwareRenamer::LowerFirst(asked);
             return "";
         }
         if (const auto member = NodeCast<MemberExpressionNode>(value); member && Key(member->key) == "Magnitude" && IsDifference(member->table))

@@ -69,6 +69,17 @@ class ClassMethodRewriter : public ASTRewriter {
         // are nulled out and filtered at the end.
         std::vector<bool> removed(stmts.size(), false);
         std::optional<std::vector<size_t>> bindingSites;
+        const auto findSource = [&](size_t before, const std::string &name) {
+            if (!bindingSites) {
+                bindingSites.emplace();
+                for (size_t j = 0; j < stmts.size(); ++j)
+                    if (stmts[j] && (stmts[j]->nodeKind == ASTNodeKind::FunctionDeclarationNode || stmts[j]->nodeKind == ASTNodeKind::VariableDeclaration ||
+                                     stmts[j]->nodeKind == ASTNodeKind::AssignmentStatement || stmts[j]->nodeKind == ASTNodeKind::CompoundAssignment))
+                        bindingSites->push_back(j);
+            }
+            return FindClosureSource(stmts, removed, *bindingSites, before, name);
+        };
+        const auto receivers = InstanceMethods(stmts, classes, moduleTables, findSource);
         // name -> statements mentioning it: a superset of those that can stop a read scan
         std::unordered_map<std::string, std::vector<size_t>> mentionIndex;
         bool mentionIndexBuilt = false;
@@ -112,19 +123,12 @@ class ClassMethodRewriter : public ASTRewriter {
                 fn = direct;
             } else if (auto rhsId = NodeCast<IdentifierExpressionNode>(asn->right); rhsId && rhsId->identifier) {
                 sourceName = rhsId->identifier->name;
-                if (!bindingSites) {
-                    bindingSites.emplace();
-                    for (size_t j = 0; j < stmts.size(); ++j)
-                        if (stmts[j] && (stmts[j]->nodeKind == ASTNodeKind::FunctionDeclarationNode || stmts[j]->nodeKind == ASTNodeKind::VariableDeclaration ||
-                                         stmts[j]->nodeKind == ASTNodeKind::AssignmentStatement || stmts[j]->nodeKind == ASTNodeKind::CompoundAssignment))
-                            bindingSites->push_back(j);
-                }
                 if (!mentionIndexBuilt) {
                     mentionIndexBuilt = true;
                     for (size_t j = 0; j < stmts.size(); ++j)
                         IndexStatementMentions(mentionIndex, j, stmts[j]);
                 }
-                auto found = FindClosureSource(stmts, removed, *bindingSites, i, sourceName);
+                auto found = findSource(i, sourceName);
                 if (!found.has_value())
                     continue;
                 sourceIndex = found->first;
@@ -169,7 +173,7 @@ class ClassMethodRewriter : public ASTRewriter {
                     firstArgName = "self";
                 // on a class table an unread first parameter is a receiver the method ignores
                 const bool ignoredReceiver = isClass && !BlockReadsIdentifier(fn->lpFunctionBody, firstArgName);
-                const bool receiver = firstArgName == "self" ||
+                const bool receiver = firstArgName == "self" || receivers.contains(fn.get()) ||
                                       (m_methodCalls.contains(tblId->identifier->name + ":" + keyStr->value) &&
                                        (ignoredReceiver || FirstParamIsReceiver(fn->lpFunctionBody, firstArgName)));
                 if (!firstArgName.empty() && receiver && ColonConversionIsSafe(fn, firstArgName))
@@ -223,6 +227,155 @@ class ClassMethodRewriter : public ASTRewriter {
     }
 
   private:
+    // how one function body uses names as tables
+    struct TableUse {
+        std::unordered_map<std::string, std::unordered_set<std::string>> read, written, called; // by table name, the keys
+        std::vector<std::pair<std::shared_ptr<Expression>, std::string>> instances;             // setmetatable(value, name)
+    };
+
+    static std::string NameOf(const std::shared_ptr<Expression> &expression) {
+        const auto id = NodeCast<IdentifierExpressionNode>(expression);
+        return id && id->identifier ? id->identifier->name : std::string{};
+    }
+
+    static std::optional<std::pair<std::string, std::string>> NamedField(const std::shared_ptr<Expression> &expression) {
+        const auto member = NodeCast<MemberExpressionNode>(expression);
+        const auto key = member ? AsLiteral<StringLiteralNode>(member->key) : nullptr;
+        std::string table = key ? NameOf(member->table) : std::string{};
+        if (table.empty())
+            return std::nullopt;
+        return std::pair(std::move(table), key->value);
+    }
+
+    static void AddFields(const std::shared_ptr<Expression> &value, std::unordered_set<std::string> &keys) {
+        if (const auto table = AsLiteral<TableLiteralNode>(value))
+            for (const auto &element : table->expressions)
+                if (const auto field = NodeCast<BinaryExpressionNode>(element); field && field->op == "=")
+                    if (const std::string key = NameOf(field->left); !key.empty())
+                        keys.insert(key);
+    }
+
+    static void CollectTableUse(const std::shared_ptr<Expression> &expression, TableUse &use) {
+        if (!expression)
+            return;
+        if (const auto function = NodeCast<FunctionDeclarationNode>(expression)) {
+            if (function->lpFunctionBody)
+                for (const auto &statement : function->lpFunctionBody->body)
+                    CollectTableUse(statement, use);
+            return;
+        }
+        if (const auto field = NamedField(expression))
+            use.read[field->first].insert(field->second);
+        if (const auto call = NodeCast<NameCallExpressionNode>(expression))
+            if (const std::string table = NameOf(call->calledOn), key = NameOf(call->callWhat); !table.empty() && !key.empty())
+                use.called[table].insert(key);
+        if (const auto call = NodeCast<CallExpressionNode>(expression); call && call->arguments.size() == 2 && NameOf(call->callee) == "setmetatable")
+            if (const std::string metatable = NameOf(call->arguments[1]); !metatable.empty()) {
+                use.instances.emplace_back(call->arguments[0], metatable);
+                for (const auto &result : call->rets)
+                    use.instances.emplace_back(result, metatable);
+            }
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectTableUse(child, use); });
+    }
+
+    static void CollectTableUse(const std::shared_ptr<Statement> &statement, TableUse &use) {
+        if (!statement)
+            return;
+        if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
+            CollectTableUse(std::static_pointer_cast<Expression>(function), use);
+            return;
+        }
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
+            if (const std::string name = NameOf(declaration->identifier); !name.empty()) {
+                AddFields(declaration->value, use.written[name]);
+                NoteInstance(declaration->value, declaration->identifier, use);
+            }
+        } else if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
+            if (const auto field = NamedField(assignment->left))
+                use.written[field->first].insert(field->second);
+            else
+                NoteInstance(assignment->right, assignment->left, use);
+        }
+        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { CollectTableUse(expression, use); });
+        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &child : body)
+                CollectTableUse(child, use);
+        });
+    }
+
+    static void NoteInstance(const std::shared_ptr<Expression> &value, const std::shared_ptr<Expression> &target, TableUse &use) {
+        if (const auto call = NodeCast<CallExpressionNode>(value); call && call->arguments.size() == 2 && NameOf(call->callee) == "setmetatable")
+            if (const std::string metatable = NameOf(call->arguments[1]); !metatable.empty())
+                use.instances.emplace_back(target, metatable);
+    }
+
+    // the functions stored on a class or module table whose first parameter is an instance of it: they touch a key only its
+    // instances have (a field its constructors or other methods set, or one of its functions)
+    template <typename FindSource>
+    static std::unordered_set<const FunctionDeclarationNode *> InstanceMethods(
+        const std::vector<std::shared_ptr<Statement>> &stmts, const std::unordered_set<std::string> &classes, const std::unordered_set<std::string> &moduleTables,
+        FindSource &&findSource
+    ) {
+        struct Method {
+            std::shared_ptr<FunctionDeclarationNode> function;
+            std::string table, key, receiver;
+            TableUse use;
+            bool constructs = false, isMethod = false;
+        };
+        std::vector<Method> methods;
+        for (size_t index = 0; index < stmts.size(); ++index) {
+            const auto assignment = NodeCast<AssignmentStatementNode>(stmts[index]);
+            const auto field = assignment ? NamedField(assignment->left) : std::nullopt;
+            if (!field || (!classes.contains(field->first) && !moduleTables.contains(field->first)))
+                continue;
+            auto function = NodeCast<FunctionDeclarationNode>(assignment->right);
+            if (const std::string name = NameOf(assignment->right); !function && !name.empty())
+                if (const auto found = findSource(index, name))
+                    function = found->second;
+            if (function && function->lpFunctionBody)
+                methods.push_back({function, field->first, field->second, function->argumentCount > 0 ? ExtractArgName(function->argumentsNames, 0) : std::string{}, {}});
+        }
+        std::unordered_set<const FunctionDeclarationNode *> found;
+        if (methods.empty())
+            return found;
+        std::unordered_map<std::string, std::unordered_set<std::string>> functions, fields;
+        for (auto &method : methods) {
+            functions[method.table].insert(method.key);
+            for (const auto &statement : method.function->lpFunctionBody->body)
+                CollectTableUse(statement, method.use);
+            for (const auto &[instance, metatable] : method.use.instances) {
+                method.constructs = method.constructs || metatable == method.table;
+                auto &keys = fields[metatable];
+                AddFields(instance, keys);
+                if (const auto written = method.use.written.find(NameOf(instance)); written != method.use.written.end())
+                    keys.insert(written->second.begin(), written->second.end());
+            }
+        }
+        const auto touches = [](const auto &uses, const std::string &receiver, const std::unordered_set<std::string> &keys) {
+            const auto of = uses.find(receiver);
+            return of != uses.end() && std::ranges::any_of(of->second, [&](const std::string &key) { return keys.contains(key); });
+        };
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (auto &method : methods) {
+                if (method.isMethod || method.constructs || method.receiver.empty())
+                    continue;
+                const auto &own = functions[method.table];
+                auto &instance = fields[method.table];
+                method.isMethod = touches(method.use.called, method.receiver, own) ||
+                                  (classes.contains(method.table) && (touches(method.use.read, method.receiver, instance) || touches(method.use.written, method.receiver, instance) ||
+                                                                      touches(method.use.called, method.receiver, instance)));
+                if (!method.isMethod)
+                    continue;
+                changed = true;
+                found.insert(method.function.get());
+                if (const auto written = method.use.written.find(method.receiver); written != method.use.written.end())
+                    instance.insert(written->second.begin(), written->second.end());
+            }
+        }
+        return found;
+    }
+
     static void CollectClassesFromStatement(const std::shared_ptr<Statement> &stmt, std::unordered_set<std::string> &out) {
         if (!stmt)
             return;
