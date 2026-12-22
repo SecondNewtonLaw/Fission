@@ -735,3 +735,112 @@ TEST_CASE("SSA: multret call frame lookup stays fast without an adjacent produce
     CHECK(total == kCalls);
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
 }
+
+namespace {
+    // `if <first> then x = 10 else x = "b" end; if <second> then return x + 1 else return x .. "x" end`, with x two locals in one
+    // register and every value relayed through scratch ones. The tests emit a jump taken when they fail.
+    template <typename Test> std::string TwoLocalsInOneRegister(bool guardNaN, Test &&first, Test &&second) {
+        Luau::BytecodeBuilder builder;
+        const auto text = [&](const char *value) { return builder.addConstantString({value, std::strlen(value)}); };
+        const auto patch = [&](size_t jump) { REQUIRE(builder.patchJumpD(jump, builder.emitLabel())); };
+        const auto relay = [&](uint8_t to) {
+            for (uint8_t from = 9; from > 5; --from)
+                builder.emitABC(LOP_MOVE, from - 1, from, 0);
+            builder.emitABC(LOP_MOVE, to, 5, 0);
+        };
+        const auto main = builder.beginFunction(0, false);
+        builder.emitABC(LOP_GETGLOBAL, 9, 0, 0);
+        builder.emitAux(static_cast<uint32_t>(text("input")));
+        relay(0);
+        if (guardNaN) {
+            const size_t ordinary = builder.emitLabel();
+            builder.emitAD(LOP_JUMPIFEQ, 0, 0);
+            builder.emitAux(0);
+            builder.emitABC(LOP_RETURN, 0, 2, 0);
+            patch(ordinary);
+        }
+        const size_t otherwise = first(builder);
+        builder.emitAD(LOP_LOADN, 9, 10);
+        relay(2);
+        const size_t joined = builder.emitLabel();
+        builder.emitAD(LOP_JUMP, 0, 0);
+        patch(otherwise);
+        builder.emitAD(LOP_LOADK, 9, static_cast<int16_t>(text("b")));
+        relay(2);
+        patch(joined);
+        const size_t appended = second(builder);
+        builder.emitABC(LOP_ADDK, 3, 2, static_cast<uint8_t>(builder.addConstantNumber(1)));
+        builder.emitABC(LOP_RETURN, 3, 2, 0);
+        patch(appended);
+        builder.emitABC(LOP_MOVE, 4, 2, 0);
+        builder.emitAD(LOP_LOADK, 5, static_cast<int16_t>(text("x")));
+        builder.emitABC(LOP_CONCAT, 3, 4, 5);
+        builder.emitABC(LOP_RETURN, 3, 2, 0);
+        builder.endFunction(11, 0);
+        builder.setMainFunction(main);
+        builder.finalize();
+        return builder.getBytecode();
+    }
+
+    using EmitTest = size_t (*)(Luau::BytecodeBuilder &);
+
+    size_t JumpUnlessAboveThree(Luau::BytecodeBuilder &builder, uint8_t value, bool complemented) {
+        builder.emitAD(LOP_LOADN, 1, 3);
+        const size_t jump = builder.emitLabel();
+        builder.emitAD(complemented ? LOP_JUMPIFLE : LOP_JUMPIFNOTLT, complemented ? value : 1, 0);
+        builder.emitAux(complemented ? 1 : value);
+        return jump;
+    }
+
+    bool KeepsTwoLocals(const std::string &output) {
+        const auto readBefore = [&](const std::string &use) {
+            const size_t at = output.find(use);
+            REQUIRE(at != std::string::npos);
+            const size_t start = output.find_last_of(" \n\t", at - 1) + 1;
+            return output.substr(start, at - start);
+        };
+        return readBefore(" + 1") != readBefore(" .. \"x\"");
+    }
+} // namespace
+
+TEST_CASE("SSA: a repeated test splits a register only where it must repeat its answer", "[SSA][Invariant][Correlated][Integration]") {
+    fuzz::EnableLuauFlags();
+    const EmitTest above = [](Luau::BytecodeBuilder &builder) { return JumpUnlessAboveThree(builder, 0, false); };
+    const EmitTest notAtMost = [](Luau::BytecodeBuilder &builder) { return JumpUnlessAboveThree(builder, 0, true); };
+    const EmitTest longerThanThree = [](Luau::BytecodeBuilder &builder) {
+        builder.emitABC(LOP_LENGTH, 10, 0, 0);
+        return JumpUnlessAboveThree(builder, 10, false);
+    };
+    const EmitTest scaledAboveThree = [](Luau::BytecodeBuilder &builder) {
+        builder.emitABC(LOP_MULK, 10, 0, static_cast<uint8_t>(builder.addConstantNumber(2)));
+        return JumpUnlessAboveThree(builder, 10, false);
+    };
+    const std::string wavering = "local left = 9; local function answer() left -= 3 return left end; "
+                                 "input = setmetatable({}, { __len = answer, __mul = answer })";
+    struct Shape {
+        const char *name;
+        EmitTest first, second;
+        bool guardNaN, split;
+        std::vector<std::string> inputs;
+    };
+    const Shape shapes[] = {
+        {"the same test", above, above, false, true, {"input = 5", "input = 1", "input = 0 / 0"}},
+        {"its complement, which NaN fails too", notAtMost, above, false, false, {"input = 5", "input = 1", "input = 0 / 0"}},
+        {"its complement once NaN has left", notAtMost, above, true, true, {"input = 5", "input = 1", "input = 0 / 0"}},
+        {"a length a metamethod answers", longerThanThree, longerThanThree, false, false, {"input = 'long enough'", "input = ''", wavering}},
+        {"arithmetic a metamethod answers", scaledAboveThree, scaledAboveThree, false, false, {"input = 5", "input = 1", wavering}},
+    };
+    for (const auto &shape : shapes) {
+        INFO(shape.name);
+        const auto bytecode = TwoLocalsInOneRegister(shape.guardNaN, shape.first, shape.second);
+        Decompiler decompiler;
+        const auto result = decompiler.DecompileVanillaBytecode(bytecode);
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        INFO(result.decompilationOutput);
+        CHECK(KeepsTwoLocals(result.decompilationOutput) == shape.split);
+        for (const auto &input : shape.inputs) {
+            INFO(input);
+            integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{1, 1}, input);
+        }
+    }
+}

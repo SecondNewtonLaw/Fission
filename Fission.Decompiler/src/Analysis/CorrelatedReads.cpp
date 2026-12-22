@@ -5,12 +5,14 @@
 
 #include "ControlFlowAnalyzer.hpp"
 #include "DenominatorAnalysis.hpp"
+#include "FloatingPointClassify.hpp"
 #include "SSABuilder.hpp"
 
 #include <algorithm>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace Fission {
@@ -53,7 +55,7 @@ namespace Fission {
         }
     };
 
-    static bool IsCanonicalPureOperation(LiftedOperation operation) {
+    static bool IsArithmetic(LiftedOperation operation) {
         switch (operation) {
         case LiftedOperation::ADD:
         case LiftedOperation::SUB:
@@ -71,20 +73,22 @@ namespace Fission {
         case LiftedOperation::POWK:
         case LiftedOperation::SUBRK:
         case LiftedOperation::DIVRK:
-        case LiftedOperation::AND:
-        case LiftedOperation::OR:
-        case LiftedOperation::ANDK:
-        case LiftedOperation::ORK:
-        case LiftedOperation::NOT:
         case LiftedOperation::MINUS:
-        case LiftedOperation::LENGTH:
-        case LiftedOperation::GETTABLE:
-        case LiftedOperation::GETTABLEN:
-        case LiftedOperation::GETTABLEKS:
             return true;
         default:
             return false;
         }
+    }
+
+    // results no metamethod can answer for
+    static bool SelectsOperand(LiftedOperation operation) {
+        return operation == LiftedOperation::AND || operation == LiftedOperation::OR || operation == LiftedOperation::ANDK ||
+               operation == LiftedOperation::ORK || operation == LiftedOperation::NOT;
+    }
+
+    static bool IsOrder(LiftedOperation operation) {
+        return operation == LiftedOperation::JUMPIFLT || operation == LiftedOperation::JUMPIFNOTLT || operation == LiftedOperation::JUMPIFLE ||
+               operation == LiftedOperation::JUMPIFNOTLE;
     }
 
     static std::optional<ValueKey> ConstantKey(const LiftedOperand &operand) {
@@ -110,8 +114,7 @@ namespace Fission {
         auto &blocks = function.basicBlocks;
         auto &instructions = function.lpLiftedFunction->instructions;
         // the register allocator never shares one between live locals when the debug info names them
-        if (blocks.empty() || instructions.empty() || !function.lpLiftedFunction->lpDeserialized ||
-            !function.lpLiftedFunction->lpDeserialized->locvars.empty())
+        if (blocks.empty() || instructions.empty() || !function.lpLiftedFunction->lpDeserialized || !function.lpLiftedFunction->lpDeserialized->locvars.empty())
             return specialized;
         const size_t count = blocks.size();
 
@@ -183,6 +186,106 @@ namespace Fission {
             }
         }
 
+        const auto idom = ImmediateDominators(function);
+        const DominatorIntervals dominance{idom};
+        const auto &constants = function.lpLiftedFunction->lpDeserialized->constants;
+        const auto numeral = [&](const LiftedOperand &operand) {
+            if (operand.type == LiftedOperandType::ImmediateInteger)
+                return true;
+            if (operand.type != LiftedOperandType::ImmediateConstant || operand.value.imm.k < 0 || static_cast<size_t>(operand.value.imm.k) >= constants.size())
+                return false;
+            const auto *value = std::get_if<double>(&constants[static_cast<size_t>(operand.value.imm.k)].constantData);
+            return value && !IsNaNDouble(*value);
+        };
+        // the value an operand holds, seen through copies
+        const auto origin = [&](LiftedOperand operand) {
+            for (int depth = 0; depth < 48 && operand.type == LiftedOperandType::Register; ++depth) {
+                const auto *definition = function.GetDefinition(operand);
+                if (!definition || definition->operands.size() < 2 ||
+                    !(definition->operation == LiftedOperation::LOAD ||
+                      (definition->operation == LiftedOperation::MOVE && definition->operands[1].type == LiftedOperandType::Register)))
+                    break;
+                operand = definition->operands[1];
+            }
+            return operand;
+        };
+        const auto refOf = [](const LiftedOperand &operand) { return SSARef{operand.value.reg, operand.ssaVersion}; };
+        // blocks past which a value has proven itself a number, as ordering it against one fails otherwise, and where it is not NaN
+        boost::unordered_flat_map<SSARef, std::vector<uint32_t>, std::hash<SSARef>> comparedAt, orderedFrom;
+        for (const auto &block : blocks) {
+            const auto *tail = block.lpTail;
+            if (!tail || tail->operands.size() < 3 || block.successors.size() != 2 || block.successors[0] == block.successors[1])
+                continue;
+            const bool equality = tail->operation == LiftedOperation::JUMPIFEQ || tail->operation == LiftedOperation::JUMPIFNOTEQ;
+            if (!equality && !IsOrder(tail->operation))
+                continue;
+            const auto left = origin(tail->operands[0]), right = origin(tail->operands[2]);
+            const bool itself = left.type == LiftedOperandType::Register && right.type == LiftedOperandType::Register && refOf(left) == refOf(right);
+            for (const auto &[value, other] : {std::pair{&left, &right}, std::pair{&right, &left}}) {
+                if (value->type != LiftedOperandType::Register || (equality && !itself && !numeral(*other)))
+                    continue;
+                if (!equality && numeral(*other))
+                    comparedAt[refOf(*value)].push_back(block.dwBlockId);
+                if (!equality && !numeral(*other))
+                    continue;
+                const auto jump = ControlFlowAnalyzer::JumpOperand(tail->operation);
+                const auto *target = tail + tail->operands[jump->first].value.imm.n + jump->second;
+                const bool takenWhenTrue = tail->operation == LiftedOperation::JUMPIFEQ || tail->operation == LiftedOperation::JUMPIFLT ||
+                                           tail->operation == LiftedOperation::JUMPIFLE;
+                for (const uint32_t succ : block.successors)
+                    if (succ < count && (blocks[succ].lpHead == target) == takenWhenTrue &&
+                        std::ranges::all_of(
+                            blocks[succ].predecessors, [&](uint32_t pred) { return pred == block.dwBlockId || dominance.Dominates(succ, pred); }
+                        ))
+                        orderedFrom[refOf(*value)].push_back(succ);
+            }
+        }
+        const auto proven = [&](const auto &facts, const LiftedOperand &value, uint32_t at, bool strictly) {
+            const auto listed = facts.find(refOf(value));
+            return listed != facts.end() &&
+                   std::ranges::any_of(listed->second, [&](uint32_t from) { return (!strictly || from != at) && dominance.Dominates(from, at); });
+        };
+        const auto counts = [](const LiftedInstruction &definition) {
+            return definition.operation == LiftedOperation::FORNPREP || definition.operation == LiftedOperation::FORNLOOP;
+        };
+        // whether the operand is a number whenever `at` reads it
+        const auto number = [&](const auto &self, const LiftedOperand &operand, uint32_t at,
+                                boost::unordered_flat_set<SSARef, std::hash<SSARef>> &assumed) -> bool {
+            const auto value = origin(operand);
+            if (value.type != LiftedOperandType::Register)
+                return numeral(value);
+            if (proven(comparedAt, value, at, true) || !assumed.insert(refOf(value)).second)
+                return true;
+            const auto *definition = function.GetDefinition(value);
+            const int32_t where = definition ? blockOf(definition) : -1;
+            if (where < 0 || assumed.size() > 64)
+                return false;
+            if (counts(*definition) || definition->operation == LiftedOperation::LENGTH)
+                return true;
+            if (!IsArithmetic(definition->operation) && definition->operation != LiftedOperation::PHI)
+                return false;
+            const auto &origins = blocks[static_cast<size_t>(where)].predecessors;
+            for (size_t i = 1; i < definition->operands.size(); ++i) {
+                const bool merges = definition->operation == LiftedOperation::PHI;
+                if (merges && (i > origins.size() || origins[i - 1] >= count))
+                    return false;
+                if (!self(self, definition->operands[i], merges ? origins[i - 1] : static_cast<uint32_t>(where), assumed))
+                    return false;
+            }
+            return definition->operands.size() > 1;
+        };
+        const auto isNumber = [&](const LiftedOperand &operand, uint32_t at) {
+            boost::unordered_flat_set<SSARef, std::hash<SSARef>> assumed;
+            return number(number, operand, at, assumed);
+        };
+        const auto comparable = [&](const LiftedOperand &operand, uint32_t at) {
+            const auto value = origin(operand);
+            if (value.type != LiftedOperandType::Register)
+                return numeral(value);
+            const auto *definition = function.GetDefinition(value);
+            return proven(orderedFrom, value, at, false) || (definition && counts(*definition));
+        };
+
         // A value defined once per call is the same value through every copy of it, and pure expressions built from the
         // same values have the same canonical key wherever they are recomputed. One defined on a cycle is a new value
         // each pass, and a copy of it may hold an older pass's, so it stands for itself and is renewed where defined.
@@ -208,11 +311,14 @@ namespace Fission {
                 definition->operands[1].type == LiftedOperandType::Register)
                 if (const auto key = self(self, definition->operands[1], renewed, depth + 1))
                     return key;
-            if (IsCanonicalPureOperation(definition->operation) && definition->operands.size() > 1) {
+            if ((SelectsOperand(definition->operation) || IsArithmetic(definition->operation)) && definition->operands.size() > 1) {
                 CanonicalExpression expression;
                 expression.operation = definition->operation;
-                bool complete = true;
-                for (size_t i = 1; i < definition->operands.size(); ++i) {
+                bool complete = SelectsOperand(definition->operation) ||
+                                std::all_of(definition->operands.begin() + 1, definition->operands.end(), [&](const LiftedOperand &input) {
+                                    return isNumber(input, static_cast<uint32_t>(tested));
+                                });
+                for (size_t i = 1; complete && i < definition->operands.size(); ++i) {
                     const auto &input = definition->operands[i];
                     const auto key = input.type == LiftedOperandType::Register ? self(self, input, renewed, depth + 1) : ConstantKey(input);
                     if (!key) {
@@ -238,247 +344,152 @@ namespace Fission {
             uint32_t taken = 0;
             bool takenHolds = false;
         };
-        std::vector<Site> siteOf(count);
-        std::vector<Atom> atoms;
-        std::vector<std::vector<uint32_t>> renewedAt;
-        std::vector<uint32_t> sitesPerAtom;
-        std::vector<uint8_t> trustsMetamethods;
-        boost::unordered_flat_map<Atom, int32_t, AtomHash> atomIndex;
-        for (auto &block : blocks) {
-            const auto *tail = block.lpTail;
-            if (!tail || block.successors.size() != 2 || block.successors[0] == block.successors[1])
-                continue;
-            const auto jump = ControlFlowAnalyzer::JumpOperand(tail->operation);
-            if (!jump || tail->operands.size() <= jump->first)
-                continue;
-            Atom atom;
-            bool takenHolds = true;
-            std::vector<uint32_t> renewed;
-            std::optional<ValueKey> left, right = ValueKey{};
-            bool trusted = false;
-            switch (tail->operation) {
-            case LiftedOperation::JUMPIF:
-            case LiftedOperation::JUMPIFNOT:
-                atom.relation = LiftedOperation::JUMPIF;
-                takenHolds = tail->operation == LiftedOperation::JUMPIF;
-                left = canonical(canonical, tail->operands[0], renewed, 0);
-                break;
-            case LiftedOperation::JUMPIFEQ:
-            case LiftedOperation::JUMPIFNOTEQ:
-            case LiftedOperation::JUMPIFLT:
-            case LiftedOperation::JUMPIFNOTLT:
-            case LiftedOperation::JUMPIFLE:
-            case LiftedOperation::JUMPIFNOTLE: {
-                if (tail->operands.size() < 3)
-                    continue;
-                left = canonical(canonical, tail->operands[0], renewed, 0);
-                right = canonical(canonical, tail->operands[2], renewed, 0);
-                // against a constant no metamethod runs, so the same operands always compare alike
-                trusted = left && right && left->kind != 2 && right->kind != 2;
-                const bool takenWhenConditionTrue = tail->operation == LiftedOperation::JUMPIFEQ || tail->operation == LiftedOperation::JUMPIFLT ||
-                                                    tail->operation == LiftedOperation::JUMPIFLE;
-                if (tail->operation == LiftedOperation::JUMPIFEQ || tail->operation == LiftedOperation::JUMPIFNOTEQ) {
-                    atom.relation = LiftedOperation::JUMPIFEQ;
-                    takenHolds = takenWhenConditionTrue;
-                    break;
-                }
-                // order predicates are canonicalized to `<`/`<=` with a constant on the right; flipping a
-                // constant-left comparison complements it, carried into whether the branch edge holds the atom.
-                const bool strict = tail->operation == LiftedOperation::JUMPIFLT || tail->operation == LiftedOperation::JUMPIFNOTLT;
-                bool complemented = false;
-                if (left && right && left->kind == 2 && right->kind != 2) {
-                    std::swap(*left, *right);
-                    complemented = true;
-                }
-                atom.relation = strict != complemented ? LiftedOperation::JUMPIFLT : LiftedOperation::JUMPIFLE;
-                takenHolds = takenWhenConditionTrue != complemented;
-                break;
-            }
-            case LiftedOperation::JUMPXEQK:
-                if (tail->operands.size() < 4)
-                    continue;
-                atom.relation = LiftedOperation::JUMPXEQK;
-                takenHolds = !tail->operands[3].value.imm.b;
-                left = canonical(canonical, tail->operands[0], renewed, 0);
-                right = ConstantKey(tail->operands[2]);
-                break;
-            default:
-                continue;
-            }
-            if (!left || !right)
-                continue;
-            atom.left = *left;
-            atom.right = *right;
-            const auto *target = tail + tail->operands[jump->first].value.imm.n + jump->second;
-            int32_t taken = -1;
-            for (const uint32_t succ : block.successors)
-                if (succ < count && blocks[succ].lpHead == target)
-                    taken = static_cast<int32_t>(succ);
-            if (taken < 0)
-                continue;
-            const auto [found, fresh] = atomIndex.try_emplace(atom, static_cast<int32_t>(atoms.size()));
-            if (fresh) {
-                atoms.push_back(atom);
-                renewedAt.emplace_back();
-                sitesPerAtom.push_back(0);
-                trustsMetamethods.push_back(trusted);
-            }
-            const int32_t id = found->second;
-            ++sitesPerAtom[static_cast<size_t>(id)];
-            renewedAt[static_cast<size_t>(id)].insert(renewedAt[static_cast<size_t>(id)].end(), renewed.begin(), renewed.end());
-            siteOf[block.dwBlockId] = {id, static_cast<uint32_t>(taken), takenHolds};
-        }
-        // a relation tested once correlates nothing
-        std::vector<int32_t> repeated;
-        for (size_t id = 0; id < atoms.size(); ++id)
-            if (sitesPerAtom[id] > 1)
-                repeated.push_back(static_cast<int32_t>(id));
-        if (repeated.empty())
-            return specialized;
-
-        // path-local branch context: loop-carried atoms renew across iterations, so a reader in a
-        // contradictory arm gets no entering bits; its branch polarity still identifies the arm
-        const auto idom = ImmediateDominators(function);
-        const DominatorIntervals dominance{idom};
-        std::vector<int32_t> dominatorDepth(count, 0);
-        for (uint32_t b = 0; b < count; ++b)
-            for (int32_t x = static_cast<int32_t>(b), steps = 0; x >= 0 && x < static_cast<int32_t>(count) && idom[static_cast<size_t>(x)] >= 0 && steps < 512; ++steps) {
-                ++dominatorDepth[b];
-                x = idom[static_cast<size_t>(x)];
-            }
-        struct SignatureEntry {
-            int32_t site = -1, atom = -1;
-            uint8_t outcome = 0;
+        // the relations the branches test, and for each the outcomes a block can be entered with
+        struct Relations {
+            std::vector<Site> siteOf;
+            std::vector<std::vector<uint32_t>> renewedAt;
+            std::vector<int32_t> repeated;
+            std::vector<std::vector<uint8_t>> renews, entering;
         };
-        std::vector<std::vector<SignatureEntry>> signatures(count);
-        std::vector<uint8_t> signatureBuilt(count, 0);
-        const auto signatureOf = [&](int32_t target) -> const std::vector<SignatureEntry> & {
-            static const std::vector<SignatureEntry> none;
-            if (target < 0 || static_cast<size_t>(target) >= count)
-                return none;
-            auto &signature = signatures[static_cast<size_t>(target)];
-            if (signatureBuilt[static_cast<size_t>(target)])
-                return signature;
-            signatureBuilt[static_cast<size_t>(target)] = 1;
-            for (uint32_t s = 0; s < count; ++s) {
-                const auto &site = siteOf[s];
-                if (site.atom < 0 || s == static_cast<uint32_t>(target) || !dominance.Dominates(s, target))
-                    continue;
-                int32_t chosenSucc = -1;
-                int choices = 0;
-                for (const uint32_t succ : blocks[s].successors)
-                    if (succ < count && dominance.Dominates(succ, target)) {
-                        chosenSucc = static_cast<int32_t>(succ);
-                        ++choices;
-                    }
-                if (choices != 1)
-                    continue;
-                const uint8_t outcome = ((static_cast<uint32_t>(chosenSucc) == site.taken) == site.takenHolds) ? kHolds : kFails;
-                signature.push_back({static_cast<int32_t>(s), site.atom, outcome});
-            }
-            std::ranges::sort(signature, [&](const SignatureEntry &l, const SignatureEntry &r) {
-                const int32_t dl = dominatorDepth[static_cast<size_t>(l.site)];
-                const int32_t dr = dominatorDepth[static_cast<size_t>(r.site)];
-                return dl != dr ? dl < dr : l.site < r.site;
-            });
-            return signature;
-        };
-        const auto structuralMatch = [&](int32_t originBlock, int32_t readBlock, int32_t &matches) -> bool {
-            const auto &originSig = signatureOf(originBlock);
-            const auto &readSig = signatureOf(readBlock);
-            if (originSig.empty() || readSig.empty())
-                return false;
-            std::vector<std::vector<uint8_t>> readOutcomes(atoms.size());
-            for (const auto &entry : readSig)
-                if (entry.atom >= 0 && static_cast<size_t>(entry.atom) < readOutcomes.size())
-                    readOutcomes[static_cast<size_t>(entry.atom)].push_back(entry.outcome);
-            std::vector<size_t> consumed(atoms.size(), 0);
-            matches = 0;
-            for (const auto &entry : originSig) {
-                if (entry.atom < 0 || static_cast<size_t>(entry.atom) >= readOutcomes.size())
-                    continue;
-                const auto &outcomes = readOutcomes[static_cast<size_t>(entry.atom)];
-                if (outcomes.empty())
-                    continue;
-                const size_t at = consumed[static_cast<size_t>(entry.atom)]++;
-                if (at >= outcomes.size() || outcomes[at] != entry.outcome)
-                    return false;
-                ++matches;
-            }
-            return matches > 0;
-        };
-
-        std::vector<uint8_t> mutates(count, 0);
-        if (std::ranges::any_of(trustsMetamethods, [](uint8_t trusted) { return trusted != 0; }))
-            for (const auto &block : blocks)
-                for (const auto *at = block.lpHead; at && at <= block.lpTail; ++at)
-                    switch (at->operation) {
-                    case LiftedOperation::SETGLOBAL:
-                    case LiftedOperation::SETUPVAL:
-                    case LiftedOperation::SETTABLE:
-                    case LiftedOperation::SETTABLEKS:
-                    case LiftedOperation::SETTABLEN:
-                    case LiftedOperation::SETUDATAKS:
-                    case LiftedOperation::SETLIST:
-                    case LiftedOperation::NEWCLASSMEMBER:
-                    case LiftedOperation::NAMECALL:
-                    case LiftedOperation::NAMECALLUDATA:
-                    case LiftedOperation::CALL:
-                    case LiftedOperation::CALLFB:
-                    case LiftedOperation::FORGLOOP:
-                    case LiftedOperation::FORGPREP:
-                    case LiftedOperation::FORGPREP_INEXT:
-                    case LiftedOperation::FORGPREP_NEXT:
-                        mutates[block.dwBlockId] = 1;
-                        break;
-                    default:
-                        break;
-                    }
-        std::vector<std::vector<uint8_t>> renews(atoms.size());
-        for (const int32_t id : repeated) {
-            renews[static_cast<size_t>(id)].assign(count, 0);
-            for (const uint32_t block : renewedAt[static_cast<size_t>(id)])
-                renews[static_cast<size_t>(id)][block] = 1;
-            // a comparison two values may answer through `__eq`/`__lt` holds only until a call or a store can change what those read
-            if (trustsMetamethods[static_cast<size_t>(id)])
-                for (const auto &block : blocks)
-                    if (mutates[block.dwBlockId])
-                        renews[static_cast<size_t>(id)][block.dwBlockId] = 1;
-        }
         // the outcome bits a path leaving `from` for `to` carries, given the bits it entered `from` with
-        const auto transfer = [&](int32_t atom, uint32_t from, uint32_t to, uint8_t bits) -> uint8_t {
+        const auto transfer = [](const Relations &relations, int32_t atom, uint32_t from, uint32_t to, uint8_t bits) -> uint8_t {
             if (!bits)
                 return 0;
-            if (renews[static_cast<size_t>(atom)][from])
+            if (relations.renews[static_cast<size_t>(atom)][from])
                 bits = kUnknown;
-            if (const auto &site = siteOf[from]; site.atom == atom) {
+            if (const auto &site = relations.siteOf[from]; site.atom == atom) {
                 const uint8_t outcome = (to == site.taken) == site.takenHolds ? kHolds : kFails;
                 return bits & (outcome | kUnknown) ? outcome : 0;
             }
             return bits;
         };
-
-        // the outcome each edge carries, over every path from the entry
-        std::vector<std::vector<uint8_t>> entering(atoms.size());
-        for (const int32_t id : repeated) {
-            auto &in = entering[static_cast<size_t>(id)];
-            in.assign(count, 0);
-            in[0] = kUnknown;
-            std::vector<uint32_t> pending{0};
-            while (!pending.empty()) {
-                const uint32_t block = pending.back();
-                pending.pop_back();
-                for (const uint32_t succ : blocks[block].successors) {
-                    if (succ >= count)
+        const Relations relations = [&] {
+            Relations relations;
+            auto &siteOf = relations.siteOf;
+            auto &renewedAt = relations.renewedAt;
+            siteOf.resize(count);
+            std::vector<uint32_t> sitesPerAtom;
+            boost::unordered_flat_map<Atom, int32_t, AtomHash> atomIndex;
+            for (auto &block : blocks) {
+                const auto *tail = block.lpTail;
+                if (!tail || block.successors.size() != 2 || block.successors[0] == block.successors[1])
+                    continue;
+                const auto jump = ControlFlowAnalyzer::JumpOperand(tail->operation);
+                if (!jump || tail->operands.size() <= jump->first)
+                    continue;
+                Atom atom;
+                bool takenHolds = true;
+                std::vector<uint32_t> renewed;
+                std::optional<ValueKey> left, right = ValueKey{};
+                switch (tail->operation) {
+                case LiftedOperation::JUMPIF:
+                case LiftedOperation::JUMPIFNOT:
+                    atom.relation = LiftedOperation::JUMPIF;
+                    takenHolds = tail->operation == LiftedOperation::JUMPIF;
+                    left = canonical(canonical, tail->operands[0], renewed, 0);
+                    break;
+                case LiftedOperation::JUMPIFEQ:
+                case LiftedOperation::JUMPIFNOTEQ:
+                case LiftedOperation::JUMPIFLT:
+                case LiftedOperation::JUMPIFNOTLT:
+                case LiftedOperation::JUMPIFLE:
+                case LiftedOperation::JUMPIFNOTLE: {
+                    if (tail->operands.size() < 3)
                         continue;
-                    const uint8_t bits = in[succ] | transfer(id, block, succ, in[block]);
-                    if (bits != in[succ]) {
-                        in[succ] = bits;
-                        pending.push_back(succ);
+                    left = canonical(canonical, tail->operands[0], renewed, 0);
+                    right = canonical(canonical, tail->operands[2], renewed, 0);
+                    // two tables compare as a metamethod answers, which may differ each time
+                    if (left && right && left->kind != 2 && right->kind != 2 && !(*left == *right) && !isNumber(tail->operands[0], block.dwBlockId) &&
+                        !isNumber(tail->operands[2], block.dwBlockId))
+                        continue;
+                    const bool takenWhenConditionTrue = tail->operation == LiftedOperation::JUMPIFEQ || tail->operation == LiftedOperation::JUMPIFLT ||
+                                                        tail->operation == LiftedOperation::JUMPIFLE;
+                    if (tail->operation == LiftedOperation::JUMPIFEQ || tail->operation == LiftedOperation::JUMPIFNOTEQ) {
+                        atom.relation = LiftedOperation::JUMPIFEQ;
+                        takenHolds = takenWhenConditionTrue;
+                        break;
+                    }
+                    // order predicates are canonicalized to `<`/`<=` with a constant on the right; flipping a constant-left
+                    // comparison complements it, carried into whether the branch edge holds the atom. Every order test fails on NaN.
+                    const bool strict = tail->operation == LiftedOperation::JUMPIFLT || tail->operation == LiftedOperation::JUMPIFNOTLT;
+                    bool complemented = false;
+                    if (left && right && left->kind == 2 && right->kind != 2 && comparable(tail->operands[0], block.dwBlockId) &&
+                        comparable(tail->operands[2], block.dwBlockId)) {
+                        std::swap(*left, *right);
+                        complemented = true;
+                    }
+                    atom.relation = strict != complemented ? LiftedOperation::JUMPIFLT : LiftedOperation::JUMPIFLE;
+                    takenHolds = takenWhenConditionTrue != complemented;
+                    break;
+                }
+                case LiftedOperation::JUMPXEQK:
+                    if (tail->operands.size() < 4)
+                        continue;
+                    atom.relation = LiftedOperation::JUMPXEQK;
+                    takenHolds = !tail->operands[3].value.imm.b;
+                    left = canonical(canonical, tail->operands[0], renewed, 0);
+                    right = ConstantKey(tail->operands[2]);
+                    break;
+                default:
+                    continue;
+                }
+                if (!left || !right)
+                    continue;
+                atom.left = *left;
+                atom.right = *right;
+                const auto *target = tail + tail->operands[jump->first].value.imm.n + jump->second;
+                int32_t taken = -1;
+                for (const uint32_t succ : block.successors)
+                    if (succ < count && blocks[succ].lpHead == target)
+                        taken = static_cast<int32_t>(succ);
+                if (taken < 0)
+                    continue;
+                const auto [found, fresh] = atomIndex.try_emplace(atom, static_cast<int32_t>(sitesPerAtom.size()));
+                if (fresh) {
+                    renewedAt.emplace_back();
+                    sitesPerAtom.push_back(0);
+                }
+                const int32_t id = found->second;
+                ++sitesPerAtom[static_cast<size_t>(id)];
+                renewedAt[static_cast<size_t>(id)].insert(renewedAt[static_cast<size_t>(id)].end(), renewed.begin(), renewed.end());
+                siteOf[block.dwBlockId] = {id, static_cast<uint32_t>(taken), takenHolds};
+            }
+            // a relation tested once correlates nothing
+            const size_t atoms = sitesPerAtom.size();
+            relations.renews.resize(atoms);
+            relations.entering.resize(atoms);
+            for (size_t id = 0; id < atoms; ++id) {
+                if (sitesPerAtom[id] < 2)
+                    continue;
+                relations.repeated.push_back(static_cast<int32_t>(id));
+                relations.renews[id].assign(count, 0);
+                for (const uint32_t block : renewedAt[id])
+                    relations.renews[id][block] = 1;
+                auto &in = relations.entering[id];
+                in.assign(count, 0);
+                in[0] = kUnknown;
+                std::vector<uint32_t> pending{0};
+                while (!pending.empty()) {
+                    const uint32_t block = pending.back();
+                    pending.pop_back();
+                    for (const uint32_t succ : blocks[block].successors) {
+                        if (succ >= count)
+                            continue;
+                        const uint8_t bits = in[succ] | transfer(relations, static_cast<int32_t>(id), block, succ, in[block]);
+                        if (bits != in[succ]) {
+                            in[succ] = bits;
+                            pending.push_back(succ);
+                        }
                     }
                 }
             }
-        }
+            return relations;
+        }();
+        // a register no way here has written
+        const auto unwritten = [&](const LiftedOperand &operand) {
+            return operand.type != LiftedOperandType::Register ||
+                   (!function.GetDefinition(operand) && (operand.ssaVersion != 0 || operand.value.reg >= function.lpLiftedFunction->lpDeserialized->numparams));
+        };
 
         const auto mapImplicit = [](const LiftedInstruction &user, size_t slot) -> int32_t {
             if (user.operands.empty())
@@ -576,61 +587,64 @@ namespace Fission {
                     if (readers[r]->operation == LiftedOperation::PHI)
                         feasibleSlots[r].assign(readers[r]->operands.size(), std::vector<uint8_t>(origins, 1));
 
-                for (const int32_t atom : repeated) {
-                    if (budget < count * origins)
-                        break;
-                    budget -= count * origins;
-                    // bits per block and origin, along paths from this merge that do not pass it again
-                    std::vector<uint8_t> bits(count * origins, 0);
-                    const auto &in = entering[static_cast<size_t>(atom)];
-                    for (size_t i = 0; i < origins; ++i) {
-                        const uint32_t pred = block.predecessors[i];
-                        if (pred < count)
-                            bits[block.dwBlockId * origins + i] = transfer(atom, pred, block.dwBlockId, in[pred]);
-                    }
-                    std::vector<uint32_t> pending{block.dwBlockId};
-                    while (!pending.empty()) {
-                        const uint32_t from = pending.back();
-                        pending.pop_back();
-                        for (const uint32_t succ : blocks[from].successors) {
-                            if (succ >= count || succ == block.dwBlockId)
-                                continue;
-                            bool grew = false;
-                            for (size_t i = 0; i < origins; ++i) {
-                                const uint8_t carried = transfer(atom, from, succ, bits[from * origins + i]);
-                                auto &slot = bits[succ * origins + i];
-                                if ((slot | carried) != slot) {
-                                    slot |= carried;
-                                    grew = true;
-                                }
-                            }
-                            if (grew)
-                                pending.push_back(succ);
+                {
+                    for (const int32_t atom : relations.repeated) {
+                        if (budget < count * origins)
+                            break;
+                        budget -= count * origins;
+                        // bits per block and origin, along paths from this merge that do not pass it again
+                        std::vector<uint8_t> bits(count * origins, 0);
+                        const auto &in = relations.entering[static_cast<size_t>(atom)];
+                        for (size_t i = 0; i < origins; ++i) {
+                            const uint32_t pred = block.predecessors[i];
+                            if (pred < count)
+                                bits[block.dwBlockId * origins + i] = transfer(relations, atom, pred, block.dwBlockId, in[pred]);
                         }
-                    }
-                    for (size_t r = 0; r < readers.size(); ++r) {
-                        auto *reader = readers[r];
-                        if (reader->operation == LiftedOperation::PHI) {
+                        std::vector<uint32_t> pending{block.dwBlockId};
+                        while (!pending.empty()) {
+                            const uint32_t from = pending.back();
+                            pending.pop_back();
+                            for (const uint32_t succ : blocks[from].successors) {
+                                if (succ >= count || succ == block.dwBlockId)
+                                    continue;
+                                bool grew = false;
+                                for (size_t i = 0; i < origins; ++i) {
+                                    const uint8_t carried = transfer(relations, atom, from, succ, bits[from * origins + i]);
+                                    auto &slot = bits[succ * origins + i];
+                                    if ((slot | carried) != slot) {
+                                        slot |= carried;
+                                        grew = true;
+                                    }
+                                }
+                                if (grew)
+                                    pending.push_back(succ);
+                            }
+                        }
+                        for (size_t r = 0; r < readers.size(); ++r) {
+                            auto *reader = readers[r];
+                            if (reader->operation == LiftedOperation::PHI) {
+                                const int32_t at = blockOf(reader);
+                                if (at < 0)
+                                    continue;
+                                const auto &joined = blocks[static_cast<size_t>(at)];
+                                for (size_t p = 0; p < joined.predecessors.size() && p + 1 < reader->operands.size(); ++p) {
+                                    const uint32_t pred = joined.predecessors[p];
+                                    if (pred >= count || reader->operands[0].value.reg != merged.regIndex ||
+                                        reader->operands[p + 1].ssaVersion != merged.version)
+                                        continue;
+                                    for (size_t i = 0; i < origins; ++i)
+                                        if (!transfer(relations, atom, pred, static_cast<uint32_t>(at), bits[pred * origins + i]))
+                                            feasibleSlots[r][p + 1][i] = 0;
+                                }
+                                continue;
+                            }
                             const int32_t at = blockOf(reader);
                             if (at < 0)
                                 continue;
-                            const auto &joined = blocks[static_cast<size_t>(at)];
-                            for (size_t p = 0; p < joined.predecessors.size() && p + 1 < reader->operands.size(); ++p) {
-                                const uint32_t pred = joined.predecessors[p];
-                                if (pred >= count || reader->operands[0].value.reg != merged.regIndex || reader->operands[p + 1].ssaVersion != merged.version)
-                                    continue;
-                                for (size_t i = 0; i < origins; ++i)
-                                    if (!transfer(atom, pred, static_cast<uint32_t>(at), bits[pred * origins + i]))
-                                        feasibleSlots[r][p + 1][i] = 0;
-                            }
-                            continue;
+                            for (size_t i = 0; i < origins; ++i)
+                                if (!bits[static_cast<size_t>(at) * origins + i])
+                                    feasible[r][i] = 0;
                         }
-                        const int32_t at = blockOf(reader);
-                        if (at < 0)
-                            continue;
-                        for (size_t i = 0; i < origins; ++i)
-                            if (!bits[static_cast<size_t>(at) * origins + i])
-                                feasible[r][i] = 0;
                     }
                 }
 
@@ -647,20 +661,32 @@ namespace Fission {
                     return version && *version >= 0 && *version != merged.version ? version : std::nullopt;
                 };
                 // values carried through merges on a cycle may still be split by the condition context of their
-                // defining arm: a read dominated by one outcome takes the leaf defined under that outcome.
+                // defining arm: a read under one outcome takes the only leaf not defined under the other.
                 std::vector<SSARef> leafVersions;
-                if (guardList != guardUses.end()) {
+                bool leavesKnown = true, leavesFound = false, someUnwritten = false;
+                const auto findLeaves = [&] {
+                    if (std::exchange(leavesFound, true))
+                        return;
                     boost::unordered_flat_set<SSARef, std::hash<SSARef>> seen;
                     const auto collectLeaves = [&](const auto &self, SSARef ref, int depth) -> void {
-                        if (depth > 16 || !seen.insert(ref).second)
+                        if (!seen.insert(ref).second)
                             return;
+                        if (depth > 16) {
+                            leavesKnown = false;
+                            return;
+                        }
                         LiftedOperand operand{};
                         operand.type = LiftedOperandType::Register;
                         operand.value.reg = static_cast<uint8_t>(ref.regIndex);
                         operand.ssaVersion = ref.version;
                         const auto *definition = function.GetDefinition(operand);
-                        if (!definition)
+                        if (!definition) {
+                            if (unwritten(operand))
+                                someUnwritten = true;
+                            else
+                                leavesKnown = false;
                             return;
+                        }
                         if (definition->operation == LiftedOperation::PHI) {
                             for (size_t p = 1; p < definition->operands.size(); ++p)
                                 if (definition->operands[p].type == LiftedOperandType::Register)
@@ -672,7 +698,7 @@ namespace Fission {
                     for (size_t p = 1; p < phi.operands.size(); ++p)
                         if (phi.operands[p].type == LiftedOperandType::Register)
                             collectLeaves(collectLeaves, SSARef{phi.operands[p].value.reg, phi.operands[p].ssaVersion}, 0);
-                }
+                };
                 const auto syncGuards = [&](const LiftedInstruction *reader, int32_t version) -> bool {
                     if (guardList == guardUses.end())
                         return true;
@@ -709,98 +735,63 @@ namespace Fission {
                         continue;
                     }
                     std::optional<int32_t> version = single(feasible[r]);
-                    if (!version && std::ranges::none_of(feasible[r], [](uint8_t allowed) { return allowed != 0; })) {
-                        const int32_t at = blockOf(reader);
-                        if (at >= 0) {
-                            std::optional<int32_t> chosen;
-                            int bestMatches = 0;
-                            bool tied = false;
-                            for (size_t i = 0; i < origins; ++i) {
-                                const auto &input = phi.operands[i + 1];
-                                if (input.type != LiftedOperandType::Register || input.value.reg != merged.regIndex || input.ssaVersion < 0 ||
-                                    input.ssaVersion == merged.version)
-                                    continue;
-                                LiftedOperand originOperand{};
-                                originOperand.type = LiftedOperandType::Register;
-                                originOperand.value.reg = input.value.reg;
-                                originOperand.ssaVersion = input.ssaVersion;
-                                const auto *originDefinition = function.GetDefinition(originOperand);
-                                const int32_t originBlock = originDefinition ? blockOf(originDefinition) : -1;
-                                if (!originDefinition || originBlock < 0)
-                                    continue;
-                                bool compatible = true;
-                                int matches = 0;
-                                for (const int32_t atom : repeated) {
-                                    const uint8_t readBits = entering[static_cast<size_t>(atom)][static_cast<size_t>(at)];
-                                    if (readBits != kHolds && readBits != kFails)
-                                        continue;
-                                    const uint8_t originBits = entering[static_cast<size_t>(atom)][static_cast<size_t>(originBlock)];
-                                    if (originBits == kHolds || originBits == kFails) {
-                                        if (originBits != readBits) {
-                                            compatible = false;
-                                            break;
-                                        }
-                                        ++matches;
-                                    }
-                                }
-                                if (compatible && matches == 0)
-                                    compatible = structuralMatch(originBlock, at, matches);
-                                if (!compatible || matches == 0)
-                                    continue;
-                                if (matches > bestMatches) {
-                                    chosen = input.ssaVersion;
-                                    bestMatches = matches;
-                                    tied = false;
-                                } else if (matches == bestMatches && chosen && *chosen != input.ssaVersion)
-                                    tied = true;
+                    const int32_t at = blockOf(reader);
+                    if (!version && at >= 0) {
+                        findLeaves();
+                        std::optional<SSARef> only;
+                        std::vector<uint32_t> cleared;
+                        bool several = !leavesKnown, ruled = false;
+                        const auto valueOf = [](const SSARef &leaf) {
+                            LiftedOperand operand{};
+                            operand.type = LiftedOperandType::Register;
+                            operand.value.reg = static_cast<uint8_t>(leaf.regIndex);
+                            operand.ssaVersion = leaf.version;
+                            return operand;
+                        };
+                        const auto neverRuns = [&](int32_t id) {
+                            return id >= 0 && std::ranges::any_of(relations.repeated, [&](int32_t atom) {
+                                       return !relations.entering[static_cast<size_t>(atom)][static_cast<size_t>(id)];
+                                   });
+                        };
+                        // a read that never runs may take any value; the one set in an arm as dead is the source's
+                        if (neverRuns(at))
+                            if (const auto twin = std::ranges::find_if(
+                                    leafVersions, [&](const SSARef &leaf) { return neverRuns(blockOf(function.GetDefinition(valueOf(leaf)))); }
+                                );
+                                twin != leafVersions.end())
+                                version = twin->version;
+                        for (const SSARef &leaf : leafVersions) {
+                            const int32_t where = blockOf(function.GetDefinition(valueOf(leaf)));
+                            const bool excluded = where >= 0 && std::ranges::any_of(relations.repeated, [&](int32_t atom) {
+                                                      const auto &in = relations.entering[static_cast<size_t>(atom)];
+                                                      const uint8_t read = in[static_cast<size_t>(at)], defined = in[static_cast<size_t>(where)];
+                                                      return relations.renewedAt[static_cast<size_t>(atom)].empty() &&
+                                                             ((read == kHolds && defined == kFails) || (read == kFails && defined == kHolds));
+                                                  });
+                            ruled |= excluded;
+                            if (excluded)
+                                continue;
+                            if (where >= 0 && origin(valueOf(leaf)).type == LiftedOperandType::ImmediateNil) {
+                                cleared.push_back(static_cast<uint32_t>(where));
+                                continue;
                             }
-                            if (chosen && !tied)
-                                version = *chosen;
+                            several |= only && !(*only == leaf);
+                            only = leaf;
                         }
-                    }
-                    if (!version && !leafVersions.empty()) {
-                        const int32_t at = blockOf(reader);
-                        if (at >= 0) {
-                            std::optional<int32_t> chosen;
-                            int bestMatches = 0;
-                            bool tied = false;
-                            for (const SSARef &leaf : leafVersions) {
-                                LiftedOperand leafOperand{};
-                                leafOperand.type = LiftedOperandType::Register;
-                                leafOperand.value.reg = static_cast<uint8_t>(leaf.regIndex);
-                                leafOperand.ssaVersion = leaf.version;
-                                const auto *definition = function.GetDefinition(leafOperand);
-                                const int32_t definitionBlock = definition ? blockOf(definition) : -1;
-                                if (!definition || definitionBlock < 0)
-                                    continue;
-                                bool compatible = true;
-                                int matches = 0;
-                                for (const int32_t atom : repeated) {
-                                    if (!renewedAt[static_cast<size_t>(atom)].empty())
-                                        continue;
-                                    const uint8_t readBits = entering[static_cast<size_t>(atom)][static_cast<size_t>(at)];
-                                    if (readBits != kHolds && readBits != kFails)
-                                        continue;
-                                    const uint8_t definitionBits = entering[static_cast<size_t>(atom)][static_cast<size_t>(definitionBlock)];
-                                    if (definitionBits == kHolds || definitionBits == kFails) {
-                                        if (definitionBits != readBits) {
-                                            compatible = false;
-                                            break;
-                                        }
-                                        ++matches;
-                                    }
-                                }
-                                if (!compatible || matches == 0)
-                                    continue;
-                                if (matches > bestMatches) {
-                                    chosen = leaf.version;
-                                    bestMatches = matches;
-                                    tied = false;
-                                } else if (matches == bestMatches && chosen && *chosen != leaf.version)
-                                    tied = true;
+                        // a variable of its own starts out nil, so a nil loaded only ahead of it is what it already holds
+                        if (!version && (ruled || someUnwritten) && !several && only) {
+                            const auto home = static_cast<uint32_t>(blockOf(function.GetDefinition(valueOf(*only))));
+                            std::vector<uint8_t> seen(count, 0);
+                            std::vector<uint32_t> pending{home};
+                            while (!cleared.empty() && !pending.empty()) {
+                                const uint32_t from = pending.back();
+                                pending.pop_back();
+                                for (const uint32_t succ : blocks[from].successors)
+                                    if (succ < count && !std::exchange(seen[succ], 1))
+                                        pending.push_back(succ);
                             }
-                            if (chosen && !tied)
-                                version = *chosen;
+                            if (std::ranges::none_of(cleared, [&](uint32_t nil) { return seen[nil] || nil == home; }))
+                                version = only->version;
                         }
                     }
                     if (!version)
