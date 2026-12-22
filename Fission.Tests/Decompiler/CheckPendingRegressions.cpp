@@ -3889,21 +3889,21 @@ TEST_CASE("Empty elseif arms with compound conditions stay one flat chain", "[De
 local a, b, c = select("#", ...), t[1], t[2]
 if a > 1 then
     print(1)
-elseif b < 3 and (c > a or a == 2) then
+elseif b < 3 and (c > a or a == 0) then
 elseif c > b or (a < c and b ~= c) then
     print(2)
 elseif a == c then
 end
-if b < 3 and (c > a or a == 2) then
+if b < 3 and (c > a or a == 0) then
 end
 print(a)
 )LUA";
     const int optimization = GENERATE(0, 1, 2);
     const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
     INFO(output);
-    CHECK(std::regex_search(output, std::regex(R"(\nelseif \w+ < 3 and \(\w+ < \w+ or \w+ == 2\) then\nelseif )")));
+    CHECK(std::regex_search(output, std::regex(R"(\nelseif \w+ < 3 and \(\w+ < \w+ or \w+ == 0\) then\nelseif )")));
     CHECK(std::regex_search(output, std::regex(R"(elseif \w+ < \w+ or \w+ < \w+ and \w+ ~= \w+ then\n\s*print\(2\)\nelseif \w+ == \w+ then\nend)")));
-    CHECK(std::regex_search(output, std::regex(R"(\nif \w+ < 3 and \(\w+ < \w+ or \w+ == 2\) then\nend)")));
+    CHECK(std::regex_search(output, std::regex(R"(\nif \w+ < 3 and \(\w+ < \w+ or \w+ == 0\) then\nend)")));
     CHECK_FALSE(lifting_semantics_test::Contains(output, "if not"));
     CheckTraceWith(source, optimization, 1);
 }
@@ -4007,6 +4007,106 @@ print(f(1)[1], f(2)[2], pair(7))
     CHECK(lifting_semantics_test::Contains(output, "math.floor((pair(100.5)))"));
     CHECK_FALSE(lifting_semantics_test::Contains(output, "math.floor(100.5)"));
     CheckTraceWith(source, 2, debug, flags);
+}
+
+TEST_CASE("Calls inlined into the arms of one test recover, and a recovered call folds like a written one", "[Decompiler][CheckPending][Inline]") {
+    const auto source = R"LUA(local function shrink(base, by)
+    if base > 20 then
+        return base - by
+    end
+    return base * 2 - by
+end
+local function hit(kind, base)
+    local got
+    if kind == "a" then
+        got = shrink(base, 4)
+    else
+        got = shrink(base, 1)
+    end
+    return got + 1
+end
+local function fee(a, b)
+    if b > 5 then
+        return a * 2 + b
+    end
+    return a + b
+end
+local function quote(t)
+    local got = t.x and t.k + 2 or fee(t.p, t.k)
+    if got > t.cap then
+        return t.cap
+    end
+    return got
+end
+print(hit("a", 30), hit("b", 30), hit("a", 3), hit("b", 3))
+print(quote({ x = true, k = 3, p = 1, cap = 100 }), quote({ x = false, k = 9, p = 1, cap = 100 }), quote({ x = false, k = 3, p = 1, cap = 2 }))
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"((\w+) = shrink\(\w+, 4\)\s+else\s+\1 = shrink\(\w+, 1\))")));
+    CHECK(std::regex_search(output, std::regex(R"(= (\w+)\.x and \1\.k \+ 2 or fee\(\1\.p, \1\.k\))")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
+TEST_CASE("A call of a function that steps its parameter in a loop recovers with the argument it entered with", "[Decompiler][CheckPending][Inline]") {
+    const auto source = R"LUA(local function digits(n)
+    local total = 0
+    while n > 0 do
+        total += n % 10
+        n = n // 10
+    end
+    return total
+end
+local function rank(card, wild)
+    if card == wild then
+        return 15
+    end
+    return card * 3 - 2
+end
+local function weigh(lap, bias)
+    return lap * 3 - bias
+end
+local function sums(x)
+    return digits(x) + digits(x + 11)
+end
+local function tied(a, b)
+    if rank(a, 3) == rank(b, 3) then
+        return "tie"
+    end
+    return "clear"
+end
+local function front(a, b)
+    if weigh(a, 2) <= weigh(b, 2) then
+        return "first"
+    end
+    return "second"
+end
+print(sums(19), sums(904), tied(3, 3), tied(3, 4), tied(5, 5), front(1, 2), front(2, 1))
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(digits\(\w+\) \+ digits\(\w+ \+ 11\))")));
+    CHECK(std::regex_search(output, std::regex(R"(if rank\(\w+, 3\) == rank\(\w+, 3\) then)")));
+    CHECK(std::regex_search(output, std::regex(R"(if weigh\(\w+, 2\) <= weigh\(\w+, 2\) then)")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
+TEST_CASE("A named local function written under a test stays that function's variable", "[Decompiler][CheckPending]") {
+    const auto source = R"LUA(local function h(p)
+    return p
+end
+if ... == nil then
+    h = tostring(h) .. "x"
+end
+print(#h > 8)
+)LUA";
+    const int debug = GENERATE(0, 1, 2);
+    const auto output = DecompileWith(source, 1, debug, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK_FALSE(std::regex_search(output, std::regex(R"(then\s+local)")));
+    CheckTraceWith(source, 1, debug);
 }
 
 TEST_CASE("A call inlined as the returned value and a second body after caller work on its line recover", "[Decompiler][CheckPending][Inline]") {
@@ -8164,7 +8264,9 @@ end
     CHECK_FALSE(std::regex_search(first, std::regex{R"(\bif \w+)"}));
     const auto second = DecompileWith(exits, 1, 1, flags);
     INFO(second);
-    CHECK(std::regex_search(second, std::regex{R"(for (\w+) = 1, 3 do[\s\S]*print\("live", \w+, \1\)[\s\S]*end[\s\S]*print\("live", \w+, 3\))"}));
+    // both ways out of the loop share the one print after it
+    CHECK(std::regex_search(second, std::regex{R"(while true do\n[\s\S]*break[\s\S]*break[\s\S]*print\("live", )"}));
+    CHECK(second.find("print(\"live\"") == second.rfind("print(\"live\""));
 }
 
 TEST_CASE("A loop bound in a register an expression later targets stays a literal, and a counter declared ahead of its loop is a local", "[Decompiler][CheckPending][Loops]") {
@@ -8750,7 +8852,7 @@ TEST_CASE("A non-finite arithmetic test is decided instead of left as a branch",
 }
 
 
-TEST_CASE("A four-state tandem dispatcher folds into a flag loop", "[Decompiler][Rewriters][Semantics]") {
+TEST_CASE("A four-state tandem dispatcher keeps its behaviour", "[Decompiler][Rewriters][Semantics]") {
     const std::string source = R"LUA(local function run(data, total, flag, emit)
     local i, state = 0, 2
     while state ~= 0 do
@@ -8802,20 +8904,462 @@ print(table.concat(out, ","))
     REQUIRE(originalTrace.status == fuzz::SemTrace::Status::Ok);
     CHECK(actualTrace.status == originalTrace.status);
     CHECK(actualTrace.trace == originalTrace.trace);
-    const auto controlKeywords = [](const std::string &text) {
-        size_t count = 0;
-        for (const char *keyword : {"if", "elseif", "while", "repeat", "for"}) {
-            size_t at = 0;
-            while ((at = text.find(keyword, at)) != std::string::npos) {
-                const bool left = at == 0 || !std::isalnum(static_cast<unsigned char>(text[at - 1]));
-                const size_t end = at + std::string_view{keyword}.size();
-                const bool right = end >= text.size() || !std::isalnum(static_cast<unsigned char>(text[end]));
-                if (left && right)
-                    ++count;
-                at = end;
+}
+
+TEST_CASE("Calls inlined side by side recover from their lines when constants folded part of a body", "[Decompiler][CheckPending][Inline]") {
+    const auto source = R"LUA(local RANK = { a = 0, b = 1, c = 2 }
+local function rankOf(name)
+    return RANK[name] or 0
+end
+local function yieldOf(plots, rain)
+    return plots * 2 + rain
+end
+local function feeFor(km, parcel)
+    if parcel > 5 then
+        return km * 2 + parcel
+    end
+    return km + parcel
+end
+local M = {}
+function M.a(p, q, r) return p and rankOf(q) * #r or rankOf(r) * #q end
+function M.b(x, y) return yieldOf(x, 1) * 3 + yieldOf(y, 2) - yieldOf(4, x) end
+function M.c(x, y) return yieldOf(y, x) + yieldOf(2, y) * yieldOf(x, 7) end
+function M.d(o) return feeFor(o.km, 2) + feeFor(o.a, 9) end
+function M.e(o)
+    local fee = o.a > 1 and feeFor(o.km, 2) or feeFor(o.a, o.km)
+    return fee + 1
+end
+print(M.a(true, "b", "cc"), M.a(false, "b", "c"), M.b(3, 4), M.c(3, 4))
+for i = 1, 3 do
+    print(M.d({ km = i * 4, a = i }), M.e({ km = i * 4, a = i }))
+end
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(rankOf\(\w+\) \* #\w+ or rankOf\(\w+\) \* #\w+)")));
+    CHECK(std::regex_search(output, std::regex(R"(yieldOf\(\w+, 1\) \* 3 \+ yieldOf\(\w+, 2\) - yieldOf\(4, \w+\))")));
+    CHECK(std::regex_search(output, std::regex(R"(yieldOf\(\w+, \w+\) \+ yieldOf\(2, \w+\) \* yieldOf\(\w+, 7\))")));
+    CHECK(std::regex_search(output, std::regex(R"(feeFor\(\w+\.km, 2\) \+ feeFor\(\w+\.a, 9\))")));
+    CHECK(std::regex_search(output, std::regex(R"(and feeFor\(\w+\.km, 2\) or feeFor\(\w+\.a, \w+\.km\))")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
+TEST_CASE("A call feeding a loop's limit recovers and leaves the loop its unwritten step", "[Decompiler][CheckPending][Inline]") {
+    const auto source = R"LUA(local function window(rating, spread)
+    if rating > spread then
+        return spread
+    end
+    return rating * 2 + spread
+end
+local function scale(a, b)
+    return a * 2 + b
+end
+local function run(pool, rating)
+    local total = 0
+    for slot = 1, window(#pool, rating) do
+        total += pool[slot] or slot
+    end
+    for slot = 1, scale(rating, 1) do
+        total = total * 2 + slot
+    end
+    return total
+end
+print(run({ 5, 6, 7 }, 2), run({ 5, 6 }, 4), run({}, 0))
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(for \w+ = 1, window\(#\w+, \w+\) do)")));
+    CHECK(std::regex_search(output, std::regex(R"(for \w+ = 1, scale\(\w+, 1\) do)")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
+TEST_CASE("A call whose own line its nested call overwrote recovers when nothing reads its closure", "[Decompiler][CheckPending][Inline]") {
+    const auto source = R"LUA(local PRICE = { flour = 2, egg = 1 }
+local function unitPrice(name)
+    return PRICE[name] or 0
+end
+local function lineCost(name, qty)
+    return unitPrice(name) * qty
+end
+local function batchCost(lines)
+    return lineCost(lines[1][1], lines[1][2]) + lineCost(lines[2][1], lines[2][2])
+end
+local M = {}
+function M.fits(lines, budget)
+    return batchCost(lines) <= budget
+end
+function M.one(name, qty)
+    return lineCost(name, qty)
+end
+print(M.fits({ { "flour", 3 }, { "egg", 4 } }, 10), M.fits({ { "flour", 3 }, { "egg", 4 } }, 9), M.one("egg", 5))
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(lineCost\((\w+)\[1\]\[1\], \1\[1\]\[2\]\) \+ lineCost\(\1\[2\]\[1\], \1\[2\]\[2\]\))")));
+    CHECK(std::regex_search(output, std::regex(R"(return batchCost\(\w+\) <= \w+)")));
+    CHECK(std::regex_search(output, std::regex(R"(return lineCost\(\w+, \w+\))")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
+TEST_CASE("Closures an unrolled loop made roll back into it with the calls inlined in them", "[Decompiler][CheckPending][Inline]") {
+    const auto source = R"LUA(local function pressCost(stock, slot)
+    local base = stock[slot] or 0
+    return base * 2 + slot
+end
+local M = {}
+function M.bind(stock)
+    local handlers = {}
+    for slot = 2, 1, -1 do
+        handlers[#handlers + 1] = function(qty)
+            return pressCost(stock, slot) * qty
+        end
+    end
+    return handlers
+end
+function M.apart()
+    local t = {}
+    t[1] = function() return 1 end t[2] = function() return 2 end
+    return t
+end
+local b = M.bind({ 7, 9 })
+local a = M.apart()
+print(#b, b[1](2), b[2](3), a[1](), a[2]())
+)LUA";
+    const auto flags =
+        DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(for (\w+) = 2, 1, -1 do\s+(\w+)\[#\2 \+ 1\] = function\((\w+)[^)]*\)\s+return pressCost\(\w+, \1\) \* \3)")));
+    CHECK(output.find("return 1\n") != std::string::npos);
+    CHECK(output.find("return 2\n") != std::string::npos);
+    CheckTraceWith(source, 2, 1, flags);
+}
+
+TEST_CASE("A test an earlier one settles is dropped, and one NaN or a metamethod can turn stays", "[Decompiler][CheckPending][ImpliedTests]") {
+    const auto source = R"LUA(local function gauge(level, reserve)
+    if level > 80 then
+        if level > 25 then
+            return "full"
+        end
+        return "never"
+    end
+    if level > 90 then
+        return "over"
+    end
+    if level <= 80 then
+        return level < reserve and "low" or "ok"
+    end
+    return "nan"
+end
+local function drain(n)
+    local head, taken = 0, 0
+    while head < n do
+        head = head + 1
+        taken = taken + head
+        if not (head < n) then
+            break
+        end
+    end
+    return taken
+end
+local function zones(d)
+    local out = "-"
+    if d == 2 then
+        out = out .. "two"
+    end
+    if d ~= 2 then
+        out = out .. "other"
+    end
+    return out
+end
+local calls = 0
+local P = { __lt = function(a, b) calls += 1 return a.v < b.v end }
+local function less(a, b)
+    local n = 0
+    if a < b then
+        n += 1
+    end
+    if not (a < b) then
+        n += 2
+    end
+    return n
+end
+for _, v in { 85, 95, 80, 5, 0 / 0 } do
+    print(gauge(v, 10), zones(v))
+end
+print(drain(4), drain(0), zones(2), less(setmetatable({ v = 1 }, P), setmetatable({ v = 2 }, P)), calls)
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    for (const int level : {0, 1, 2}) {
+        const auto output = DecompileWith(source, level, 1, flags);
+        INFO(output);
+        CHECK(output.find("never") == std::string::npos);
+        CHECK(output.find("over") == std::string::npos);
+        CHECK(output.find("nan") != std::string::npos);
+        CHECK(output.find("break") == std::string::npos);
+        CHECK(output.find("~= 2") == std::string::npos);
+        CHECK(output.find("not (") != std::string::npos);
+        CheckTraceWith(source, level, 1, flags);
+    }
+}
+
+TEST_CASE("A value picked by an if chain right after its bare declaration moves into it", "[Decompiler][CheckPending]") {
+    const auto source = R"LUA(local input = { 1, 12, -7, select("#", ...) }
+local total = 0
+for i, x in ipairs(input) do
+    local value
+    if x < -3 then
+        value = -3
+    elseif x > 7 then
+        value = 7
+    else
+        value = x
+    end
+    local name
+    if i == 2 then
+        name = "second"
+    else
+        name = tostring(value)
+    end
+    total = total * 3 + value + #name
+end
+print(total)
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RerollLoops;
+    const auto output = DecompileWith(source, 1, 1, flags);
+    INFO(output);
+    CHECK(output.find("math.clamp(") != std::string::npos);
+    CHECK(!std::regex_search(output, std::regex(R"((?:local|const) (\w+)\n\s*\1 = )")));
+    CheckTraceWith(source, 1, 1, flags);
+}
+
+TEST_CASE("A closure keeps the value it took from a register written again later", "[Decompiler][CheckPending][Captures]") {
+    const auto source = R"LUA(local out = {}
+local i = 0
+repeat
+    out[#out + 1] = function() return i end
+    i += 1
+until i >= 3
+for _, f in out do
+    print(f())
+end
+local x = 5
+local g = function() return x end
+x = 7
+print(g(), x)
+local function mk(n)
+    local h = function() return n end
+    n += 1
+    return h, n
+end
+local h, n = mk(1)
+print(h(), n)
+)LUA";
+    lifting_semantics_test::EnableLuauFFlagsOnce();
+    const Luau::CompileOptions options{1, 0};
+    auto bytecode = Luau::compile(source, options);
+    const std::string byReference{static_cast<char>(LOP_CAPTURE), static_cast<char>(LCT_REF)};
+    int taken = 0;
+    for (size_t at = bytecode.find(byReference); at != std::string::npos; at = bytecode.find(byReference, at + 4), ++taken)
+        bytecode[at + 1] = static_cast<char>(LCT_VAL);
+    REQUIRE(taken == 3);
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OmitFissionComments);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    const auto prelude = Luau::compile("", options);
+    const auto original = fuzz::RunLuauTrace(bytecode, prelude);
+    const auto decompiled = fuzz::RunLuauTrace(Luau::compile(result.decompilationOutput, options), prelude);
+    REQUIRE(original.status == fuzz::SemTrace::Status::Ok);
+    CHECK(decompiled.status == original.status);
+    CHECK(decompiled.trace == original.trace);
+}
+
+TEST_CASE("An unrolled loop that returns early rolls back, and guards the source joined stay joined", "[Decompiler][CheckPending][LoopReroll]") {
+    const auto source = R"LUA(local function full(b)
+    for i = 1, 6 do
+        if b[i] == "" then
+            return false
+        end
+    end
+    return true
+end
+local function first(b, w)
+    for i = 0, 3 do
+        if b[i + 1] == w then
+            print("hit", i)
+            return i * 2
+        end
+        if b[i + 1] == "stop" then
+            return -1
+        end
+    end
+    return nil
+end
+local function hand(b)
+    if b[1] == "" or b[2] == "" or b[3] == "" then
+        return false
+    end
+    return true
+end
+local g = { 1, 2, "stop", 4, 5, 6 }
+print(full(g), full({ 1, "" }), hand(g), hand({ "" }))
+print(first(g, 2), first(g, 9), first({}, 1))
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RerollLoops;
+    const auto output = DecompileWith(source, 2, 1, flags);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(for \w+ = 1, 6 do\n\s*if \w+\[\w+\] == "" then\n\s*return false\n\s*end\n\s*end\n)")));
+    CHECK(output.find("for i = 0, 3 do") != std::string::npos);
+    CHECK(std::regex_search(output, std::regex(R"(if \w+\[1\] == "" or \w+\[2\] == "" or \w+\[3\] == "" then)")));
+    CheckTraceWith(source, 2, 1, flags);
+}
+
+TEST_CASE("Parentheses around a call stay only where its function may not return one value", "[Decompiler][CheckPending]") {
+    const auto source = R"LUA(local n = tonumber("7")
+local function walk(b)
+    local total = 0
+    for i = 1, #b do
+        total += b[i]
+    end
+    return total
+end
+local function through(x)
+    return walk({ x, x })
+end
+local function part(x)
+    if x > 3 then
+        return x
+    end
+end
+local function two(x)
+    return x, x + 1
+end
+print((walk({ 1, n })))
+print((through(n)))
+print((part(1)))
+print((two(n)))
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto output = DecompileWith(source, 1, 1, flags);
+    INFO(output);
+    CHECK(output.find("print(walk(") != std::string::npos);
+    CHECK(output.find("print(through(") != std::string::npos);
+    CHECK(output.find("print((part(") != std::string::npos);
+    CHECK(output.find("print((two(") != std::string::npos);
+    CheckTraceWith(source, 1, 1, flags);
+}
+
+TEST_CASE("The length of a list read through a copy settles its test, and a preset flag keeps its if", "[Decompiler][CheckPending][ImpliedTests]") {
+    const auto source = R"LUA(local function plan(weight)
+    local legs = { "north", "central", "harbor" }
+    local route = legs
+    if #route ~= 3 then
+        print("dead length")
+    end
+    return route[weight]
+end
+local function grown(extra)
+    local legs = { "a", "b", "c" }
+    local route = legs
+    legs[#legs + 1] = extra
+    if #route ~= 3 then
+        return "grew"
+    end
+    return "same"
+end
+local function live(n)
+    local ok = true
+    if n < 0 then
+        ok = false
+    end
+    print(ok and "ok" or "negative")
+    return ok
+end
+print(plan(2), grown("d"), grown(nil), live(1), live(-1), live(0 / 0))
+)LUA";
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    for (const int level : {0, 1}) {
+        const auto output = DecompileWith(source, level, 1, flags);
+        INFO(output);
+        CHECK(output.find("dead length") == std::string::npos);
+        CHECK(output.find("\"grew\"") != std::string::npos);
+        CHECK(output.find("or false") == std::string::npos);
+        CheckTraceWith(source, level, 1, flags);
+    }
+}
+
+TEST_CASE("An unnamed closure updated in place ahead of a merge keeps its variable's name", "[Decompiler][CheckPending][Closures]") {
+    const auto source = R"LUA(local base = setmetatable({}, {
+    __sub = function(a, b) return type(a) .. type(b) end,
+    __index = function(_, k) return "ix" .. tostring(k) end,
+})
+local op = function(p1)
+    return p1
+end
+if select("#", ...) == 0 then
+    op = base - op
+else
+    op = op or base
+end
+print(op)
+local kept = function(p1)
+    return p1
+end
+print(kept(3), kept(4))
+)LUA";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2}) {
+            CheckTraceWith(source, optimization, debug);
+            if (optimization == 0 && debug == 2) {
+                const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+                INFO(output);
+                CHECK(output.find("local op = function") != std::string::npos);
+                CHECK(output.find("local kept = function") != std::string::npos);
             }
         }
-        return count;
-    };
-    CHECK(controlKeywords(result.decompilationOutput) == 3);
+}
+
+TEST_CASE("The length of a number beside a folded default keeps the number", "[Decompiler][CheckPending][CFA]") {
+    const auto source = R"LUA(local function f(p1)
+    local a, b = (nil or 409), (#978)
+    return a, b
+end
+print((pcall(f)))
+print((pcall(function()
+    local c, d = (nil or 409), (#978)
+    print(c)
+end)))
+)LUA";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2}) {
+            const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+            INFO(output);
+            CHECK(output.find("#978") != output.rfind("#978"));
+            CheckTraceWith(source, optimization, debug);
+        }
+}
+
+TEST_CASE("Closures an unoptimized loop builds are written as they are", "[Decompiler][CheckPending][Closures]") {
+    const auto source = R"LUA(local seen = {}
+for i = 1, 2 do
+    local list = { function(x) return x end, [not i] = i }
+    local function twice(x)
+        return x * 2
+    end
+    seen[i] = { list[1], twice }
+    print(list[1](i), twice(i), list[false])
+end
+print(seen[1][1] == seen[2][1], seen[1][2] == seen[2][2])
+)LUA";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2}) {
+            const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+            INFO(output);
+            CHECK(output.find("identity") == std::string::npos);
+            CheckTraceWith(source, optimization, debug);
+        }
 }

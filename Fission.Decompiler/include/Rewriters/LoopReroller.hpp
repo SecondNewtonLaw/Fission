@@ -16,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <format>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -64,6 +65,8 @@ class LoopReroller {
     std::vector<Stmt> *m_root = nullptr;
     std::unordered_set<std::string> m_capturedNames;
     boost::unordered_flat_map<const void *, std::pair<std::shared_ptr<void>, size_t>> m_hashes;
+    // the `break`s of the loop being folded into; any other leaves a loop around the copies
+    std::unordered_set<const Statement *> m_exits;
 
     static Expr &Mutable(const Expr &slot) { return const_cast<Expr &>(slot); }
 
@@ -71,8 +74,6 @@ class LoopReroller {
     static constexpr int kMaxDepth = 256;
     static inline thread_local int t_depth = 0;
     static inline thread_local bool t_truncated = false;
-    // the copies being folded are a guard chain's, whose `break` leaves the loop they fold into
-    static inline thread_local bool t_guardChain = false;
     struct Deeper {
         Deeper() { ++t_depth; }
         ~Deeper() { --t_depth; }
@@ -91,6 +92,11 @@ class LoopReroller {
     }
 
     // every expression slot under the statements, in evaluation order, outside closures; `declares` marks a slot that binds a local
+    static inline thread_local bool t_intoClosures = false;
+    struct IntoClosures {
+        const bool outer = std::exchange(t_intoClosures, true);
+        ~IntoClosures() { t_intoClosures = outer; }
+    };
     static void WalkExpression(const Expr &slot, const Slot &visit) {
         if (!slot)
             return;
@@ -100,8 +106,18 @@ class LoopReroller {
             return;
         }
         visit(Mutable(slot), false);
-        if (slot->nodeKind == ASTNodeKind::FunctionDeclarationNode)
+        if (slot->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(slot);
+            if (!t_intoClosures || !function->lpFunctionBody)
+                return;
+            for (int32_t index = 0; index <= function->argumentCount; ++index)
+                if (const auto argument = function->argumentsNames.find(index);
+                    argument != function->argumentsNames.end() && argument->second && argument->second->argumentName)
+                    visit(argument->second->argumentName, true);
+            for (const auto &statement : function->lpFunctionBody->body)
+                WalkStatement(statement, visit);
             return;
+        }
         ForEachSubExpression(slot, [&](const Expr &child) { WalkExpression(child, visit); });
     }
 
@@ -404,24 +420,35 @@ class LoopReroller {
         std::vector<NumberLiteralNode *> numbers;
         std::vector<Identifier *> declared;
         std::vector<Identifier *> referenced;
+        // the functions its closures run: copies of one body create the same ones
+        std::vector<int64_t> protos;
         // a local read before the copy declares it reads the previous copy's
         bool readsAhead = false;
         bool rejected = false;
     };
 
-    static Facts FactsOf(const Group &group) {
+    Facts FactsOf(const Group &group) const {
         Facts facts;
         std::unordered_set<std::string> bound, unbound;
         const std::function<void(const Stmt &, int)> scan = [&](const Stmt &statement, int loops) {
             if (!statement)
                 return;
             if ((statement->nodeKind == ASTNodeKind::BreakStatement || statement->nodeKind == ASTNodeKind::ContinueStatement) && loops == 0 &&
-                !t_guardChain)
+                !m_exits.contains(statement.get()))
                 facts.rejected = true;
             const auto visit = [&](Expr &slot, bool declares) {
-                if (slot->nodeKind == ASTNodeKind::FunctionDeclarationNode || slot->nodeKind == ASTNodeKind::FunctionExpression ||
-                    slot->nodeKind == ASTNodeKind::VarArgExpression)
+                if (slot->nodeKind == ASTNodeKind::FunctionExpression || slot->nodeKind == ASTNodeKind::VarArgExpression)
                     facts.rejected = true;
+                if (slot->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+                    const auto function = std::static_pointer_cast<FunctionDeclarationNode>(slot);
+                    facts.rejected |= function->protoId < 0 || function->bIsLocalDeclaration;
+                    facts.protos.push_back(function->protoId);
+                    const IntoClosures into;
+                    WalkExpression(slot, [&](Expr &inner, bool declares) {
+                        if (!declares && IsNumber(inner))
+                            facts.numbers.push_back(static_cast<NumberLiteralNode *>(inner.get()));
+                    });
+                }
                 if (auto *identifier = IdentifierOf(slot)) {
                     (declares ? facts.declared : facts.referenced).push_back(identifier);
                     if (declares)
@@ -520,6 +547,8 @@ class LoopReroller {
                 text += '\n';
             }
         });
+        for (const int64_t proto : facts.protos)
+            text += std::format("\x01P{}", proto);
         for (size_t i = facts.numbers.size(); i-- > 0;)
             facts.numbers[i]->value = numbers[i];
         for (auto it = renamed.rbegin(); it != renamed.rend(); ++it)
@@ -630,6 +659,7 @@ class LoopReroller {
 
     static std::string FreshName(const std::vector<Facts> &facts, const std::vector<Stmt> &copy) {
         std::unordered_set<std::string> taken;
+        const IntoClosures into;
         for (const auto &statement : copy)
             WalkStatement(statement, [&](Expr &slot, bool) {
                 if (const auto *identifier = IdentifierOf(slot))
@@ -653,6 +683,7 @@ class LoopReroller {
     static std::optional<std::vector<Stmt>> Instantiate(const std::vector<Stmt> &copy, const Facts &facts, const std::vector<std::optional<Term>> &affine,
                                                         const std::shared_ptr<Identifier> &variable, bool zeroInRange) {
         std::vector<NumberLiteralNode *> written;
+        const IntoClosures into;
         for (const auto &statement : copy)
             WalkStatement(statement, [&](Expr &slot, bool declares) {
                 if (!declares && IsNumber(slot))
@@ -679,6 +710,8 @@ class LoopReroller {
             WalkStatement(cloned, [&](Expr &slot, bool declares) {
                 if (!declares && IsNumber(slot))
                     slots.push_back(&slot);
+                if (slot->nodeKind == ASTNodeKind::FunctionDeclarationNode)
+                    std::static_pointer_cast<FunctionDeclarationNode>(slot)->capturedNames.insert(variable->name);
             });
             instance.push_back(cloned);
         }
@@ -842,6 +875,7 @@ class LoopReroller {
     // `for i = a, b do if c(i) then break end ... end` unrolled leaves each copy guarding the rest: `if not c(a) then ...; if not c(a + 1) ...`
     std::optional<Stmt> RerollGuardChain(const Stmt &statement) {
         std::vector<Stmt> flat;
+        std::unordered_set<const Statement *> exits;
         size_t trips = 0;
         for (auto guard = Guard(statement); guard; ++trips) {
             if (trips > kMaxTrips)
@@ -852,6 +886,7 @@ class LoopReroller {
             exit->condition = Inverted(guard->condition);
             exit->thenBranch = Fission::MakeShared<BlockStatementNode>();
             exit->thenBranch->body.push_back(Fission::MakeShared<BreakStatementNode>());
+            exits.insert(exit->thenBranch->body.back().get());
             exit->sourceLine = guard->sourceLine;
             flat.push_back(exit);
             flat.insert(flat.end(), arm.begin(), next ? arm.end() - 1 : arm.end());
@@ -867,9 +902,9 @@ class LoopReroller {
         for (size_t at = width; at < entries.size(); ++at)
             if (!SameCopy(entries[at], entries[at % width]) || entries[at].first != entries[at % width].first + (at / width) * (flat.size() / trips))
                 return std::nullopt;
-        t_guardChain = true;
+        m_exits = std::move(exits);
         const auto rerolled = TryReroll(flat, entries, 0, width, trips);
-        t_guardChain = false;
+        m_exits.clear();
         if (!rerolled || rerolled->first != flat.size())
             return std::nullopt;
         return rerolled->second;

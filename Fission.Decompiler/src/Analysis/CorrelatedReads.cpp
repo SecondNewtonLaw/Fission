@@ -3,12 +3,14 @@
 //
 #include "Analysis/CorrelatedReads.hpp"
 
+#include "Analysis/ProgramEquivalence.hpp"
 #include "ControlFlowAnalyzer.hpp"
 #include "DenominatorAnalysis.hpp"
 #include "FloatingPointClassify.hpp"
 #include "SSABuilder.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <optional>
@@ -117,6 +119,9 @@ namespace Fission {
         if (blocks.empty() || instructions.empty() || !function.lpLiftedFunction->lpDeserialized || !function.lpLiftedFunction->lpDeserialized->locvars.empty())
             return specialized;
         const size_t count = blocks.size();
+        // a closure writes these between two reads of one version
+        const std::bitset<256> shared = SharedCells(instructions);
+        const auto isShared = [&](const LiftedOperand &operand) { return operand.type == LiftedOperandType::Register && shared.test(operand.value.reg); };
 
         std::vector<int32_t> blockOfIndex(instructions.size(), -1);
         boost::unordered_flat_map<const LiftedInstruction *, uint32_t> phiBlock;
@@ -201,7 +206,7 @@ namespace Fission {
         const auto origin = [&](LiftedOperand operand) {
             for (int depth = 0; depth < 48 && operand.type == LiftedOperandType::Register; ++depth) {
                 const auto *definition = function.GetDefinition(operand);
-                if (!definition || definition->operands.size() < 2 ||
+                if (isShared(operand) || !definition || definition->operands.size() < 2 || isShared(definition->operands[1]) ||
                     !(definition->operation == LiftedOperation::LOAD ||
                       (definition->operation == LiftedOperation::MOVE && definition->operands[1].type == LiftedOperandType::Register)))
                     break;
@@ -222,7 +227,7 @@ namespace Fission {
             const auto left = origin(tail->operands[0]), right = origin(tail->operands[2]);
             const bool itself = left.type == LiftedOperandType::Register && right.type == LiftedOperandType::Register && refOf(left) == refOf(right);
             for (const auto &[value, other] : {std::pair{&left, &right}, std::pair{&right, &left}}) {
-                if (value->type != LiftedOperandType::Register || (equality && !itself && !numeral(*other)))
+                if (value->type != LiftedOperandType::Register || isShared(*value) || (equality && !itself && !numeral(*other)))
                     continue;
                 if (!equality && numeral(*other))
                     comparedAt[refOf(*value)].push_back(block.dwBlockId);
@@ -254,6 +259,8 @@ namespace Fission {
             const auto value = origin(operand);
             if (value.type != LiftedOperandType::Register)
                 return numeral(value);
+            if (isShared(value))
+                return false;
             if (proven(comparedAt, value, at, true) || !assumed.insert(refOf(value)).second)
                 return true;
             const auto *definition = function.GetDefinition(value);
@@ -283,7 +290,7 @@ namespace Fission {
             if (value.type != LiftedOperandType::Register)
                 return numeral(value);
             const auto *definition = function.GetDefinition(value);
-            return proven(orderedFrom, value, at, false) || (definition && counts(*definition));
+            return !isShared(value) && (proven(orderedFrom, value, at, false) || (definition && counts(*definition)));
         };
 
         // A value defined once per call is the same value through every copy of it, and pure expressions built from the
@@ -294,6 +301,8 @@ namespace Fission {
         const auto canonical = [&](const auto &self, LiftedOperand operand, std::vector<uint32_t> &renewed, int depth) -> std::optional<ValueKey> {
             if (operand.type != LiftedOperandType::Register)
                 return ConstantKey(operand);
+            if (isShared(operand))
+                return std::nullopt;
             const auto *definition = function.GetDefinition(operand);
             if (!definition)
                 return operand.ssaVersion == 0 && operand.value.reg < function.lpLiftedFunction->lpDeserialized->numparams
@@ -398,8 +407,8 @@ namespace Fission {
                         continue;
                     left = canonical(canonical, tail->operands[0], renewed, 0);
                     right = canonical(canonical, tail->operands[2], renewed, 0);
-                    // two tables compare as a metamethod answers, which may differ each time
-                    if (left && right && left->kind != 2 && right->kind != 2 && !(*left == *right) && !isNumber(tail->operands[0], block.dwBlockId) &&
+                    // two tables, or one with itself, compare as a metamethod answers, which may differ each time
+                    if (left && right && left->kind != 2 && right->kind != 2 && !isNumber(tail->operands[0], block.dwBlockId) &&
                         !isNumber(tail->operands[2], block.dwBlockId))
                         continue;
                     const bool takenWhenConditionTrue = tail->operation == LiftedOperation::JUMPIFEQ || tail->operation == LiftedOperation::JUMPIFLT ||
@@ -563,6 +572,8 @@ namespace Fission {
                 if (phi.operands.size() < origins + 1)
                     continue;
                 const SSARef merged{phi.operands[0].value.reg, phi.operands[0].ssaVersion};
+                if (isShared(phi.operands[0]))
+                    continue;
                 const auto listed = function.users.find(merged);
                 if (listed == function.users.end() || listed->second.empty())
                     continue;

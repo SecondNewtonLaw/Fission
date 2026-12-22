@@ -254,7 +254,8 @@ std::optional<DeserializedBytecode> Deserializer::Deserialize(const std::string 
                         return std::nullopt;
                     const auto &constant = function.constants[key];
                     auto valIdx = reader.Read<int32_t>();
-                    if (constant.kType == LUA_TNIL)
+                    // a field names its value among the earlier constants, or none at all
+                    if (constant.kType == LUA_TNIL || valIdx >= static_cast<int32_t>(j))
                         return std::nullopt;
                     if (std::holds_alternative<std::string>(constant.constantData)) {
                         vec.emplace_back(std::get<std::string>(constant.constantData));
@@ -320,8 +321,8 @@ std::optional<DeserializedBytecode> Deserializer::Deserialize(const std::string 
                 break;
             }
 
-            default:
-                break;
+            default: // of unknown length, so nothing after it can be read
+                return std::nullopt;
             }
         }
 
@@ -425,6 +426,8 @@ std::optional<DeserializedBytecode> Deserializer::Deserialize(const std::string 
                 const auto value = reader.ReadVariableInteger32();
                 if (kind == LFT_CONSTRUCT)
                     function.constructShapes[j] = value; // constant index of the table template
+                else if (kind != LFT_CALLTARGET)
+                    return std::nullopt;
             }
         }
 

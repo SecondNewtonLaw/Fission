@@ -10,16 +10,18 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
+#include "Rewriters/Conditions.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
-#include "Rewriters/ScopeAwareRenamer.hpp"
+#include "Rewriters/ScopedRewriter.hpp"
 #include "SafetyGuard.hpp"
 #include "SourceGenerator/Generator.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 class ConditionFolder : public ASTRewriter {
@@ -40,38 +42,19 @@ class ConditionFolder : public ASTRewriter {
     }
 
   private:
-    static std::optional<std::string> IdentifierName(const std::shared_ptr<Expression> &expr) {
-        const auto identifier = NodeCast<IdentifierExpressionNode>(expr);
-        if (!identifier || !identifier->identifier)
-            return std::nullopt;
-        return identifier->identifier->name;
-    }
-
     // `local X = E; return not X` -> `return not E`. The temp only exists because the lifter needs the
     // negated operand in a register; adjacency keeps evaluation order.
     static void FoldNegatedTemps(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t i = 0; i + 1 < stmts.size(); ++i) {
-            const auto declaration = NodeCast<VariableDeclarationNode>(stmts[i]);
-            if (!declaration || !declaration->value || declaration->bExported)
+            const auto temp = NodeAs<VariableDeclarationNode>(stmts[i]) ? Fission::AsVariableStore(stmts[i]) : std::nullopt;
+            const auto *ret = NodeAs<ReturnStatementNode>(stmts[i + 1]);
+            if (!temp || !ret || ret->returnValues.size() != 1)
                 continue;
-            const auto name = IdentifierName(declaration->identifier);
-            if (!name)
-                continue;
-            const auto ret = NodeCast<ReturnStatementNode>(stmts[i + 1]);
-            if (!ret || ret->returnValues.size() != 1)
-                continue;
-            const auto unary = NodeCast<UnaryExpressionNode>(ret->returnValues.front());
-            if (!unary || unary->op != "not ")
-                continue;
-            const auto operand = IdentifierName(unary->operand);
-            if (!operand || *operand != *name)
-                continue;
-            std::unordered_set<std::string> names;
-            ScopeAwareRenamer::CollectIdentifierNames(Fission::MakeShared<ExpressionStatementNode>(declaration->value), names);
-            if (names.contains(*name))
+            const auto operand = Fission::Conditions::NotOperand(ret->returnValues.front());
+            if (!NodeAs<IdentifierExpressionNode>(operand) || !Fission::Conditions::SameOperand(operand, temp->target))
                 continue;
             stmts[i] = Fission::MakeShared<ReturnStatementNode>(
-                std::vector<std::shared_ptr<Expression>>{Fission::MakeShared<UnaryExpressionNode>("not ", declaration->value)}
+                std::vector<std::shared_ptr<Expression>>{Fission::MakeShared<UnaryExpressionNode>("not ", temp->value)}
             );
             stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i) + 1);
         }
@@ -98,39 +81,12 @@ class ConditionFolder : public ASTRewriter {
         return 0;
     }
 
-    // Builds an expression equivalent to `not expr`, pushing the negation into `and`/`or` and flipping
-    // `==`/`~=`. Operands stay in evaluation order, so short-circuiting is preserved.
-    // `truthiness` says the result is only tested for truthiness, which makes double-negation removal safe.
-    // In a value position `not (not a or not b)` must keep yielding a boolean, so it is left alone.
-    static std::shared_ptr<Expression> PushNegation(const std::shared_ptr<Expression> &expr, bool truthiness) {
-        if (!expr)
-            return nullptr;
-        if (const auto unary = AsNot(expr))
-            return truthiness ? unary->operand : Fission::MakeShared<UnaryExpressionNode>("not ", expr);
-        if (const auto binary = NodeCast<BinaryExpressionNode>(expr)) {
-            if (binary->op == "and" || binary->op == "or")
-                return Fission::MakeShared<BinaryExpressionNode>(
-                    binary->op == "and" ? "or" : "and", PushNegation(binary->left, truthiness), PushNegation(binary->right, truthiness)
-                );
-            if (binary->op == "==")
-                return Fission::MakeShared<BinaryExpressionNode>("~=", binary->left, binary->right);
-            if (binary->op == "~=")
-                return Fission::MakeShared<BinaryExpressionNode>("==", binary->left, binary->right);
-        }
-        return Fission::MakeShared<UnaryExpressionNode>("not ", expr);
-    }
-
-    // `not X` -> X; comparisons flip; anything else is wrapped in `not (...)`.
-    static std::shared_ptr<Expression> InvertCondition(const std::shared_ptr<Expression> &condition) {
-        if (const auto unary = AsNot(condition))
-            return unary->operand;
-        if (const auto binary = NodeCast<BinaryExpressionNode>(condition)) {
-            if (binary->op == "==")
-                return Fission::MakeShared<BinaryExpressionNode>("~=", binary->left, binary->right);
-            if (binary->op == "~=")
-                return Fission::MakeShared<BinaryExpressionNode>("==", binary->left, binary->right);
-        }
-        return Fission::MakeShared<UnaryExpressionNode>("not ", condition);
+    // `not expr` for a place that only tests it: the negation goes into `and`/`or` and flips `==`/`~=`. Operands stay in evaluation
+    // order, so short-circuiting is preserved.
+    static std::shared_ptr<Expression> PushNegation(const std::shared_ptr<Expression> &expr) {
+        if (const auto binary = NodeCast<BinaryExpressionNode>(expr); binary && (binary->op == "and" || binary->op == "or"))
+            return Fission::MakeShared<BinaryExpressionNode>(binary->op == "and" ? "or" : "and", PushNegation(binary->left), PushNegation(binary->right));
+        return Fission::Conditions::Inverted(expr);
     }
 
     void NormalizeChildren(std::shared_ptr<Expression> &expr, bool truthiness) {
@@ -243,11 +199,6 @@ class ConditionFolder : public ASTRewriter {
         return RenderedExpression(a) == RenderedExpression(b);
     }
 
-    static std::shared_ptr<BinaryExpressionNode> AsLogical(const std::shared_ptr<Expression> &expr, const char *op) {
-        const auto binary = NodeCast<BinaryExpressionNode>(expr);
-        return binary && binary->op == op ? binary : nullptr;
-    }
-
     static std::shared_ptr<Expression> Boolean(bool value) { return Fission::MakeShared<BooleanLiteralNode>(value); }
 
     static std::shared_ptr<Expression>
@@ -263,8 +214,8 @@ class ConditionFolder : public ASTRewriter {
     // with nested `or` groups renders as `and`/`or` instead of nested ternaries.
     std::shared_ptr<Expression> FactorCommonRight(const std::shared_ptr<IfExpressionNode> &iff) {
         m_rendered.clear();
-        const auto thenAnd = AsLogical(iff->thenExpr, "and");
-        const auto elseAnd = AsLogical(iff->elseExpr, "and");
+        const auto thenAnd = Fission::Conditions::AsLogical(iff->thenExpr, "and");
+        const auto elseAnd = Fission::Conditions::AsLogical(iff->elseExpr, "and");
         if (elseAnd && SameExpression(iff->thenExpr, elseAnd->right))
             return Fission::MakeShared<BinaryExpressionNode>("and", MakeIf(iff->condition, Boolean(true), elseAnd->left), elseAnd->right);
         if (thenAnd && SameExpression(thenAnd->right, iff->elseExpr))
@@ -272,8 +223,8 @@ class ConditionFolder : public ASTRewriter {
         if (thenAnd && elseAnd && SameExpression(thenAnd->right, elseAnd->right))
             return Fission::MakeShared<BinaryExpressionNode>("and", MakeIf(iff->condition, thenAnd->left, elseAnd->left), thenAnd->right);
 
-        const auto thenOr = AsLogical(iff->thenExpr, "or");
-        const auto elseOr = AsLogical(iff->elseExpr, "or");
+        const auto thenOr = Fission::Conditions::AsLogical(iff->thenExpr, "or");
+        const auto elseOr = Fission::Conditions::AsLogical(iff->elseExpr, "or");
         if (thenOr && SameExpression(thenOr->right, iff->elseExpr))
             return Fission::MakeShared<BinaryExpressionNode>("or", MakeIf(iff->condition, thenOr->left, Boolean(false)), thenOr->right);
         if (elseOr && SameExpression(iff->thenExpr, elseOr->right))
@@ -301,7 +252,7 @@ class ConditionFolder : public ASTRewriter {
             // throws. A comparison such as `tostring > ""` can raise, so keep the test.
             if (*thenValue == *elseValue)
                 return nullptr;
-            return *thenValue ? iff->condition : PushNegation(iff->condition, true);
+            return *thenValue ? iff->condition : PushNegation(iff->condition);
         }
         // The non-boolean arm is a value, not a condition. Rewriting `if b then nil else true` to
         // `not b or nil` keeps truthiness but loses the value the source produced; only fold arms that
@@ -311,8 +262,8 @@ class ConditionFolder : public ASTRewriter {
             return nullptr;
         if (thenValue)
             return *thenValue ? Fission::MakeShared<BinaryExpressionNode>("or", iff->condition, iff->elseExpr)
-                              : Fission::MakeShared<BinaryExpressionNode>("and", PushNegation(iff->condition, true), iff->elseExpr);
-        return *elseValue ? Fission::MakeShared<BinaryExpressionNode>("or", PushNegation(iff->condition, true), iff->thenExpr)
+                              : Fission::MakeShared<BinaryExpressionNode>("and", PushNegation(iff->condition), iff->elseExpr);
+        return *elseValue ? Fission::MakeShared<BinaryExpressionNode>("or", PushNegation(iff->condition), iff->thenExpr)
                           : Fission::MakeShared<BinaryExpressionNode>("and", iff->condition, iff->thenExpr);
     }
 
@@ -370,7 +321,7 @@ class ConditionFolder : public ASTRewriter {
             return;
         // Only push the negation in when it removes negations overall: `not (not a or not b)` -> `a and b`
         // in a condition, but `not (a and b)` stays, since `not a or not b` reads worse.
-        auto pushed = PushNegation(unary->operand, truthiness);
+        auto pushed = PushNegation(unary->operand);
         if (!pushed || CountNegations(pushed) >= CountNegations(expr))
             return;
         expr = std::move(pushed);
@@ -445,11 +396,10 @@ class ConditionFolder : public ASTRewriter {
         for (; index < body->body.size() && body->body[index]; ++index) {
             if (body->body[index]->nodeKind == ASTNodeKind::Comment)
                 continue;
-            const auto declaration = NodeCast<VariableDeclarationNode>(body->body[index]);
-            const auto name = declaration && !declaration->value ? NodeCast<IdentifierExpressionNode>(declaration->identifier) : nullptr;
-            if (!name || !name->identifier)
+            const auto *declaration = NodeAs<VariableDeclarationNode>(body->body[index]);
+            if (!declaration || declaration->value)
                 break;
-            declared.push_back(name->identifier->name);
+            Fission::ForEachDeclaredName(body->body[index], [&](const std::string &name) { declared.push_back(name); });
         }
         if (index >= body->body.size())
             return {nullptr, index};
@@ -500,7 +450,7 @@ class ConditionFolder : public ASTRewriter {
 
         if (guard) {
             auto branch = Fission::MakeShared<IfStatementNode>();
-            branch->condition = InvertCondition(guard);
+            branch->condition = Fission::Conditions::Inverted(guard);
             branch->thenBranch = Fission::MakeShared<BlockStatementNode>();
             branch->thenBranch->body = std::move(body);
             stmt = branch;
@@ -523,7 +473,7 @@ class ConditionFolder : public ASTRewriter {
         if (!guard)
             return;
         loop->body->body.erase(loop->body->body.begin() + static_cast<std::ptrdiff_t>(index));
-        loop->condition = Fission::MakeShared<BinaryExpressionNode>("and", loop->condition, InvertCondition(guard));
+        loop->condition = Fission::MakeShared<BinaryExpressionNode>("and", loop->condition, Fission::Conditions::Inverted(guard));
         NormalizeExpression(loop->condition, true);
     }
 };

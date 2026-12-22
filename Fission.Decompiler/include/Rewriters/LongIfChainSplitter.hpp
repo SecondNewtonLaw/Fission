@@ -8,9 +8,12 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
+#include "Rewriters/DeclarationHoister.hpp"
+#include "Rewriters/ScopedRewriter.hpp"
 
 #include <algorithm>
 #include <memory>
+#include <string>
 #include <vector>
 
 class LongIfChainSplitter : public ASTRewriter {
@@ -37,7 +40,17 @@ class LongIfChainSplitter : public ASTRewriter {
         return branch && branch->thenBranch && branch->elseBranch && Exits(branch->thenBranch->body) && Exits(branch->elseBranch->body);
     }
 
-    static void Split(std::vector<std::shared_ptr<Statement>> &stmts, bool loopTail) {
+    // whether the locals of the final else, spilled into the block, could be read past it
+    bool Outlive(const BlockStatementNode &rest, const bool last) const {
+        bool read = false;
+        for (const auto &statement : rest.body)
+            Fission::ForEachDeclaredName(statement, [&](const std::string &name) {
+                read = read || !last || DeclarationHoister::ExpressionMentions(m_tailScopeExpr, name);
+            });
+        return read;
+    }
+
+    void Split(std::vector<std::shared_ptr<Statement>> &stmts, bool loopTail) const {
         for (size_t i = 0; i < stmts.size(); ++i) {
             const auto head = NodeCast<IfStatementNode>(stmts[i]);
             if (!head || !head->thenBranch)
@@ -54,11 +67,8 @@ class LongIfChainSplitter : public ASTRewriter {
             const bool continues = loopTail && last;
             if (!continues && std::ranges::any_of(arms, [](const auto &arm) { return !Exits(arm->thenBranch->body); }))
                 continue;
-            // the final else's locals would outlive it unless nothing follows
             const auto rest = arms.back()->elseBranch;
-            if (rest && !last && std::ranges::any_of(rest->body, [](const auto &statement) {
-                    return NodeCast<VariableDeclarationNode>(statement) || NodeCast<FunctionDeclarationNode>(statement);
-                }))
+            if (rest && Outlive(*rest, last))
                 continue;
             std::vector<std::shared_ptr<Statement>> guards;
             guards.reserve(arms.size() + (rest ? rest->body.size() : 0));

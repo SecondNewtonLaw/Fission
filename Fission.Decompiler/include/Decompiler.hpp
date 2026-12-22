@@ -102,7 +102,7 @@ struct DecompilerSettings {
     // Output is wrong or unparsable without these; the order constraints are noted at their call sites.
     static bool IsRequiredRewriter(std::string_view name) {
         constexpr std::string_view required[] = {
-            "Declaration Hoister 1", "Declaration Hoister 2", "Declaration Hoister 3", "Shadow Renamer", "Shadow Renamer (late)",
+            "Guarded Arm Opener", "Declaration Hoister 1", "Declaration Hoister 2", "Declaration Hoister 3", "Shadow Renamer", "Shadow Renamer (late)",
             "Local Declaration Splitter (late)", "Deep Chain Splitter", "Long If-Chain Splitter",
         };
         for (const auto r : required)
@@ -121,6 +121,7 @@ struct DecompilationResult {
     // Capture fields remain empty unless requested and trail existing aggregate fields for compatibility.
     std::string cfgGraph{};
     std::string astJson{};
+    // With Success: what is known to be wrong with the output.
     std::string errorMessage{};
     std::string debugNotes{};
 };
@@ -136,12 +137,21 @@ class Decompiler {
     // Wall-clock limit for hostile or runaway CFG and lifting work.
     std::chrono::steady_clock::duration m_decompileBudget = std::chrono::seconds(120);
 
+    // One run of the pipeline.
+    struct Attempt {
+        DecompilerSettings settings{};
+        // leave the graph as it was compiled and undo no optimization
+        bool plain = false;
+        // set by the run: its source does not say what its tree does
+        bool faulty = false;
+    };
+
     DecompilationResult
     CommonDecompilerEntry(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId = UINT32_MAX,
                           const Fission::RewriterOptions *rewriterOptions = nullptr);
-    // CommonDecompilerEntry converts pipeline exceptions into FailedToDecompile.
+    // CommonDecompilerEntry converts pipeline exceptions into FailedToDecompile, or runs the pipeline again.
     DecompilationResult
-    CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId,
+    CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, Attempt &attempt, uint32_t targetBytecodeId,
                               const Fission::RewriterOptions *rewriterOptions);
     // CommonDecompilerEntry runs every rewriter over an AST nested one node per source level. Deeply
     // nested input overflows a default stack in those recursive walks, so the pipeline runs on a

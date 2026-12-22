@@ -9,6 +9,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -567,8 +568,20 @@ class FunctionDeclarationNode : public Expression {
     bool bAnonymousInSource = false;
     bool bCapturesSelf = false;
     bool bPrivateMember = false;
+    // the bytecode function this closure runs, -1 for one written here
+    int64_t protoId = -1;
     std::shared_ptr<BlockStatementNode> lpFunctionBody = nullptr;
     std::unordered_set<std::string> capturedNames{};
+    // the captured names it took the value of, not the variable
+    std::set<std::string> valueCaptures{};
+
+    // Returns false when `to` was captured already.
+    bool RenameCapture(const std::string &from, const std::string &to) {
+        capturedNames.erase(from);
+        if (valueCaptures.erase(from))
+            valueCaptures.insert(to);
+        return capturedNames.insert(to).second;
+    }
 
     FunctionDeclarationNode(
         std::string functionName, const int32_t argumentCount, std::unordered_map<int32_t, std::shared_ptr<FunctionArgumentExpression>> names, bool isVarArg,
@@ -623,6 +636,8 @@ class NameCallExpressionNode : public Expression {
     bool bConst = false;
     // Parentheses truncate a fixed-result method call in a spread position.
     bool bAdjustToOne = false;
+    // the inline source this call was rebuilt from, or -1
+    int32_t recoveredFrom = -1;
 
     NameCallExpressionNode(
         std::shared_ptr<Expression> calledOn, std::shared_ptr<Expression> calledWhat, std::vector<std::shared_ptr<Expression>> args,
@@ -652,6 +667,8 @@ class CallExpressionNode : public Expression {
     bool bReturnsOne = false;
     // `local a, b = ...`: `rets` bind the varargs; callee and arguments are unused
     bool bSpreadsVarArgs = false;
+    // the inline source this call was rebuilt from, or -1
+    int32_t recoveredFrom = -1;
 
     CallExpressionNode(
         std::shared_ptr<Expression> func, std::vector<std::shared_ptr<Expression>> args, std::vector<std::shared_ptr<Expression>> rets, bool bIsVariadicCall,

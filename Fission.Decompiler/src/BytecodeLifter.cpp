@@ -1,5 +1,6 @@
 #include "BytecodeLifter.hpp"
 
+#include "Analysis/InstructionEffects.hpp"
 #include "Deserializer.hpp"
 #include "LuauIdentifiers.hpp"
 #include "SafetyGuard.hpp"
@@ -225,6 +226,50 @@ static bool IsGlobalNameConstant(const LuauConstant &constant) {
            Fission::IsValidLuauIdentifier(std::get<std::string>(constant.constantData));
 }
 
+static const LuauConstant &ConstantAt(const DeserializedFunction *function, uint32_t index) {
+    if (index >= function->constants.size())
+        throw Fission::DecompilerError(std::format("malformed bytecode: K{} is outside the constant pool", index));
+    return function->constants[index];
+}
+
+// The constant naming a field or method; the userdata forms keep a runtime cache in the upper half of AUX.
+static int32_t NameConstant(const DeserializedFunction *function, uint8_t opCode, uint32_t aux) {
+    const bool cached = opCode == LOP_GETUDATAKS || opCode == LOP_SETUDATAKS || opCode == LOP_NAMECALLUDATA;
+    const uint32_t index = cached ? LUAU_INSN_AUX_KV16(aux) : aux;
+    if (ConstantAt(function, index).kType != LUA_TSTRING)
+        throw Fission::DecompilerError(std::format("malformed bytecode: field or method name K{} is not a string", index));
+    return static_cast<int32_t>(index);
+}
+
+// A jump right behind a multret producer to the RETURN taking its results returns where it stands: sharing the RETURN ties it to one producer.
+static void ReturnBehindProducers(std::vector<LiftedInstruction> &code) {
+    const auto size = static_cast<int64_t>(code.size());
+    bool behind = false;
+    for (int64_t at = 0; at < size; ++at) {
+        auto &jump = code[at];
+        if (jump.operation == LiftedOperation::NOP)
+            continue;
+        const bool leaves = behind && jump.operation == LiftedOperation::JUMP;
+        behind = SSABuilder::IsMultret(jump);
+        if (!leaves)
+            continue;
+        int64_t target = at + jump.operands[0].value.imm.n;
+        for (int hops = 0; hops < 64 && target >= 0 && target < size; ++hops) {
+            if (code[target].operation == LiftedOperation::NOP)
+                ++target;
+            else if (code[target].operation == LiftedOperation::JUMP)
+                target += code[target].operands[0].value.imm.n;
+            else
+                break;
+        }
+        if (target < 0 || target >= size || code[target].operation != LiftedOperation::RETURN || code[target].operands[1].value.imm.n != 0)
+            continue;
+        jump.operation = LiftedOperation::RETURN;
+        jump.operands = code[target].operands;
+        jump.instructionRemarks.reset();
+    }
+}
+
 uint32_t BytecodeLifter::ReadAuxWord(const DeserializedFunction *function, size_t instructionIndex) {
     if (instructionIndex + 1 >= function->instructions.size()) {
         const auto opCode = LUAU_INSN_OP(function->instructions[instructionIndex].instruction);
@@ -323,23 +368,6 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             capturingChild = nullptr;
         }
         pc += size;
-    }
-
-    // A multret consumer reads the stack top a producer set. Layout transforms can leave one unpaired on its path, but a
-    // function with no producer at all has nothing to read.
-    {
-        bool consumes = false, produces = false, guardsProtos = false;
-        for (size_t pc = 0; pc < function->instructions.size();) {
-            const LuauInstruction raw{lpDecoder->DecodeInstruction(function->instructions[pc].instruction)};
-            const auto op = static_cast<LuauOpcode>(raw.GetOpCode());
-            const auto b = raw.GetABCOperand(LuauInstruction::LuauOperand::B), c = raw.GetABCOperand(LuauInstruction::LuauOperand::C);
-            consumes |= ((op == LOP_CALL || op == LOP_CALLFB || op == LOP_RETURN) && b == 0) || (op == LOP_SETLIST && c == 0);
-            produces |= ((op == LOP_CALL || op == LOP_CALLFB) && c == 0) || (op == LOP_GETVARARGS && b == 0);
-            guardsProtos |= op == LOP_CMPPROTO;
-            pc += std::max<size_t>(raw.GetOpCodeSize(), 1);
-        }
-        if (consumes && !produces && !guardsProtos)
-            throw Fission::DecompilerError("malformed bytecode: multret operand in a function with no multret producer");
     }
 
     for (size_t currentIndex = 0; currentIndex < function->instructions.size();) {
@@ -637,6 +665,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             );
             break;
         }
+        case LOP_GETUDATAKS:
         case LOP_GETTABLEKS: {
             auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::GETTABLEKS);
             instr.operands.resize(3);
@@ -645,27 +674,17 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].type = LiftedOperandType::Register;
             instr.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
             instr.operands[2].type = LiftedOperandType::ImmediateConstant;
-            instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex);
-
-            RemarkText finalComment{m_remarks};
-            const long nameIndex = instr.operands[2].value.imm.k;
-            if (nameIndex < 0 || static_cast<size_t>(nameIndex) >= function->constants.size() || function->constants[nameIndex].kType != LUA_TSTRING)
-                throw Fission::DecompilerError("malformed bytecode: table field name is not a string constant");
-            auto &k0 = function->constants[nameIndex];
-
-            if (k0.kType == LUA_TSTRING) {
-                finalComment << "INFO: Getting the index '" << std::get<std::string>(k0.constantData) << "' of a table at R"
-                             << static_cast<int32_t>(instr.operands[1].value.reg) << " into R" << static_cast<int32_t>(instr.operands[0].value.reg);
-            } else {
-                finalComment << "WARNING: Getting a table index which cannot be represented. This should never happen unless the bytecode is absolutely "
-                                "toasted or the kTable is corrupted";
-            }
-
-            instr.instructionRemarks = finalComment.str();
+            instr.operands[2].value.imm.k = NameConstant(function, opCode, ReadAuxWord(function, currentIndex));
+            instr.instructionRemarks = Remark(
+                "INFO: Getting the index '{}' of a table at R{} into R{}",
+                std::get<std::string>(function->constants[instr.operands[2].value.imm.k].constantData), instr.operands[1].value.reg,
+                instr.operands[0].value.reg
+            );
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
         }
+        case LOP_SETUDATAKS:
         case LOP_SETTABLEKS: {
             auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::SETTABLEKS);
             instr.operands.resize(3);
@@ -674,28 +693,13 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].type = LiftedOperandType::Register;
             instr.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
             instr.operands[2].type = LiftedOperandType::ImmediateConstant;
-            instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex);
-
-            RemarkText finalComment{m_remarks};
-            const long nameIndex = instr.operands[2].value.imm.k;
-            if (nameIndex < 0 || static_cast<size_t>(nameIndex) >= function->constants.size() || function->constants[nameIndex].kType != LUA_TSTRING)
-                throw Fission::DecompilerError("malformed bytecode: table field name is not a string constant");
-            auto &k0 = function->constants[nameIndex];
-
-            if (k0.kType == LUA_TSTRING) {
-                std::string additionalRemark = "";
-                if (instr.operands[0].value.reg == instr.operands[1].value.reg)
-                    additionalRemark = ". Instruction self references table and value. Potential polymorphic pattern";
-
-                finalComment << "INFO: Setting the index '" << std::get<std::string>(k0.constantData) << "' of a table at R"
-                             << static_cast<int32_t>(instr.operands[1].value.reg) << " to the value in R" << static_cast<int32_t>(instr.operands[0].value.reg)
-                             << additionalRemark;
-            } else {
-                finalComment << "WARNING: The index of the table cannot be represented. This should never happen unless the bytecode is absolutely toasted or "
-                                "the kTable is corrupted";
-            }
-
-            instr.instructionRemarks = finalComment.str();
+            instr.operands[2].value.imm.k = NameConstant(function, opCode, ReadAuxWord(function, currentIndex));
+            instr.instructionRemarks = Remark(
+                "INFO: Setting the index '{}' of a table at R{} to the value in R{}{}",
+                std::get<std::string>(function->constants[instr.operands[2].value.imm.k].constantData), instr.operands[1].value.reg,
+                instr.operands[0].value.reg,
+                instr.operands[0].value.reg == instr.operands[1].value.reg ? ". Instruction self references table and value. Potential polymorphic pattern" : ""
+            );
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
@@ -739,8 +743,10 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].value.imm.k = instruction.GetD();
             break;
         }
+        case LOP_NAMECALLUDATA:
         case LOP_NAMECALL: {
-            const auto a = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
+            const auto a = instruction.GetABCOperand(LuauInstruction::LuauOperand::A), b = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
+            const int32_t name = NameConstant(function, opCode, ReadAuxWord(function, currentIndex));
             const bool callFollows = currentIndex + 2 < function->instructions.size() && [&] {
                 const LuauInstruction next{lpDecoder->DecodeInstruction(function->instructions[currentIndex + 2].instruction)};
                 return (next.GetOpCode() == LOP_CALL || next.GetOpCode() == LOP_CALLFB) && next.GetABCOperand(LuauInstruction::LuauOperand::A) == a;
@@ -752,35 +758,27 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 self.operands[0].type = LiftedOperandType::Register;
                 self.operands[0].value.reg = a + 1;
                 self.operands[1].type = LiftedOperandType::Register;
-                self.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
+                self.operands[1].value.reg = b;
                 auto &method = liftedFunction.instructions.emplace_back(LiftedOperation::GETTABLEKS);
                 method.operands.resize(3);
                 method.operands[0].type = LiftedOperandType::Register;
                 method.operands[0].value.reg = a;
                 method.operands[1].type = LiftedOperandType::Register;
-                method.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
+                method.operands[1].value.reg = b;
                 method.operands[2].type = LiftedOperandType::ImmediateConstant;
-                method.operands[2].value.imm.k = ReadAuxWord(function, currentIndex);
-                if (method.operands[2].value.imm.k < 0 || static_cast<size_t>(method.operands[2].value.imm.k) >= function->constants.size() ||
-                    function->constants[method.operands[2].value.imm.k].kType != LUA_TSTRING)
-                    throw Fission::DecompilerError(std::format("malformed bytecode: namecall method K{} is not a string", method.operands[2].value.imm.k));
+                method.operands[2].value.imm.k = name;
                 break;
             }
             auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::NAMECALL);
             instr.operands.resize(3);
             instr.operands[0].type = LiftedOperandType::Register;
-            instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
+            instr.operands[0].value.reg = a;
             instr.operands[1].type = LiftedOperandType::Register;
-            instr.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
+            instr.operands[1].value.reg = b;
             instr.operands[2].type = LiftedOperandType::ImmediateConstant;
-            instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex);
+            instr.operands[2].value.imm.k = name;
 
-            if (instr.operands[2].value.imm.k < 0 || static_cast<size_t>(instr.operands[2].value.imm.k) >= function->constants.size() ||
-                function->constants[instr.operands[2].value.imm.k].kType != LUA_TSTRING)
-                throw Fission::DecompilerError(std::format("malformed bytecode: namecall method K{} is not a string", instr.operands[2].value.imm.k));
-
-            instr.instructionRemarks =
-                Remark("INFO: Setting up namecall: '{}'", std::get<std::string>(function->constants[instr.operands[2].value.imm.k].constantData));
+            instr.instructionRemarks = Remark("INFO: Setting up namecall: '{}'", std::get<std::string>(function->constants[name].constantData));
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
@@ -944,7 +942,10 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].type = LiftedOperandType::ImmediateInteger;
             instr.operands[1].value.imm.n = instruction.GetD();
             instr.operands[2].type = LiftedOperandType::Register;
-            instr.operands[2].value.reg = ReadAuxWord(function, currentIndex);
+            const uint32_t compared = ReadAuxWord(function, currentIndex);
+            if (compared > 0xFF)
+                throw Fission::DecompilerError("malformed bytecode: compared register is outside the function's stack space");
+            instr.operands[2].value.reg = static_cast<uint8_t>(compared);
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
@@ -1206,6 +1207,10 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             break;
         }
         case LOP_GETVARARGS: {
+            if (instruction.GetABCOperand(LuauInstruction::LuauOperand::B) == 1) {
+                liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks = "INFO: Takes none of the variadic arguments.";
+                break;
+            }
             auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::GETVARARGS);
             instr.operands.resize(2);
             instr.operands[0].type = LiftedOperandType::Register;
@@ -1415,7 +1420,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
         case LOP_JUMPXEQKS: {
             // the VM checks the register's type against the opcode, not the constant's; a mismatched constant never compares equal
             if (const auto aux = ReadAuxWord(function, currentIndex);
-                function->constants.at(LUAU_INSN_AUX_KV(aux)).kType != (opCode == LOP_JUMPXEQKS ? LUA_TSTRING : LUA_TNUMBER)) {
+                ConstantAt(function, LUAU_INSN_AUX_KV(aux)).kType != (opCode == LOP_JUMPXEQKS ? LUA_TSTRING : LUA_TNUMBER)) {
                 if (LUAU_INSN_AUX_NOT(aux) != 0) {
                     auto &jump = liftedFunction.instructions.emplace_back(LiftedOperation::JUMP);
                     jump.operands.resize(1);
@@ -1482,75 +1487,6 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             break;
         }
 
-        case LOP_GETUDATAKS: {
-            // Mirror of GETTABLEKS for atom-based userdata field access. AUX low 16 bits = constant string index.
-            auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::GETTABLEKS);
-            instr.operands.resize(3);
-            instr.operands[0].type = LiftedOperandType::Register;
-            instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
-            instr.operands[1].type = LiftedOperandType::Register;
-            instr.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
-            instr.operands[2].type = LiftedOperandType::ImmediateConstant;
-            instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex) & 0xFFFF;
-
-            RemarkText finalComment{m_remarks};
-            auto &k0 = function->constants.at(instr.operands[2].value.imm.k);
-            if (k0.kType == LUA_TSTRING) {
-                finalComment << "INFO: Userdata-accelerated GET of field '" << std::get<std::string>(k0.constantData) << "' from R"
-                             << static_cast<int32_t>(instr.operands[1].value.reg) << " into R" << static_cast<int32_t>(instr.operands[0].value.reg);
-            } else {
-                finalComment << "WARNING: Userdata-accelerated GET with non-string key constant.";
-            }
-            instr.instructionRemarks = finalComment.str();
-            liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
-                "INFO: padding due to the original instruction requiring an auxiliary.";
-            break;
-        }
-        case LOP_SETUDATAKS: {
-            // Mirror of SETTABLEKS for atom-based userdata field write. AUX low 16 bits = constant string index.
-            auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::SETTABLEKS);
-            instr.operands.resize(3);
-            instr.operands[0].type = LiftedOperandType::Register;
-            instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
-            instr.operands[1].type = LiftedOperandType::Register;
-            instr.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
-            instr.operands[2].type = LiftedOperandType::ImmediateConstant;
-            instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex) & 0xFFFF;
-
-            RemarkText finalComment{m_remarks};
-            auto &k0 = function->constants.at(instr.operands[2].value.imm.k);
-            if (k0.kType == LUA_TSTRING) {
-                finalComment << "INFO: Userdata-accelerated SET of field '" << std::get<std::string>(k0.constantData) << "' on R"
-                             << static_cast<int32_t>(instr.operands[1].value.reg) << " to R" << static_cast<int32_t>(instr.operands[0].value.reg);
-            } else {
-                finalComment << "WARNING: Userdata-accelerated SET with non-string key constant.";
-            }
-            instr.instructionRemarks = finalComment.str();
-            liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
-                "INFO: padding due to the original instruction requiring an auxiliary.";
-            break;
-        }
-        case LOP_NAMECALLUDATA: {
-            // Mirror of NAMECALL for atom-based userdata method dispatch.
-            auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::NAMECALL);
-            instr.operands.resize(3);
-            instr.operands[0].type = LiftedOperandType::Register;
-            instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
-            instr.operands[1].type = LiftedOperandType::Register;
-            instr.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
-            instr.operands[2].type = LiftedOperandType::ImmediateConstant;
-            instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex) & 0xFFFF;
-
-            if (static_cast<size_t>(instr.operands[2].value.imm.k) >= function->constants.size() ||
-                function->constants[instr.operands[2].value.imm.k].kType != LUA_TSTRING)
-                throw Fission::DecompilerError(std::format("malformed bytecode: namecall method K{} is not a string", instr.operands[2].value.imm.k));
-            instr.instructionRemarks = Remark(
-                "INFO: Userdata-accelerated namecall: '{}'", std::get<std::string>(function->constants[instr.operands[2].value.imm.k].constantData)
-            );
-            liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
-                "INFO: padding due to the original instruction requiring an auxiliary.";
-            break;
-        }
         case LOP_NEWCLASSMEMBER: {
             // V10. A = class register, C = initial value register (currently always a function), AUX = constant string member name.
             auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::NEWCLASSMEMBER);
@@ -1560,19 +1496,13 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[1].type = LiftedOperandType::Register;
             instr.operands[1].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::C);
             instr.operands[2].type = LiftedOperandType::ImmediateConstant;
-            instr.operands[2].value.imm.k = ReadAuxWord(function, currentIndex);
+            instr.operands[2].value.imm.k = NameConstant(function, opCode, ReadAuxWord(function, currentIndex));
             instr.operands[3].type = LiftedOperandType::ImmediateBool;
             instr.operands[3].value.imm.b = instruction.GetABCOperand(LuauInstruction::LuauOperand::B) == LCMV_PRIVATE;
-
-            RemarkText finalComment{m_remarks};
-            auto &k0 = function->constants.at(instr.operands[2].value.imm.k);
-            if (k0.kType == LUA_TSTRING) {
-                finalComment << "INFO: Register class member '" << std::get<std::string>(k0.constantData) << "' on class at R"
-                             << static_cast<int32_t>(instr.operands[0].value.reg) << " using value at R" << static_cast<int32_t>(instr.operands[1].value.reg);
-            } else {
-                finalComment << "WARNING: NEWCLASSMEMBER with non-string member name.";
-            }
-            instr.instructionRemarks = finalComment.str();
+            instr.instructionRemarks = Remark(
+                "INFO: Register class member '{}' on class at R{} using value at R{}",
+                std::get<std::string>(function->constants[instr.operands[2].value.imm.k].constantData), instr.operands[0].value.reg, instr.operands[1].value.reg
+            );
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
@@ -1595,7 +1525,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[3].type = LiftedOperandType::ImmediateConstant;
             instr.operands[3].value.imm.k = ReadAuxWord(function, currentIndex);
 
-            const auto &shape = function->constants.at(instr.operands[3].value.imm.k);
+            const auto &shape = ConstantAt(function, instr.operands[3].value.imm.u);
             if (!shape.IsClassShape())
                 throw Fission::DecompilerError("malformed NEWCLASS: AUX is not a class-shape constant");
             instr.instructionRemarks = Remark(
@@ -1653,14 +1583,28 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             break;
         }
         case LOP_CMPPROTO: {
-            // V11 native-codegen closure-specialization guard: "if R(A) holds a closure of proto AUX, fall
-            // through; else jump to the generic path." It is never emitted by Luau::compile (only appears
-            // inside CodeGen's internal bytecode graph), and has no Luau source form. Rendering it as a
-            // branch would need a condition expression that does not exist, so we elide it: emit a NOP that
-            // follows the specialized (proto-matches) fallthrough. The jump to the generic deopt path is
-            // dropped; that path is semantically redundant with the specialized one.
-            liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
-                "WARNING: native-codegen proto guard (CMPPROTO) elided; following the specialized path.";
+            // The runtime inliner pastes the body of proto AUX here and jumps to the call it replaced when R(A) holds another
+            // closure. That call does what the body does for the proto too, so it alone is lifted.
+            auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::JUMP);
+            instr.operands.resize(1);
+            instr.operands[0].type = LiftedOperandType::ImmediateInteger;
+            instr.operands[0].value.imm.n = instruction.GetD() + 1;
+            instr.instructionRemarks = "INFO: runtime-inlined body skipped; the call it stands for follows.";
+            // a method's check looks the method up first, and the NAMECALL it jumps to does so again
+            const auto &code = function->instructions;
+            const auto target = static_cast<int64_t>(currentIndex) + 1 + instruction.GetD();
+            if (currentIndex >= 2 && target >= 0 && static_cast<size_t>(target) + 1 < code.size()) {
+                auto &lookup = liftedFunction.instructions[currentIndex - 2];
+                const LuauInstruction call{lpDecoder->DecodeInstruction(code[target].instruction)};
+                const auto method = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
+                if (lookup.operation == LiftedOperation::GETTABLEKS && call.GetOpCode() == LOP_NAMECALL && lookup.operands[0].value.reg == method &&
+                    call.GetABCOperand(LuauInstruction::LuauOperand::A) == method &&
+                    call.GetABCOperand(LuauInstruction::LuauOperand::B) == lookup.operands[1].value.reg &&
+                    code[currentIndex - 1].instruction == code[target + 1].instruction) {
+                    lookup.operation = LiftedOperation::NOP;
+                    lookup.operands.clear();
+                }
+            }
             liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks =
                 "INFO: padding due to the original instruction requiring an auxiliary.";
             break;
@@ -1682,15 +1626,20 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
         currentIndex += instruction.GetOpCodeSize();
     }
 
-    // A NEWCLOSURE is followed by one CAPTURE per upvalue. The child's declared nups must match them;
+    // A closure is followed by one CAPTURE per upvalue. The child's declared nups must match them;
     // otherwise the extra upvalues have no cell and later stages index past the captured table.
     for (size_t index = 0; index < liftedFunction.instructions.size(); ++index) {
         const auto &instruction = liftedFunction.instructions[index];
-        if (instruction.operation != LiftedOperation::NEWCLOSURE || instruction.operands.size() < 2)
+        const DeserializedFunction *child = nullptr;
+        if (instruction.operation == LiftedOperation::NEWCLOSURE) {
+            const long protoIndex = instruction.operands[1].value.imm.k;
+            if (protoIndex < 0 || static_cast<size_t>(protoIndex) >= function->subfunctions.size() || function->subfunctions[protoIndex] == nullptr)
+                throw Fission::DecompilerError("malformed bytecode: NEWCLOSURE proto index outside the child prototype table");
+            child = function->subfunctions[protoIndex];
+        } else if (instruction.operation == LiftedOperation::DUPCLOSURE)
+            child = std::get<LuauProto>(function->constants[instruction.operands[1].value.imm.k].constantData);
+        else
             continue;
-        const long protoIndex = instruction.operands[1].value.imm.k;
-        if (protoIndex < 0 || static_cast<size_t>(protoIndex) >= function->subfunctions.size() || function->subfunctions[protoIndex] == nullptr)
-            throw Fission::DecompilerError("malformed bytecode: NEWCLOSURE proto index outside the child prototype table");
         size_t captures = 0;
         for (size_t next = index + 1; next < liftedFunction.instructions.size(); ++next) {
             const auto operation = liftedFunction.instructions[next].operation;
@@ -1703,8 +1652,8 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 continue;
             break;
         }
-        if (captures != function->subfunctions[protoIndex]->nups)
-            throw Fission::DecompilerError("malformed bytecode: NEWCLOSURE captures do not match the child prototype's upvalue count");
+        if (captures != child->nups)
+            throw Fission::DecompilerError("malformed bytecode: closure captures do not match the child prototype's upvalue count");
     }
 
     // every referenced register must address the stack; a register past maxstacksize (directly or via a
@@ -1718,117 +1667,30 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             throw Fission::DecompilerError("malformed bytecode: register access outside the function's stack space");
     };
     for (const auto &inst : liftedFunction.instructions) {
-        // CAPTURE's source is mode-dependent (register for VAL/REF, upvalue index for UPVAL); validated in the switch.
-        if (inst.operation != LiftedOperation::CAPTURE)
-            for (const auto &op : inst.operands) {
-                if (op.type == LiftedOperandType::Register)
-                    requireReg(op.value.reg);
-                // ImmediateConstant operands aren't all pool indices (NEWCLOSURE proto, GETIMPORT id); checked at use.
-            }
-
-        // implicit register ranges, mirroring SSABuilder's rename (base + count/immediate). validate the max reached.
-        switch (inst.operation) {
-        case LiftedOperation::CALL:
-        case LiftedOperation::CALLFB: {
-            if (inst.operands.size() < 3)
-                break;
-            const long base = inst.operands[0].value.reg;
-            const long nparams = inst.operands[1].value.imm.n; // 0 == multret args (bounded by live regs)
-            if (nparams != 0)
-                requireReg(base + (nparams - 1)); // args occupy base+1..base+(nparams-1)
-            const long retCount = inst.operands[2].value.imm.n;
-            const long effRet = (retCount == 0) ? 1 : (retCount - 1); // retCount==1 => 0 results => no return regs
-            if (effRet > 0)
-                requireReg(base + effRet - 1); // returns land in base..base+effRet-1
-            break;
-        }
-        case LiftedOperation::NAMECALL: {
-            if (!inst.operands.empty())
-                requireReg(inst.operands[0].value.reg + 1); // implicit self at base+1
-            break;
-        }
-        case LiftedOperation::RETURN: {
-            if (inst.operands.size() < 2)
-                break;
-            const long base = inst.operands[0].value.reg;
-            const long count = inst.operands[1].value.imm.n - 1; // -1 (imm 0) == multret (bounded)
-            if (count > 0)
-                requireReg(base + count - 1);
-            break;
-        }
-        case LiftedOperation::SETLIST: {
-            if (inst.operands.size() < 3)
-                break;
-            const long table = inst.operands[0].value.reg;
-            const long base = inst.operands[1].value.reg;
-            const long count = inst.operands[2].value.imm.n;
-            // SETLIST copies a stack range into a fresh table. A range that starts at (or past) the
-            // declared frame copies slots the function never owns, including with C == MULTRET where
-            // the extent is undefined; that is not a stale read like an oversized CALL window.
-            if (table < 0 || table >= maxReg || base < 0 || base >= maxReg)
-                throw Fission::DecompilerError("malformed bytecode: SETLIST range starts outside the function's stack space");
-            const long eff = (count == 0) ? 1 : (count - 1);
-            if (eff > 0)
-                requireReg(base + eff - 1);
-            break;
-        }
-        case LiftedOperation::GETVARARGS: {
-            if (inst.operands.size() < 2)
-                break;
-            const long base = inst.operands[0].value.reg;
-            const long count = inst.operands[1].value.imm.n;
-            const long eff = (count == 0) ? 1 : (count - 1);
-            if (eff > 0)
-                requireReg(base + eff - 1);
-            break;
-        }
-        case LiftedOperation::FORNPREP:
-        case LiftedOperation::FORGPREP:
-        case LiftedOperation::FORGPREP_INEXT:
-        case LiftedOperation::FORGPREP_NEXT: {
-            if (!inst.operands.empty())
-                requireReg(inst.operands[0].value.reg + 2); // base, base+1, base+2
-            break;
-        }
-        case LiftedOperation::FORGLOOP: {
-            if (inst.operands.size() < 3)
-                break;
-            const long base = inst.operands[0].value.reg;
-            const long numVars = inst.operands[2].value.imm.n & 0xFF;
-            requireReg(base + 2);
-            if (numVars > 0)
-                requireReg(base + 3 + (numVars - 1)); // loop variables at base+3..
-            break;
-        }
-        case LiftedOperation::NEWCLOSURE: {
-            // operand[1] is a child-proto (subfunction) index; the AST lifter dereferences it unchecked.
-            if (inst.operands.size() > 1) {
-                const long idx = inst.operands[1].value.imm.k;
-                if (idx < 0 || static_cast<size_t>(idx) >= function->subfunctions.size())
-                    throw Fission::DecompilerError("malformed bytecode: NEWCLOSURE subfunction index out of range");
-            }
-            break;
-        }
-        case LiftedOperation::CAPTURE: {
+        if (inst.operation == LiftedOperation::CAPTURE) {
             // operand[0] = type (0=VAL, 1=REF, 2=UPVAL); only VAL/REF source is a register (UPVAL is an
             // index into the *parent's* upvalue array, not a stack slot).
-            if (inst.operands.size() < 2)
-                break;
             const long mode = inst.operands[0].value.imm.n;
             if (mode < 0 || mode > 2)
                 throw Fission::DecompilerError("malformed bytecode: CAPTURE has an unknown upvalue mode");
-            if (mode == 2) {
-                const long upvalue = inst.operands[1].value.reg;
-                if (upvalue < 0 || static_cast<uint32_t>(upvalue) >= function->nups)
-                    throw Fission::DecompilerError("malformed bytecode: CAPTURE upvalue index outside the parent's upvalue array");
-            } else {
+            if (mode != 2)
                 requireReg(inst.operands[1].value.reg);
-            }
-            break;
+            else if (inst.operands[1].value.reg >= function->nups)
+                throw Fission::DecompilerError("malformed bytecode: CAPTURE upvalue index outside the parent's upvalue array");
+            continue;
         }
-        default:
-            break;
-        }
+        // ImmediateConstant operands aren't all pool indices (NEWCLOSURE proto, GETIMPORT id); checked at use.
+        for (const auto &op : inst.operands)
+            if (op.type == LiftedOperandType::Register)
+                requireReg(op.value.reg);
+        // SETLIST copies a stack range into a fresh table. A range that starts at (or past) the
+        // declared frame copies slots the function never owns, including with C == MULTRET where
+        // the extent is undefined; that is not a stale read like an oversized CALL window.
+        if (inst.operation == LiftedOperation::SETLIST && (inst.operands[0].value.reg >= maxReg || inst.operands[1].value.reg >= maxReg))
+            throw Fission::DecompilerError("malformed bytecode: SETLIST range starts outside the function's stack space");
+        if (const auto range = SSABuilder::GetImplicitReads(inst); range && range->count > 0)
+            requireReg(range->first + range->count - 1);
+        SSABuilder::ForEachWrite(inst, requireReg);
     }
 
     // Validate every lifted jump/branch target against the EXACT offset the control-flow analyzer will
@@ -1838,7 +1700,32 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
     // stream is 1:1 with the raw one, so a target is the instruction's own index plus that offset.
     const long liftedCount = static_cast<long>(liftedFunction.instructions.size());
     // FORNPREP offsets name the FORNLOOP so the latch stands in for the exit. When the compiler threads
-    // the exit elsewhere, that shorthand lands one instruction early; use the VM target instead.
+    // the exit through the jump after the loop (an enclosing loop's `break`), the skip goes back to the latch, whose own
+    // exit takes that jump; threaded anywhere else, the shorthand lands one instruction early, so use the VM target instead.
+    boost::unordered_flat_map<long, long> latchOf;
+    // a body that opens with a jump the compiler threaded loops back past it: its prep is the last one on the same registers
+    std::array<long, 256> lastPrep;
+    lastPrep.fill(-1);
+    for (long i = 0; i < liftedCount; ++i) {
+        const auto &inst = liftedFunction.instructions[i];
+        if (inst.operands.size() < 2)
+            continue;
+        if (inst.operation == LiftedOperation::FORNPREP)
+            lastPrep[inst.operands[0].value.reg] = i;
+        if (inst.operation != LiftedOperation::FORNLOOP)
+            continue;
+        const long before = i + inst.operands[1].value.imm.n, prep = lastPrep[inst.operands[0].value.reg];
+        latchOf.emplace(prep >= 0 && prep < before && before < i ? prep : before, i);
+    }
+    const auto runsInto = [&](long from, long to) {
+        for (int hops = 0; hops < 16 && from >= 0 && from < liftedCount && from != to; ++hops) {
+            const auto &inst = liftedFunction.instructions[from];
+            if (inst.operation != LiftedOperation::NOP && (inst.operation != LiftedOperation::JUMP || inst.operands.empty()))
+                return false;
+            from += inst.operation == LiftedOperation::NOP ? 1 : inst.operands[0].value.imm.n;
+        }
+        return from == to;
+    };
     for (long i = 0; i < liftedCount; ++i) {
         auto &inst = liftedFunction.instructions[i];
         if (inst.operation != LiftedOperation::FORNPREP || inst.operands.size() < 2)
@@ -1846,6 +1733,10 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
         const long target = i + inst.operands[1].value.imm.n;
         if (target < 0 || target >= liftedCount)
             continue;
+        if (const auto own = latchOf.find(i); own != latchOf.end() && own->second > i && own->second != target && runsInto(own->second + 1, target + 1)) {
+            inst.operands[1].value.imm.n = static_cast<int32_t>(own->second - i);
+            continue;
+        }
         const auto &latch = liftedFunction.instructions[target];
         if (latch.operation != LiftedOperation::FORNLOOP || latch.operands.empty() || latch.operands[0].value.reg != inst.operands[0].value.reg)
             ++inst.operands[1].value.imm.n;
@@ -1892,6 +1783,8 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
                 throw Fission::DecompilerError("malformed bytecode: jump target outside the instruction stream");
         }
     }
+
+    ReturnBehindProducers(liftedFunction.instructions);
 
     // every raw slot (including AUX words) must have exactly one lifted slot; downstream stages map
     // instructionIndex back into the raw stream and assume this 1:1 correspondence.
@@ -1949,26 +1842,17 @@ void BytecodeLifter::DemoteFrozenReferenceCaptures(const DeserializedFunction *f
     std::array<int, 256> writes{};
     std::bitset<256> constantWrite;
     for (const auto &instruction : instructions) {
-        std::bitset<256> written;
-        for (size_t index = 0; index < instruction.operands.size(); ++index)
-            if (const AccessType access = SSABuilder::GetRegisterAccess(instruction, index);
-                instruction.operands[index].type == LiftedOperandType::Register && (access == AccessType::Write || access == AccessType::ReadWrite))
-                written.set(instruction.operands[index].value.reg);
-        for (const int reg : SSABuilder::GetImplicitDefinitions(instruction))
-            if (reg >= 0 && reg < 256)
-                written.set(reg);
-        const auto &ops = instruction.operands;
-        const bool multret = ((instruction.operation == LiftedOperation::CALL || instruction.operation == LiftedOperation::CALLFB) && ops.size() > 2 &&
-                              ops[2].value.imm.n == 0) ||
-                             (instruction.operation == LiftedOperation::GETVARARGS && ops.size() > 1 && ops[1].value.imm.n == 0);
-        if (multret && !ops.empty())
-            for (int reg = ops[0].value.reg; reg < 256; ++reg)
-                written.set(reg);
-        for (size_t reg = 0; reg < 256; ++reg)
-            if (written.test(reg) && referenced.test(reg)) {
+        const bool constant = instruction.operation == LiftedOperation::LOAD && instruction.operands.size() > 1;
+        const auto count = [&](int reg) {
+            if (reg < 256 && referenced.test(reg)) {
                 ++writes[reg];
-                constantWrite.set(reg, instruction.operation == LiftedOperation::LOAD && ops.size() > 1 && ops[0].type == LiftedOperandType::Register);
+                constantWrite.set(reg, constant);
             }
+        };
+        SSABuilder::ForEachWrite(instruction, count);
+        if (SSABuilder::IsMultret(instruction))
+            for (int reg = instruction.operands[0].value.reg + 1; reg < 256; ++reg)
+                count(reg);
     }
 
     std::bitset<256> frozen;
@@ -2038,16 +1922,19 @@ static void PropagateFrozenUpvalues(LiftedFunction &root) {
     const auto same = [](const std::optional<FrozenConstant> &lhs, const std::optional<FrozenConstant> &rhs) {
         if (!lhs || !rhs || lhs->index() != rhs->index())
             return !lhs && !rhs;
-        return *lhs == *rhs;
+        const auto *left = std::get_if<double>(&*lhs), *right = std::get_if<double>(&*rhs);
+        return left && right ? Fission::SameNumber(*left, *right) : *lhs == *rhs;
     };
     for (bool changed = true; changed;) {
+        Fission::CheckDecompileDeadline();
         changed = false;
         // per proto and upvalue: unset until a site is seen, then the value all sites agree on
         std::unordered_map<const DeserializedFunction *, std::vector<std::optional<std::optional<FrozenConstant>>>> seen;
         for (auto *function : order) {
             std::array<const LiftedOperand *, 256> loads{};
             for (const auto &instruction : function->instructions)
-                if (instruction.operation == LiftedOperation::LOAD && instruction.operands.size() > 1 && instruction.operands[0].type == LiftedOperandType::Register)
+                if (instruction.operation == LiftedOperation::LOAD && instruction.operands.size() > 1 &&
+                    instruction.operands[0].type == LiftedOperandType::Register)
                     loads[instruction.operands[0].value.reg] = &instruction.operands[1];
             const auto *deserialized = function->lpDeserialized;
             const DeserializedFunction *capturing = nullptr;

@@ -124,6 +124,22 @@ struct LiftedOperand {
     } value;
 
     int32_t ssaVersion = -1;
+
+    // the bits `type` gives a meaning; the union's other bytes hold whatever was there before
+    uint32_t Payload() const {
+        switch (type) {
+        case LiftedOperandType::Register:
+            return value.reg;
+        case LiftedOperandType::ImmediateNil:
+            return 0;
+        case LiftedOperandType::ImmediateBool:
+            return value.imm.b;
+        default:
+            return value.imm.u;
+        }
+    }
+    // equal but for the SSA version
+    bool Matches(const LiftedOperand &other) const { return type == other.type && Payload() == other.Payload(); }
 };
 
 using OperandList = InlineList<LiftedOperand, 4>;
@@ -180,6 +196,8 @@ struct LiftedFunction {
     std::vector<int32_t> inlineOrigin{};
     // the compiler inlined this function's body somewhere in the tree
     bool inlinedElsewhere = false;
+    // nothing reads the closure as compiled, so every call to it was inlined
+    bool onlyInlined = false;
     // per instruction: its source line, or -1 for code rebuilt from an inlined body
     std::vector<int32_t> inlineLine{};
     // per instruction: index into recoveredCalls of the call rebuilt from an inlined body, or -1

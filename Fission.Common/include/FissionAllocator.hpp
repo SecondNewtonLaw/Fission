@@ -2,11 +2,13 @@
 // Created by Dottik on 5/10/2026.
 //
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <memory>
-#include <memory_resource>
+#include <new>
 #include <utility>
+#include <vector>
 
 #ifdef FISSION_USE_MIMALLOC
 #include <mimalloc.h>
@@ -32,12 +34,27 @@ namespace Fission {
         }
 
         void *Allocate(std::size_t bytes, std::size_t alignment) {
-            m_holds.fetch_add(1, std::memory_order_relaxed);
-            return m_pool.allocate(bytes, alignment);
+            if (bytes > kLargest || alignment > kGranule)
+                return Hold(::operator new(bytes, std::align_val_t{alignment}));
+            const std::size_t slot = (bytes + kGranule - 1) / kGranule;
+            if (auto *&freed = m_freed[slot]; freed)
+                return Hold(std::exchange(freed, freed->next));
+            if (const std::size_t size = slot * kGranule; m_room < size) {
+                m_chunks.push_back(std::make_unique_for_overwrite<Granule[]>(kChunk / kGranule));
+                m_next = reinterpret_cast<std::byte *>(m_chunks.back().get());
+                m_room = kChunk;
+            }
+            m_room -= slot * kGranule;
+            return Hold(std::exchange(m_next, m_next + slot * kGranule));
         }
 
         void Deallocate(void *pointer, std::size_t bytes, std::size_t alignment) noexcept {
-            m_pool.deallocate(pointer, bytes, alignment);
+            if (bytes > kLargest || alignment > kGranule)
+                ::operator delete(pointer, std::align_val_t{alignment});
+            else {
+                auto *&freed = m_freed[(bytes + kGranule - 1) / kGranule];
+                freed = ::new (pointer) Freed{freed};
+            }
             Release();
         }
 
@@ -47,7 +64,24 @@ namespace Fission {
         }
 
       private:
-        std::pmr::unsynchronized_pool_resource m_pool;
+        static constexpr std::size_t kGranule = 16, kLargest = 1024, kChunk = 256 * 1024;
+        struct alignas(kGranule) Granule {
+            std::byte bytes[kGranule];
+        };
+        struct Freed {
+            Freed *next;
+        };
+
+        void *Hold(void *pointer) {
+            m_holds.fetch_add(1, std::memory_order_relaxed);
+            return pointer;
+        }
+
+        // nodes of every size sit side by side in the order they were made, so a parent and its children share cache lines
+        std::vector<std::unique_ptr<Granule[]>> m_chunks;
+        std::byte *m_next = nullptr;
+        std::size_t m_room = 0;
+        std::array<Freed *, kLargest / kGranule + 1> m_freed{};
         std::atomic<std::size_t> m_holds{1};
     };
 

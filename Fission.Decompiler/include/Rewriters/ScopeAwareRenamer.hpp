@@ -1,17 +1,21 @@
-// Applies detector-proposed names within lexical bindings while blocking collisions and shadows.
+// Applies detector-proposed names to variables, each checked against every place that would take it for another variable's.
 
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Clone.hpp"
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
+#include "LuauIdentifiers.hpp"
 
 #include <algorithm>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
-#include <boost/unordered/unordered_node_map.hpp>
 #include <cctype>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -22,125 +26,182 @@
 
 class ScopeAwareRenamer {
   public:
-    // Returns (autoName, newName) candidates whose binding lives in `scope`.
-    using Detector = std::function<std::vector<std::pair<std::string, std::string>>(const std::vector<std::shared_ptr<Statement>> &)>;
+    using Statements = std::vector<std::shared_ptr<Statement>>;
+    using Candidates = std::vector<std::pair<std::string, std::string>>;
 
-    // When `includeParams` is set, a candidate whose autoName is a parameter of the enclosing function is
-    // eligible: the parameter counts as that scope's single binding and the rename reaches its declaration
-    // in the argument list. Off by default so passes that name locals-after-a-store (reverse-field, global
-    // assignment) never rewrite a caller-facing parameter; opt in only where naming the argument is wanted
-    // (e.g. `obj:SetAttribute("Range", arg1)` -> `range`).
-    // Shared across runs of one detector whose empty answers are final (renames never create a candidate):
-    // a function body settled with everything nested in it is skipped by every later run.
-    struct ScopeMemo {
-        std::function<bool(const std::vector<std::shared_ptr<Statement>> &)> settled;
-        std::unordered_set<const std::vector<std::shared_ptr<Statement>> *> inert;
-        // closures under each child block, in walk order; renames never add or remove a closure
-        boost::unordered_node_map<const std::vector<std::shared_ptr<Statement>> *, std::vector<std::shared_ptr<FunctionDeclarationNode>>> nested;
-    };
-
-    // per closure, the names `FreeNames` collects
-    using FreeNameMemo = std::unordered_map<const FunctionDeclarationNode *, std::pair<std::shared_ptr<FunctionDeclarationNode>, std::unordered_set<std::string>>>;
-
-    // `usedNames`/`usedReady`: a caller already holding every name of `root` shares that set instead of a fresh walk
-    static void
-    Run(std::vector<std::shared_ptr<Statement>> &root, const Detector &detect, bool includeParams = false,
-        const std::shared_ptr<FunctionDeclarationNode> &enclosingFn = nullptr, ScopeMemo *memo = nullptr,
-        boost::unordered_flat_set<std::string> *usedNames = nullptr, bool *usedReady = nullptr) {
-        const Pass pass{detect, includeParams};
-        Run(root, std::span{&pass, 1}, enclosingFn, memo, usedNames, usedReady);
-    }
+    // Returns (current name, new name) candidates for variables declared in `scope`, a function's body.
+    using Detector = std::function<Candidates(const Statements &)>;
 
     struct Pass {
         Detector detect;
+        // a parameter may take a proposed name as well; off for passes naming a local after where it is stored
         bool includeParams = false;
     };
 
-    // Applies each pass in order to a scope before descending into its nested functions, so one walk serves them all.
-    static void Run(
-        std::vector<std::shared_ptr<Statement>> &root, std::span<const Pass> passes, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn = nullptr,
-        ScopeMemo *memo = nullptr, boost::unordered_flat_set<std::string> *sharedUsed = nullptr, bool *sharedReady = nullptr
-    ) {
-        bool usedReady = false;
-        boost::unordered_flat_set<std::string> usedNames; // computed lazily: only if some scope has candidates
-        FreeNameMemo free, touched;
-        NameIndex index;
-        if (sharedUsed && sharedReady)
-            ProcessScope(root, root, passes, *sharedUsed, *sharedReady, enclosingFn, memo, false, free, touched, nullptr);
-        else
-            ProcessScope(root, root, passes, usedNames, usedReady, enclosingFn, memo, false, free, touched, &index);
+    // The map tells names apart by node, so each place gets a node of its own first.
+    static Fission::ScopeMap Resolve(Statements &root) {
+        Unshare(root, NextVisitStamp());
+        return Fission::ScopeMap{root};
     }
 
-    static void PruneStaleRenameComments(std::vector<std::shared_ptr<Statement>> &root) { PruneStaleRenameCommentsInScope(root, nullptr); }
+    static void Run(Statements &root, const Detector &detect, bool includeParams = false) {
+        const Pass pass{detect, includeParams};
+        Run(root, std::span{&pass, 1});
+    }
 
-    // `v<reg>` names a register, so the locals one register holds share it; each binding after a function's first of such a
-    // name takes a fresh one, so a pass renaming by name sees one binding per name. Returns each fresh name's original.
-    static std::unordered_map<std::string, std::string> SplitRedeclaredRegisterNames(const std::vector<std::shared_ptr<Statement>> &root) {
-        RedeclarationSplit split;
-        for (const auto &statement : root)
-            CollectIdentifierNames(statement, split.names);
-        // a debug name spelled like a register name is held escaped until the end
-        std::vector<std::string> escaped;
-        for (const auto &name : split.names)
-            if (name.starts_with(kReservedNamePrefix))
-                escaped.push_back(name.substr(kReservedNamePrefix.size()));
-        split.names.insert(escaped.begin(), escaped.end());
-        // a closure binding a name it also captures reads two bindings by that name, which RenameExpr cannot tell apart
-        std::function<void(const std::vector<std::shared_ptr<Statement>> &)> unsafe = [&](const std::vector<std::shared_ptr<Statement>> &body) {
-            std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
-            for (const auto &statement : body)
-                CollectNestedFunctions(statement, fns);
-            for (const auto &fn : fns) {
-                std::unordered_map<std::string, std::string> captured;
-                for (const auto &name : fn->capturedNames)
-                    captured.emplace(name, name);
-                for (const auto &name : FunctionBoundKeys(fn, captured))
-                    split.unsafe.insert(name);
-                if (fn->lpFunctionBody && !fn->lpFunctionBody->bHoldsNoFunction)
-                    unsafe(fn->lpFunctionBody->body);
+    static void Run(Statements &root, std::span<const Pass> passes) {
+        auto map = Resolve(root);
+        Run(root, map, passes);
+    }
+
+    // Applies each pass in order to a function before the functions nested in it, so one walk serves them all.
+    static void Run(const Statements &root, Fission::ScopeMap &map, std::span<const Pass> passes) {
+        std::optional<NameIndex> index; // built only if some function has candidates
+        for (uint32_t function = 0; function < map.Functions().size(); ++function) {
+            Fission::CheckDecompileDeadline();
+            const auto &scope = map.Functions()[function];
+            if (scope.node && !scope.node->lpFunctionBody)
+                continue;
+            const Statements &body = scope.node ? scope.node->lpFunctionBody->body : root;
+            for (const auto &pass : passes) {
+                const Candidates candidates = pass.detect(body);
+                if (candidates.empty())
+                    continue;
+                if (!index)
+                    index.emplace(map);
+                Name(
+                    map, function, {scope.begin, scope.end}, candidates, pass.includeParams,
+                    [&](const std::string &name, uint32_t binding) { return index->Taken(map, name, binding); },
+                    [&](const std::string &name) { index->Claim(name, function); }
+                );
             }
-        };
-        unsafe(root);
-        SplitFunction(root, nullptr, split);
-        return std::move(split.originals);
+        }
     }
 
-    // a split binding no pass named takes its register name back: later passes read a register's phases from repeated names
-    static void RestoreSplitNames(const std::vector<std::shared_ptr<Statement>> &root, const std::unordered_map<std::string, std::string> &originals) {
+    // Gives the variables `function` declares between two points the names proposed for them. A current name that means more than one
+    // variable there says nothing about any of them. `taken(name, binding)` tells a name not to give, `claim(name)` hears of each given.
+    template <class Taken, class Claim>
+    static void Name(
+        Fission::ScopeMap &map, uint32_t function, const Fission::ScopeMap::Span &span, const Candidates &candidates, bool includeParams, const Taken &taken,
+        const Claim &claim
+    ) {
+        using Kind = Fission::ScopeMap::BindingKind;
+        std::vector<std::pair<uint32_t, const std::string *>> proposed;
+        for (const auto &[current, leaf] : candidates) {
+            if (!Fission::IsValidLuauIdentifier(leaf) || IsBuiltinGlobal(leaf))
+                continue;
+            const uint32_t binding = SoleMeaning(map, current, function, span);
+            if (binding == Fission::ScopeMap::kNone)
+                continue;
+            const Kind kind = map.Bindings()[binding].kind;
+            if (kind != Kind::Self && kind != Kind::Class && (kind != Kind::Parameter || includeParams))
+                proposed.emplace_back(binding, &leaf);
+        }
+        // variables after one name are numbered in declaration order
+        std::ranges::stable_sort(proposed, {}, [](const auto &proposal) { return proposal.first; });
+        boost::unordered_flat_set<uint32_t> named;
+        for (const auto &[binding, leaf] : proposed) {
+            if (named.contains(binding))
+                continue;
+            if (map.Bindings()[binding].name == *leaf) {
+                named.insert(binding);
+                continue;
+            }
+            std::string name = *leaf;
+            // a numbered `v` spells a register's name
+            for (int number = 2; *leaf != "v" && number <= kNumberedNames && taken(name, binding); ++number)
+                name = *leaf + (std::isdigit(static_cast<unsigned char>(leaf->back())) ? "_" : "") + std::to_string(number);
+            if (taken(name, binding) || !map.Rename(binding, name))
+                continue;
+            named.insert(binding);
+            claim(name);
+        }
+    }
+
+    static void PruneStaleRenameComments(Statements &root) {
+        const Fission::ScopeMap map{root};
+        std::vector<boost::unordered_flat_set<std::string>> declared(map.Functions().size());
+        for (const auto &binding : map.Bindings())
+            if (binding.kind != Fission::ScopeMap::BindingKind::Self)
+                declared[binding.function].insert(binding.name);
+        static constexpr std::string_view prefix = "Fission: INFO: binding '";
+        for (uint32_t function = 0; function < map.Functions().size(); ++function) {
+            const auto *node = map.Functions()[function].node;
+            if (node && !node->lpFunctionBody)
+                continue;
+            std::erase_if(node ? node->lpFunctionBody->body : root, [&](const std::shared_ptr<Statement> &statement) {
+                const auto comment = NodeCast<CommentNode>(statement);
+                if (!comment || !comment->bIsInformational || !comment->comment.starts_with(prefix))
+                    return false;
+                const auto end = comment->comment.find('\'', prefix.size());
+                return end != std::string::npos && !declared[function].contains(comment->comment.substr(prefix.size(), end - prefix.size()));
+            });
+        }
+    }
+
+    // `v<reg>` names a register, so the locals one register holds share it; each variable after a function's first of such a
+    // name takes a fresh one, so a detector reading by name sees one variable per name. Returns each fresh name's original.
+    static std::unordered_map<std::string, std::string> SplitRedeclaredRegisterNames(Statements &root) {
+        using Kind = Fission::ScopeMap::BindingKind;
+        auto map = Resolve(root);
+        const Fission::ScopeMap::Span whole{map.Functions().front().begin, map.Functions().front().end};
+        std::unordered_map<std::string, std::string> originals;
+        std::vector<boost::unordered_flat_set<std::string>> seen(map.Functions().size());
+        // the fresh names start above any register or suffix a pass in between could pick
+        size_t next = 1'000'000;
+        const auto fresh = [&] {
+            std::string name;
+            do
+                name = "v" + std::to_string(next++);
+            while (map.Spells(name, whole) || map.Spells(std::string{kReservedNamePrefix} + name, whole));
+            return name;
+        };
+        for (uint32_t binding = 0; binding < map.Bindings().size(); ++binding) {
+            const auto &variable = map.Bindings()[binding];
+            if (variable.kind != Kind::Local && variable.kind != Kind::LoopVariable && variable.kind != Kind::Parameter)
+                continue;
+            const std::string original = variable.name;
+            if (!IsRegisterName(original) || seen[variable.function].insert(original).second || variable.kind == Kind::Parameter)
+                continue;
+            if (const std::string name = fresh(); map.Rename(binding, name))
+                originals.emplace(name, original);
+        }
+        return originals;
+    }
+
+    // a split variable no pass named takes its register name back: later passes read a register's phases from repeated names
+    static void RestoreSplitNames(Statements &root, const std::unordered_map<std::string, std::string> &originals) {
         if (originals.empty())
             return;
-        const auto restore = [&](const std::shared_ptr<Identifier> &id) {
-            if (const auto found = id ? originals.find(id->name) : originals.end(); found != originals.end())
-                id->name = found->second;
-        };
-        std::function<void(const std::vector<std::shared_ptr<Statement>> &)> functions = [&](const std::vector<std::shared_ptr<Statement>> &body) {
-            std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
-            for (const auto &statement : body)
-                CollectNestedFunctions(statement, fns);
-            for (const auto &fn : fns) {
-                const std::string receiver = fn->functionName.substr(0, fn->functionName.find_first_of(".:"));
-                if (const auto found = originals.find(receiver); found != originals.end())
-                    fn->functionName.replace(0, receiver.size(), found->second);
-                std::vector<std::string> restored;
-                for (auto it = fn->capturedNames.begin(); it != fn->capturedNames.end();)
-                    if (const auto found = originals.find(*it); found != originals.end()) {
-                        restored.push_back(found->second);
-                        it = fn->capturedNames.erase(it);
-                    } else
-                        ++it;
-                fn->capturedNames.insert(restored.begin(), restored.end());
-                if (fn->lpFunctionBody && !fn->lpFunctionBody->bHoldsNoFunction)
-                    functions(fn->lpFunctionBody->body);
-            }
-        };
-        for (const auto &statement : root)
-            WalkStmt(statement, restore);
-        functions(root);
+        auto map = Resolve(root);
+        for (uint32_t binding = 0; binding < map.Bindings().size(); ++binding) {
+            const auto original = originals.find(map.Bindings()[binding].name);
+            if (original == originals.end())
+                continue;
+            std::string name = original->second;
+            for (int number = 2; !map.Rename(binding, name, /*mayHide=*/true) && number <= kNumberedNames; ++number)
+                name = original->second + "_" + std::to_string(number);
+        }
     }
 
     // the lifter's name for a captured local with no debug name (`captured1_3_17`)
     static bool IsCapturedPlaceholder(const std::string &s) {
         return s.size() > 8 && s.starts_with("captured") && std::isdigit(static_cast<unsigned char>(s[8]));
+    }
+
+    // a name spelled from registers alone (`v12`, `v7_2`, `v7_2_1`)
+    static bool IsRegisterName(const std::string &name) {
+        if (name.size() < 2 || name[0] != 'v' || !std::isdigit(static_cast<unsigned char>(name[1])))
+            return false;
+        return std::ranges::all_of(name.begin() + 1, name.end(), [](char c) { return c == '_' || std::isdigit(static_cast<unsigned char>(c)); });
+    }
+
+    // the lifter's automatic names: `v12`, `v7_2`, a captured placeholder
+    static bool IsAutoName(const std::string &name) {
+        if (IsCapturedPlaceholder(name))
+            return true;
+        const size_t separator = name.find('_');
+        return IsRegisterName(name) && (separator == std::string::npos || (separator + 1 < name.size() && name.find('_', separator + 1) == std::string::npos));
     }
 
     // a constant-case name in camel case; "" unless `s` is one
@@ -160,7 +221,7 @@ class ScopeAwareRenamer {
             out += upper ? c : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             upper = false;
         }
-        return IsValidIdentifierKey(out) ? out : "";
+        return Fission::IsValidLuauIdentifier(out) ? out : "";
     }
 
     // the singular of a plural name, lower-first; "" when `s` does not read as a plural
@@ -173,7 +234,7 @@ class ScopeAwareRenamer {
         else if (s.size() > 2 && s.ends_with('s') && !s.ends_with("ss") && !s.ends_with("us") && !s.ends_with("is"))
             out = s.substr(0, s.size() - 1);
         out = LowerFirst(out);
-        return IsValidIdentifierKey(out) ? out : "";
+        return Fission::IsValidLuauIdentifier(out) ? out : "";
     }
 
     static bool IsBareIdentifier(const std::string &s) {
@@ -205,692 +266,16 @@ class ScopeAwareRenamer {
         return out;
     }
 
-    // Rename references within one statement subtree while respecting closure shadowing.
-    static void RenameInStatement(const std::shared_ptr<Statement> &stmt, const std::string &from, const std::string &to) {
-        std::unordered_map<std::string, std::string> rename;
-        rename.emplace(from, to);
-        std::unordered_set<std::string> shadowed;
-        RenameStmt(stmt, rename, shadowed);
-    }
-
-    static void RenameInExpression(const std::shared_ptr<Expression> &expr, const std::string &from, const std::string &to) {
-        std::unordered_map<std::string, std::string> rename;
-        rename.emplace(from, to);
-        std::unordered_set<std::string> shadowed;
-        RenameExpr(expr, rename, shadowed);
-    }
-
-    // every name RenameInStatement could rewrite in `stmt`, with each nested statement (closure bodies too) handed to
-    // `child`; a statement without the old name among them stays as it was
-    template <class Set, class Child> static void CollectRenamableNames(const std::shared_ptr<Statement> &stmt, Set &out, Child &&child) {
-        ForEachPart(stmt, [&](const auto &s) { child(s); }, [&](const auto &e) { CollectRenamableNamesExpr(e, out, child); });
-    }
-
-    template <class Set, class Child> static void CollectRenamableNamesExpr(const std::shared_ptr<Expression> &expr, Set &out, Child &child) {
-        if (!expr)
-            return;
-        if (expr->nodeKind == ASTNodeKind::IdentifierExpression) {
-            if (const auto &id = static_cast<IdentifierExpressionNode *>(expr.get())->identifier)
-                out.insert(id->name);
-            return;
-        }
-        if (expr->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            auto *const fn = static_cast<FunctionDeclarationNode *>(expr.get());
-            out.insert(fn->functionName.substr(0, fn->functionName.find_first_of(".:")));
-            out.insert(fn->capturedNames.begin(), fn->capturedNames.end());
-            for (const auto &[idx, arg] : fn->argumentsNames)
-                if (arg)
-                    CollectRenamableNamesExpr(arg->argumentName, out, child);
-            child(fn->lpFunctionBody);
-            return;
-        }
-        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &sub) { CollectRenamableNamesExpr(sub, out, child); });
-    }
-
-    // Collect every identifier name appearing in a statement subtree (used for collision checks).
+    // Collect every name a statement subtree spells for a variable, what its function statements name included.
     template <class Set> static void CollectIdentifierNames(const std::shared_ptr<Statement> &stmt, Set &out) {
-        auto collect = [&](const std::shared_ptr<Identifier> &id) {
-            if (id)
-                out.insert(id->name);
-        };
-        WalkStmt(stmt, collect);
+        ForEachName(stmt, [&](const std::string &name, bool) { out.insert(name); });
     }
 
     static void CollectGlobalNames(const std::shared_ptr<Statement> &stmt, std::unordered_set<std::string> &out) {
-        auto collect = [&](const std::shared_ptr<Identifier> &id) {
-            if (id && id->bIsGlobal)
-                out.insert(id->name);
-        };
-        WalkStmt(stmt, collect);
-    }
-
-    // Closures reachable from `stmt` without entering another closure; each is a scope of its own.
-    static void CollectNestedFunctions(const std::shared_ptr<Statement> &stmt, std::vector<std::shared_ptr<FunctionDeclarationNode>> &out) {
-        ForEachPart(stmt, [&](const auto &s) { CollectNestedFunctions(s, out); }, [&](const auto &e) { CollectNestedFunctionsExpr(e, out); });
-    }
-
-    // as above, each child block's closures taken from `memo` once collected
-    static void
-    CollectNestedFunctions(const std::shared_ptr<Statement> &stmt, std::vector<std::shared_ptr<FunctionDeclarationNode>> &out, ScopeMemo &memo) {
-        if (!stmt)
-            return;
-        if (stmt->nodeKind == ASTNodeKind::ExpressionStatement || AsExpression(stmt) || stmt->nodeKind == ASTNodeKind::FunctionArgument) {
-            CollectNestedFunctions(stmt, out);
-            return;
-        }
-        const auto expression = [&](const std::shared_ptr<Expression> &e) { CollectNestedFunctionsExpr(e, out); };
-        ForEachLoopBinding(stmt, expression);
-        ForEachStatementExpression(stmt, expression);
-        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
-            auto found = memo.nested.find(&body);
-            if (found == memo.nested.end()) {
-                std::vector<std::shared_ptr<FunctionDeclarationNode>> inner;
-                for (const auto &child : body)
-                    CollectNestedFunctions(child, inner, memo);
-                found = memo.nested.emplace(&body, std::move(inner)).first;
-            }
-            out.insert(out.end(), found->second.begin(), found->second.end());
+        ForEachName(stmt, [&](const std::string &name, bool global) {
+            if (global)
+                out.insert(name);
         });
-    }
-
-  private:
-    friend class PatternRenamer;
-    // where each name is mentioned, by function: a name is free for a binding in one function unless that function, one nested
-    // in it or one enclosing it mentions it
-    struct NameIndex {
-        static constexpr uint32_t kNone = UINT32_MAX;
-        struct Scope {
-            uint32_t parent, end;
-            std::vector<uint32_t> starts; // per statement of the body, the first function nested at or after it
-        };
-        std::vector<Scope> scopes; // pre-order: the functions nested in scope i are (i, end)
-        boost::unordered_flat_map<const std::vector<std::shared_ptr<Statement>> *, uint32_t> ofBody;
-        boost::unordered_flat_map<std::string, std::vector<uint32_t>> mentions; // sorted scope ids
-
-        void Build(const std::vector<std::shared_ptr<Statement>> &root) {
-            Enter(root, kNone, {});
-            for (auto &[name, at] : mentions) {
-                std::ranges::sort(at);
-                at.erase(std::unique(at.begin(), at.end()), at.end());
-            }
-        }
-
-        // `statement`: the body statement binding the name, `inner` when in a block of it; a function outside the binding's
-        // reach cannot see it
-        bool Taken(const std::string &name, uint32_t scope, size_t statement = 0, bool inner = false) const {
-            const auto found = mentions.find(name);
-            if (found == mentions.end())
-                return false;
-            const auto &at = found->second;
-            if (std::ranges::binary_search(at, scope))
-                return true;
-            const auto &starts = scopes[scope].starts;
-            const uint32_t from = statement < starts.size() ? starts[statement] : scopes[scope].end;
-            const uint32_t to = inner && statement + 1 < starts.size() ? starts[statement + 1] : scopes[scope].end;
-            if (const auto first = std::ranges::lower_bound(at, from); first != at.end() && *first < to)
-                return true;
-            for (uint32_t up = scopes[scope].parent; up != kNone; up = scopes[up].parent)
-                if (std::ranges::binary_search(at, up))
-                    return true;
-            return false;
-        }
-
-        void Claim(const std::string &name, uint32_t scope) {
-            auto &at = mentions[name];
-            if (const auto where = std::ranges::lower_bound(at, scope); where == at.end() || *where != scope)
-                at.insert(where, scope);
-        }
-
-      private:
-        uint32_t Enter(const std::vector<std::shared_ptr<Statement>> &body, uint32_t parent, const FunctionDeclarationNode *fn) {
-            const auto scope = static_cast<uint32_t>(scopes.size());
-            scopes.push_back({parent, 0, {}});
-            scopes[scope].starts.reserve(body.size());
-            ofBody.emplace(&body, scope);
-            if (fn)
-                for (const auto &[index, argument] : fn->argumentsNames)
-                    if (argument)
-                        Expression(argument->argumentName, scope);
-            for (const auto &statement : body) {
-                scopes[scope].starts.push_back(static_cast<uint32_t>(scopes.size()));
-                Statement(statement, scope);
-            }
-            scopes[scope].end = static_cast<uint32_t>(scopes.size());
-            return scope;
-        }
-        void Mention(const std::string &name, uint32_t scope) {
-            auto &at = mentions[name];
-            if (at.empty() || at.back() != scope)
-                at.push_back(scope);
-        }
-        void Statement(const std::shared_ptr<::Statement> &statement, uint32_t scope) {
-            ForEachPart(statement, [&](const auto &inner) { Statement(inner, scope); }, [&](const auto &expression) { Expression(expression, scope); });
-        }
-        void Expression(const std::shared_ptr<::Expression> &expression, uint32_t scope) {
-            if (!expression)
-                return;
-            if (expression->nodeKind == ASTNodeKind::IdentifierExpression) {
-                if (const auto &id = static_cast<IdentifierExpressionNode *>(expression.get())->identifier)
-                    Mention(id->name, scope);
-                return;
-            }
-            if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                const auto *fn = static_cast<FunctionDeclarationNode *>(expression.get());
-                Mention(fn->functionName.substr(0, fn->functionName.find_first_of(".:")), scope);
-                if (fn->lpFunctionBody)
-                    Enter(fn->lpFunctionBody->body, scope, fn);
-                return;
-            }
-            if (const auto table = AsLiteral<TableLiteralNode>(expression)) {
-                for (const auto &element : table->expressions)
-                    if (element && element->nodeKind == ASTNodeKind::BinaryExpression && static_cast<BinaryExpressionNode *>(element.get())->op == "=")
-                        Expression(static_cast<BinaryExpressionNode *>(element.get())->right, scope);
-                    else
-                        Expression(element, scope);
-                return;
-            }
-            ForEachSubExpression(expression, [&](const std::shared_ptr<::Expression> &sub) { Expression(sub, scope); });
-        }
-    };
-
-    struct RedeclarationSplit {
-        boost::unordered_flat_set<std::string> names;
-        std::unordered_map<std::string, std::string> originals;
-        std::unordered_set<std::string> unsafe;
-        FreeNameMemo touched;
-        size_t next = 0;
-        std::string Fresh() {
-            std::string name;
-            do
-                name = "v" + std::to_string(next++);
-            while (names.contains(name));
-            names.insert(name);
-            return name;
-        }
-    };
-    using Renames = std::unordered_map<std::string, std::string>;
-
-    static bool IsRegisterName(const std::string &name) {
-        if (name.size() < 2 || name[0] != 'v' || !std::isdigit(static_cast<unsigned char>(name[1])))
-            return false;
-        return std::ranges::all_of(name.begin() + 1, name.end(), [](char c) { return c == '_' || std::isdigit(static_cast<unsigned char>(c)); });
-    }
-
-    static void SplitFunction(const std::vector<std::shared_ptr<Statement>> &body, const FunctionDeclarationNode *fn, RedeclarationSplit &split) {
-        std::unordered_set<std::string> seen;
-        if (fn)
-            for (const auto &[index, argument] : fn->argumentsNames)
-                if (const auto id = argument ? NodeCast<IdentifierExpressionNode>(argument->argumentName) : nullptr; id && id->identifier)
-                    seen.insert(id->identifier->name);
-        SplitBlock(body, {}, seen, split);
-        if (fn && fn->lpFunctionBody->bHoldsNoFunction)
-            return;
-        std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
-        for (const auto &statement : body)
-            CollectNestedFunctions(statement, fns);
-        for (const auto &inner : fns)
-            if (inner->lpFunctionBody)
-                SplitFunction(inner->lpFunctionBody->body, inner.get(), split);
-    }
-
-    // the names `statement` itself declares in its block
-    template <class Visit> static void ForEachDeclarationTarget(const std::shared_ptr<Statement> &statement, Visit &&visit) {
-        const auto target = [&](const std::shared_ptr<Expression> &expression) {
-            if (const auto id = NodeCast<IdentifierExpressionNode>(expression); id && id->identifier)
-                visit(*id);
-        };
-        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
-            target(declaration->identifier);
-            for (const auto &extra : declaration->extraIdentifiers)
-                target(extra);
-        } else if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
-            if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
-                for (const auto &ret : call->rets)
-                    target(ret);
-            if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
-                for (const auto &ret : call->rets)
-                    target(ret);
-        }
-    }
-
-    // renames the reads in `block` to the bindings `renames` holds, giving each redeclared register name a fresh one; returns the
-    // renames in force at the block's end
-    static Renames SplitBlock(const std::vector<std::shared_ptr<Statement>> &block, Renames renames, std::unordered_set<std::string> &seen, RedeclarationSplit &split) {
-        static const std::unordered_set<std::string> none;
-        const auto rename = [&](const Renames &in, const std::shared_ptr<Expression> &expression) {
-            if (!in.empty())
-                RenameExpr(expression, in, none, &split.touched);
-        };
-        const auto bind = [&](Renames &in, IdentifierExpressionNode &id, const std::string &original) {
-            if (!IsRegisterName(original) || split.unsafe.contains(original) || seen.insert(original).second)
-                return;
-            auto renamed = Fission::MakeShared<Identifier>(*id.identifier);
-            renamed->name = split.Fresh();
-            split.originals.emplace(renamed->name, original);
-            in[original] = renamed->name;
-            id.identifier = std::move(renamed);
-        };
-        for (const auto &statement : block) {
-            if (!statement)
-                continue;
-            if (statement->nodeKind == ASTNodeKind::RepeatStatement) {
-                // `until` reads the body's bindings
-                const auto *repeat = static_cast<RepeatStatementNode *>(statement.get());
-                const Renames inner = repeat->body ? SplitBlock(repeat->body->body, renames, seen, split) : renames;
-                rename(inner, repeat->condition);
-                continue;
-            }
-            std::vector<std::pair<IdentifierExpressionNode *, std::string>> targets, loop;
-            ForEachDeclarationTarget(statement, [&](IdentifierExpressionNode &id) { targets.emplace_back(&id, id.identifier->name); });
-            ForEachLoopBinding(statement, [&](const std::shared_ptr<Expression> &binding) {
-                if (const auto id = NodeCast<IdentifierExpressionNode>(binding); id && id->identifier)
-                    loop.emplace_back(id.get(), id->identifier->name);
-            });
-            ForEachPart(statement, [](const auto &) {}, [&](const std::shared_ptr<Expression> &expression) { rename(renames, expression); });
-            for (const auto &[id, original] : targets)
-                bind(renames, *id, original);
-            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
-                Renames inner = renames;
-                for (const auto &[id, original] : loop)
-                    bind(inner, *id, original);
-                SplitBlock(body, std::move(inner), seen, split);
-            });
-        }
-        return renames;
-    }
-
-    static void PruneStaleRenameCommentsInScope(std::vector<std::shared_ptr<Statement>> &scope, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn) {
-        std::unordered_map<std::string, int> bindings;
-        for (const auto &statement : scope)
-            CountScopeDecls(statement, bindings);
-        if (enclosingFn)
-            for (const auto &[_, argument] : enclosingFn->argumentsNames)
-                if (argument)
-                    CountDeclName(argument->argumentName, bindings);
-
-        static constexpr std::string_view prefix = "Fission: INFO: binding '";
-        std::erase_if(scope, [&](const std::shared_ptr<Statement> &statement) {
-            const auto comment = NodeCast<CommentNode>(statement);
-            if (!comment || !comment->bIsInformational || !comment->comment.starts_with(prefix))
-                return false;
-            const auto end = comment->comment.find('\'', prefix.size());
-            return end != std::string::npos && !bindings.contains(comment->comment.substr(prefix.size(), end - prefix.size()));
-        });
-
-        std::vector<std::shared_ptr<FunctionDeclarationNode>> functions;
-        for (const auto &statement : scope)
-            CollectNestedFunctions(statement, functions);
-        for (const auto &function : functions)
-            if (function->lpFunctionBody)
-                PruneStaleRenameCommentsInScope(function->lpFunctionBody->body, function);
-    }
-
-    // Returns whether the scope and every function nested in it are settled.
-    static bool ProcessScope(
-        std::vector<std::shared_ptr<Statement>> &scope, std::vector<std::shared_ptr<Statement>> &root, std::span<const Pass> passes,
-        boost::unordered_flat_set<std::string> &usedNames, bool &usedReady, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn, ScopeMemo *memo,
-        bool functionBody, FreeNameMemo &free, FreeNameMemo &touched, NameIndex *index
-    ) {
-        // only a function body: a root block may carry statements appended for this run alone
-        if (functionBody && memo && memo->inert.contains(&scope))
-            return true;
-        for (const auto &pass : passes)
-            ApplyPass(scope, root, pass.detect, usedNames, usedReady, pass.includeParams, enclosingFn, free, touched, index);
-        bool settled = memo && memo->settled(scope);
-
-        // Recurse into each nested function as its own scope.
-        std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
-        for (const auto &s : functionBody && enclosingFn->lpFunctionBody->bHoldsNoFunction ? std::span(scope).first(0) : std::span(scope))
-            if (memo)
-                CollectNestedFunctions(s, fns, *memo);
-            else
-                CollectNestedFunctions(s, fns);
-        for (const auto &fn : fns)
-            if (fn->lpFunctionBody && !ProcessScope(fn->lpFunctionBody->body, root, passes, usedNames, usedReady, fn, memo, true, free, touched, index))
-                settled = false;
-        if (functionBody && settled)
-            memo->inert.insert(&scope);
-        return settled;
-    }
-
-    static void ApplyPass(
-        std::vector<std::shared_ptr<Statement>> &scope, std::vector<std::shared_ptr<Statement>> &root, const Detector &detect,
-        boost::unordered_flat_set<std::string> &usedNames, bool &usedReady, bool includeParams, const std::shared_ptr<FunctionDeclarationNode> &enclosingFn,
-        FreeNameMemo &free, FreeNameMemo &touched, NameIndex *index
-    ) {
-        auto candidates = detect(scope);
-        if (!candidates.empty()) {
-            if (!usedReady) { // first scope with candidates: collect every identifier name once
-                if (index)
-                    index->Build(root);
-                else {
-                    auto collect = [&](const std::shared_ptr<Identifier> &id) {
-                        if (id)
-                            usedNames.insert(id->name);
-                    };
-                    for (const auto &s : root)
-                        WalkStmt(s, collect);
-                }
-                usedReady = true;
-            }
-            const uint32_t here = index ? index->ofBody.at(&scope) : 0;
-
-            std::unordered_map<std::string, int> scopeDecls;
-            for (const auto &s : scope)
-                CountScopeDecls(s, scopeDecls);
-            // A parameter binds its name once for this scope. Counting it lets a candidate whose autoName is
-            // a parameter pass the "bound exactly once" gate; the rename below also rewrites its declaration.
-            if (includeParams && enclosingFn)
-                for (const auto &[idx, arg] : enclosingFn->argumentsNames)
-                    if (arg)
-                        if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
-                            scopeDecls[id->identifier->name]++;
-
-            // `local x = x * 10` shadows an outer x its initializer still reads; renaming would retarget that read
-            std::unordered_set<std::string> selfShadowing;
-            for (const auto &s : scope)
-                if (const auto decl = NodeCast<VariableDeclarationNode>(s); decl && decl->value)
-                    if (const auto id = NodeCast<IdentifierExpressionNode>(decl->identifier); id && id->identifier) {
-                        bool reads = false;
-                        auto check = [&](const std::shared_ptr<Identifier> &read) { reads = reads || (read && read->name == id->identifier->name); };
-                        WalkExpr(decl->value, check);
-                        if (reads)
-                            selfShadowing.insert(id->identifier->name);
-                    }
-            for (const auto &s : scope)
-                if (const auto statement = NodeCast<ExpressionStatementNode>(s); statement && statement->expression) {
-                    std::unordered_map<std::string, int> bound;
-                    CountDeclExpr(statement->expression, bound);
-                    if (bound.empty())
-                        continue;
-                    auto check = [&](const std::shared_ptr<Identifier> &read) {
-                        if (read && bound.contains(read->name))
-                            selfShadowing.insert(read->name);
-                    };
-                    if (const auto call = NodeCast<CallExpressionNode>(statement->expression)) {
-                        WalkExpr(call->callee, check);
-                        for (const auto &argument : call->arguments)
-                            WalkExpr(argument, check);
-                    } else if (const auto method = NodeCast<NameCallExpressionNode>(statement->expression)) {
-                        WalkExpr(method->calledOn, check);
-                        for (const auto &argument : method->arguments)
-                            WalkExpr(argument, check);
-                    }
-                }
-            // a mention before the binding's statement reads an outer binding of the same name
-            std::unordered_map<std::string, std::pair<size_t, bool>> declaredAt; // statement, and whether in a block of it
-            {
-                std::unordered_map<std::string, std::string> pending;
-                for (const auto &[var, leaf] : candidates)
-                    pending.emplace(var, var);
-                if (includeParams && enclosingFn)
-                    for (const auto &[idx, arg] : enclosingFn->argumentsNames)
-                        if (arg)
-                            if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
-                                pending.erase(id->identifier->name);
-                for (size_t at = 0; at < scope.size(); ++at) {
-                    const auto &s = scope[at];
-                    if (pending.empty())
-                        break;
-                    std::unordered_map<std::string, int> declared;
-                    CountScopeDecls(s, declared);
-                    for (const auto &[name, count] : declared)
-                        if (pending.erase(name) != 0)
-                            declaredAt.emplace(
-                                name, std::pair{at, s->nodeKind != ASTNodeKind::ExpressionStatement && s->nodeKind != ASTNodeKind::VariableDeclaration &&
-                                                        s->nodeKind != ASTNodeKind::FunctionDeclarationNode}
-                            );
-                    if (pending.empty())
-                        continue;
-                    std::unordered_set<std::string> mentioned;
-                    FreeMentions(s, pending, mentioned, &free);
-                    for (const auto &name : mentioned) {
-                        selfShadowing.insert(name);
-                        pending.erase(name);
-                    }
-                }
-            }
-
-            // a declaration nested in one block does not bind the same name in a sibling block or after it
-            {
-                std::unordered_map<std::string, std::string> keys;
-                for (const auto &[var, leaf] : candidates)
-                    keys.emplace(var, var);
-                std::unordered_set<std::string> bound, unbound;
-                if (includeParams && enclosingFn)
-                    for (const auto &[idx, arg] : enclosingFn->argumentsNames)
-                        if (arg)
-                            if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
-                                bound.insert(id->identifier->name);
-                if (!keys.empty())
-                    CollectUnboundMentions(scope, keys, bound, unbound, free);
-                selfShadowing.insert(unbound.begin(), unbound.end());
-            }
-
-            // bindings after one name are numbered in declaration order
-            if (std::unordered_set<std::string> leaves; std::ranges::any_of(candidates, [&](const auto &candidate) { return !leaves.insert(candidate.second).second; })) {
-                std::unordered_map<std::string, size_t> order;
-                for (const auto &s : scope)
-                    OrderScopeDecls(s, order);
-                std::ranges::stable_sort(candidates, {}, [&](const auto &candidate) {
-                    const auto at = order.find(candidate.first);
-                    return std::pair(at == order.end() ? 0 : at->second + 1, candidate.first);
-                });
-            }
-
-            std::unordered_map<std::string, std::string> rename;
-            for (const auto &[var, leaf] : candidates) {
-                if (rename.contains(var))
-                    continue;
-                if (!IsValidIdentifierKey(leaf))
-                    continue;
-                if (IsBuiltinGlobal(leaf))
-                    continue;
-                if (scopeDecls[var] != 1 || selfShadowing.contains(var))
-                    continue;
-                const auto declared = declaredAt.find(var);
-                const auto taken = [&](const std::string &name) {
-                    return index ? index->Taken(name, here, declared == declaredAt.end() ? 0 : declared->second.first, declared != declaredAt.end() && declared->second.second)
-                                 : usedNames.contains(name);
-                };
-                std::string name = leaf;
-                for (int number = 2; number <= kNumberedNames && taken(name); ++number)
-                    name = leaf + (std::isdigit(static_cast<unsigned char>(leaf.back())) ? "_" : "") + std::to_string(number);
-                if (taken(name))
-                    continue;
-                rename[var] = name;
-                if (index)
-                    index->Claim(name, here);
-                else
-                    usedNames.insert(name); // claim it so later scopes don't reuse
-            }
-            if (!rename.empty()) {
-                std::unordered_set<std::string> shadowed;
-                for (const auto &s : scope)
-                    RenameStmt(s, rename, shadowed, &touched);
-                // a leaf is fresh in this scope and every closure under it: only a closure that had a renamed name changes
-                for (auto *names : {&free, &touched})
-                    std::erase_if(*names, [&](const auto &entry) {
-                        return std::ranges::any_of(rename, [&](const auto &pair) { return entry.second.second.contains(pair.first); });
-                    });
-                // Rename the enclosing function's parameter declarations too (their body references were
-                // handled by the scope walk above).
-                if (includeParams && enclosingFn)
-                    for (const auto &[idx, arg] : enclosingFn->argumentsNames)
-                        if (arg)
-                            RenameExpr(arg->argumentName, rename, shadowed);
-            }
-        }
-    }
-
-    // Adds to `out` each of `keys` that a statement of `block` mentions where no declaration before it, in this block or an
-    // enclosing one, binds it.
-    static void CollectUnboundMentions(
-        const std::vector<std::shared_ptr<Statement>> &block, const std::unordered_map<std::string, std::string> &keys, std::unordered_set<std::string> &bound,
-        std::unordered_set<std::string> &out, FreeNameMemo &free
-    ) {
-        // `bound` is shared down the walk; each level undoes the names it added
-        std::vector<std::string> boundHere;
-        std::unordered_map<std::string, int> declared;
-        std::unordered_set<std::string> hits;
-        const auto bind = [&](const std::string &name, std::vector<std::string> &undo) {
-            if (keys.contains(name) && bound.insert(name).second)
-                undo.push_back(name);
-        };
-        for (const auto &s : block) {
-            if (out.size() >= keys.size())
-                break;
-            if (!s)
-                continue;
-            if (!declared.empty())
-                declared.clear();
-            if (s->nodeKind == ASTNodeKind::VariableDeclaration || s->nodeKind == ASTNodeKind::ExpressionStatement ||
-                s->nodeKind == ASTNodeKind::FunctionDeclarationNode)
-                CountScopeDecls(s, declared);
-            const auto open = [&](const std::string &name) { return !bound.contains(name) && !out.contains(name) && !declared.contains(name); };
-            bool hasBlocks = false;
-            ForEachChildBlock(s, [&](const std::vector<std::shared_ptr<Statement>> &) { hasBlocks = true; });
-            if (std::ranges::any_of(keys, [&](const auto &key) { return open(key.first); })) {
-                if (!hits.empty())
-                    hits.clear();
-                if (!hasBlocks)
-                    FreeMentions(s, keys, hits, &free);
-                else
-                    ForEachStatementExpression(s, [&](const std::shared_ptr<Expression> &e) {
-                        if (e)
-                            FreeMentions(Fission::MakeShared<ExpressionStatementNode>(e), keys, hits, &free);
-                    });
-                for (const auto &name : hits)
-                    if (open(name))
-                        out.insert(name);
-            }
-            if (hasBlocks) {
-                std::vector<std::string> loopBound;
-                ForEachLoopBinding(s, [&](const std::shared_ptr<Expression> &binding) {
-                    if (const auto id = NodeCast<IdentifierExpressionNode>(binding); id && id->identifier)
-                        bind(id->identifier->name, loopBound);
-                });
-                ForEachChildBlock(s, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectUnboundMentions(body, keys, bound, out, free); });
-                for (const auto &name : loopBound)
-                    bound.erase(name);
-            }
-            for (const auto &[name, count] : declared)
-                bind(name, boundHere);
-        }
-        for (const auto &name : boundHere)
-            bound.erase(name);
-    }
-
-    // every name a closure's body reads that neither its parameters nor its body's declarations bind, closures inside included:
-    // FreeMentions over a closure is its keys among these
-
-    static const std::unordered_set<std::string> &FreeNames(const std::shared_ptr<FunctionDeclarationNode> &fn, FreeNameMemo &free) {
-        if (const auto found = free.find(fn.get()); found != free.end())
-            return found->second.second;
-        std::unordered_set<std::string> names;
-        std::function<void(const std::shared_ptr<Expression> &)> expression;
-        std::function<void(const std::shared_ptr<Statement> &)> statement = [&](const std::shared_ptr<Statement> &s) { ForEachPart(s, statement, expression); };
-        expression = [&](const std::shared_ptr<Expression> &e) {
-            if (!e)
-                return;
-            if (e->nodeKind == ASTNodeKind::IdentifierExpression) {
-                if (auto *const id = static_cast<IdentifierExpressionNode *>(e.get()); id->identifier)
-                    names.insert(id->identifier->name);
-                return;
-            }
-            if (e->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                const auto &inner = FreeNames(std::static_pointer_cast<FunctionDeclarationNode>(e), free);
-                names.insert(inner.begin(), inner.end());
-                return;
-            }
-            ForEachSubExpression(e, expression);
-        };
-        statement(fn->lpFunctionBody);
-        for (const auto &[idx, arg] : fn->argumentsNames)
-            if (arg)
-                if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
-                    names.erase(id->identifier->name);
-        std::unordered_map<std::string, int> bodyDecls;
-        CountScopeDecls(fn->lpFunctionBody, bodyDecls);
-        for (const auto &[name, _] : bodyDecls)
-            names.erase(name);
-        return free.try_emplace(fn.get(), fn, std::move(names)).first->second.second;
-    }
-
-    // Adds each of `keys` the statement reads where no closure on the way down rebinds it; one walk for every key.
-    static void FreeMentions(
-        const std::shared_ptr<Statement> &stmt, const std::unordered_map<std::string, std::string> &keys, std::unordered_set<std::string> &found,
-        FreeNameMemo *free = nullptr
-    ) {
-        std::function<void(const std::shared_ptr<Expression> &)> expression;
-        std::function<void(const std::shared_ptr<Statement> &)> statement = [&](const std::shared_ptr<Statement> &s) { ForEachPart(s, statement, expression); };
-        expression = [&](const std::shared_ptr<Expression> &e) {
-            if (!e)
-                return;
-            if (e->nodeKind == ASTNodeKind::IdentifierExpression) {
-                if (auto *const id = static_cast<IdentifierExpressionNode *>(e.get()); id->identifier && keys.contains(id->identifier->name))
-                    found.insert(id->identifier->name);
-                return;
-            }
-            if (e->nodeKind == ASTNodeKind::FunctionDeclarationNode && free) {
-                const auto &names = FreeNames(std::static_pointer_cast<FunctionDeclarationNode>(e), *free);
-                if (names.size() < keys.size()) {
-                    for (const auto &name : names)
-                        if (keys.contains(name))
-                            found.insert(name);
-                    return;
-                }
-                for (const auto &[key, _] : keys)
-                    if (names.contains(key))
-                        found.insert(key);
-                return;
-            }
-            if (e->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(e);
-                const auto bound = FunctionBoundKeys(fn, keys);
-                if (bound.empty()) {
-                    statement(fn->lpFunctionBody);
-                    return;
-                }
-                auto inner = keys;
-                for (const auto &name : bound)
-                    inner.erase(name);
-                if (!inner.empty())
-                    FreeMentions(fn->lpFunctionBody, inner, found);
-                return;
-            }
-            ForEachSubExpression(e, expression);
-        };
-        statement(stmt);
-    }
-
-    // A read of `name` not bound by a closure on the way down.
-    static bool MentionsFree(const std::shared_ptr<Statement> &stmt, const std::string &name) {
-        bool found = false;
-        const std::unordered_map<std::string, std::string> key{{name, name}};
-        std::function<void(const std::shared_ptr<Expression> &)> expression;
-        std::function<void(const std::shared_ptr<Statement> &)> statement = [&](const std::shared_ptr<Statement> &s) {
-            if (!found)
-                ForEachPart(s, statement, expression);
-        };
-        expression = [&](const std::shared_ptr<Expression> &e) {
-            if (found || !e)
-                return;
-            if (e->nodeKind == ASTNodeKind::IdentifierExpression) {
-                auto *const id = static_cast<IdentifierExpressionNode *>(e.get());
-                found = id->identifier && id->identifier->name == name;
-                return;
-            }
-            if (e->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(e);
-                if (FunctionBoundKeys(fn, key).empty())
-                    statement(fn->lpFunctionBody);
-                return;
-            }
-            ForEachSubExpression(e, expression);
-        };
-        statement(stmt);
-        return found;
     }
 
     template <typename Visit> static void ForEachLoopBinding(const std::shared_ptr<Statement> &stmt, Visit &&visit) {
@@ -922,270 +307,13 @@ class ScopeAwareRenamer {
         }
         ForEachLoopBinding(stmt, onExpression);
         ForEachStatementExpression(stmt, onExpression);
-        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+        ForEachChildBlock(stmt, [&](const Statements &body) {
             for (const auto &s : body)
                 onStatement(s);
         });
     }
 
-    static void CollectNestedFunctionsExpr(const std::shared_ptr<Expression> &expr, std::vector<std::shared_ptr<FunctionDeclarationNode>> &out) {
-        if (expr && expr->nodeKind == ASTNodeKind::FunctionDeclarationNode)
-            out.push_back(std::static_pointer_cast<FunctionDeclarationNode>(expr)); // a new scope; do NOT descend (recursion handles it)
-        else if (expr)
-            ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectNestedFunctionsExpr(child, out); });
-    }
-
-    static constexpr int kNumberedNames = 64;
-
-    // numbers what a scope's statements declare, blocks inside included, in source order
-    static void OrderScopeDecls(const std::shared_ptr<Statement> &stmt, std::unordered_map<std::string, size_t> &order) {
-        if (!stmt)
-            return;
-        const auto number = [&](const std::shared_ptr<Expression> &binding) {
-            if (const auto id = NodeCast<IdentifierExpressionNode>(binding); id && id->identifier)
-                order.try_emplace(id->identifier->name, order.size());
-        };
-        ForEachDeclarationTarget(stmt, [&](const IdentifierExpressionNode &id) { order.try_emplace(id.identifier->name, order.size()); });
-        ForEachLoopBinding(stmt, number);
-        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
-            for (const auto &inner : body)
-                OrderScopeDecls(inner, order);
-        });
-    }
-
-    static void CountScopeDecls(const std::shared_ptr<Statement> &stmt, std::unordered_map<std::string, int> &out) {
-        if (!stmt)
-            return;
-        if (stmt->nodeKind == ASTNodeKind::ExpressionStatement) {
-            auto *const es = static_cast<ExpressionStatementNode *>(stmt.get());
-            CountDeclExpr(es->expression, out);
-            return;
-        }
-        if (stmt->nodeKind == ASTNodeKind::VariableDeclaration) {
-            auto *const decl = static_cast<VariableDeclarationNode *>(stmt.get());
-            CountDeclName(decl->identifier, out);
-            return;
-        }
-        if (stmt->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            auto *const fn = static_cast<FunctionDeclarationNode *>(stmt.get());
-            if (fn->bIsLocalDeclaration && IsBareIdentifier(fn->functionName))
-                out[fn->functionName]++;
-            return; // do NOT descend into the function body
-        }
-        ForEachLoopBinding(stmt, [&](const std::shared_ptr<Expression> &binding) { CountDeclName(binding, out); });
-        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
-            for (const auto &s : body)
-                CountScopeDecls(s, out);
-        });
-    }
-
-    static void CountDeclExpr(const std::shared_ptr<Expression> &expr, std::unordered_map<std::string, int> &out) {
-        if (!expr)
-            return;
-        if (expr->nodeKind == ASTNodeKind::CallExpression) {
-            auto *const call = static_cast<CallExpressionNode *>(expr.get());
-            if (!call->bIsLocalDeclaration)
-                return;
-            for (const auto &r : call->rets)
-                CountDeclName(r, out);
-        } else if (expr->nodeKind == ASTNodeKind::MethodCallExpression) {
-            auto *const nc = static_cast<NameCallExpressionNode *>(expr.get());
-            if (!nc->bIsLocalDeclaration)
-                return;
-            for (const auto &r : nc->rets)
-                CountDeclName(r, out);
-        }
-    }
-
-    static void CountDeclName(const std::shared_ptr<Expression> &e, std::unordered_map<std::string, int> &out) {
-        if (e && e->nodeKind == ASTNodeKind::IdentifierExpression) {
-            auto *const id = static_cast<IdentifierExpressionNode *>(e.get());
-            if (id->identifier)
-                out[id->identifier->name]++;
-        }
-    }
-
-    static std::unordered_set<std::string>
-    FunctionBoundKeys(const std::shared_ptr<FunctionDeclarationNode> &fn, const std::unordered_map<std::string, std::string> &keys) {
-        std::unordered_set<std::string> bound;
-        for (const auto &[idx, arg] : fn->argumentsNames) {
-            if (!arg)
-                continue;
-            if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
-                if (keys.contains(id->identifier->name))
-                    bound.insert(id->identifier->name);
-        }
-        std::unordered_map<std::string, int> bodyDecls;
-        CountScopeDecls(fn->lpFunctionBody, bodyDecls);
-        for (const auto &[name, n] : bodyDecls)
-            if (keys.contains(name))
-                bound.insert(name);
-        return bound;
-    }
-
-    // `touched`: per closure, the names a rename from outside it can rewrite, so one that holds none of the renamed names is passed by
-    static void RenameStmt(
-        const std::shared_ptr<Statement> &stmt, const std::unordered_map<std::string, std::string> &rename, const std::unordered_set<std::string> &shadowed,
-        FreeNameMemo *touched = nullptr
-    ) {
-        ForEachPart(stmt, [&](const auto &s) { RenameStmt(s, rename, shadowed, touched); }, [&](const auto &e) { RenameExpr(e, rename, shadowed, touched); });
-    }
-
-    // what RenameExpr can rewrite inside `fn` when renaming from outside it: its names but those its parameters and locals bind
-    static const std::unordered_set<std::string> &Touched(const std::shared_ptr<FunctionDeclarationNode> &fn, FreeNameMemo &memo) {
-        if (const auto found = memo.find(fn.get()); found != memo.end())
-            return found->second.second;
-        std::unordered_set<std::string> names(fn->capturedNames.begin(), fn->capturedNames.end());
-        std::function<void(const std::shared_ptr<Expression> &)> expression;
-        std::function<void(const std::shared_ptr<Statement> &)> statement = [&](const std::shared_ptr<Statement> &s) { ForEachPart(s, statement, expression); };
-        expression = [&](const std::shared_ptr<Expression> &e) {
-            if (!e)
-                return;
-            if (e->nodeKind == ASTNodeKind::IdentifierExpression) {
-                if (auto *const id = static_cast<IdentifierExpressionNode *>(e.get()); id->identifier)
-                    names.insert(id->identifier->name);
-                return;
-            }
-            if (e->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                const auto inner = std::static_pointer_cast<FunctionDeclarationNode>(e);
-                names.insert(inner->functionName.substr(0, inner->functionName.find_first_of(".:")));
-                const auto &reached = Touched(inner, memo);
-                names.insert(reached.begin(), reached.end());
-                return;
-            }
-            ForEachSubExpression(e, expression);
-        };
-        statement(fn->lpFunctionBody);
-        for (const auto &[idx, arg] : fn->argumentsNames)
-            if (arg)
-                if (auto id = NodeCast<IdentifierExpressionNode>(arg->argumentName); id && id->identifier)
-                    names.erase(id->identifier->name);
-        std::unordered_map<std::string, int> bodyDecls;
-        CountScopeDecls(fn->lpFunctionBody, bodyDecls);
-        for (const auto &[name, _] : bodyDecls)
-            names.erase(name);
-        return memo.try_emplace(fn.get(), fn, std::move(names)).first->second.second;
-    }
-
-    static void RenameExpr(
-        const std::shared_ptr<Expression> &expr, const std::unordered_map<std::string, std::string> &rename, const std::unordered_set<std::string> &shadowed,
-        FreeNameMemo *touched = nullptr
-    ) {
-        if (!expr)
-            return;
-        if (expr->nodeKind == ASTNodeKind::IdentifierExpression) {
-            auto *const id = static_cast<IdentifierExpressionNode *>(expr.get());
-            if (id->identifier && !shadowed.contains(id->identifier->name)) {
-                auto it = rename.find(id->identifier->name);
-                if (it != rename.end()) {
-                    // the lifter shares one Identifier between same-named bindings in sibling scopes
-                    auto renamed = Fission::MakeShared<Identifier>(*id->identifier);
-                    const auto &old = renamed->name;
-                    renamed->bSynthetic = renamed->bSynthetic || (old.size() > 1 && old[0] == 'v' && std::isdigit(static_cast<unsigned char>(old[1])));
-                    renamed->name = it->second;
-                    id->identifier = std::move(renamed);
-                }
-            }
-            return;
-        }
-        if (expr->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
-            const size_t separator = fn->functionName.find_first_of(".:");
-            const std::string receiver = fn->functionName.substr(0, separator);
-            if (!shadowed.contains(receiver)) {
-                auto it = rename.find(receiver);
-                if (it != rename.end())
-                    fn->functionName.replace(0, receiver.size(), it->second);
-            }
-            if (touched && std::ranges::none_of(rename, [&, &reached = Touched(fn, *touched)](const auto &pair) { return reached.contains(pair.first); }))
-                return;
-            const std::unordered_set<std::string> bound = FunctionBoundKeys(fn, rename);
-            const std::unordered_set<std::string> *use = &shadowed;
-            std::unordered_set<std::string> merged;
-            if (!bound.empty()) {
-                merged = shadowed;
-                merged.insert(bound.begin(), bound.end());
-                use = &merged;
-            }
-            std::unordered_set<std::string> renamedCaptures;
-            for (const auto &name : fn->capturedNames) {
-                const auto replacement = rename.find(name);
-                renamedCaptures.insert(replacement != rename.end() && !use->contains(name) ? replacement->second : name);
-            }
-            fn->capturedNames = std::move(renamedCaptures);
-            for (const auto &[idx, arg] : fn->argumentsNames)
-                if (arg)
-                    RenameExpr(arg->argumentName, rename, *use, touched);
-            RenameStmt(fn->lpFunctionBody, rename, *use, touched);
-            return;
-        }
-        if (expr->nodeKind == ASTNodeKind::LiteralValue) {
-            auto *const literal = static_cast<LiteralNode *>(expr.get());
-            if (literal->bIsTableLiteral) {
-                // A constructor field's key is a literal name (`{y = 2}`), not a reference to a binding
-                // named `y`; renaming a local must never rewrite it. Only a computed key
-                // (`{[k] = 2}`, a TableBinaryExpression) holds a real expression. A plain element that
-                // happens to be a binary expression (`{a .. b}`) is not a field and is renamed whole.
-                auto *const table = static_cast<TableLiteralNode *>(expr.get());
-                for (const auto &element : table->expressions) {
-                    if (element && element->nodeKind == ASTNodeKind::BinaryExpression && static_cast<BinaryExpressionNode *>(element.get())->op == "=") {
-                        auto *const field = static_cast<BinaryExpressionNode *>(element.get());
-                        RenameExpr(field->right, rename, shadowed, touched);
-                        continue;
-                    }
-                    RenameExpr(element, rename, shadowed, touched);
-                }
-                return;
-            }
-        }
-        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { RenameExpr(child, rename, shadowed, touched); });
-    }
-
-    template <class F> static void WalkStmt(const std::shared_ptr<Statement> &stmt, F &f) {
-        ForEachPart(stmt, [&](const auto &s) { WalkStmt(s, f); }, [&](const auto &e) { WalkExpr(e, f); });
-    }
-
-    template <class F> static void WalkExpr(const std::shared_ptr<Expression> &expr, F &f) {
-        if (!expr)
-            return;
-        if (expr->nodeKind == ASTNodeKind::IdentifierExpression) {
-            auto *const id = static_cast<IdentifierExpressionNode *>(expr.get());
-            f(id->identifier);
-            return;
-        }
-        if (expr->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            auto *const fn = static_cast<FunctionDeclarationNode *>(expr.get());
-            for (const auto &[idx, arg] : fn->argumentsNames)
-                if (arg)
-                    WalkExpr(arg->argumentName, f);
-            WalkStmt(fn->lpFunctionBody, f);
-            return;
-        }
-        // a constructor field's key names a field, not a binding (see RenameExpr)
-        if (const auto table = AsLiteral<TableLiteralNode>(expr)) {
-            for (const auto &element : table->expressions)
-                if (element && element->nodeKind == ASTNodeKind::BinaryExpression && static_cast<BinaryExpressionNode *>(element.get())->op == "=")
-                    WalkExpr(static_cast<BinaryExpressionNode *>(element.get())->right, f);
-                else
-                    WalkExpr(element, f);
-            return;
-        }
-        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { WalkExpr(child, f); });
-    }
-
-    static bool IsValidIdentifierKey(const std::string &s) {
-        if (!IsBareIdentifier(s))
-            return false;
-        static const std::unordered_set<std::string> kw = {"and",   "break", "do",  "else", "elseif", "end",    "false", "for",  "function", "if",   "in",
-                                                           "local", "nil",   "not", "or",   "repeat", "return", "then",  "true", "until",    "while"};
-        return !kw.contains(s);
-    }
-
-    // Renaming a local to one of these would shadow a built-in, so it is always
-    // refused -- even a getter-derived name that would read nicely (a module
-    // named `GetStats` keeps its auto-name rather than shadowing the `stats`
-    // global). Covers the Luau base library + standard library tables, plus the
-    // Roblox runtime globals and datatype constructors a ModuleScript relies on.
+    // A local named after one of these would hide a built-in, even where nothing reads it yet.
     static bool IsBuiltinGlobal(const std::string &s) {
         static const std::unordered_set<std::string> globals = {
             // Luau base library
@@ -1203,5 +331,181 @@ class ScopeAwareRenamer {
             "PhysicalProperties", "Faces", "Axes", "DateTime", "Random", "Font", "OverlapParams", "RaycastParams", "PathWaypoint", "Content"
         };
         return globals.contains(s);
+    }
+
+  private:
+    static constexpr int kNumberedNames = 64;
+
+    // The functions mentioning each name. A name is free for a variable unless its function, one around that, or a closure that
+    // could see the variable mentions it.
+    class NameIndex {
+      public:
+        explicit NameIndex(const Fission::ScopeMap &map) {
+            for (const auto &occurrence : map.Occurrences())
+                m_mentions[map.NameOf(occurrence)].push_back(occurrence.function);
+            for (uint32_t function = 1; function < map.Functions().size(); ++function) {
+                const std::string &label = map.Functions()[function].node->functionName;
+                m_mentions[label.substr(0, label.find_first_of(".:"))].push_back(map.Functions()[function].parent);
+            }
+            for (auto &mention : m_mentions) {
+                auto &at = mention.second;
+                std::ranges::sort(at);
+                at.erase(std::unique(at.begin(), at.end()), at.end());
+            }
+        }
+
+        [[nodiscard]] bool Taken(const Fission::ScopeMap &map, const std::string &name, uint32_t binding) const {
+            const auto found = m_mentions.find(name);
+            if (found == m_mentions.end())
+                return false;
+            const auto &at = found->second;
+            const auto &variable = map.Bindings()[binding];
+            for (uint32_t function = variable.function; function != Fission::ScopeMap::kNone; function = map.Functions()[function].parent)
+                if (std::ranges::binary_search(at, function))
+                    return true;
+            const auto declared = variable.declaration ? map.SpanOf(variable.declaration) : std::nullopt;
+            const auto beginOf = [&](uint32_t function) { return map.Functions()[function].begin; };
+            const auto nested = std::ranges::lower_bound(at, declared ? declared->begin : variable.begin, {}, beginOf);
+            return nested != at.end() && beginOf(*nested) < variable.end;
+        }
+
+        void Claim(const std::string &name, uint32_t function) {
+            auto &at = m_mentions[name];
+            if (const auto where = std::ranges::lower_bound(at, function); where == at.end() || *where != function)
+                at.insert(where, function);
+        }
+
+      private:
+        // sorted ids, which order functions by where they begin
+        boost::unordered_flat_map<std::string, std::vector<uint32_t>> m_mentions;
+    };
+
+    // The variable `function` declares between two points that every place there spelling `name` means; the closures' own aside.
+    static uint32_t SoleMeaning(const Fission::ScopeMap &map, const std::string &name, uint32_t function, const Fission::ScopeMap::Span &span) {
+        uint32_t sole = Fission::ScopeMap::kNone;
+        const bool mixed = map.AnyNamed(name, span, [&](const Fission::ScopeMap::Occurrence &occurrence) {
+            if (occurrence.binding == Fission::ScopeMap::kNone)
+                return true;
+            const uint32_t owner = map.Bindings()[occurrence.binding].function;
+            if (owner != function && map.WithinFunction(owner, function))
+                return false;
+            if (sole == Fission::ScopeMap::kNone)
+                sole = occurrence.binding;
+            return sole != occurrence.binding;
+        });
+        if (mixed || sole == Fission::ScopeMap::kNone || map.Bindings()[sole].function != function || !span.Holds(map.Bindings()[sole].begin))
+            return Fission::ScopeMap::kNone;
+        return sole;
+    }
+
+    static void Unshare(Statements &body, uint32_t stamp) {
+        for (auto &statement : body) {
+            if (!statement)
+                continue;
+            if (!MarkVisited(statement.get(), stamp)) {
+                statement = CloneStatement(statement);
+                continue;
+            }
+            if (const auto expression = AsExpression(statement)) {
+                UnshareOperands(expression, stamp);
+                continue;
+            }
+            const auto expression = [&](const std::shared_ptr<Expression> &slot) { UnshareExpression(const_cast<std::shared_ptr<Expression> &>(slot), stamp); };
+            ForEachLoopBinding(statement, expression);
+            ForEachStatementExpression(statement, expression);
+            switch (statement->nodeKind) {
+            case ASTNodeKind::IfStatement:
+                UnshareBlock(static_cast<IfStatementNode *>(statement.get())->thenBranch, stamp);
+                UnshareBlock(static_cast<IfStatementNode *>(statement.get())->elseBranch, stamp);
+                break;
+            case ASTNodeKind::WhileStatement:
+                UnshareBlock(static_cast<WhileStatementNode *>(statement.get())->body, stamp);
+                break;
+            case ASTNodeKind::RepeatStatement:
+                UnshareBlock(static_cast<RepeatStatementNode *>(statement.get())->body, stamp);
+                break;
+            case ASTNodeKind::ForNumeric:
+                UnshareBlock(static_cast<ForNumericNode *>(statement.get())->lpLoopBody, stamp);
+                break;
+            case ASTNodeKind::ForGeneral:
+                UnshareBlock(static_cast<ForGeneralNode *>(statement.get())->body, stamp);
+                break;
+            case ASTNodeKind::BlockStatement:
+                Unshare(static_cast<BlockStatementNode *>(statement.get())->body, stamp);
+                break;
+            default:
+                break;
+            }
+        }
+    }
+
+    static void UnshareBlock(std::shared_ptr<BlockStatementNode> &block, uint32_t stamp) {
+        if (!block)
+            return;
+        if (MarkVisited(block.get(), stamp))
+            Unshare(block->body, stamp);
+        else
+            block = std::static_pointer_cast<BlockStatementNode>(CloneStatement(block));
+    }
+
+    static void UnshareExpression(std::shared_ptr<Expression> &slot, uint32_t stamp) {
+        if (!slot)
+            return;
+        if (MarkVisited(slot.get(), stamp))
+            UnshareOperands(slot, stamp);
+        else
+            slot = CloneExpression(slot);
+    }
+
+    static void UnshareOperands(const std::shared_ptr<Expression> &expression, uint32_t stamp) {
+        if (auto *function = NodeAs<FunctionDeclarationNode>(expression)) {
+            for (auto &entry : function->argumentsNames) {
+                auto &argument = entry.second;
+                if (!argument)
+                    continue;
+                if (!MarkVisited(argument.get(), stamp))
+                    argument = Fission::MakeShared<FunctionArgumentExpression>(*argument);
+                UnshareExpression(argument->argumentName, stamp);
+            }
+            UnshareBlock(function->lpFunctionBody, stamp);
+            return;
+        }
+        ForEachSubExpression(expression, [&](std::shared_ptr<Expression> &child) { UnshareExpression(child, stamp); });
+    }
+
+    template <class Visit> static void ForEachName(const std::shared_ptr<Statement> &statement, const Visit &visit) {
+        if (const auto *function = NodeAs<FunctionDeclarationNode>(statement)) {
+            if (!function->bAnonymousInline && !function->functionName.empty())
+                visit(function->functionName.substr(0, function->functionName.find_first_of(".:")), false);
+        } else if (const auto *declaration = NodeAs<ClassDeclarationNode>(statement)) {
+            visit(declaration->className, false);
+        }
+        ForEachPart(
+            statement, [&](const std::shared_ptr<Statement> &inner) { ForEachName(inner, visit); },
+            [&](const std::shared_ptr<Expression> &expression) { ForEachNameIn(expression, visit); }
+        );
+    }
+
+    template <class Visit> static void ForEachNameIn(const std::shared_ptr<Expression> &expression, const Visit &visit) {
+        if (!expression)
+            return;
+        if (expression->nodeKind == ASTNodeKind::IdentifierExpression) {
+            if (const auto &identifier = static_cast<IdentifierExpressionNode *>(expression.get())->identifier)
+                visit(identifier->name, identifier->bIsGlobal);
+            return;
+        }
+        if (const auto *function = NodeAs<FunctionDeclarationNode>(expression)) {
+            for (const auto &entry : function->argumentsNames)
+                if (entry.second)
+                    ForEachNameIn(entry.second->argumentName, visit);
+            ForEachName(function->lpFunctionBody, visit);
+            return;
+        }
+        // a constructor's `name = value` names a field
+        if (const auto *entry = NodeAs<BinaryExpressionNode>(expression); entry && entry->op == "=" && entry->nodeKind == ASTNodeKind::BinaryExpression) {
+            ForEachNameIn(entry->right, visit);
+            return;
+        }
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { ForEachNameIn(child, visit); });
     }
 };

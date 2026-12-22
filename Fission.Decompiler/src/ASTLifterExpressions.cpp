@@ -5,11 +5,14 @@
 #include "ASTLifter.hpp"
 #include "ASTLifterShared.hpp"
 #include "AbstractSyntaxTree/Clone.hpp"
+#include "Analysis/ChunkFacts.hpp"
 #include "FissionAllocator.hpp"
 #include "FloatingPointClassify.hpp"
+#include "SSABuilder.hpp"
 #include "SafetyGuard.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <functional>
 #include <ranges>
 #include <unordered_map>
@@ -388,7 +391,7 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
 }
 
 // a fast builtin's FASTCALL sits a few instructions before its CALL; an earlier call in between means a general call
-static const LiftedInstruction *FastcallGuard(const std::vector<LiftedInstruction> &instrs, int32_t callIndex) {
+const LiftedInstruction *ASTLifter::FastcallGuard(const std::vector<LiftedInstruction> &instrs, int32_t callIndex) {
     constexpr int32_t kScanWindow = 32;
     const int32_t lo = std::max(0, callIndex - kScanWindow);
     for (int32_t j = callIndex - 1; j >= lo; --j) {
@@ -432,7 +435,7 @@ static bool SameValue(const AnalyzedFunction *function, const LiftedOperand &a, 
     const auto x = ValueSource(function, a), y = ValueSource(function, b);
     if (x.type == LiftedOperandType::Register || y.type == LiftedOperandType::Register)
         return x.type == y.type && x.value.reg == y.value.reg && x.ssaVersion == y.ssaVersion;
-    if (x.type == y.type && std::memcmp(&x.value, &y.value, sizeof(x.value)) == 0)
+    if (x.Matches(y))
         return true;
     // LOADN 5 and LOADK 5 load the same value a FASTCALL2K names by constant
     const auto literal = [&](const LiftedOperand &o) -> std::optional<std::variant<double, std::string>> {
@@ -768,6 +771,21 @@ std::shared_ptr<Expression> ASTLifter::LiftSetListElement(const LiftedInstructio
     return expr ? expr : std::static_pointer_cast<Expression>(Fission::MakeShared<NilLiteralNode>());
 }
 
+bool ASTLifter::CapturesStaleAt(const LiftedInstruction &closure, const LiftedInstruction *use) const {
+    if (!use)
+        return false;
+    const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+    std::bitset<256> held;
+    size_t at = static_cast<size_t>(closure.instructionIndex) + 1;
+    for (; at < instructions.size() && instructions[at].operation == LiftedOperation::CAPTURE; ++at)
+        if (EffectiveCaptureMode(instructions[at]) == LCT_VAL && instructions[at].operands[1].value.reg != closure.operands[0].value.reg)
+            held.set(static_cast<uint8_t>(instructions[at].operands[1].value.reg));
+    bool stale = false;
+    for (; held.any() && !stale && at < static_cast<size_t>(use->instructionIndex) && at < instructions.size(); ++at)
+        SSABuilder::ForEachWrite(instructions[at], [&](int reg) { stale |= held.test(static_cast<uint8_t>(reg)); });
+    return stale;
+}
+
 bool ASTLifter::RenderClosureInPlace(
     const LiftedInstruction &closure, const std::shared_ptr<FunctionDeclarationNode> &function, bool anonymous, bool capturesSelf
 ) {
@@ -783,6 +801,8 @@ bool ASTLifter::RenderClosureInPlace(
         m_closureSlots.erase(slots);
         return true;
     }
+    if (CapturesStaleAt(closure, SoleUser(ref)))
+        return false;
     // a constructor that inlines at its reader renders after this handler and takes the parked closure
     if (const auto *store = SoleUser(ref); store && StoreTargetsFreshTable(store)) {
         const bool list = store->operation == LiftedOperation::SETLIST;
@@ -1365,7 +1385,7 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
     plan.tableIsLocal = !assumeInlined && !ShouldInline(&inst);
     const bool tableIsLocal = plan.tableIsLocal;
 
-    auto isLaterName = [&](const LiftedInstruction *def) -> bool { return BlockOf(def) == tableBlock && def->instructionIndex > tableIndex; };
+    auto isLaterName = [&](const LiftedInstruction *def) -> bool { return def->operation != LiftedOperation::PHI && def->instructionIndex > tableIndex; };
 
     const auto templateKeys = TemplateKeys(inst, constants);
     // unoptimized code stores a template field through a key loaded into a register
@@ -1623,8 +1643,28 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
         feedsCarried.emplace(&value, store);
         return store;
     };
+    // a statement left between the stores that writes, or copies out, a local some closure shares: work folded past it would see or
+    // make the other value
+    const auto touchesCell = [&](const LiftedInstruction &candidate) {
+        if (candidate.operation == LiftedOperation::CAPTURE || candidate.operation == LiftedOperation::NOP || RendersInline(&candidate))
+            return false;
+        // the value a cell opens with is written before anything shares it
+        const auto writesCell = [&](const SSARef &ref) { return SharesCell(ref) && !m_referenceCaptureStarts.contains(ref); };
+        if (const auto defs = m_defsByInstruction.find(&candidate); defs != m_defsByInstruction.end() && std::ranges::any_of(defs->second, writesCell))
+            return true;
+        if (candidate.operation == LiftedOperation::GETUPVAL && candidate.operands.size() > 1) {
+            const auto *chunk = Chunk();
+            return !chunk || chunk->UpvalueWritten(m_currentFunction->lpLiftedFunction->lpDeserialized, candidate.operands[1].value.imm.n);
+        }
+        for (size_t operand = 1; operand < candidate.operands.size(); ++operand)
+            if (candidate.operands[operand].type == LiftedOperandType::Register &&
+                SharesCell({candidate.operands[operand].value.reg, candidate.operands[operand].ssaVersion}))
+                return true;
+        return false;
+    };
     const auto scan = [&] {
         int32_t plannedListIndex = 1;
+        bool cellTouched = false;
         for (size_t i = inst.instructionIndex + 1; i < scanEnd; ++i) {
             const auto &candidate = m_currentFunction->lpLiftedFunction->instructions[i];
             const bool store = candidate.operation == LiftedOperation::SETLIST || candidate.operation == LiftedOperation::SETTABLE ||
@@ -1632,7 +1672,7 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
             const size_t tableOperand = candidate.operation == LiftedOperation::SETLIST ? 0 : 1;
             const bool ownStore = store && candidate.operands.size() > tableOperand && candidate.operands[tableOperand].type == LiftedOperandType::Register &&
                                   candidate.operands[tableOperand].value.reg == tableReg && candidate.operands[tableOperand].ssaVersion == tableVersion;
-            if (ownStore && UnrolledStore(&candidate, &inst))
+            if (ownStore && (UnrolledStore(&candidate, &inst) || (cellTouched && TreeRunsCode(&candidate))))
                 break;
             if (!ownStore) {
                 const auto readsOwnTable = [&](const LiftedOperand &op) {
@@ -1784,11 +1824,16 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
                     plan.stores.push_back({candidate.instructionIndex, {closure, keyClosure}});
                     ++keyedFields;
                 }
-            } else if (CanOperationRaise(candidate.operation) || StaysAsStatement(&candidate)) {
+            } else if (
+                (candidate.operation != LiftedOperation::CALL && candidate.operation != LiftedOperation::CALLFB && CanOperationRaise(candidate.operation)) ||
+                StaysAsStatement(&candidate)
+            ) {
                 const auto *store = carriedBy(candidate);
                 if (!store)
                     break;
                 carried.emplace_back(i, store->instructionIndex);
+            } else {
+                cellTouched = cellTouched || touchesCell(candidate);
             }
         }
     };

@@ -9,14 +9,18 @@
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
+#include "FissionAllocator.hpp"
+#include "Rewriters/DeclarationHoister.hpp"
 
 #include <algorithm>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 class CommutedNumberGuard {
@@ -255,9 +259,15 @@ class CommutedNumberGuard {
         if (const auto binary = NodeCast<BinaryExpressionNode>(expression);
             binary && binary->nodeKind == ASTNodeKind::BinaryExpression && (binary->op == "+" || binary->op == "*") && Constant(binary->left) && !Constant(binary->right))
             m_commutable.push_back(binary);
-        if (const auto call = NodeCast<CallExpressionNode>(expression); call && call->bIsLocalDeclaration)
-            for (size_t index = 0; index < call->rets.size() && index < call->retTypes.size(); ++index)
-                Slot(call->rets[index], call->retTypes[index]);
+        const auto results = [&](auto &call) {
+            if (call.bIsLocalDeclaration)
+                for (size_t index = 0; index < call.rets.size() && index < call.retTypes.size(); ++index)
+                    Slot(call.rets[index], call.retTypes[index]);
+        };
+        if (auto *const call = NodeAs<CallExpressionNode>(expression))
+            results(*call);
+        else if (auto *const method = NodeAs<NameCallExpressionNode>(expression))
+            results(*method);
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { Visit(child); });
     }
 
@@ -269,7 +279,10 @@ class CommutedNumberGuard {
                 // a dropped annotation leaves the local typed by its value
                 Slot(declaration->identifier, declaration->type);
                 Initializer(declaration->identifier, declaration->value);
-                if (const auto *name = LocalName(declaration->identifier); name && declaration->value && !declaration->bConst && declaration->extraIdentifiers.empty())
+                // a value that names the local reads another one, which the bare declaration would hide
+                if (const auto *name = LocalName(declaration->identifier); name && declaration->value && !declaration->bConst && !declaration->bExported &&
+                                                                           declaration->extraIdentifiers.empty() && declaration->extraValues.empty() &&
+                                                                           !DeclarationHoister::ExpressionMentions(declaration->value, *name))
                     m_splits[*name].emplace_back(declaration->value, [&statements, declaration] {
                         const auto at = std::ranges::find(statements, std::static_pointer_cast<Statement>(declaration));
                         if (at == statements.end())
@@ -286,16 +299,22 @@ class CommutedNumberGuard {
                         Initializer(declaration->extraIdentifiers[index], declaration->extraValues[index]);
                 }
             }
-            if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
+            const auto *wrapped = NodeAs<ExpressionStatementNode>(statement);
+            const std::shared_ptr<Statement> bare = wrapped ? std::shared_ptr<Statement>(wrapped->expression) : statement;
+            if (const auto assignment = NodeCast<AssignmentStatementNode>(bare)) {
                 Store(assignment->left, assignment->right);
                 for (size_t index = 0; index < assignment->extraLeft.size(); ++index)
                     Store(assignment->extraLeft[index], index < assignment->extraRight.size() ? assignment->extraRight[index] : nullptr);
-            } else if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(statement)) {
+            } else if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(bare)) {
                 static constexpr std::string_view operators[] = {"+", "-", "*", "/", "%", "//", "^"};
                 Store(compound->left, std::ranges::contains(operators, compound->op) ? compound->right : nullptr);
-            } else if (const auto call = NodeCast<CallExpressionNode>(statement); call && !call->bIsLocalDeclaration)
+            } else if (const auto call = NodeCast<CallExpressionNode>(bare); call && !call->bIsLocalDeclaration) {
                 for (const auto &target : call->rets)
                     Store(target, call->rets.size() == 1 ? std::static_pointer_cast<Expression>(call) : nullptr);
+            } else if (const auto method = NodeCast<NameCallExpressionNode>(bare); method && !method->bIsLocalDeclaration) {
+                for (const auto &target : method->rets)
+                    Store(target, nullptr);
+            }
             ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { Visit(slot); });
             if (const auto standalone = AsExpression(statement))
                 Visit(standalone);

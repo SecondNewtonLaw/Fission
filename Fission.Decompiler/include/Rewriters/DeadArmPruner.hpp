@@ -10,18 +10,23 @@
 #include "FloatingPointClassify.hpp"
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "AbstractSyntaxTree/Clone.hpp"
+#include "AbstractSyntaxTree/LiteralValues.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
+#include "Rewriters/Conditions.hpp"
 #include "Rewriters/ConstLocalMarker.hpp"
+#include "Rewriters/DeadCodeSupport.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 #include "SourceGenerator/Generator.hpp"
 #include "SafetyGuard.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
-#include <charconv>
+#include <boost/unordered/unordered_node_map.hpp>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -29,29 +34,35 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
-
-class DeadArmPruner {
+class DeadArmPruner : Fission::LiteralValues {
   public:
     // `deep` runs junk out through tables, loops and stores: for a flattened program, whose dead code is the obfuscator's
     // without `decide` no condition is evaluated: arms the compiler kept stay, only the loop and branch shapes are tidied
     explicit DeadArmPruner(const bool deep = true, const bool decide = true) : m_deep(deep), m_decide(decide) {}
 
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
+        // the walks below see a call only where a statement holds it
+        auto wrap = [](std::vector<std::shared_ptr<Statement>> &body) {
+            for (auto &statement : body)
+                if (statement && (statement->nodeKind == ASTNodeKind::CallExpression || statement->nodeKind == ASTNodeKind::MethodCallExpression))
+                    statement = CallStatement(std::static_pointer_cast<Expression>(statement));
+        };
+        Fission::VisitEveryBlock(statements, wrap);
         Pin(statements);
-        ConstLocalMarker marker;
-        for (bool *flag : marker.UnwrittenFlags(statements))
-            m_unwritten.insert(flag);
-        for (bool *flag : marker.NumericFlags())
-            m_numeric.insert(flag);
-        m_captured = marker.CapturedFlags();
-        for (bool *flag : marker.SealedFlags())
-            m_sealed.insert(flag);
-        if (marker.HasClassDeclaration())
-            CollectClasses(statements);
+        {
+            const Fission::ScopeMap map{statements};
+            m_locals = ConstLocalMarker::FactsOf(map);
+            if (std::ranges::any_of(map.Occurrences(), [](const Fission::ScopeMap::Occurrence &occurrence) {
+                    return occurrence.node && occurrence.node->nodeKind == ASTNodeKind::ClassDeclaration;
+                }))
+                CollectClasses(statements);
+        }
         m_scopes.emplace_back();
         WalkBlock(statements);
         PopScope();
@@ -60,12 +71,10 @@ class DeadArmPruner {
   private:
     bool m_deep = true;
     bool m_decide = true;
-    // the flag sets key declarations by address: a pruned node's memory must not come back as a fresh copy's
+    // m_locals keys declarations by address: a pruned node's memory must not come back as a fresh copy's
     std::vector<std::shared_ptr<Statement>> m_pinned;
     // statements each function body held before pruning
     std::unordered_map<const FunctionDeclarationNode *, size_t> m_bodySizes;
-    // constructors nothing read before pruning: a compiler that folds the reads of a table's constant fields keeps the table
-    boost::unordered_flat_set<const Statement *> m_unreadTables;
 
     void Pin(const std::vector<std::shared_ptr<Statement>> &body) {
         const std::function<void(const std::shared_ptr<Expression> &)> visit = [&](const std::shared_ptr<Expression> &expression) {
@@ -86,23 +95,14 @@ class DeadArmPruner {
                 visit(expression);
             ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { Pin(nested); });
         }
-        if (std::ranges::none_of(body, [](const std::shared_ptr<Statement> &statement) {
-                const auto declaration = NodeCast<VariableDeclarationNode>(statement);
-                return declaration && AsLiteral<TableLiteralNode>(declaration->value);
-            }))
-            return;
-        DeclarationHoister::NameSet later;
-        for (auto it = body.rbegin(); it != body.rend(); ++it) {
-            if (!*it)
-                continue;
-            const auto declaration = NodeCast<VariableDeclarationNode>(*it);
-            if (declaration && AsLiteral<TableLiteralNode>(declaration->value) && NameOf(declaration->identifier) && !later.contains(*NameOf(declaration->identifier)))
-                m_unreadTables.insert(it->get());
-            const auto names = DeclarationHoister::MentionedNames(*it);
-            if (!names)
-                return;
-            later.insert(names->begin(), names->end());
-        }
+    }
+
+    static std::shared_ptr<Statement> CallStatement(const std::shared_ptr<Expression> &call) {
+        auto statement = Fission::MakeShared<ExpressionStatementNode>(call);
+        statement->originPc = call->originPc;
+        statement->inlineSource = call->inlineSource;
+        statement->sourceLine = call->sourceLine;
+        return statement;
     }
 
     static bool ReadsVarArgs(const std::shared_ptr<Expression> &expression) {
@@ -122,9 +122,9 @@ class DeadArmPruner {
                     return;
                 }
                 const auto member = NodeCast<MemberExpressionNode>(pair->left);
-                const bool key = (entry->nodeKind == ASTNodeKind::BinaryExpression && NameOf(pair->left)) || (member && !member->table && Inert(member->key)) ||
-                                 Inert(pair->left);
-                inert = inert && key && Inert(pair->right);
+                const bool named = entry->nodeKind == ASTNodeKind::BinaryExpression && NodeCast<IdentifierExpressionNode>(pair->left);
+                const auto key = named ? std::nullopt : Evaluate(member && !member->table ? member->key : pair->left);
+                inert = inert && (named || (key && IsKey(*key))) && Inert(pair->right);
             });
             return inert;
         }
@@ -142,9 +142,16 @@ class DeadArmPruner {
         // locals the body builds and fills with constants, which nothing returned reads
         std::vector<std::string> junk;
         std::shared_ptr<ReturnStatementNode> ret;
-        for (const auto &statement : function->lpFunctionBody->body) {
+        std::vector<std::shared_ptr<Statement>> statements{function->lpFunctionBody};
+        while (!statements.empty()) {
+            const auto statement = statements.back();
+            statements.pop_back();
             if (!statement || statement->nodeKind == ASTNodeKind::Comment)
                 continue;
+            if (const auto block = NodeCast<BlockStatementNode>(statement)) {
+                statements.insert(statements.end(), block->body.rbegin(), block->body.rend());
+                continue;
+            }
             if (ret)
                 return nullptr;
             if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
@@ -173,7 +180,6 @@ class DeadArmPruner {
         return ret->returnValues.front();
     }
 
-    using Constant = std::variant<std::monostate, bool, double, std::string>;
     struct Binding {
         // the literal it holds, when it is a known constant
         std::optional<Constant> value;
@@ -209,10 +215,13 @@ class DeadArmPruner {
                 depths->second.pop_back();
         m_scopes.pop_back();
     }
-    boost::unordered_flat_set<const bool *> m_unwritten;
-    boost::unordered_flat_set<const bool *> m_numeric;
-    boost::unordered_flat_set<bool *> m_captured;
-    boost::unordered_flat_set<bool *> m_sealed;
+    ConstLocalMarker::FactsByFlag m_locals;
+
+    // what holds wherever the locals of the declaration `flag` belongs to are in scope; nothing for one a pass made up
+    ConstLocalMarker::Facts LocalFacts(const bool &flag) const {
+        const auto known = m_locals.find(&flag);
+        return known == m_locals.end() ? ConstLocalMarker::Facts{} : known->second;
+    }
 
     // a field of a constructor no store reaches: a fresh table has no metatable, so a key it lacks reads nil
     std::optional<Constant> Field(const TableLiteralNode &table, const Constant &key) const {
@@ -346,7 +355,10 @@ class DeadArmPruner {
         const auto evaluateBefore = [&](const auto it, const std::shared_ptr<Expression> &value) {
             const Statements before = straight->first(static_cast<size_t>(straight->rend() - it) - 1);
             m_straight = &before;
+            const bool exact = m_exact, stale = std::exchange(m_replayStale, false);
             auto result = Evaluate(value);
+            m_exact = exact;
+            m_replayStale = stale;
             m_straight = nullptr;
             return result;
         };
@@ -368,18 +380,24 @@ class DeadArmPruner {
                 it = straight->rbegin() + static_cast<std::ptrdiff_t>(straight->size() - 1 - next);
             }
             const auto &statement = *it;
-            if (!statement || !m_walked.Mentions(statement, name))
+            if (!statement)
+                continue;
+            const bool mentions = m_walked.Mentions(statement, name);
+            // a `local function` counts as no mention of its own name
+            if (!mentions && statement->nodeKind != ASTNodeKind::FunctionDeclarationNode && statement->nodeKind != ASTNodeKind::BlockStatement)
+                continue;
+            const bool declares = DeclaresName(statement, name);
+            if (!mentions && !declares)
                 continue;
             const auto &facts = FactsOf(statement);
             const auto declaration = NodeCast<VariableDeclarationNode>(statement);
-            const bool declares = declaration && NameOf(declaration->identifier) && *NameOf(declaration->identifier) == name;
             // a deep run reads past a statement that only reads the local, or builds closures that never store into it
             const bool reads = m_deep && !declares && !std::ranges::contains(facts.writes, name) && !(facts.closure && ClosureWrites(statement, name));
             if (facts.closure && !reads)
                 return restore(std::nullopt);
             const Past past{m_past};
             if (declares) {
-                if (!stored)
+                if (!stored && declaration && NameOf(declaration->identifier) && *NameOf(declaration->identifier) == name)
                     stored = declaration->value ? evaluateBefore(it, declaration->value) : std::optional<Constant>{std::monostate{}};
                 return restore(stored);
             }
@@ -417,8 +435,6 @@ class DeadArmPruner {
     // locals from before a run that the run stored into but cannot follow
     mutable boost::unordered_flat_set<std::string> *m_lost = nullptr;
     mutable int m_forwardDepth = 0;
-    // tables whose dead field stores were swept: no compiler folds a table it writes
-    mutable boost::unordered_flat_set<std::string> m_fieldWritten;
     // closures a forward run built: what they capture may change behind the run's back
     struct RunClosures {
         std::vector<std::shared_ptr<Statement>> statements;
@@ -431,8 +447,6 @@ class DeadArmPruner {
     mutable DeclarationHoister::MentionCache *m_mentions = nullptr;
     // what finished statements mention, for the whole run; a statement is forgotten when the walk reaches it
     mutable DeclarationHoister::MentionCache m_walked;
-    // what statements past the walked block mention: a statement changes only once the walk reaches it, and is forgotten then
-    mutable DeclarationHoister::MentionCache m_ahead;
     // per finished statement (what `m_straight` holds): whether it builds a closure and the locals it may write; forgotten
     // where `m_walked` is
     struct StatementFacts {
@@ -461,12 +475,6 @@ class DeadArmPruner {
     }
     // cleared when the run meets a statement or value it cannot account for, which may then have effects
     mutable bool m_exact = true;
-    // per enclosing block up to the function, the statements still to run after the one being walked; a repeat adds its test
-    std::vector<std::span<const std::shared_ptr<Statement>>> m_continuation;
-    // per entry of m_continuation, the statement whose block is being walked; null for a repeat's test
-    std::vector<const std::shared_ptr<Statement> *> m_containers;
-    // the test of the repeat whose body the next WalkBlock walks: the only code past a block that sees its own locals
-    std::span<const std::shared_ptr<Statement>> m_bodyTest;
 
     // every name `statement` may store into, closures it builds included; taken before a walk empties its blocks
     static void AllWrites(const std::shared_ptr<Statement> &statement, boost::unordered_flat_set<std::string> &names) {
@@ -495,7 +503,19 @@ class DeadArmPruner {
         visitStatement(statement);
     }
 
-    // every local a statement may write through plain stores, compound stores or call results, nested blocks included
+    static bool BindsOwnName(const FunctionDeclarationNode &function) {
+        return !function.bAnonymousInline && (function.bIsLocalDeclaration || function.bExported) && !function.functionName.empty() &&
+               function.functionName.find_first_of(".:") == std::string::npos;
+    }
+
+    // the variable `function name()` writes, or `function t.f()` stores into; empty for a function statement that does neither
+    static std::string StoredInto(const FunctionDeclarationNode &function) {
+        if (function.bAnonymousInline || BindsOwnName(function))
+            return {};
+        return function.functionName.substr(0, function.functionName.find_first_of(".:"));
+    }
+
+    // every local a statement may write through plain stores, compound stores, call results or function statements, nested blocks included
     static void Writes(const std::shared_ptr<Statement> &statement, std::vector<std::string> &names) {
         if (!statement)
             return;
@@ -517,6 +537,12 @@ class DeadArmPruner {
         switch (subject->nodeKind) {
         case ASTNodeKind::AssignmentStatement:
             targets(std::static_pointer_cast<AssignmentStatementNode>(subject)->left);
+            for (const auto &target : std::static_pointer_cast<AssignmentStatementNode>(subject)->extraLeft)
+                targets(target);
+            return;
+        case ASTNodeKind::FunctionDeclarationNode:
+            if (auto name = StoredInto(*std::static_pointer_cast<FunctionDeclarationNode>(subject)); !name.empty())
+                names.push_back(std::move(name));
             return;
         case ASTNodeKind::CompoundAssignment:
             targets(std::static_pointer_cast<CompoundBinaryExpressionNode>(subject)->left);
@@ -563,7 +589,7 @@ class DeadArmPruner {
         }
         // the block declares it: only a declaration ahead of the store makes it the block's own
         const auto ahead = std::span(straight).first(std::min(at, straight.size()));
-        if (std::ranges::none_of(straight, [&](const std::shared_ptr<Statement> &statement) { return ClosureMentions(statement, name); }) &&
+        if (std::ranges::none_of(straight, [&](const std::shared_ptr<Statement> &statement) { return MayCapture(statement, name); }) &&
             std::ranges::any_of(ahead, [&](const auto &statement) { return DeclaresName(statement, name); }))
             return true;
         // declared only further down: the store reaches the local from outside the block, once the block's own is in scope
@@ -624,13 +650,14 @@ class DeadArmPruner {
             else
                 tables.erase(name);
         };
-        // a statement that hands a tracked table anywhere may change it
+        // a statement that hands a tracked table or an instance anywhere may change it
         const auto release = [&](const std::shared_ptr<Statement> &statement) {
             boost::unordered::erase_if(tables, [&](const auto &entry) { return m_mentions->Mentions(statement, entry.first); });
+            m_replayStale = m_replayStale || std::ranges::any_of(m_instanceNames, [&](const std::string &name) { return m_mentions->Mentions(statement, name); });
         };
         // only reads of its length and fields leave a tracked table as it was
-        const auto releaseEscapes = [&](const std::shared_ptr<Expression> &expression) {
-            boost::unordered::erase_if(tables, [&](const auto &entry) { return Escapes(expression, entry.first); });
+        const auto releaseEscapes = [&](const std::shared_ptr<Statement> &statement, const std::shared_ptr<Expression> &expression) {
+            boost::unordered::erase_if(tables, [&](const auto &entry) { return m_mentions->Mentions(statement, entry.first) && Escapes(expression, entry.first); });
         };
         const auto known = [&](std::optional<Constant> value) {
             m_exact = m_exact && value.has_value();
@@ -646,12 +673,10 @@ class DeadArmPruner {
                     if (entry && (entry->nodeKind == ASTNodeKind::TableBinaryExpression || (member && !member->table))) {
                         const auto keyed = std::static_pointer_cast<BinaryExpressionNode>(entry);
                         const auto key = keyed->op == "=" ? Evaluate(member && !member->table ? member->key : keyed->left) : std::nullopt;
-                        const auto *number = key ? std::get_if<double>(&*key) : nullptr;
-                        m_exact = m_exact && key && !std::holds_alternative<std::monostate>(*key) && !(number && Fission::IsNaNDouble(*number)) &&
-                                  Evaluate(keyed->right).has_value();
+                        m_exact = m_exact && key && IsKey(*key) && Evaluate(keyed->right).has_value() && m_exact;
                         continue;
                     }
-                    m_exact = m_exact && entry && Evaluate(named ? pair->right : entry).has_value();
+                    m_exact = m_exact && entry && Evaluate(named ? pair->right : entry).has_value() && m_exact;
                 }
         };
         bool ok = true;
@@ -688,8 +713,13 @@ class DeadArmPruner {
                 const auto constructor = AsLiteral<TableLiteralNode>(declaration->value);
                 exactEntries(constructor);
                 auto value = declaration->value ? (constructor ? std::nullopt : known(Evaluate(declaration->value))) : std::optional<Constant>{std::monostate{}};
-                releaseEscapes(declaration->value);
+                releaseEscapes(raw, declaration->value);
                 declare(*name, std::move(value), constructor);
+                for (const auto &extra : declaration->extraIdentifiers)
+                    if (const auto *other = NameOf(extra))
+                        declare(*other, std::nullopt);
+                m_exact = m_exact && declaration->extraIdentifiers.empty();
+                m_replayStale = m_replayStale || m_instanceNames.contains(*name);
                 continue;
             }
             case ASTNodeKind::AssignmentStatement: {
@@ -698,8 +728,9 @@ class DeadArmPruner {
                     const auto constructor = AsLiteral<TableLiteralNode>(write->right);
                     exactEntries(constructor);
                     auto value = constructor ? std::nullopt : known(Evaluate(write->right));
-                    releaseEscapes(write->right);
+                    releaseEscapes(raw, write->right);
                     tables.erase(*name);
+                    m_replayStale = m_replayStale || m_instanceNames.contains(*name);
                     if (const auto it = Slot(*name, env); it != env.end()) {
                         it->second = std::move(value);
                         if (constructor)
@@ -738,8 +769,9 @@ class DeadArmPruner {
                 }
                 const auto combined = Fission::MakeShared<BinaryExpressionNode>(update->op, update->left, update->right);
                 it->second = known(Evaluate(combined));
-                releaseEscapes(update->right);
+                releaseEscapes(raw, update->right);
                 tables.erase(*name);
+                m_replayStale = m_replayStale || m_instanceNames.contains(*name);
                 continue;
             }
             case ASTNodeKind::ForNumeric: {
@@ -813,6 +845,7 @@ class DeadArmPruner {
                     ok = false;
                     break;
                 }
+                ForEachDeclared(raw, [&](const std::string &name) { declare(name, std::nullopt); });
                 continue;
             case ASTNodeKind::ReturnExpression:
             case ASTNodeKind::BreakStatement:
@@ -840,6 +873,7 @@ class DeadArmPruner {
                 m_exact = false;
                 release(raw);
                 Forget(raw, env);
+                ForEachDeclared(raw, [&](const std::string &name) { declare(name, std::nullopt); });
                 continue;
             }
             break;
@@ -876,7 +910,10 @@ class DeadArmPruner {
     const std::optional<DeclarationHoister::NameSet> &MentionedBy(const std::shared_ptr<Statement> &statement) const {
         if (const auto known = m_mentionedBy.find(statement.get()); known != m_mentionedBy.end())
             return known->second.second;
-        return m_mentionedBy.emplace(statement.get(), std::pair{statement, DeclarationHoister::MentionedNames(statement)}).first->second.second;
+        auto names = DeclarationHoister::MentionedNames(statement);
+        if (names)
+            ForEachDeclared(statement, [&](const std::string &name) { names->insert(name); });
+        return m_mentionedBy.emplace(statement.get(), std::pair{statement, std::move(names)}).first->second.second;
     }
 
     // the constructor `statement`, the last to mention `name`, leaves in it
@@ -998,67 +1035,10 @@ class DeadArmPruner {
         }
     }
 
-    // SeedTables over `block[0, from)`, answered from one pass over the block: a name is seeded only by a constructor store
-    // that is its last mention, so only names some statement stores a constructor into need looking up
-    struct SeedIndex {
-        std::vector<size_t> unknownAt;
-        boost::unordered_flat_map<std::string, std::vector<size_t>> mentionsAt;
-    };
-    static const std::string *StoredName(const std::shared_ptr<Statement> &statement) {
-        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
-            return NameOf(declaration->identifier);
-        if (const auto write = NodeCast<AssignmentStatementNode>(statement))
-            return NameOf(write->left);
-        return nullptr;
-    }
-    SeedIndex IndexSeeds(const std::vector<std::shared_ptr<Statement>> &block) const {
-        SeedIndex index;
-        for (const auto &statement : block) {
-            const auto declaration = NodeCast<VariableDeclarationNode>(statement);
-            const auto write = NodeCast<AssignmentStatementNode>(statement);
-            if (const auto *stored = StoredName(statement);
-                stored && AsLiteral<TableLiteralNode>(declaration ? declaration->value : write->right))
-                index.mentionsAt.try_emplace(*stored);
-        }
-        if (index.mentionsAt.empty())
-            return index;
-        for (size_t at = 0; at < block.size(); ++at) {
-            if (!block[at])
-                continue;
-            const auto &names = MentionedBy(block[at]);
-            if (!names) {
-                index.unknownAt.push_back(at);
-                continue;
-            }
-            for (const auto &name : *names)
-                if (const auto found = index.mentionsAt.find(name); found != index.mentionsAt.end())
-                    found->second.push_back(at);
-        }
-        return index;
-    }
-    void SeedTablesBefore(const std::vector<std::shared_ptr<Statement>> &block, const size_t from, const SeedIndex &index, Tables &tables) const {
-        const auto before = [&](const std::vector<size_t> &positions) -> std::optional<size_t> {
-            const auto it = std::ranges::lower_bound(positions, from);
-            return it == positions.begin() ? std::nullopt : std::optional{*std::prev(it)};
-        };
-        const auto stop = before(index.unknownAt);
-        for (const auto &[name, positions] : index.mentionsAt) {
-            auto last = before(positions);
-            if (!last || (stop && *last < *stop))
-                last = stop;
-            if (!last)
-                continue;
-            const auto *stored = StoredName(block[*last]);
-            if (stored && *stored == name)
-                if (auto table = StoredTable(block[*last], name))
-                    tables.emplace(name, std::move(table));
-        }
-    }
-
     // `table` after `table[key] = value`, or nothing when its entries cannot be told apart
     std::shared_ptr<TableLiteralNode> Store(const TableLiteralNode &table, const Constant &key, const Constant &value) const {
         const auto *number = std::get_if<double>(&key);
-        if (std::holds_alternative<std::monostate>(key) || (number && Fission::IsNaNDouble(*number)))
+        if (!IsKey(key))
             return nullptr;
         const bool nil = std::holds_alternative<std::monostate>(value);
         auto stored = Fission::MakeShared<TableLiteralNode>(table.expressions);
@@ -1147,7 +1127,7 @@ class DeadArmPruner {
             int budget = 4096;
             auto *outerEnv = std::exchange(m_env, &env);
             m_tables = &seeded;
-            const bool outerExact = std::exchange(m_exact, true);
+            const bool outerExact = std::exchange(m_exact, true), outerStale = std::exchange(m_replayStale, false);
             RunClosures closures;
             auto *outerClosures = std::exchange(m_runClosures, &closures);
             auto *outerLost = std::exchange(m_lost, nullptr);
@@ -1173,627 +1153,13 @@ class DeadArmPruner {
             m_tables = outerTables;
             m_straight = outerStraight;
             m_exact = outerExact;
+            m_replayStale = outerStale;
             if (const auto tracked = seeded.find(name); table && ok && tracked != seeded.end())
                 *table = tracked->second;
             const auto it = env.find(name);
             return ok && it != env.end() ? it->second : std::nullopt;
         }
         return std::nullopt;
-    }
-
-    // the blocks around the one walked run nothing that reads the value `name` holds when it ends, up to the function's end;
-    // a loop around it may come round to a read
-    bool DeadPast(const std::string &name, DeclarationHoister::MentionCache &pending) const {
-        for (size_t level = m_continuation.size(); level-- > 0;) {
-            const auto *container = m_containers[level];
-            if (!container || !*container)
-                return false;
-            const auto kind = (*container)->nodeKind;
-            // a loop around the block comes round to its own reads
-            if ((kind == ASTNodeKind::WhileStatement || kind == ASTNodeKind::RepeatStatement || kind == ASTNodeKind::ForNumeric || kind == ASTNodeKind::ForGeneral) &&
-                LoopReads(level, name))
-                return false;
-            for (const auto &statement : m_continuation[level]) {
-                if (!statement)
-                    continue;
-                if (pending.Mentions(statement, name)) {
-                    if (!FreeOf(statement, name)) {
-                        if (DeclaresName(statement, name))
-                            return true;
-                        continue;
-                    }
-                    if (Overwrites(statement, name))
-                        return true;
-                    const auto [exposed, killed] = Exposure(std::span(&statement, 1), name);
-                    if (exposed)
-                        return false;
-                    if (killed)
-                        return true;
-                    continue;
-                }
-                if (LeavesLoop(std::span(&statement, 1)))
-                    return false;
-            }
-        }
-        return true;
-    }
-
-    // `Free({statement}, name)` for every statement under the one asked about, each walked once however deep the asks go
-    struct FreeMemo {
-        const std::string &name;
-        // set while the statement asked about encloses the walk: `m_containers[level]` is the only one below it that is still changing,
-        // and any other beside it answers from earlier asks
-        const DeadArmPruner *walk = nullptr;
-        size_t level = 0;
-        boost::unordered_flat_map<const Statement *, bool> known{};
-        boost::unordered_flat_map<const Statement *, bool> reads{};
-
-        // `ReadsIn({statement}, name)`
-        bool Reads(const std::shared_ptr<Statement> &statement) {
-            if (const auto it = reads.find(statement.get()); it != reads.end())
-                return it->second;
-            if (walk && !walk->Encloses(level, statement))
-                return walk->LastingRead(statement, name);
-            bool result = Of(statement) && !Overwrites(statement, name);
-            level += walk != nullptr;
-            if (result)
-                switch (statement->nodeKind) {
-                case ASTNodeKind::IfStatement:
-                case ASTNodeKind::WhileStatement:
-                case ASTNodeKind::RepeatStatement:
-                case ASTNodeKind::ForNumeric:
-                case ASTNodeKind::ForGeneral:
-                case ASTNodeKind::BlockStatement:
-                    result = false;
-                    ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { result = result || FreeIn(slot, name); });
-                    ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &inner) { result = result || ReadsIn(inner, *this); });
-                    break;
-                default:
-                    break;
-                }
-            level -= walk != nullptr;
-            reads.emplace(statement.get(), result);
-            return result;
-        }
-
-        bool Body(const std::vector<std::shared_ptr<Statement>> &body) {
-            for (const auto &statement : body) {
-                if (!statement)
-                    continue;
-                if (Of(statement))
-                    return true;
-                if (DeclaresName(statement, name))
-                    return false;
-            }
-            return false;
-        }
-
-        bool Of(const std::shared_ptr<Statement> &statement) {
-            if (const auto it = known.find(statement.get()); it != known.end())
-                return it->second;
-            if (walk && !walk->Encloses(level, statement))
-                return walk->FreeOf(statement, name);
-            level += walk != nullptr;
-            const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
-            const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : statement;
-            bool free = false;
-            if (const auto declaration = NodeCast<VariableDeclarationNode>(subject)) {
-                free = FreeIn(declaration->value, name);
-            } else if (const auto function = NodeCast<FunctionDeclarationNode>(subject); function && function->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                free = (!function->bIsLocalDeclaration && function->functionName == name) || FreeInFunction(*function, name);
-            } else if (const auto call = NodeCast<CallExpressionNode>(subject); call && call->nodeKind == ASTNodeKind::CallExpression && call->bIsLocalDeclaration) {
-                free = FreeIn(call->callee, name) || std::ranges::any_of(call->arguments, [&](const auto &argument) { return FreeIn(argument, name); });
-            } else if (const auto method = NodeCast<NameCallExpressionNode>(subject); method && method->nodeKind == ASTNodeKind::MethodCallExpression && method->bIsLocalDeclaration) {
-                free = FreeIn(method->calledOn, name) || std::ranges::any_of(method->arguments, [&](const auto &argument) { return FreeIn(argument, name); });
-            } else {
-                ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { free = free || FreeIn(slot, name); });
-                if (const auto expression = AsExpression(statement))
-                    free = free || FreeIn(expression, name);
-                const auto numeric = NodeCast<ForNumericNode>(statement);
-                const auto generic = NodeCast<ForGeneralNode>(statement);
-                const bool shadowed = (numeric && NameOf(numeric->loopVariable) && *NameOf(numeric->loopVariable) == name) ||
-                                      (generic && std::ranges::any_of(generic->loopVariables, [&](const auto &variable) { return NameOf(variable) && *NameOf(variable) == name; }));
-                if (!shadowed)
-                    ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { free = free || Body(nested); });
-            }
-            level -= walk != nullptr;
-            known.emplace(statement.get(), free);
-            return free;
-        }
-    };
-
-    // some statement of `body` may read `name`: a mention other than as the target of a plain store
-    static bool ReadsIn(const std::span<const std::shared_ptr<Statement>> body, const std::string &name) {
-        FreeMemo memo{name};
-        return ReadsIn(body, memo);
-    }
-
-    static bool ReadsIn(const std::span<const std::shared_ptr<Statement>> body, FreeMemo &memo) {
-        return std::ranges::any_of(body, [&](const std::shared_ptr<Statement> &statement) { return statement && memo.Reads(statement); });
-    }
-
-    // what `ReadsIn` answered per name for a statement beside the walk; forgotten where m_ahead is
-    struct LastingReads {
-        std::shared_ptr<Statement> pin;
-        boost::unordered_flat_map<std::string, bool> names;
-    };
-    mutable boost::unordered_flat_map<const Statement *, LastingReads> m_lastingReads;
-
-    bool LastingRead(const std::shared_ptr<Statement> &statement, const std::string &name) const {
-        if (!FreeOf(statement, name))
-            return false;
-        auto &lasting = m_lastingReads[statement.get()];
-        if (lasting.pin != statement)
-            lasting = LastingReads{statement, {}};
-        const auto [known, fresh] = lasting.names.try_emplace(name, false);
-        if (fresh)
-            known->second = ReadsIn(std::span(&statement, 1), name);
-        return known->second;
-    }
-
-    // `statement` is the one the walk is inside of at `level`
-    bool Encloses(const size_t level, const std::shared_ptr<Statement> &statement) const {
-        return level < m_containers.size() && m_containers[level] && *m_containers[level] == statement;
-    }
-
-    // `ReadsIn({*m_containers[level]}, name)`
-    bool LoopReads(const size_t level, const std::string &name) const {
-        FreeMemo memo{name, this, level};
-        return memo.Reads(*m_containers[level]);
-    }
-
-    // whether `body` may read the value `name` held before it, and whether every way through it stores over that value
-    std::pair<bool, bool> Exposure(const std::span<const std::shared_ptr<Statement>> body, const std::string &name) const {
-        for (const auto &statement : body) {
-            if (!statement)
-                continue;
-            const bool free = FreeOf(statement, name);
-            if (statement->nodeKind == ASTNodeKind::ReturnExpression && !free)
-                return {false, true};
-            if (!free) {
-                if (DeclaresName(statement, name))
-                    return {false, false};
-                continue;
-            }
-            if (Overwrites(statement, name))
-                return {false, true};
-            if (const auto block = NodeCast<BlockStatementNode>(statement)) {
-                const auto [exposed, killed] = Exposure(block->body, name);
-                if (exposed || killed)
-                    return {exposed, killed};
-                continue;
-            }
-            const auto loop = NodeCast<WhileStatementNode>(statement);
-            const auto literal = loop ? AsLiteral<BooleanLiteralNode>(loop->condition) : nullptr;
-            const bool forever = literal && literal->value;
-            const auto repeat = NodeCast<RepeatStatementNode>(statement);
-            if (const auto &inner = forever ? loop->body : repeat ? repeat->body : nullptr) {
-                const auto [exposed, killed] = Exposure(inner->body, name);
-                if (exposed)
-                    return {true, false};
-                if (LeavesLoop(inner->body, false, true)) {
-                    if (repeat && FreeIn(repeat->condition, name))
-                        return {true, false};
-                    continue;
-                }
-                if (killed || forever)
-                    return {false, true};
-                if (FreeIn(repeat->condition, name))
-                    return {true, false};
-                continue;
-            }
-            const auto branch = NodeCast<IfStatementNode>(statement);
-            if (!branch || FreeIn(branch->condition, name))
-                return {true, false};
-            const auto [thenExposed, thenKilled] = branch->thenBranch ? Exposure(branch->thenBranch->body, name) : std::pair{false, false};
-            const auto [elseExposed, elseKilled] = branch->elseBranch ? Exposure(branch->elseBranch->body, name) : std::pair{false, false};
-            if (thenExposed || elseExposed)
-                return {true, false};
-            if (thenKilled && elseKilled)
-                return {false, true};
-        }
-        return {false, false};
-    }
-
-    // `statement` gives `name` a value without reading the one it held
-    static bool Overwrites(const std::shared_ptr<Statement> &statement, const std::string &name) {
-        const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
-        const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : statement;
-        if (const auto write = NodeCast<AssignmentStatementNode>(subject); write && NameOf(write->left) && *NameOf(write->left) == name)
-            return !DeclarationHoister::Mentions(write->right, name);
-        if (const auto declaration = NodeCast<VariableDeclarationNode>(subject); declaration && NameOf(declaration->identifier) && *NameOf(declaration->identifier) == name)
-            return !declaration->value || !DeclarationHoister::Mentions(declaration->value, name);
-        return false;
-    }
-
-    // a local of this block that every later mention only stores into, each time a value that runs nothing: no store is ever seen
-    void DropWriteOnlyLocals(std::vector<std::shared_ptr<Statement>> &kept, const std::span<const std::shared_ptr<Statement>> ownTest) const {
-        for (size_t index = kept.size(); index-- > 0;) {
-            const auto declaration = NodeCast<VariableDeclarationNode>(kept[index]);
-            const auto *name = declaration ? NameOf(declaration->identifier) : nullptr;
-            if (!name || !declaration->extraIdentifiers.empty() || declaration->bExported || declaration->bRetain || declaration->type ||
-                (declaration->value && !Inert(declaration->value)) ||
-                std::ranges::any_of(ownTest, [&](const std::shared_ptr<Statement> &statement) { return DeclarationHoister::Mentions(statement, *name); }))
-                continue;
-            std::vector<std::pair<std::vector<std::shared_ptr<Statement>> *, const Statement *>> stores;
-            // the statements enclosing a store: each changes when the store goes
-            std::vector<const Statement *> path, owners;
-            const std::function<bool(std::vector<std::shared_ptr<Statement>> &, size_t)> onlyStores = [&](std::vector<std::shared_ptr<Statement>> &body,
-                                                                                                         const size_t from) {
-                for (size_t at = from; at < body.size(); ++at) {
-                    const auto &statement = body[at];
-                    if (!statement || !m_walked.Mentions(statement, *name))
-                        continue;
-                    if (!FreeOf(statement, *name)) {
-                        if (DeclaresName(statement, *name))
-                            return true;
-                        continue;
-                    }
-                    if (const auto store = NodeCast<AssignmentStatementNode>(statement);
-                        store && store->extraLeft.empty() && store->extraRight.empty() && NameOf(store->left) && *NameOf(store->left) == *name) {
-                        if (DeclarationHoister::Mentions(store->right, *name) || (store->right && !Inert(store->right)))
-                            return false;
-                        stores.emplace_back(&body, statement.get());
-                        owners.insert(owners.end(), path.begin(), path.end());
-                        continue;
-                    }
-                    const auto kind = statement->nodeKind;
-                    if (kind != ASTNodeKind::IfStatement && kind != ASTNodeKind::WhileStatement && kind != ASTNodeKind::RepeatStatement &&
-                        kind != ASTNodeKind::ForNumeric && kind != ASTNodeKind::ForGeneral && kind != ASTNodeKind::BlockStatement)
-                        return false;
-                    bool clean = true;
-                    ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { clean = clean && !DeclarationHoister::Mentions(slot, *name); });
-                    path.push_back(statement.get());
-                    ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &inner) { clean = clean && onlyStores(inner, 0); });
-                    path.pop_back();
-                    if (!clean)
-                        return false;
-                }
-                return true;
-            };
-            if (!onlyStores(kept, index + 1) || (stores.empty() && AsLiteral<TableLiteralNode>(declaration->value) && m_unreadTables.contains(declaration.get()) && !m_fieldWritten.contains(*name)))
-                continue;
-            for (const auto &[body, store] : stores)
-                std::erase_if(*body, [&](const std::shared_ptr<Statement> &statement) { return statement.get() == store; });
-            for (const auto *owner : owners) {
-                m_walked.Forget(owner);
-                m_ahead.Forget(owner);
-                m_lastingReads.erase(owner);
-                m_freeNames.Forget(owner);
-                ForgetFacts(owner);
-            }
-            m_walked.Forget(kept[index].get());
-            m_lastingReads.erase(kept[index].get());
-            m_freeNames.Forget(kept[index].get());
-            ForgetFacts(kept[index].get());
-            kept.erase(kept.begin() + static_cast<std::ptrdiff_t>(index));
-        }
-    }
-
-    // junk an obfuscator leaves behind: a local, or a loop over this block's locals, whose run has no effect but on
-    // locals nothing reads afterwards
-    void DropDeadJunk(std::vector<std::shared_ptr<Statement>> &kept, const std::span<const std::shared_ptr<Statement>> ownTest) const {
-        auto &pending = m_ahead;
-        std::optional<SeedIndex> seeds;
-        boost::unordered_flat_set<std::string> dropped;
-        const auto *outerDropped = std::exchange(m_dropped, &dropped);
-        // the walk erases only at its own index, so positions below it never move: each name's declarations and
-        // plain stores are indexed once instead of rescanned for every statement
-        boost::unordered_flat_map<std::string, std::vector<size_t>> declarationsOf, storesOf;
-        bool positionsIndexed = false;
-        // the statements past the walk, each joined once in walk order: a higher stamp sits earlier in the block
-        using Joined = std::vector<std::pair<uint32_t, std::shared_ptr<Statement>>>;
-        boost::unordered_flat_map<std::string, Joined> laterReaders;
-        Joined laterReadAll, laterLeaving;
-        uint32_t joinStamp = 0;
-        // kept[joinedFrom..] are joined; only a statement that may be dead asks, so the rest are joined when one does
-        size_t joinedFrom = kept.size();
-        const auto lastBefore = [](const boost::unordered_flat_map<std::string, std::vector<size_t>> &positions, const std::string &name, size_t before) {
-            const auto found = positions.find(name);
-            if (found == positions.end())
-                return static_cast<size_t>(-1);
-            const auto at = std::ranges::lower_bound(found->second, before);
-            return at == found->second.begin() ? static_cast<size_t>(-1) : *std::prev(at);
-        };
-        for (size_t index = kept.size(); index-- > 0;) {
-            const auto declaration = NodeCast<VariableDeclarationNode>(kept[index]);
-            const auto loop = NodeCast<ForNumericNode>(kept[index]);
-            const auto whileLoop = m_deep ? NodeCast<WhileStatementNode>(kept[index]) : nullptr;
-            const auto store = NodeCast<AssignmentStatementNode>(kept[index]);
-            const auto wrapped = NodeCast<ExpressionStatementNode>(kept[index]);
-            const auto compound = !m_deep ? nullptr : NodeCast<CompoundBinaryExpressionNode>(wrapped ? wrapped->expression : kept[index]);
-            std::vector<std::string> written;
-            std::shared_ptr<Expression> base, key;
-            // an unread table is source the compiler kept after folding the reads of its constant fields, unless the
-            // table was written into, which no folded table is
-            if (declaration && NameOf(declaration->identifier) && !declaration->bExported && !declaration->bRetain && !declaration->type &&
-                (!AsLiteral<TableLiteralNode>(declaration->value) || !m_unreadTables.contains(declaration.get()) || m_fieldWritten.contains(*NameOf(declaration->identifier))))
-                written.push_back(*NameOf(declaration->identifier));
-            else if (loop || whileLoop) {
-                Writes(kept[index], written);
-                // a local the loop body declares for itself is gone when the loop is
-                if (m_deep) {
-                    const auto free = FreeNames({kept[index]});
-                    std::erase_if(written, [&](const std::string &name) { return !free.contains(name); });
-                }
-            }
-            else if (m_deep && store && NameOf(store->left) && IsLocal(*NameOf(store->left)))
-                written.push_back(*NameOf(store->left));
-            else if (compound && NameOf(compound->left) && IsLocal(*NameOf(compound->left)))
-                written.push_back(*NameOf(compound->left));
-            else if (!(m_deep && store && Access(store->left, base, key) && NameOf(base) && IsLocal(*NameOf(base))))
-                continue;
-            for (; joinedFrom > index + 1; --joinedFrom) {
-                const auto &joined = kept[joinedFrom - 1];
-                ++joinStamp;
-                if (const auto &names = m_walked.Of(joined)) {
-                    for (const auto id : *names)
-                        laterReaders[m_walked.Name(id)].emplace_back(joinStamp, joined);
-                } else
-                    laterReadAll.emplace_back(joinStamp, joined);
-                if (LeavesLoop(std::span(&joined, 1)))
-                    laterLeaving.emplace_back(joinStamp, joined);
-            }
-            const auto later = std::span(kept).subspan(index + 1);
-            const auto indexPositions = [&] {
-                if (std::exchange(positionsIndexed, true))
-                    return;
-                for (size_t at = 0; at <= index; ++at)
-                    if (const auto earlier = NodeCast<VariableDeclarationNode>(kept[at]); earlier && NameOf(earlier->identifier))
-                        declarationsOf[*NameOf(earlier->identifier)].push_back(at);
-                    else if (const auto write = NodeCast<AssignmentStatementNode>(kept[at]); write && NameOf(write->left))
-                        storesOf[*NameOf(write->left)].push_back(at);
-            };
-            const auto declaredAt = [&](const std::string &name) {
-                indexPositions();
-                return lastBefore(declarationsOf, name, index);
-            };
-            // where a local last took its value in this block ahead of the statement, and that value: a plain store starts a table over
-            const auto valuedAt = [&](const std::string &name) -> std::pair<size_t, std::shared_ptr<Expression>> {
-                constexpr size_t none = static_cast<size_t>(-1);
-                const size_t at = declaredAt(name);
-                if (const size_t back = m_deep ? lastBefore(storesOf, name, index) : none; back != none && (at == none || back > at)) {
-                    const auto write = NodeCast<AssignmentStatementNode>(kept[back]);
-                    return {back, DeclarationHoister::Mentions(write->right, name) ? nullptr : write->right};
-                }
-                if (at == none)
-                    return {at, nullptr};
-                const auto declared = NodeCast<VariableDeclarationNode>(kept[at]);
-                return {at, declared ? declared->value : nullptr};
-            };
-            const auto read = [this](const std::string &name) {
-                return [&name, this](const std::shared_ptr<Statement> &statement) { return statement && m_walked.Mentions(statement, name); };
-            };
-            const auto readPending = [&pending](const std::string &name) {
-                return [&name, &pending](const std::shared_ptr<Statement> &statement) { return statement && pending.Mentions(statement, name); };
-            };
-            // a store is dead once a plain store that does not read it comes first; a declaration must go unmentioned, or
-            // only lose its value to such a store
-            bool clearsValue = false;
-            const auto dead = [&](const std::string &name, const bool own) {
-                const bool countsLeaving = !declaration && (!own || std::ranges::any_of(ownTest, readPending(name)));
-                // only readers of the name, and loop exits where they count, decide anything; the rest pass untouched
-                static const Joined none;
-                const auto readers = laterReaders.find(name);
-                const std::array<const Joined *, 3> lists{readers == laterReaders.end() ? &none : &readers->second, &laterReadAll,
-                                                          countsLeaving ? &laterLeaving : &none};
-                std::array<size_t, 3> cursor{lists[0]->size(), lists[1]->size(), lists[2]->size()};
-                const auto advance = [&]() -> const std::shared_ptr<Statement> * {
-                    uint32_t stamp = 0;
-                    for (size_t list = 0; list < lists.size(); ++list)
-                        if (cursor[list] > 0)
-                            stamp = (std::max)(stamp, (*lists[list])[cursor[list] - 1].first);
-                    const std::shared_ptr<Statement> *next = nullptr;
-                    for (size_t list = 0; stamp != 0 && list < lists.size(); ++list)
-                        if (cursor[list] > 0 && (*lists[list])[cursor[list] - 1].first == stamp)
-                            next = &(*lists[list])[--cursor[list]].second;
-                    return next;
-                };
-                while (const auto *next = advance()) {
-                    const auto &statement = *next;
-                    // names here are still per register: a local of the same name declared further in is another variable
-                    if (m_deep && read(name)(statement) && !FreeOf(statement, name)) {
-                        if (DeclaresName(statement, name))
-                            break;
-                        continue;
-                    }
-                    if (read(name)(statement)) {
-                        if (!declaration) {
-                            if (m_deep && Overwrites(statement, name))
-                                return true;
-                            // the block's own local, which every way through the statement stores over before reading
-                            if (!m_deep || !own || std::ranges::any_of(ownTest, readPending(name)))
-                                return false;
-                            const auto [exposed, killed] = Exposure(std::span(&statement, 1), name);
-                            if (exposed)
-                                return false;
-                            if (killed)
-                                return true;
-                            continue;
-                        }
-                        clearsValue = m_deep && declaration->value && Overwrites(statement, name) && std::ranges::none_of(ownTest, readPending(name));
-                        return clearsValue;
-                    }
-                    // a `break` or `continue` ahead of the store reaches code that may read it, unless the local ends with this block
-                    if (!declaration && (!own || std::ranges::any_of(ownTest, readPending(name))) && LeavesLoop(std::span(&statement, 1)))
-                        return false;
-                }
-                if (!own && !declaration && m_deep)
-                    return DeadPast(name, pending);
-                return own && std::ranges::none_of(ownTest, readPending(name));
-            };
-            // the run starts at the first declaration of a local the statement stores into; one from further out must be
-            // one no closure holds, its value ended by a later store in this block
-            size_t from = index;
-            bool live = false;
-            {
-                const auto *outerBlock = m_block;
-                Decides(&kept);
-                const Past past{m_past};
-                for (const auto &name : written) {
-                    if (loop && NameOf(loop->loopVariable) && name == *NameOf(loop->loopVariable))
-                        continue;
-                    const size_t at = declaration ? index : declaredAt(name);
-                    const bool own = at != static_cast<size_t>(-1);
-                    // a closure holding the local reads what the store leaves whenever it is called
-                    if (!dead(name, own) || (!own && !m_deep) || (!declaration && !Uncaptured(kept, index, name))) {
-                        live = true;
-                        break;
-                    }
-                    if (own)
-                        from = std::min(from, at);
-                }
-                // a field store into this block's own table, which nothing after it reaches but further field stores
-                if (base) {
-                    const std::string &table = *NameOf(base);
-                    const auto [at, origin] = valuedAt(table);
-                    const auto storesInto = [&](const std::shared_ptr<Statement> &statement) {
-                        const auto write = NodeCast<AssignmentStatementNode>(statement);
-                        std::shared_ptr<Expression> into, field;
-                        return write && Access(write->left, into, field) && NameOf(into) && *NameOf(into) == table && !DeclarationHoister::Mentions(field, table) &&
-                               !DeclarationHoister::Mentions(write->right, table);
-                    };
-                    const auto onlyStored = [&](const auto &statement) { return !read(table)(statement) || storesInto(statement); };
-                    live = !origin || !AsLiteral<TableLiteralNode>(origin) || !storesInto(kept[index]) || !Uncaptured(kept, index, table) ||
-                           !std::ranges::all_of(std::span(kept).subspan(at + 1, index - at - 1), onlyStored) || !std::ranges::all_of(later, onlyStored) ||
-                           std::ranges::any_of(ownTest, readPending(table)) || (declaredAt(table) == static_cast<size_t>(-1) && !DeadPast(table, pending));
-                    from = at;
-                }
-                Decides(outerBlock);
-            }
-            if (live)
-                continue;
-            // a table of this block the statement reads is followed from its constructor, so what it holds is known
-            if (const auto &names = MentionedBy(kept[index]))
-                for (const auto &name : *names)
-                    if (const auto [at, origin] = valuedAt(name); at < from && AsLiteral<TableLiteralNode>(origin))
-                        from = at;
-            const Statements prefix = Statements(kept).first(from);
-            Env env;
-            int budget = 4096;
-            const auto *outerBlock = m_block;
-            Decides(&kept);
-            const Past past{m_past};
-            auto *outerEnv = std::exchange(m_env, &env);
-            const auto *outerStraight = std::exchange(m_straight, &prefix);
-            const bool outerExact = std::exchange(m_exact, true);
-            Tables tables;
-            if (!seeds)
-                seeds = IndexSeeds(kept);
-            SeedTablesBefore(kept, from, *seeds, tables);
-            auto *outerTables = std::exchange(m_tables, &tables);
-            boost::unordered_flat_set<std::string> lost;
-            auto *outerLost = std::exchange(m_lost, &lost);
-            bool ok = Simulate(std::span(kept).subspan(from, index - from), env, budget, false);
-            m_exact = true;
-            if (base) {
-                // only stores ever reached the fresh table, so it has no metatable: the store runs nothing for a valid key and a
-                // value that runs nothing; a run cut short knows no local's value past where it stopped
-                const auto field = ok || key->nodeKind == ASTNodeKind::LiteralValue ? Evaluate(key) : std::nullopt;
-                const auto *number = field ? std::get_if<double>(&*field) : nullptr;
-                ok = field && !std::holds_alternative<std::monostate>(*field) && !(number && Fission::IsNaNDouble(*number)) &&
-                     (Pure(store->right) || Evaluate(store->right));
-            } else {
-                ok = ok && Simulate(std::span(kept).subspan(index, 1), env, budget, false);
-                ok = ok && m_exact;
-            }
-            m_lost = outerLost;
-            m_tables = outerTables;
-            m_env = outerEnv;
-            m_straight = outerStraight;
-            m_exact = outerExact;
-            Decides(outerBlock);
-            if (ok && clearsValue) {
-                m_walked.Forget(kept[index].get());
-                m_lastingReads.erase(kept[index].get());
-                m_freeNames.Forget(kept[index].get());
-                ForgetFacts(kept[index].get());
-                declaration->value = nullptr;
-            } else if (ok) {
-                if (base)
-                    m_fieldWritten.insert(*NameOf(base));
-                m_walked.Forget(kept[index].get());
-                m_lastingReads.erase(kept[index].get());
-                m_freeNames.Forget(kept[index].get());
-                ForgetFacts(kept[index].get());
-                if (declaration && NameOf(declaration->identifier))
-                    dropped.insert(*NameOf(declaration->identifier));
-                kept.erase(kept.begin() + static_cast<std::ptrdiff_t>(index));
-                --joinedFrom;
-            }
-        }
-        m_dropped = outerDropped;
-    }
-
-    static bool Truthy(const Constant &value) {
-        if (std::holds_alternative<std::monostate>(value))
-            return false;
-        if (const auto *boolean = std::get_if<bool>(&value))
-            return *boolean;
-        return true;
-    }
-
-    // `tostring` of a number as the VM prints it: shortest round-trip digits, fixed point while the dot sits in -5..21
-    static std::string NumberText(const double number) {
-        if (Fission::IsNaNDouble(number))
-            return "nan";
-        if (!Fission::IsFiniteDouble(number))
-            return number < 0 ? "-inf" : "inf";
-        const std::string sign = std::signbit(number) ? "-" : "";
-        if (number == 0)
-            return sign + "0";
-        char raw[64];
-        const auto printed = std::to_chars(raw, raw + sizeof(raw), std::fabs(number), std::chars_format::scientific).ptr;
-        const std::string text(raw, printed);
-        const auto e = text.find('e');
-        std::string digits = text.substr(0, e);
-        std::erase(digits, '.');
-        while (digits.size() > 1 && digits.back() == '0')
-            digits.pop_back();
-        const int exponent = std::stoi(text.substr(e + 1));
-        const int length = static_cast<int>(digits.size()), dot = exponent + 1;
-        if (dot >= -5 && dot <= 21) {
-            if (dot <= 0)
-                return sign + "0." + std::string(-dot, '0') + digits;
-            if (dot >= length)
-                return sign + digits + std::string(dot - length, '0');
-            return sign + digits.substr(0, dot) + "." + digits.substr(dot);
-        }
-        const int power = std::abs(dot - 1);
-        return sign + digits.substr(0, 1) + (length > 1 ? "." + digits.substr(1) : "") + "e" + (dot - 1 < 0 ? "-" : "+") +
-               (power < 10 ? "0" : "") + std::to_string(power);
-    }
-
-    // the number arithmetic coerces a string to; only plain decimal spellings, which every C library reads alike
-    static std::optional<double> NumberOf(const Constant &value) {
-        if (const auto *number = std::get_if<double>(&value))
-            return *number;
-        const auto *text = std::get_if<std::string>(&value);
-        if (!text || text->empty())
-            return std::nullopt;
-        size_t at = *text->begin() == '-' || *text->begin() == '+' ? 1 : 0;
-        size_t digits = 0;
-        const auto run = [&] {
-            for (; at < text->size() && (*text)[at] >= '0' && (*text)[at] <= '9'; ++at)
-                ++digits;
-        };
-        run();
-        if (at < text->size() && (*text)[at] == '.') {
-            ++at;
-            run();
-        }
-        if (!digits)
-            return std::nullopt;
-        if (at < text->size() && ((*text)[at] == 'e' || (*text)[at] == 'E')) {
-            ++at;
-            if (at < text->size() && ((*text)[at] == '-' || (*text)[at] == '+'))
-                ++at;
-            digits = 0;
-            run();
-            if (!digits)
-                return std::nullopt;
-        }
-        return at == text->size() ? std::optional{std::strtod(text->c_str(), nullptr)} : std::nullopt;
     }
 
     // `t.k` and `t[k]`: the table and the key read
@@ -1811,10 +1177,12 @@ class DeadArmPruner {
         return false;
     }
 
-    // `name` leaves the expression other than as the subject of a length or a field read
+    // `name` leaves the expression other than as the subject of a length or a field read, or a closure in it stores through `name`
     static bool Escapes(const std::shared_ptr<Expression> &expression, const std::string &name) {
         if (!expression)
             return false;
+        if (const auto function = NodeCast<FunctionDeclarationNode>(expression))
+            return function->lpFunctionBody && EscapesFrom(function->lpFunctionBody->body, name);
         if (const auto *own = NameOf(expression))
             return *own == name;
         if (const auto unary = NodeCast<UnaryExpressionNode>(expression); unary && unary->op == "#" && NameOf(unary->operand))
@@ -1823,6 +1191,22 @@ class DeadArmPruner {
             return Escapes(key, name);
         bool escapes = false;
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { escapes = escapes || Escapes(child, name); });
+        return escapes;
+    }
+
+    static bool EscapesFrom(const std::vector<std::shared_ptr<Statement>> &body, const std::string &name) {
+        std::vector<std::string> written;
+        for (const auto &statement : body)
+            Writes(statement, written);
+        bool escapes = std::ranges::contains(written, name);
+        const auto visit = [&](const std::shared_ptr<Expression> &slot) { escapes = escapes || Escapes(slot, name); };
+        for (const auto &statement : body) {
+            if (const auto expression = AsExpression(statement))
+                visit(expression);
+            else
+                ForEachStatementExpression(statement, visit);
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &inner) { escapes = escapes || EscapesFrom(inner, name); });
+        }
         return escapes;
     }
 
@@ -1836,8 +1220,6 @@ class DeadArmPruner {
     mutable const std::vector<std::shared_ptr<Statement>> *m_block = nullptr;
     mutable int m_past = 0;
     mutable std::unordered_map<std::string, bool> m_declared;
-    // declarations junk removal took out of the block being decided, whose bindings the scopes still hold
-    mutable const boost::unordered_flat_set<std::string> *m_dropped = nullptr;
     struct Past {
         int &depth;
         explicit Past(int &depth) : depth(++depth) {}
@@ -1870,36 +1252,64 @@ class DeadArmPruner {
         return true;
     }
 
-    static bool DeclaresName(const std::shared_ptr<Statement> &statement, const std::string &name) {
+    // Calls `visit(name)` for each local the statement makes for the ones after it.
+    template <typename Visit> static void ForEachDeclared(const std::shared_ptr<Statement> &statement, Visit &&visit) {
         if (!statement)
-            return false;
+            return;
         const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
         const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : statement;
         const auto among = [&](const std::shared_ptr<Expression> &target) {
-            if (const auto *single = NameOf(target))
-                return *single == name;
-            bool found = false;
-            ForEachSubExpression(target, [&](const std::shared_ptr<Expression> &child) { found = found || (NameOf(child) && *NameOf(child) == name); });
-            return found;
+            if (const auto *single = NameOf(target)) {
+                visit(*single);
+                return;
+            }
+            ForEachSubExpression(target, [&](const std::shared_ptr<Expression> &child) {
+                if (const auto *name = NameOf(child))
+                    visit(*name);
+            });
         };
         switch (subject->nodeKind) {
-        case ASTNodeKind::VariableDeclaration:
-            return among(std::static_pointer_cast<VariableDeclarationNode>(subject)->identifier);
-        case ASTNodeKind::FunctionDeclarationNode: {
-            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(subject);
-            return function->bIsLocalDeclaration && function->functionName == name;
+        case ASTNodeKind::VariableDeclaration: {
+            const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(subject);
+            among(declaration->identifier);
+            std::ranges::for_each(declaration->extraIdentifiers, among);
+            break;
         }
+        case ASTNodeKind::FunctionDeclarationNode:
+            if (const auto function = std::static_pointer_cast<FunctionDeclarationNode>(subject); BindsOwnName(*function))
+                visit(function->functionName);
+            break;
+        case ASTNodeKind::ClassDeclaration:
+            if (const auto declaration = std::static_pointer_cast<ClassDeclarationNode>(subject); declaration->bLocal || declaration->bExported)
+                visit(declaration->className);
+            break;
         case ASTNodeKind::CallExpression: {
             const auto call = std::static_pointer_cast<CallExpressionNode>(subject);
-            return call->bIsLocalDeclaration && std::ranges::any_of(call->rets, among);
+            if (call->bIsLocalDeclaration)
+                std::ranges::for_each(call->rets, among);
+            break;
         }
         case ASTNodeKind::MethodCallExpression: {
             const auto call = std::static_pointer_cast<NameCallExpressionNode>(subject);
-            return call->bIsLocalDeclaration && std::ranges::any_of(call->rets, among);
+            if (call->bIsLocalDeclaration)
+                std::ranges::for_each(call->rets, among);
+            break;
         }
+        case ASTNodeKind::BlockStatement:
+            // printed without a scope of its own
+            if (const auto block = std::static_pointer_cast<BlockStatementNode>(subject); !block->bEmitAsDoBlock)
+                for (const auto &inner : block->body)
+                    ForEachDeclared(inner, visit);
+            break;
         default:
-            return false;
+            break;
         }
+    }
+
+    static bool DeclaresName(const std::shared_ptr<Statement> &statement, const std::string &name) {
+        bool declares = false;
+        ForEachDeclared(statement, [&](const std::string &declared) { declares = declares || declared == name; });
+        return declares;
     }
 
     // how many statements of a block being walked declare each name, counted as the block grows; an erase moves the last
@@ -1952,7 +1362,7 @@ class DeadArmPruner {
             else if (const auto write = NodeCast<AssignmentStatementNode>(statement); write && NameOf(write->left))
                 index.starts[*NameOf(write->left)].push_back(position);
             names.clear();
-            DeclaredNames(statement, names);
+            ForEachDeclared(statement, [&](const std::string &declared) { names.push_back(declared); });
             const auto &facts = FactsOf(statement);
             facts.indexedIn = m_block;
             if (facts.closure)
@@ -1969,49 +1379,6 @@ class DeadArmPruner {
     }
     mutable boost::unordered_flat_map<const std::vector<std::shared_ptr<Statement>> *, DeclarationCounts> m_declarationCounts;
 
-    // the names `DeclaresName` holds for
-    static void DeclaredNames(const std::shared_ptr<Statement> &statement, std::vector<std::string> &names) {
-        if (!statement)
-            return;
-        const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
-        const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : statement;
-        const auto among = [&](const std::shared_ptr<Expression> &target) {
-            if (const auto *single = NameOf(target)) {
-                names.push_back(*single);
-                return;
-            }
-            ForEachSubExpression(target, [&](const std::shared_ptr<Expression> &child) {
-                if (const auto *name = NameOf(child))
-                    names.push_back(*name);
-            });
-        };
-        switch (subject->nodeKind) {
-        case ASTNodeKind::VariableDeclaration:
-            among(std::static_pointer_cast<VariableDeclarationNode>(subject)->identifier);
-            break;
-        case ASTNodeKind::FunctionDeclarationNode: {
-            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(subject);
-            if (function->bIsLocalDeclaration)
-                names.push_back(function->functionName);
-            break;
-        }
-        case ASTNodeKind::CallExpression: {
-            const auto call = std::static_pointer_cast<CallExpressionNode>(subject);
-            if (call->bIsLocalDeclaration)
-                std::ranges::for_each(call->rets, among);
-            break;
-        }
-        case ASTNodeKind::MethodCallExpression: {
-            const auto call = std::static_pointer_cast<NameCallExpressionNode>(subject);
-            if (call->bIsLocalDeclaration)
-                std::ranges::for_each(call->rets, among);
-            break;
-        }
-        default:
-            break;
-        }
-    }
-
     // the statements of `m_block` that declare `name`
     size_t Declarations(const std::string &name) const {
         const auto found = m_declarationCounts.find(m_block);
@@ -2026,7 +1393,7 @@ class DeadArmPruner {
         std::vector<std::string> declared;
         for (; index.counted < block.size(); ++index.counted) {
             declared.clear();
-            DeclaredNames(block[index.counted], declared);
+            ForEachDeclared(block[index.counted], [&](const std::string &each) { declared.push_back(each); });
             std::ranges::sort(declared);
             const auto [first, last] = std::ranges::unique(declared);
             declared.erase(first, last);
@@ -2040,12 +1407,13 @@ class DeadArmPruner {
 
     // a read at a point before the block's end may see an earlier local than the one the scopes hold under its name
     bool Redeclared(const std::string &name) const {
-        if (!m_past || !m_block)
+        // a followed class is the only thing of its name
+        if (!m_past || !m_block || m_classNames.contains(name))
             return false;
         const auto [it, inserted] = m_declared.try_emplace(name, false);
         if (inserted) {
             // one declaration and no outer local of the name: a local read before it could only be a global
-            const auto count = Declarations(name) + (m_dropped && m_dropped->contains(name) ? 1 : 0);
+            const auto count = Declarations(name);
             const auto depths = m_depths.find(name);
             it->second = count > 1 || (count == 1 && (!m_deep || depths == m_depths.end() || depths->second.size() != 1));
         }
@@ -2108,34 +1476,62 @@ class DeadArmPruner {
         if (const auto found = m_evaluateMemo->values.find(key); found != m_evaluateMemo->values.end())
             return found->second.second;
         auto value = EvaluateFresh(expression);
-        m_evaluateMemo->values.try_emplace(key, expression, value);
+        if (m_exact == m_evaluateMemo->exact)
+            m_evaluateMemo->values.try_emplace(key, expression, value);
         return value;
     }
 
+    // whether evaluating it may run code of the program's: a call, or an operator a class can define
+    static bool Runs(const std::shared_ptr<Expression> &expression) {
+        if (!expression)
+            return false;
+        if (expression->nodeKind == ASTNodeKind::CallExpression || expression->nodeKind == ASTNodeKind::MethodCallExpression)
+            return true;
+        if (const auto unary = NodeCast<UnaryExpressionNode>(expression); unary && unary->op != "not ")
+            return true;
+        if (const auto binary = NodeCast<BinaryExpressionNode>(expression);
+            binary && binary->op != "=" && binary->op != "and" && binary->op != "or")
+            return true;
+        bool runs = false;
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { runs = runs || Runs(child); });
+        return runs;
+    }
+
+    // code run since the statements a replay follows may have changed the instances it would rebuild
+    mutable bool m_replayStale = false;
+
     std::optional<Constant> EvaluateFresh(const std::shared_ptr<Expression> &expression) const {
+        const bool stale = m_replayStale;
         auto value = EvaluatePlain(expression);
-        if (!value && !m_classNames.empty() && expression && MentionsClass(expression)) {
-            int steps = kClassSteps;
-            ClassFrame frame;
-            if (Replay(expression, frame, steps))
-                if (const auto result = ClassValueOf(expression, frame, steps))
-                    if (const auto *constant = std::get_if<Constant>(&*result))
-                        value = *constant;
+        if (m_classNames.empty() || !expression || (value && m_replayStale == stale) || !MentionsClass(expression))
+            return value;
+        // whole and in one frame, so each part sees what the ones before it stored
+        m_replayStale = stale;
+        std::optional<ClassValue> result;
+        bool changes = false;
+        int steps = kClassSteps;
+        ClassFrame frame;
+        if (Replay(expression, frame, steps)) {
+            const size_t frozen = std::exchange(m_frozen, m_instances);
+            const bool outerChanges = std::exchange(m_changesInstance, false);
+            result = ClassValueOf(expression, frame, steps);
+            changes = std::exchange(m_changesInstance, outerChanges);
+            m_frozen = frozen;
         }
-        return value;
+        m_replayStale = stale || changes || (!result && Runs(expression));
+        // a value read where it was stored stands, but the code that gave it cannot go
+        if (!result || (changes && !m_past))
+            return std::nullopt;
+        m_exact = m_exact && !changes;
+        const auto *constant = std::get_if<Constant>(&*result);
+        return constant ? std::optional{*constant} : std::nullopt;
     }
 
     std::optional<Constant> EvaluatePlain(const std::shared_ptr<Expression> &expression) const {
         if (!expression || !m_decide)
             return std::nullopt;
-        if (const auto literal = AsLiteral<NumberLiteralNode>(expression))
-            return Constant{literal->value};
-        if (const auto literal = AsLiteral<StringLiteralNode>(expression))
-            return Constant{literal->value};
-        if (const auto literal = AsLiteral<BooleanLiteralNode>(expression))
-            return Constant{literal->value};
-        if (AsLiteral<NilLiteralNode>(expression))
-            return Constant{std::monostate{}};
+        if (auto literal = ConstantOf(expression))
+            return literal;
         if (const auto *name = NameOf(expression)) {
             if (m_carriedWrites && m_carriedWrites->contains(*name))
                 return std::nullopt;
@@ -2190,15 +1586,7 @@ class DeadArmPruner {
                 return border ? std::optional{Constant{*border}} : std::nullopt;
             }
             const auto operand = Evaluate(unary->operand);
-            if (!operand)
-                return std::nullopt;
-            if (unary->op == "not ")
-                return Constant{!Truthy(*operand)};
-            if (const auto *number = std::get_if<double>(&*operand); number && unary->op == "-")
-                return Constant{-*number};
-            if (const auto *text = std::get_if<std::string>(&*operand); text && unary->op == "#")
-                return Constant{static_cast<double>(text->size())};
-            return std::nullopt;
+            return operand ? Fold(unary->op, *operand) : std::nullopt;
         }
         if (const auto choice = NodeCast<IfExpressionNode>(expression)) {
             const auto condition = Evaluate(choice->condition);
@@ -2217,51 +1605,7 @@ class DeadArmPruner {
         const auto right = Evaluate(binary->right);
         if (!right)
             return Bounded(*binary);
-        const auto *a = std::get_if<double>(&*left), *b = std::get_if<double>(&*right);
-        const auto &op = binary->op;
-        // arithmetic reads a numeric string as its number; comparison never does
-        if (const auto x = NumberOf(*left), y = NumberOf(*right); x && y) {
-            if (op == "+")
-                return Constant{*x + *y};
-            if (op == "-")
-                return Constant{*x - *y};
-            if (op == "*")
-                return Constant{*x * *y};
-            if (op == "/")
-                return Constant{*x / *y};
-            if (op == "//")
-                return Constant{std::floor(*x / *y)};
-            if (op == "%")
-                return Constant{*x - std::floor(*x / *y) * *y};
-            if (op == "^")
-                return Constant{std::pow(*x, *y)};
-        }
-        // NaN is tested by its bits: under -ffast-math the comparisons below may assume it away
-        if (a && b && (Fission::IsNaNDouble(*a) || Fission::IsNaNDouble(*b)) &&
-            (op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "~="))
-            return Constant{op == "~="};
-        if (a && b) {
-            if (op == "<")
-                return Constant{*a < *b};
-            if (op == "<=")
-                return Constant{*a <= *b};
-            if (op == ">")
-                return Constant{*a > *b};
-            if (op == ">=")
-                return Constant{*a >= *b};
-        }
-        const auto *s = std::get_if<std::string>(&*left), *t = std::get_if<std::string>(&*right);
-        if ((s || a) && (t || b) && op == "..")
-            return Constant{(s ? *s : NumberText(*a)) + (t ? *t : NumberText(*b))};
-        // strings order bytewise, as memcmp does
-        if (s && t && (op == "<" || op == "<=" || op == ">" || op == ">=")) {
-            const int order = s->compare(*t);
-            return Constant{op == "<" ? order < 0 : op == "<=" ? order <= 0 : op == ">" ? order > 0 : order >= 0};
-        }
-        // primitives compare by value and never reach __eq
-        if (binary->op == "==" || binary->op == "~=")
-            return Constant{(*left == *right) == (binary->op == "==")};
-        return std::nullopt;
+        return Fold(binary->op, *left, *right);
     }
 
     // local classes declared once whose name nothing else binds or writes: what a call on them gives follows from their bodies
@@ -2280,8 +1624,13 @@ class DeadArmPruner {
     using ClassValue = std::variant<Constant, std::shared_ptr<ClassInstance>, std::shared_ptr<FreshTable>>;
     struct ClassInstance {
         const ClassDeclarationNode *cls;
+        // in the order they were built
+        size_t serial;
         std::unordered_map<std::string, ClassValue> fields;
     };
+    // the last instance older than the expression being evaluated, and whether it stored into one that old
+    mutable size_t m_instances = 0, m_frozen = 0;
+    mutable bool m_changesInstance = false;
     using ClassFrame = std::unordered_map<std::string, ClassValue>;
 
     void CollectClasses(const std::vector<std::shared_ptr<Statement>> &statements) {
@@ -2479,6 +1828,7 @@ class DeadArmPruner {
             const auto *instance = target ? std::get_if<std::shared_ptr<ClassInstance>>(&*target) : nullptr;
             if (!instance || !HasField((*instance)->cls, key->value, *this))
                 return std::nullopt;
+            m_changesInstance = m_changesInstance || (*instance)->serial <= m_frozen;
             (*instance)->fields[key->value] = std::move(*value);
         }
         return ClassValue{Constant{}};
@@ -2520,7 +1870,7 @@ class DeadArmPruner {
 
     std::optional<ClassValue> Construct(const ClassDeclarationNode *cls, const std::vector<std::shared_ptr<Expression>> &arguments, ClassFrame &frame, int &steps,
                                         const Expression *origin = nullptr) const {
-        auto instance = std::make_shared<ClassInstance>(ClassInstance{cls, {}});
+        auto instance = std::make_shared<ClassInstance>(ClassInstance{cls, ++m_instances, {}});
         if (const auto *init = MethodOf(cls, "__init")) {
             std::vector<ClassValue> values{instance};
             for (const auto &argument : arguments) {
@@ -2607,7 +1957,7 @@ class DeadArmPruner {
         collect(expression);
         if (wanted.empty())
             return true;
-        if (!m_straight || m_replaying)
+        if (!m_straight || m_replaying || m_replayStale)
             return false;
         const auto &span = *m_straight;
         size_t start = span.size();
@@ -2616,7 +1966,8 @@ class DeadArmPruner {
             while (at-- > 0)
                 if (std::shared_ptr<Expression> target, value; StoreOf(span[at], target, value) && NameOf(target) && *NameOf(target) == name)
                     break;
-            if (at >= span.size())
+            // a closure made before a plain store to the local may change what it holds unseen
+            if (at >= span.size() || (!DeclaresName(span[at], name) && !Uncaptured(span, at, name)))
                 return false;
             start = std::min(start, at);
         }
@@ -2892,6 +2243,19 @@ class DeadArmPruner {
         return low && *low >= *c ? std::optional{Constant{true}} : high && *high < *c ? std::optional{Constant{false}} : std::nullopt;
     }
 
+    // whether it reads anything but the variables it names: a field, a length, or what a call gives
+    static bool ReadsThrough(const std::shared_ptr<Expression> &expression) {
+        if (!expression)
+            return false;
+        if (Multiple(expression) || expression->nodeKind == ASTNodeKind::MemberExpression || expression->nodeKind == ASTNodeKind::IndexExpression)
+            return true;
+        if (const auto unary = NodeCast<UnaryExpressionNode>(expression); unary && unary->op == "#")
+            return true;
+        bool through = false;
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { through = through || ReadsThrough(child); });
+        return through;
+    }
+
     // a value whose arity a call list would see: it cannot stand in for `true and x` unparenthesized
     static bool Multiple(const std::shared_ptr<Expression> &expression) {
         return expression && (expression->nodeKind == ASTNodeKind::CallExpression || expression->nodeKind == ASTNodeKind::MethodCallExpression ||
@@ -3043,12 +2407,16 @@ class DeadArmPruner {
             m_evaluateMemo = &memo.emplace(EvaluateContext());
         const struct Close {
             const DeadArmPruner &pruner;
-            const bool opened;
+            const bool opened, stale;
             ~Close() {
-                if (opened)
-                    pruner.m_evaluateMemo = nullptr;
+                if (!opened)
+                    return;
+                pruner.m_evaluateMemo = nullptr;
+                pruner.m_replayStale = stale;
             }
-        } close{*this, memo.has_value()};
+        } close{*this, memo.has_value(), m_replayStale};
+        if (close.opened)
+            m_replayStale = false;
         residue = nullptr;
         if (const auto value = Evaluate(expression))
             return Truthy(*value);
@@ -3114,11 +2482,11 @@ class DeadArmPruner {
         }
         if (const auto call = NodeCast<CallExpressionNode>(residue); call && call->rets.empty()) {
             call->inlineCall = false;
-            return call;
+            return CallStatement(call);
         }
         if (const auto call = NodeCast<NameCallExpressionNode>(residue); call && call->rets.empty()) {
             call->inlineCall = false;
-            return call;
+            return CallStatement(call);
         }
         if (underscoreFree)
             return Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>("_")), residue);
@@ -3158,12 +2526,6 @@ class DeadArmPruner {
         return false;
     }
 
-    static std::shared_ptr<Expression> Negate(const std::shared_ptr<Expression> &condition) {
-        if (const auto unary = NodeCast<UnaryExpressionNode>(condition); unary && unary->op == "not ")
-            return unary->operand;
-        return Fission::MakeShared<UnaryExpressionNode>("not ", condition);
-    }
-
     // the test of `if c then <exit> end` with no else arm, and its arm
     static std::shared_ptr<IfStatementNode> Guard(const std::shared_ptr<Statement> &statement) {
         const auto branch = NodeCast<IfStatementNode>(statement);
@@ -3175,25 +2537,6 @@ class DeadArmPruner {
 
     static bool IsBreak(const std::shared_ptr<Statement> &statement) { return statement && statement->nodeKind == ASTNodeKind::BreakStatement; }
 
-    enum class Flow { Next, Break, Continue, Return, Fail };
-    struct Unrolling {
-        std::vector<std::shared_ptr<Statement>> out;
-        // the control locals the loop writes, by the target it wrote them through
-        std::unordered_map<std::string, std::shared_ptr<Expression>> written;
-        size_t steps = 0;
-    };
-    static constexpr size_t kUnrollSteps = 512, kUnrollStatements = 64, kUnrollIterations = 32;
-
-    static std::shared_ptr<Expression> Literal(const Constant &value) {
-        if (const auto *number = std::get_if<double>(&value))
-            return Fission::MakeShared<NumberLiteralNode>(*number);
-        if (const auto *boolean = std::get_if<bool>(&value))
-            return Fission::MakeShared<BooleanLiteralNode>(*boolean);
-        if (const auto *text = std::get_if<std::string>(&value))
-            return Fission::MakeShared<StringLiteralNode>(*text);
-        return Fission::MakeShared<NilLiteralNode>();
-    }
-
     // reads of the loop's control locals become the value they hold on this pass
     void Substitute(std::shared_ptr<Expression> &slot, const std::unordered_map<std::string, Binding> &control) const {
         if (!slot)
@@ -3203,7 +2546,17 @@ class DeadArmPruner {
                 slot = Literal(*it->second.value);
             return;
         }
+        if (const auto field = NamedField(slot)) {
+            Substitute(field->right, control);
+            return;
+        }
         ForEachSubExpression(slot, [&](const std::shared_ptr<Expression> &child) { Substitute(const_cast<std::shared_ptr<Expression> &>(child), control); });
+    }
+
+    // a constructor's `name = value`, whose name is no variable
+    static std::shared_ptr<BinaryExpressionNode> NamedField(const std::shared_ptr<Expression> &expression) {
+        auto entry = expression && expression->nodeKind == ASTNodeKind::BinaryExpression ? std::static_pointer_cast<BinaryExpressionNode>(expression) : nullptr;
+        return entry && entry->op == "=" ? entry : nullptr;
     }
 
     // a flat body, with no closure, redeclaration or write of `name`, can read the control local as its constant
@@ -3236,6 +2589,11 @@ class DeadArmPruner {
     }
 
     // a function built anywhere in `statement` whose body reads or writes `name`
+    // as ClosureMentions, but for a closure's own local of the same name
+    bool MayCapture(const std::shared_ptr<Statement> &statement, const std::string &name) const {
+        return ClosureMentions(statement, name) && (FreeOf(statement, name) || DeclaresName(statement, name));
+    }
+
     static bool ClosureMentions(const std::shared_ptr<Statement> &statement, const std::string &name) {
         if (!statement)
             return false;
@@ -3340,189 +2698,6 @@ class DeadArmPruner {
         return found;
     }
 
-    bool MentionsControl(const std::shared_ptr<Statement> &statement, const std::unordered_map<std::string, Binding> &control) const {
-        std::optional<std::optional<DeclarationHoister::NameSet>> mentioned;
-        return std::ranges::any_of(control, [&](const auto &entry) {
-            if (!entry.second.value)
-                return false;
-            if (!mentioned)
-                mentioned.emplace(DeclarationHoister::MentionedNames(statement));
-            return !*mentioned || (*mentioned)->contains(entry.first);
-        });
-    }
-
-    // runs `body` with every control decision fixed by the control locals, emitting what it does
-    Flow Execute(std::vector<std::shared_ptr<Statement>> &body, Unrolling &unrolling) {
-        auto &control = m_scopes.back();
-        const auto emit = [&](const std::shared_ptr<Statement> &statement) {
-            auto copy = CloneStatement(statement);
-            ForEachStatementExpression(copy, [&](const std::shared_ptr<Expression> &slot) { Substitute(const_cast<std::shared_ptr<Expression> &>(slot), control); });
-            if (const auto expression = AsExpression(copy); expression && expression->nodeKind != ASTNodeKind::CompoundAssignment)
-                ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { Substitute(const_cast<std::shared_ptr<Expression> &>(child), control); });
-            unrolling.out.push_back(std::move(copy));
-            return unrolling.out.size() <= kUnrollStatements;
-        };
-        const auto store = [&](const std::shared_ptr<Expression> &target, const std::optional<Constant> &value) {
-            const auto *name = NameOf(target);
-            const auto it = name ? control.find(*name) : control.end();
-            if (it == control.end() || !it->second.value)
-                return false;
-            if (!value)
-                return false;
-            it->second.value = value;
-            unrolling.written.try_emplace(*name, target);
-            return true;
-        };
-        const auto isControl = [&](const std::shared_ptr<Expression> &target) {
-            const auto *name = NameOf(target);
-            const auto it = name ? control.find(*name) : control.end();
-            return it != control.end() && it->second.value.has_value();
-        };
-        for (auto &statement : body) {
-            if (!statement)
-                continue;
-            if (++unrolling.steps > kUnrollSteps)
-                return Flow::Fail;
-            switch (statement->nodeKind) {
-            case ASTNodeKind::BreakStatement:
-                return Flow::Break;
-            case ASTNodeKind::ContinueStatement:
-                return Flow::Continue;
-            case ASTNodeKind::ReturnExpression:
-                return emit(statement) ? Flow::Return : Flow::Fail;
-            case ASTNodeKind::Comment:
-                continue;
-            case ASTNodeKind::CompoundAssignment: {
-                const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(statement);
-                if (isControl(compound->left)) {
-                    if (!store(compound->left, Evaluate(Fission::MakeShared<BinaryExpressionNode>(compound->op, compound->left, compound->right))))
-                        return Flow::Fail;
-                    continue;
-                }
-                break;
-            }
-            case ASTNodeKind::AssignmentStatement: {
-                const auto assignment = std::static_pointer_cast<AssignmentStatementNode>(statement);
-                if (isControl(assignment->left)) {
-                    if (!store(assignment->left, Evaluate(assignment->right)))
-                        return Flow::Fail;
-                    continue;
-                }
-                break;
-            }
-            case ASTNodeKind::IfStatement: {
-                const auto branch = std::static_pointer_cast<IfStatementNode>(statement);
-                std::shared_ptr<Expression> residue;
-                const auto taken = Decide(branch->condition, residue);
-                if (!taken) {
-                    if (MentionsControl(statement, control) || (branch->thenBranch && LeavesLoop(branch->thenBranch->body)) ||
-                        (branch->elseBranch && LeavesLoop(branch->elseBranch->body)))
-                        return Flow::Fail;
-                    if (!emit(statement))
-                        return Flow::Fail;
-                    continue;
-                }
-                if (residue)
-                    return Flow::Fail;
-                const auto &arm = *taken ? branch->thenBranch : branch->elseBranch;
-                if (!arm)
-                    continue;
-                if (const auto flow = Execute(arm->body, unrolling); flow != Flow::Next)
-                    return flow;
-                continue;
-            }
-            case ASTNodeKind::WhileStatement:
-            case ASTNodeKind::RepeatStatement: {
-                const bool repeat = statement->nodeKind == ASTNodeKind::RepeatStatement;
-                const auto &condition = repeat ? std::static_pointer_cast<RepeatStatementNode>(statement)->condition
-                                               : std::static_pointer_cast<WhileStatementNode>(statement)->condition;
-                const auto &inner = repeat ? std::static_pointer_cast<RepeatStatementNode>(statement)->body
-                                           : std::static_pointer_cast<WhileStatementNode>(statement)->body;
-                if (!inner)
-                    return Flow::Fail;
-                std::shared_ptr<Expression> residue;
-                for (size_t pass = 0;; ++pass) {
-                    if (pass == kUnrollIterations)
-                        return Flow::Fail;
-                    if (!repeat) {
-                        const auto enter = Decide(condition, residue);
-                        if (!enter || residue)
-                            return Flow::Fail;
-                        if (!*enter)
-                            break;
-                    }
-                    const auto flow = Execute(inner->body, unrolling);
-                    if (flow == Flow::Fail || flow == Flow::Return)
-                        return flow;
-                    if (flow == Flow::Break)
-                        break;
-                    if (repeat) {
-                        const auto done = Decide(condition, residue);
-                        if (!done || residue)
-                            return Flow::Fail;
-                        if (*done)
-                            break;
-                    }
-                }
-                continue;
-            }
-            default:
-                break;
-            }
-            if (MentionsControl(statement, control) && statement->nodeKind != ASTNodeKind::CompoundAssignment &&
-                statement->nodeKind != ASTNodeKind::AssignmentStatement && statement->nodeKind != ASTNodeKind::CallExpression &&
-                statement->nodeKind != ASTNodeKind::MethodCallExpression && statement->nodeKind != ASTNodeKind::VariableDeclaration)
-                return Flow::Fail;
-            // a pass's locals would leak into the next one; a closure would see the control locals' final values
-            if (statement->nodeKind == ASTNodeKind::VariableDeclaration || HasClosure(statement))
-                return Flow::Fail;
-            if (const auto assignment = NodeCast<AssignmentStatementNode>(statement); assignment && !NameOf(assignment->left) &&
-                                                                                       assignment->left->nodeKind != ASTNodeKind::IndexExpression &&
-                                                                                       assignment->left->nodeKind != ASTNodeKind::MemberExpression)
-                return Flow::Fail;
-            const auto calls = [&](const auto &call) {
-                return call->bIsLocalDeclaration || std::ranges::any_of(call->rets, [&](const auto &ret) { return isControl(ret) || !NameOf(ret); });
-            };
-            if ((statement->nodeKind == ASTNodeKind::CallExpression && calls(std::static_pointer_cast<CallExpressionNode>(statement))) ||
-                (statement->nodeKind == ASTNodeKind::MethodCallExpression && calls(std::static_pointer_cast<NameCallExpressionNode>(statement))))
-                return Flow::Fail;
-            if (!emit(statement))
-                return Flow::Fail;
-        }
-        return Flow::Next;
-    }
-
-    // a flattened program's dispatcher: its passes declare locals, build closures and run junk loops of their own
-    struct Passes {
-        std::vector<std::shared_ptr<Statement>> out;
-        // the locals the passes declared; an empty value is one whose reads stay as written
-        Env locals;
-        // an expression naming each tracked local, to store a value the passes kept to themselves back through
-        std::unordered_map<std::string, std::shared_ptr<Expression>> targets;
-        // the entry locals the loop wrote, by the target it wrote them through
-        std::unordered_map<std::string, std::shared_ptr<Expression>> written;
-        boost::unordered_flat_set<const ASTNode *> emitted;
-        // statements emitted as written still point at the loop body; they are copied only once the passes succeed
-        boost::unordered_flat_set<const Statement *> asWritten;
-        std::unordered_map<std::string, bool> captured;
-        const std::vector<std::shared_ptr<Statement>> *loop = nullptr;
-        size_t steps = 0, repeats = 0;
-    };
-    struct Shadow {
-        std::string name;
-        std::optional<std::optional<Constant>> previous;
-        std::shared_ptr<Expression> target;
-    };
-    static constexpr size_t kPassSteps = 1u << 17, kPassRepeats = 4096;
-
-    // a closure in the loop reads or writes it, so a call can change it behind the passes' back
-    bool Captured(Passes &passes, const std::string &name) const {
-        const auto [it, fresh] = passes.captured.try_emplace(name, false);
-        if (fresh)
-            it->second = std::ranges::any_of(*passes.loop, [&](const std::shared_ptr<Statement> &statement) { return Captures(statement, name); });
-        return it->second;
-    }
-
     static bool FreeIn(const std::shared_ptr<Expression> &expression, const std::string &name) {
         if (!expression)
             return false;
@@ -3542,115 +2717,8 @@ class DeadArmPruner {
         return function.lpFunctionBody && Free(function.lpFunctionBody->body, name);
     }
 
-    // the names `Free` holds for, gathered in one walk; `bound` counts the enclosing locals and parameters that took each name over
-    struct FreeScope {
-        DeclarationHoister::NameSet names;
-        boost::unordered_flat_map<std::string, uint32_t> bound;
-        void Mention(const std::string &name) {
-            if (const auto it = bound.find(name); it == bound.end() || it->second == 0)
-                names.insert(name);
-        }
-    };
-
-    static void FreeNamesIn(const std::shared_ptr<Expression> &expression, FreeScope &scope) {
-        if (!expression)
-            return;
-        if (const auto *own = NameOf(expression)) {
-            scope.Mention(*own);
-            return;
-        }
-        if (const auto function = NodeCast<FunctionDeclarationNode>(expression); function && function->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            FreeNamesInFunction(*function, scope);
-            return;
-        }
-        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { FreeNamesIn(child, scope); });
-    }
-
-    static void FreeNamesInFunction(const FunctionDeclarationNode &function, FreeScope &scope) {
-        std::vector<const std::string *> arguments;
-        for (const auto &[_, argument] : function.argumentsNames)
-            if (argument && NameOf(argument->argumentName))
-                arguments.push_back(NameOf(argument->argumentName));
-        for (const auto *name : arguments)
-            ++scope.bound[*name];
-        if (function.lpFunctionBody)
-            FreeNamesOf(function.lpFunctionBody->body, scope);
-        for (const auto *name : arguments)
-            --scope.bound[*name];
-    }
-
-    static void FreeNamesOf(const std::vector<std::shared_ptr<Statement>> &body, FreeScope &scope) {
-        std::vector<std::string> declared;
-        const auto bind = [&](const std::string &name) {
-            ++scope.bound[name];
-            declared.push_back(name);
-        };
-        for (const auto &statement : body) {
-            if (!statement)
-                continue;
-            const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
-            const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : statement;
-            const auto among = [&](const std::shared_ptr<Expression> &target) {
-                if (const auto *single = NameOf(target)) {
-                    bind(*single);
-                    return;
-                }
-                ForEachSubExpression(target, [&](const std::shared_ptr<Expression> &child) {
-                    if (const auto *name = NameOf(child))
-                        bind(*name);
-                });
-            };
-            if (const auto declaration = NodeCast<VariableDeclarationNode>(subject)) {
-                FreeNamesIn(declaration->value, scope);
-                among(declaration->identifier);
-            } else if (const auto function = NodeCast<FunctionDeclarationNode>(subject); function && function->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                if (!function->bIsLocalDeclaration)
-                    scope.Mention(function->functionName);
-                FreeNamesInFunction(*function, scope);
-                if (function->bIsLocalDeclaration)
-                    bind(function->functionName);
-            } else if (const auto call = NodeCast<CallExpressionNode>(subject); call && call->nodeKind == ASTNodeKind::CallExpression && call->bIsLocalDeclaration) {
-                FreeNamesIn(call->callee, scope);
-                for (const auto &argument : call->arguments)
-                    FreeNamesIn(argument, scope);
-                for (const auto &ret : call->rets)
-                    among(ret);
-            } else if (const auto method = NodeCast<NameCallExpressionNode>(subject); method && method->nodeKind == ASTNodeKind::MethodCallExpression && method->bIsLocalDeclaration) {
-                FreeNamesIn(method->calledOn, scope);
-                for (const auto &argument : method->arguments)
-                    FreeNamesIn(argument, scope);
-                for (const auto &ret : method->rets)
-                    among(ret);
-            } else {
-                ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { FreeNamesIn(slot, scope); });
-                if (const auto expression = AsExpression(statement))
-                    FreeNamesIn(expression, scope);
-                std::vector<const std::string *> loopVariables;
-                if (const auto numeric = NodeCast<ForNumericNode>(statement); numeric && NameOf(numeric->loopVariable))
-                    loopVariables.push_back(NameOf(numeric->loopVariable));
-                if (const auto generic = NodeCast<ForGeneralNode>(statement))
-                    for (const auto &variable : generic->loopVariables)
-                        if (NameOf(variable))
-                            loopVariables.push_back(NameOf(variable));
-                for (const auto *name : loopVariables)
-                    ++scope.bound[*name];
-                ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { FreeNamesOf(nested, scope); });
-                for (const auto *name : loopVariables)
-                    --scope.bound[*name];
-            }
-        }
-        for (const auto &name : declared)
-            --scope.bound[name];
-    }
-
-    static DeclarationHoister::NameSet FreeNames(const std::vector<std::shared_ptr<Statement>> &body) {
-        FreeScope scope;
-        FreeNamesOf(body, scope);
-        return std::move(scope.names);
-    }
-
     // the names `Free({statement}, name)` holds for, per statement, composed from its children's; keys are addresses,
-    // forgotten where m_walked and m_ahead are
+    // forgotten where m_walked is
     class FreeCache {
       public:
         const DeclarationHoister::NameSet &Of(const std::shared_ptr<Statement> &statement) {
@@ -3662,8 +2730,8 @@ class DeadArmPruner {
             if (const auto declaration = NodeCast<VariableDeclarationNode>(subject)) {
                 In(declaration->value, names);
             } else if (const auto function = NodeCast<FunctionDeclarationNode>(subject); function && function->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                if (!function->bIsLocalDeclaration)
-                    names.insert(function->functionName);
+                if (auto stored = StoredInto(*function); !stored.empty())
+                    names.insert(std::move(stored));
                 Closure(*function, names);
             } else if (const auto call = NodeCast<CallExpressionNode>(subject); call && call->nodeKind == ASTNodeKind::CallExpression && call->bIsLocalDeclaration) {
                 In(call->callee, names);
@@ -3726,27 +2794,7 @@ class DeadArmPruner {
                 for (const auto &name : Of(statement))
                     if (!bound.contains(name))
                         names.insert(name);
-                const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
-                const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : statement;
-                const auto among = [&](const std::shared_ptr<Expression> &target) {
-                    if (const auto *single = NameOf(target)) {
-                        bound.insert(*single);
-                        return;
-                    }
-                    ForEachSubExpression(target, [&](const std::shared_ptr<Expression> &child) {
-                        if (const auto *name = NameOf(child))
-                            bound.insert(*name);
-                    });
-                };
-                if (const auto declaration = NodeCast<VariableDeclarationNode>(subject))
-                    among(declaration->identifier);
-                else if (const auto function = NodeCast<FunctionDeclarationNode>(subject);
-                         function && function->nodeKind == ASTNodeKind::FunctionDeclarationNode && function->bIsLocalDeclaration)
-                    bound.insert(function->functionName);
-                else if (const auto call = NodeCast<CallExpressionNode>(subject); call && call->nodeKind == ASTNodeKind::CallExpression && call->bIsLocalDeclaration)
-                    std::ranges::for_each(call->rets, among);
-                else if (const auto method = NodeCast<NameCallExpressionNode>(subject); method && method->nodeKind == ASTNodeKind::MethodCallExpression && method->bIsLocalDeclaration)
-                    std::ranges::for_each(method->rets, among);
+                ForEachDeclared(statement, [&](const std::string &name) { bound.insert(name); });
             }
         }
 
@@ -3768,7 +2816,7 @@ class DeadArmPruner {
             if (const auto declaration = NodeCast<VariableDeclarationNode>(subject)) {
                 free = FreeIn(declaration->value, name);
             } else if (const auto function = NodeCast<FunctionDeclarationNode>(subject); function && function->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                free = (!function->bIsLocalDeclaration && function->functionName == name) || FreeInFunction(*function, name);
+                free = StoredInto(*function) == name || FreeInFunction(*function, name);
             } else if (const auto call = NodeCast<CallExpressionNode>(subject); call && call->nodeKind == ASTNodeKind::CallExpression && call->bIsLocalDeclaration) {
                 free = FreeIn(call->callee, name) || std::ranges::any_of(call->arguments, [&](const auto &argument) { return FreeIn(argument, name); });
             } else if (const auto method = NodeCast<NameCallExpressionNode>(subject); method && method->nodeKind == ASTNodeKind::MethodCallExpression && method->bIsLocalDeclaration) {
@@ -3790,581 +2838,6 @@ class DeadArmPruner {
                 return false;
         }
         return false;
-    }
-
-    // a closure built anywhere in `statement` that reaches the `name` outside it
-    static bool Captures(const std::shared_ptr<Statement> &statement, const std::string &name) {
-        if (!statement)
-            return false;
-        bool found = false;
-        const std::function<void(const std::shared_ptr<Expression> &)> visit = [&](const std::shared_ptr<Expression> &expression) {
-            if (!expression || found)
-                return;
-            if (const auto function = NodeCast<FunctionDeclarationNode>(expression); function && function->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                found = FreeInFunction(*function, name);
-                return;
-            }
-            ForEachSubExpression(expression, visit);
-        };
-        ForEachStatementExpression(statement, visit);
-        if (const auto expression = AsExpression(statement))
-            visit(expression);
-        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) {
-            found = found || std::ranges::any_of(nested, [&](const std::shared_ptr<Statement> &inner) { return Captures(inner, name); });
-        });
-        return found;
-    }
-
-    std::optional<Constant> *Known(Passes &passes, const std::string &name) {
-        if (const auto it = passes.locals.find(name); it != passes.locals.end())
-            return &it->second;
-        auto &control = m_scopes.back();
-        const auto it = control.find(name);
-        return it != control.end() ? &it->second.value : nullptr;
-    }
-
-    std::vector<std::string> KnownNames(Passes &passes, const std::shared_ptr<Statement> &statement) {
-        std::vector<std::string> names;
-        std::optional<std::optional<DeclarationHoister::NameSet>> mentioned;
-        const auto mentions = [&](const std::string &name) {
-            if (!mentioned)
-                mentioned.emplace(DeclarationHoister::MentionedNames(statement));
-            return !*mentioned || (*mentioned)->contains(name);
-        };
-        for (const auto &[name, value] : passes.locals)
-            if (value && mentions(name))
-                names.push_back(name);
-        for (const auto &[name, binding] : m_scopes.back())
-            if (binding.value && !passes.locals.contains(name) && mentions(name))
-                names.push_back(name);
-        return names;
-    }
-
-    // reads of tracked locals become what they hold; a callee or an indexed base keeps its name
-    void Replace(std::shared_ptr<Expression> &slot, Passes &passes) {
-        if (!slot)
-            return;
-        if (const auto *name = NameOf(slot)) {
-            if (const auto *value = Known(passes, *name); value && *value)
-                slot = Literal(**value);
-            return;
-        }
-        const auto base = [&](std::shared_ptr<Expression> &operand) {
-            if (!NameOf(operand))
-                Replace(operand, passes);
-        };
-        switch (slot->nodeKind) {
-        case ASTNodeKind::MemberExpression: {
-            const auto member = std::static_pointer_cast<MemberExpressionNode>(slot);
-            base(member->table);
-            Replace(member->key, passes);
-            return;
-        }
-        case ASTNodeKind::IndexExpression: {
-            const auto index = std::static_pointer_cast<IndexExpressionNode>(slot);
-            base(index->left);
-            Replace(index->right, passes);
-            return;
-        }
-        case ASTNodeKind::CallExpression: {
-            const auto call = std::static_pointer_cast<CallExpressionNode>(slot);
-            base(call->callee);
-            for (auto &argument : call->arguments)
-                Replace(argument, passes);
-            return;
-        }
-        case ASTNodeKind::MethodCallExpression: {
-            const auto call = std::static_pointer_cast<NameCallExpressionNode>(slot);
-            base(call->calledOn);
-            for (auto &argument : call->arguments)
-                Replace(argument, passes);
-            return;
-        }
-        default:
-            ForEachSubExpression(slot, [&](const std::shared_ptr<Expression> &child) { Replace(const_cast<std::shared_ptr<Expression> &>(child), passes); });
-        }
-    }
-
-    bool Emit(std::shared_ptr<Statement> statement, const ASTNode *source, Passes &passes) {
-        if (!passes.emitted.insert(source).second && ++passes.repeats > kPassRepeats) {
-            return false;
-        }
-        passes.out.push_back(std::move(statement));
-        return true;
-    }
-
-    bool EmitAsWritten(const std::shared_ptr<Statement> &statement, Passes &passes) {
-        if (!Emit(statement, statement.get(), passes))
-            return false;
-        passes.asWritten.insert(statement.get());
-        return true;
-    }
-
-    static void CopyAsWritten(std::vector<std::shared_ptr<Statement>> &out, const boost::unordered_flat_set<const Statement *> &asWritten) {
-        for (auto &statement : out) {
-            if (!statement)
-                continue;
-            if (asWritten.contains(statement.get()))
-                statement = CloneStatement(statement);
-            else if (statement->nodeKind == ASTNodeKind::BlockStatement)
-                CopyAsWritten(static_cast<BlockStatementNode *>(statement.get())->body, asWritten);
-        }
-    }
-
-    // stores what the passes kept to themselves back into the locals `statement` reads directly
-    bool Materialize(Passes &passes, const std::shared_ptr<Statement> &statement) {
-        for (const auto &name : KnownNames(passes, statement)) {
-            const auto target = passes.targets.find(name);
-            if (target == passes.targets.end() || !target->second)
-                return false;
-            passes.out.push_back(Fission::MakeShared<AssignmentStatementNode>(CloneExpression(target->second), Literal(**Known(passes, name))));
-        }
-        return true;
-    }
-
-    void Forget(Passes &passes, const std::shared_ptr<Statement> &statement) {
-        std::vector<std::string> written;
-        Writes(statement, written);
-        for (const auto &name : written)
-            if (auto *value = Known(passes, name))
-                value->reset();
-    }
-
-    void Introduce(Passes &passes, std::vector<Shadow> &saved, const std::string &name, const std::shared_ptr<Expression> &target, std::optional<Constant> value) {
-        const auto local = passes.locals.find(name);
-        const auto named = passes.targets.find(name);
-        Shadow shadow{name, std::nullopt, named != passes.targets.end() ? named->second : nullptr};
-        if (local != passes.locals.end())
-            shadow.previous.emplace(local->second);
-        saved.push_back(std::move(shadow));
-        passes.locals[name] = Captured(passes, name) ? std::nullopt : std::move(value);
-        passes.targets[name] = target;
-    }
-
-    void Introduce(Passes &passes, std::vector<Shadow> &saved, const std::shared_ptr<Expression> &target, std::optional<Constant> value) {
-        if (const auto *name = NameOf(target)) {
-            Introduce(passes, saved, *name, target, std::move(value));
-            return;
-        }
-        ForEachSubExpression(target, [&](const std::shared_ptr<Expression> &child) { Introduce(passes, saved, child, std::nullopt); });
-    }
-
-    // a statement the passes cannot run ahead of time goes out as written, over locals that hold what the passes tracked
-    Flow AsIs(Passes &passes, const std::shared_ptr<Statement> &statement) {
-        if (!Materialize(passes, statement) || !EmitAsWritten(statement, passes))
-            return Flow::Fail;
-        Forget(passes, statement);
-        return Flow::Next;
-    }
-
-    // runs one lexical block of a pass; its locals end with it
-    template <typename Body> Flow Scoped(Passes &passes, Body &&body) {
-        const size_t mark = passes.out.size();
-        std::vector<Shadow> saved;
-        const Flow flow = body(saved);
-        for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
-            if (it->previous)
-                passes.locals[it->name] = *it->previous;
-            else
-                passes.locals.erase(it->name);
-            if (it->target)
-                passes.targets[it->name] = it->target;
-            else
-                passes.targets.erase(it->name);
-        }
-        if (flow != Flow::Fail && NeedsScope(std::span<const std::shared_ptr<Statement>>(passes.out).subspan(mark))) {
-            auto scope = Fission::MakeShared<BlockStatementNode>();
-            scope->body.assign(std::make_move_iterator(passes.out.begin() + static_cast<std::ptrdiff_t>(mark)), std::make_move_iterator(passes.out.end()));
-            scope->bEmitAsDoBlock = true;
-            passes.out.resize(mark);
-            passes.out.push_back(std::move(scope));
-        }
-        return flow;
-    }
-
-    Flow RunBlock(Passes &passes, const std::vector<std::shared_ptr<Statement>> &body) {
-        return Scoped(passes, [&](std::vector<Shadow> &saved) { return RunStatements(passes, body, saved); });
-    }
-
-    Flow RunStatements(Passes &passes, const std::vector<std::shared_ptr<Statement>> &body, std::vector<Shadow> &saved) {
-        for (const auto &statement : body) {
-            if (!statement || statement->nodeKind == ASTNodeKind::Comment)
-                continue;
-            if (++passes.steps > kPassSteps)
-                return Flow::Fail;
-            const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
-            const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : statement;
-            switch (subject->nodeKind) {
-            case ASTNodeKind::BreakStatement:
-                return Flow::Break;
-            case ASTNodeKind::ContinueStatement:
-                return Flow::Continue;
-            case ASTNodeKind::ReturnExpression: {
-                auto copy = std::static_pointer_cast<ReturnStatementNode>(CloneStatement(statement));
-                for (auto &value : copy->returnValues)
-                    Replace(value, passes);
-                return Emit(copy, statement.get(), passes) ? Flow::Return : Flow::Fail;
-            }
-            case ASTNodeKind::CompoundAssignment:
-            case ASTNodeKind::AssignmentStatement: {
-                const bool compound = subject->nodeKind == ASTNodeKind::CompoundAssignment;
-                const auto &left = compound ? std::static_pointer_cast<CompoundBinaryExpressionNode>(subject)->left : std::static_pointer_cast<AssignmentStatementNode>(subject)->left;
-                const auto &right = compound ? std::static_pointer_cast<CompoundBinaryExpressionNode>(subject)->right : std::static_pointer_cast<AssignmentStatementNode>(subject)->right;
-                const auto *name = NameOf(left);
-                if (!name && left->nodeKind != ASTNodeKind::MemberExpression && left->nodeKind != ASTNodeKind::IndexExpression)
-                    return Flow::Fail;
-                auto *value = name && !Captured(passes, *name) ? Known(passes, *name) : nullptr;
-                if (value) {
-                    const auto stored = compound ? Evaluate(Fission::MakeShared<BinaryExpressionNode>(std::static_pointer_cast<CompoundBinaryExpressionNode>(subject)->op, left, right))
-                                                 : Evaluate(right);
-                    if (stored && (!compound || *value)) {
-                        *value = stored;
-                        if (!passes.locals.contains(*name))
-                            passes.written.try_emplace(*name, left);
-                        continue;
-                    }
-                }
-                // the target's own name is never replaced; an indexed target reads its base directly
-                if ((compound || !name) && !Materialize(passes, Fission::MakeShared<ExpressionStatementNode>(left)))
-                    return Flow::Fail;
-                auto copy = CloneStatement(statement);
-                const auto replaced = NodeCast<ExpressionStatementNode>(copy);
-                const std::shared_ptr<ASTNode> inner = replaced && replaced->expression ? std::static_pointer_cast<ASTNode>(replaced->expression) : copy;
-                Replace(compound ? std::static_pointer_cast<CompoundBinaryExpressionNode>(inner)->right : std::static_pointer_cast<AssignmentStatementNode>(inner)->right, passes);
-                if (!Emit(copy, statement.get(), passes))
-                    return Flow::Fail;
-                if (value)
-                    value->reset();
-                continue;
-            }
-            case ASTNodeKind::VariableDeclaration: {
-                const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(subject);
-                auto value = declaration->value ? Evaluate(declaration->value) : std::optional<Constant>{std::monostate{}};
-                const auto copy = std::static_pointer_cast<VariableDeclarationNode>(CloneStatement(declaration));
-                Replace(copy->value, passes);
-                if (!Emit(copy, statement.get(), passes))
-                    return Flow::Fail;
-                Introduce(passes, saved, declaration->identifier, NameOf(declaration->identifier) ? std::move(value) : std::nullopt);
-                continue;
-            }
-            case ASTNodeKind::FunctionDeclarationNode: {
-                const auto function = std::static_pointer_cast<FunctionDeclarationNode>(subject);
-                if (!EmitAsWritten(statement, passes))
-                    return Flow::Fail;
-                if (function->bIsLocalDeclaration)
-                    Introduce(passes, saved, function->functionName, nullptr, std::nullopt);
-                continue;
-            }
-            case ASTNodeKind::CallExpression:
-            case ASTNodeKind::MethodCallExpression: {
-                const bool plain = subject->nodeKind == ASTNodeKind::CallExpression;
-                const auto expression = std::static_pointer_cast<Expression>(subject);
-                const bool local = plain ? std::static_pointer_cast<CallExpressionNode>(expression)->bIsLocalDeclaration
-                                         : std::static_pointer_cast<NameCallExpressionNode>(expression)->bIsLocalDeclaration;
-                const auto &rets = plain ? std::static_pointer_cast<CallExpressionNode>(expression)->rets : std::static_pointer_cast<NameCallExpressionNode>(expression)->rets;
-                if (!local && std::ranges::any_of(rets, [](const auto &ret) { return !NameOf(ret); }))
-                    return Flow::Fail;
-                auto copy = CloneStatement(statement);
-                const auto replaced = NodeCast<ExpressionStatementNode>(copy);
-                auto call = replaced && replaced->expression ? replaced->expression : std::static_pointer_cast<Expression>(copy);
-                if (plain) {
-                    const auto cloned = std::static_pointer_cast<CallExpressionNode>(call);
-                    if (!NameOf(cloned->callee))
-                        Replace(cloned->callee, passes);
-                    for (auto &argument : cloned->arguments)
-                        Replace(argument, passes);
-                } else {
-                    const auto cloned = std::static_pointer_cast<NameCallExpressionNode>(call);
-                    if (!NameOf(cloned->calledOn))
-                        Replace(cloned->calledOn, passes);
-                    for (auto &argument : cloned->arguments)
-                        Replace(argument, passes);
-                }
-                if (!Emit(copy, statement.get(), passes))
-                    return Flow::Fail;
-                for (const auto &ret : rets) {
-                    if (local)
-                        Introduce(passes, saved, ret, std::nullopt);
-                    else if (auto *value = Known(passes, *NameOf(ret)))
-                        value->reset();
-                }
-                continue;
-            }
-            case ASTNodeKind::IfStatement: {
-                const auto branch = std::static_pointer_cast<IfStatementNode>(subject);
-                std::shared_ptr<Expression> residue;
-                const auto taken = Decide(branch->condition, residue);
-                if (taken && residue)
-                    return Flow::Fail;
-                if (taken) {
-                    const auto &arm = *taken ? branch->thenBranch : branch->elseBranch;
-                    if (!arm)
-                        continue;
-                    if (const auto flow = RunBlock(passes, arm->body); flow != Flow::Next)
-                        return flow;
-                    continue;
-                }
-                if ((branch->thenBranch && LeavesLoop(branch->thenBranch->body)) || (branch->elseBranch && LeavesLoop(branch->elseBranch->body)))
-                    return Flow::Fail;
-                if (AsIs(passes, statement) == Flow::Fail)
-                    return Flow::Fail;
-                continue;
-            }
-            case ASTNodeKind::WhileStatement:
-            case ASTNodeKind::RepeatStatement: {
-                const bool repeat = subject->nodeKind == ASTNodeKind::RepeatStatement;
-                const auto &condition = repeat ? std::static_pointer_cast<RepeatStatementNode>(subject)->condition
-                                               : std::static_pointer_cast<WhileStatementNode>(subject)->condition;
-                const auto &inner = repeat ? std::static_pointer_cast<RepeatStatementNode>(subject)->body : std::static_pointer_cast<WhileStatementNode>(subject)->body;
-                std::shared_ptr<Expression> residue;
-                const auto enter = repeat ? std::optional{true} : Decide(condition, residue);
-                if (!inner || KnownNames(passes, statement).empty() || !enter || residue) {
-                    if (AsIs(passes, statement) == Flow::Fail)
-                        return Flow::Fail;
-                    continue;
-                }
-                Flow flow = *enter ? Flow::Next : Flow::Break;
-                for (size_t pass = 0; flow == Flow::Next || flow == Flow::Continue; ++pass) {
-                    if (pass == kUnrollIterations)
-                        return Flow::Fail;
-                    flow = Scoped(passes, [&](std::vector<Shadow> &own) {
-                        auto ran = RunStatements(passes, inner->body, own);
-                        if (ran != Flow::Next && ran != Flow::Continue)
-                            return ran;
-                        // a repeat's test sees the body's locals; a while's runs before the next pass
-                        const auto again = Decide(condition, residue);
-                        if (!again || residue)
-                            return Flow::Fail;
-                        return *again != repeat ? Flow::Next : Flow::Break;
-                    });
-                }
-                if (flow == Flow::Fail || flow == Flow::Return)
-                    return flow;
-                continue;
-            }
-            case ASTNodeKind::ForNumeric: {
-                const auto loop = std::static_pointer_cast<ForNumericNode>(subject);
-                const auto start = Evaluate(loop->startVariable), limit = Evaluate(loop->maxIncreased);
-                const auto step = loop->increaseBy ? Evaluate(loop->increaseBy) : std::optional<Constant>{1.0};
-                const auto *a = start ? std::get_if<double>(&*start) : nullptr, *b = limit ? std::get_if<double>(&*limit) : nullptr;
-                const auto *c = step ? std::get_if<double>(&*step) : nullptr;
-                const auto *control = NameOf(loop->loopVariable);
-                const bool finite = a && b && c && *c != 0 && Fission::IsFiniteDouble(*a) && Fission::IsFiniteDouble(*b) && Fission::IsFiniteDouble(*c);
-                if (!finite || !control || !loop->lpLoopBody || Captured(passes, *control) || KnownNames(passes, statement).empty() ||
-                    std::floor((*b - *a) / *c) >= static_cast<double>(kUnrollIterations)) {
-                    if (AsIs(passes, statement) == Flow::Fail)
-                        return Flow::Fail;
-                    continue;
-                }
-                Flow flow = Flow::Next;
-                for (double at = *a; (*c > 0 ? at <= *b : at >= *b) && (flow == Flow::Next || flow == Flow::Continue); at += *c)
-                    flow = Scoped(passes, [&](std::vector<Shadow> &own) {
-                        Introduce(passes, own, *control, loop->loopVariable, Constant{at});
-                        return RunStatements(passes, loop->lpLoopBody->body, own);
-                    });
-                if (flow == Flow::Fail || flow == Flow::Return)
-                    return flow;
-                continue;
-            }
-            case ASTNodeKind::BlockStatement:
-                if (const auto flow = RunBlock(passes, std::static_pointer_cast<BlockStatementNode>(subject)->body); flow != Flow::Next)
-                    return flow;
-                continue;
-            default:
-                if (AsIs(passes, statement) == Flow::Fail)
-                    return Flow::Fail;
-                continue;
-            }
-        }
-        return Flow::Next;
-    }
-
-    // `name == literal` or `name ~= literal` anywhere in the statements, closures aside
-    static bool TestsEquality(const std::vector<std::shared_ptr<Statement>> &statements, const std::string &name) {
-        bool found = false;
-        std::function<void(const std::shared_ptr<Expression> &)> visit = [&](const std::shared_ptr<Expression> &expression) {
-            if (found || !expression || expression->nodeKind == ASTNodeKind::FunctionDeclarationNode || expression->nodeKind == ASTNodeKind::FunctionExpression)
-                return;
-            if (const auto binary = NodeCast<BinaryExpressionNode>(expression); binary && (binary->op == "==" || binary->op == "~="))
-                for (const auto &[side, other] : {std::pair{binary->left, binary->right}, std::pair{binary->right, binary->left}})
-                    if (const auto *named = NameOf(side); named && *named == name && (AsLiteral<NumberLiteralNode>(other) || AsLiteral<StringLiteralNode>(other)))
-                        found = true;
-            ForEachSubExpression(expression, visit);
-        };
-        std::function<void(const std::vector<std::shared_ptr<Statement>> &)> walk = [&](const std::vector<std::shared_ptr<Statement>> &body) {
-            for (const auto &statement : body) {
-                if (found || !statement)
-                    continue;
-                ForEachStatementExpression(statement, visit);
-                ForEachChildBlock(statement, walk);
-            }
-        };
-        walk(statements);
-        return found;
-    }
-
-    // a flattened dispatcher `while true` whose passes the constant state decides: the code it runs, in order
-    std::optional<std::vector<std::shared_ptr<Statement>>> UnrollPasses(const WhileStatementNode &loop, const std::vector<std::shared_ptr<Statement>> &kept,
-                                                                       bool &returns) {
-        BindEntryValues(kept);
-        auto &control = m_scopes.back();
-        Passes passes;
-        passes.loop = &loop.body->body;
-        for (auto it = kept.rbegin(); it != kept.rend(); ++it) {
-            const auto declaration = NodeCast<VariableDeclarationNode>(*it);
-            const auto *name = declaration && !declaration->bExported ? NameOf(declaration->identifier) : nullptr;
-            if (!name)
-                break;
-            passes.targets.try_emplace(*name, declaration->identifier);
-        }
-        // a state local set further up, with other code in between
-        std::vector<std::string> written;
-        for (const auto &statement : loop.body->body)
-            Writes(statement, written);
-        const Statements keptView{kept};
-        m_straight = &keptView;
-        Decides(&kept);
-        for (const auto &name : written) {
-            if (control.contains(name) || !IsLocal(name))
-                continue;
-            // The binding may be declared outside this block or initialized by an assignment before the loop;
-            // find its last straight-line store so the entry value is known to the pass runner.
-            std::optional<Constant> value;
-            std::shared_ptr<Expression> target;
-            const auto *outerStraight = std::exchange(m_straight, nullptr);
-            for (auto it = kept.rbegin(); it != kept.rend(); ++it) {
-                const auto &statement = *it;
-                if (!statement)
-                    continue;
-                if (const auto assignment = NodeCast<AssignmentStatementNode>(statement);
-                    assignment && NameOf(assignment->left) && *NameOf(assignment->left) == name) {
-                    if (NameOf(assignment->left) && assignment->left->nodeKind == ASTNodeKind::IdentifierExpression &&
-                        assignment->right && !DeclarationHoister::Mentions(assignment->right, name)) {
-                        value = Evaluate(assignment->right);
-                        target = assignment->left;
-                    }
-                    break;
-                }
-                if (const auto declaration = NodeCast<VariableDeclarationNode>(statement);
-                    declaration && NameOf(declaration->identifier) && *NameOf(declaration->identifier) == name) {
-                    if (declaration->value && !DeclarationHoister::Mentions(declaration->value, name)) {
-                        value = Evaluate(declaration->value);
-                        target = declaration->identifier;
-                    }
-                    break;
-                }
-                if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(statement);
-                    compound && NameOf(compound->left) && *NameOf(compound->left) == name)
-                    break;
-                std::vector<std::string> statementWrites;
-                Writes(statement, statementWrites);
-                if (std::ranges::find(statementWrites, name) != statementWrites.end())
-                    break;
-            }
-            m_straight = outerStraight;
-            if (value && target) {
-                Declare(name, Binding{std::move(value), false, std::nullopt});
-                passes.targets.try_emplace(name, std::move(target));
-            }
-        }
-        m_straight = nullptr;
-        Decides(nullptr);
-        // a closure may store into a local it captures, unless nothing ever does
-        for (auto &[name, binding] : control)
-            if (binding.value && !binding.fixed && Captured(passes, name))
-                binding.value.reset();
-        // a dispatcher picks its arm by testing the state for equality; a counter the loop only bounds is the program's own loop
-        const bool dispatches = std::ranges::any_of(control, [&](const auto &entry) {
-            return entry.second.value.has_value() && TestsEquality(loop.body->body, entry.first);
-        });
-        Flow flow = dispatches ? Flow::Next : Flow::Fail;
-        auto *const env = std::exchange(m_env, &passes.locals);
-        // a pass reads only the control values (its own locals end with it), so a boundary state met again repeats until the
-        // budget fails (Brent)
-        using ControlState = std::vector<std::pair<std::optional<Constant>, std::optional<bool>>>;
-        const auto snapshot = [&] {
-            ControlState state;
-            state.reserve(control.size());
-            for (const auto &[_, binding] : control)
-                state.emplace_back(binding.value, binding.truthy);
-            return state;
-        };
-        const auto same = [](const ControlState &left, const ControlState &right) {
-            return std::ranges::equal(left, right, [](const auto &a, const auto &b) {
-                if (a.second != b.second || a.first.has_value() != b.first.has_value())
-                    return false;
-                if (!a.first)
-                    return true;
-                if (a.first->index() != b.first->index())
-                    return false;
-                // -0 and 0 compare equal but divide apart
-                if (const auto *number = std::get_if<double>(&*a.first))
-                    return std::bit_cast<uint64_t>(*number) == std::bit_cast<uint64_t>(std::get<double>(*b.first));
-                return *a.first == *b.first;
-            });
-        };
-        ControlState checkpoint;
-        bool checkpointed = false;
-        size_t power = 1, sinceCheckpoint = 0;
-        for (size_t pass = 0; flow == Flow::Next || flow == Flow::Continue; ++pass) {
-            if (pass == kPassRepeats) {
-                flow = Flow::Fail;
-                break;
-            }
-            auto state = snapshot();
-            if (checkpointed && same(state, checkpoint)) {
-                flow = Flow::Fail;
-                break;
-            }
-            if (++sinceCheckpoint == power) {
-                power *= 2;
-                sinceCheckpoint = 0;
-                checkpoint = std::move(state);
-                checkpointed = true;
-            }
-            flow = RunBlock(passes, loop.body->body);
-        }
-        m_env = env;
-        if (flow == Flow::Break)
-            for (const auto &[name, target] : passes.written)
-                if (const auto &value = control.at(name).value)
-                    passes.out.push_back(Fission::MakeShared<AssignmentStatementNode>(CloneExpression(target), Literal(*value)));
-        PopScope();
-        if (flow != Flow::Break && flow != Flow::Return)
-            return std::nullopt;
-        returns = flow == Flow::Return;
-        CopyAsWritten(passes.out, passes.asWritten);
-        return std::move(passes.out);
-    }
-
-    // a `while true` whose every exit the constant control locals decide becomes the passes it makes
-    bool Unroll(const WhileStatementNode &loop, std::vector<std::shared_ptr<Statement>> &kept, bool &unreachable) {
-        BindEntryValues(kept);
-        auto &control = m_scopes.back();
-        if (std::ranges::none_of(control, [](const auto &entry) { return entry.second.value.has_value(); })) {
-            PopScope();
-            return false;
-        }
-        Unrolling unrolling;
-        Flow flow = Flow::Next;
-        for (size_t pass = 0; flow == Flow::Next || flow == Flow::Continue; ++pass) {
-            if (pass == kUnrollIterations) {
-                flow = Flow::Fail;
-                break;
-            }
-            flow = Execute(loop.body->body, unrolling);
-        }
-        std::vector<std::pair<std::shared_ptr<Expression>, Constant>> finals;
-        if (flow == Flow::Break)
-            for (const auto &[name, target] : unrolling.written)
-                finals.emplace_back(target, *control.at(name).value);
-        PopScope();
-        if (flow != Flow::Break && flow != Flow::Return)
-            return false;
-        for (const auto &[target, value] : finals)
-            unrolling.out.push_back(Fission::MakeShared<AssignmentStatementNode>(CloneExpression(target), Literal(value)));
-        unreachable = Splice(kept, unrolling.out);
-        return true;
     }
 
     // `while true do` shapes that read as a plain loop; true when it replaced the loop
@@ -4411,7 +2884,7 @@ class DeadArmPruner {
             const bool leaves = IsBreak(last) || (last && last->nodeKind == ASTNodeKind::ReturnExpression);
             if (leaves && !LeavesLoop(std::span(exit).first(exit.size() - 1)) && !LeavesLoop(std::span(body).subspan(1), false)) {
                 auto reshaped = Fission::MakeShared<WhileStatementNode>();
-                reshaped->condition = Negate(guard->condition);
+                reshaped->condition = Fission::Conditions::Inverted(guard->condition);
                 reshaped->body = Fission::MakeShared<BlockStatementNode>();
                 reshaped->body->body.assign(body.begin() + 1, body.end());
                 kept.push_back(std::move(reshaped));
@@ -4535,7 +3008,7 @@ class DeadArmPruner {
                 continue;
             }
             const auto declaration = NodeCast<VariableDeclarationNode>(statement);
-            if (!declaration || declaration->bExported || !NameOf(declaration->identifier))
+            if (!declaration || declaration->bExported || !NameOf(declaration->identifier) || !declaration->extraIdentifiers.empty())
                 break;
             --first;
         }
@@ -4549,8 +3022,12 @@ class DeadArmPruner {
             if (!declaration)
                 continue;
             const Past past{m_past};
-            auto value = declaration->value ? Evaluate(declaration->value) : std::optional<Constant>{std::monostate{}};
-            Declare(*NameOf(declaration->identifier), Binding{std::move(value), declaration->value && m_unwritten.contains(&declaration->bConst), std::nullopt});
+            const auto facts = LocalFacts(declaration->bConst);
+            std::optional<Constant> value;
+            // a closure may store into a captured local before or while the code after this runs
+            if (facts.unwritten || facts.open)
+                value = declaration->value ? Evaluate(declaration->value) : std::optional<Constant>{std::monostate{}};
+            Declare(*NameOf(declaration->identifier), Binding{std::move(value), facts.unwritten, std::nullopt}).open = facts.open;
         }
         Decides(nullptr);
     }
@@ -4606,32 +3083,20 @@ class DeadArmPruner {
 
     void WalkFunction(FunctionDeclarationNode &function) {
         m_walked.ForgetClosure(&function);
-        m_ahead.ForgetClosure(&function);
         m_scopes.emplace_back();
+        if (function.functionName.find(':') != std::string::npos)
+            Declare("self", Binding{});
         for (const auto &[_, argument] : function.argumentsNames)
             if (argument)
                 Bind(argument->argumentName);
-        auto continuation = std::exchange(m_continuation, {});
-        auto containers = std::exchange(m_containers, {});
         const bool inValue = std::exchange(m_inValue, false);
         const auto *straight = std::exchange(m_straight, nullptr);
         const auto *block = m_block;
-        if (function.lpFunctionBody) {
-            try {
-                WalkBlock(function.lpFunctionBody->body);
-            } catch (...) {
-                // The enclosing WalkBlock's Resume guard pops these on unwind; restore the moved-out stacks
-                // first so the destructor does not pop an empty vector when a deadline exception aborts.
-                m_continuation = std::move(continuation);
-                m_containers = std::move(containers);
-                throw;
-            }
-        }
+        if (function.lpFunctionBody)
+            WalkBlock(function.lpFunctionBody->body);
         m_straight = straight;
         Decides(block);
         m_inValue = inValue;
-        m_continuation = std::move(continuation);
-        m_containers = std::move(containers);
         PopScope();
     }
 
@@ -4669,8 +3134,14 @@ class DeadArmPruner {
 
     // a pruned arm can leave `continue` as a loop body's last statement, where it does nothing
     static void TrimContinue(const std::shared_ptr<BlockStatementNode> &body) {
-        while (body && !body->body.empty() && body->body.back() && body->body.back()->nodeKind == ASTNodeKind::ContinueStatement)
+        while (body && !body->body.empty() && body->body.back()) {
+            const auto inner = NodeCast<BlockStatementNode>(body->body.back());
+            const bool held = inner && !inner->body.empty();
+            TrimContinue(inner);
+            if (body->body.back()->nodeKind != ASTNodeKind::ContinueStatement && (!held || !inner->body.empty()))
+                break;
             body->body.pop_back();
+        }
     }
 
     // splicing an arm in place leaks its locals and can strand a `return` or `break` mid-block
@@ -4687,7 +3158,15 @@ class DeadArmPruner {
             case ASTNodeKind::ContinueStatement:
                 return true;
             case ASTNodeKind::FunctionDeclarationNode:
-                if (std::static_pointer_cast<FunctionDeclarationNode>(subject)->bIsLocalDeclaration)
+                if (BindsOwnName(*std::static_pointer_cast<FunctionDeclarationNode>(subject)))
+                    return true;
+                break;
+            case ASTNodeKind::ClassDeclaration:
+                if (const auto declaration = std::static_pointer_cast<ClassDeclarationNode>(subject); declaration->bLocal || declaration->bExported)
+                    return true;
+                break;
+            case ASTNodeKind::BlockStatement:
+                if (const auto block = std::static_pointer_cast<BlockStatementNode>(subject); !block->bEmitAsDoBlock && NeedsScope(block->body))
                     return true;
                 break;
             case ASTNodeKind::CallExpression:
@@ -4708,10 +3187,11 @@ class DeadArmPruner {
     template <typename Call> void BindCallResults(Call &call) {
         if (!call.bIsLocalDeclaration)
             return;
+        const auto facts = LocalFacts(call.bConst);
         for (const auto &ret : call.rets) {
-            Bind(ret, std::nullopt, m_unwritten.contains(&call.bConst));
+            Bind(ret, std::nullopt, facts.unwritten);
             if (const auto *name = NameOf(ret))
-                m_scopes.back().at(*name).open = !m_captured.contains(&call.bConst);
+                m_scopes.back().at(*name).open = facts.open;
         }
     }
 
@@ -4757,20 +3237,15 @@ class DeadArmPruner {
         case ASTNodeKind::BreakStatement:
         case ASTNodeKind::ContinueStatement:
             return true;
-        case ASTNodeKind::FunctionDeclarationNode:
-            return std::static_pointer_cast<FunctionDeclarationNode>(statement)->bIsLocalDeclaration;
-        case ASTNodeKind::CallExpression: {
-            const auto call = std::static_pointer_cast<CallExpressionNode>(statement);
-            return call->bIsLocalDeclaration && !call->rets.empty();
+        case ASTNodeKind::BlockStatement: {
+            const auto block = std::static_pointer_cast<BlockStatementNode>(statement);
+            return !block->bEmitAsDoBlock && std::ranges::any_of(block->body, Binds);
         }
-        case ASTNodeKind::MethodCallExpression: {
-            const auto call = std::static_pointer_cast<NameCallExpressionNode>(statement);
-            return call->bIsLocalDeclaration && !call->rets.empty();
+        default: {
+            bool binds = false;
+            ForEachDeclared(statement, [&](const std::string &) { binds = true; });
+            return binds;
         }
-        default:
-            if (const auto wrapped = NodeCast<ExpressionStatementNode>(statement))
-                return wrapped->expression && wrapped->expression != statement && Binds(wrapped->expression);
-            return false;
         }
     }
 
@@ -4789,8 +3264,6 @@ class DeadArmPruner {
                 continue;
             }
             m_walked.Forget(first.get());
-            m_ahead.Forget(first.get());
-            m_lastingReads.erase(first.get());
             m_freeNames.Forget(first.get());
             ForgetFacts(first.get());
             auto &into = first->thenBranch->body;
@@ -4800,7 +3273,6 @@ class DeadArmPruner {
     }
 
     void WalkBlock(std::vector<std::shared_ptr<Statement>> &body) {
-        const auto ownTest = std::exchange(m_bodyTest, {});
         struct Walking {
             const std::vector<std::shared_ptr<Statement>> *&walking;
             const std::vector<std::shared_ptr<Statement>> *outer;
@@ -4841,25 +3313,14 @@ class DeadArmPruner {
                 return Residue(residue, clear);
             };
             Fission::CheckDecompileDeadline();
+            m_replayStale = false;
             if (unreachable)
                 break;
             if (!statement)
                 continue;
             m_walked.Forget(statement.get());
-            m_ahead.Forget(statement.get());
-            m_lastingReads.erase(statement.get());
             m_freeNames.Forget(statement.get());
             ForgetFacts(statement.get());
-            m_continuation.emplace_back(std::span(body).subspan(index + 1));
-            m_containers.push_back(&statement);
-            struct Resume {
-                std::vector<std::span<const std::shared_ptr<Statement>>> &continuation;
-                std::vector<const std::shared_ptr<Statement> *> &containers;
-                ~Resume() {
-                    continuation.pop_back();
-                    containers.pop_back();
-                }
-            } resume{m_continuation, m_containers};
             const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
             const std::shared_ptr<ASTNode> subject = wrapped && wrapped->expression ? std::static_pointer_cast<ASTNode>(wrapped->expression) : statement;
             switch (subject->nodeKind) {
@@ -4870,6 +3331,7 @@ class DeadArmPruner {
                 Decides(&kept);
                 std::shared_ptr<Expression> residue;
                 Simplify(branch->condition);
+                m_replayStale = false;
                 const auto fallsThrough = [](const std::shared_ptr<BlockStatementNode> &arm) {
                     const auto last = arm && !arm->body.empty() ? arm->body.back() : nullptr;
                     return !last || (last->nodeKind != ASTNodeKind::ReturnExpression && last->nodeKind != ASTNodeKind::BreakStatement &&
@@ -4928,7 +3390,7 @@ class DeadArmPruner {
                 // an empty arm ahead of an elseif chain is how the source wrote it; flipping would nest the chain
                 if (!branch->bEmptyThen && (!branch->thenBranch || branch->thenBranch->body.empty()) && branch->elseBranch && !branch->elseBranch->body.empty() &&
                     !(branch->elseBranch->body.size() == 1 && branch->elseBranch->body[0] && branch->elseBranch->body[0]->nodeKind == ASTNodeKind::IfStatement)) {
-                    branch->condition = Negate(branch->condition);
+                    branch->condition = Fission::Conditions::Inverted(branch->condition);
                     branch->thenBranch = std::move(branch->elseBranch);
                     branch->bFallthroughInElse = !branch->bFallthroughInElse;
                 }
@@ -4968,40 +3430,10 @@ class DeadArmPruner {
                     WalkScoped(loop->body);
                 }
                 TrimContinue(loop->body);
-                bool returns = false;
                 std::optional<Constant> forever = Evaluate(loop->condition);
-                const bool conditionWritesLoopKnown = forever && conditionWritesLoop;
-                if (conditionWritesLoopKnown)
+                if (conditionWritesLoop)
                     forever.reset();
-                if (m_deep && forever && Truthy(*forever) && loop->body)
-                    if (auto passes = UnrollPasses(*loop, kept, returns)) {
-                        // what the passes run goes on as this block, where the walk prunes it like any other code
-                        if (returns)
-                            body.erase(body.begin() + static_cast<std::ptrdiff_t>(index) + 1, body.end());
-                        body.insert(body.begin() + static_cast<std::ptrdiff_t>(index) + 1, passes->begin(), passes->end());
-                        edited();
-                        continue;
-                    }
-                // `while c do` around a dispatch on the state c reads: a `while true` that leaves once c fails
-                if (m_deep && !forever && !conditionWritesLoopKnown && loop->body) {
-                    auto guarded = Fission::MakeShared<WhileStatementNode>();
-                    guarded->condition = Fission::MakeShared<BooleanLiteralNode>(true);
-                    guarded->body = Fission::MakeShared<BlockStatementNode>();
-                    auto exit = Fission::MakeShared<IfStatementNode>();
-                    exit->condition = Negate(CloneExpression(loop->condition));
-                    exit->thenBranch = Fission::MakeShared<BlockStatementNode>();
-                    exit->thenBranch->body.push_back(Fission::MakeShared<BreakStatementNode>());
-                    guarded->body->body.push_back(std::move(exit));
-                    guarded->body->body.insert(guarded->body->body.end(), loop->body->body.begin(), loop->body->body.end());
-                    if (auto passes = UnrollPasses(*guarded, kept, returns)) {
-                        if (returns)
-                            body.erase(body.begin() + static_cast<std::ptrdiff_t>(index) + 1, body.end());
-                        body.insert(body.begin() + static_cast<std::ptrdiff_t>(index) + 1, passes->begin(), passes->end());
-                        edited();
-                        continue;
-                    }
-                }
-                if (forever && Truthy(*forever) && loop->body && (Unroll(*loop, kept, unreachable) || Reshape(*loop, kept, unreachable)))
+                if (forever && Truthy(*forever) && loop->body && Reshape(*loop, kept, unreachable))
                     continue;
                 // `while flag do ... flag = false end` entered with `flag` set runs its body once
                 if (entered && *entered && !residue && loop->body && !loop->body->body.empty() && !LeavesLoop(loop->body->body)) {
@@ -5032,9 +3464,12 @@ class DeadArmPruner {
                     const auto names = DeclarationHoister::MentionedNames(Fission::MakeShared<ExpressionStatementNode>(loop->condition));
                     boost::unordered_flat_set<std::string> writes;
                     AllWrites(statement, writes);
+                    // what the test reads out of a table, the body may change through any mention of it
+                    const bool through = ReadsThrough(loop->condition);
                     if (names && std::ranges::none_of(*names, [&](const std::string &name) {
-                            return writes.contains(name) ||
-                                   std::ranges::any_of(loop->body->body, [&](const auto &inner) { return DeclaresName(inner, name); });
+                            return writes.contains(name) || std::ranges::any_of(loop->body->body, [&](const auto &inner) {
+                                       return DeclaresName(inner, name) || (through && DeclarationHoister::Mentions(inner, name));
+                                   });
                         })) {
                         std::shared_ptr<Expression> residue;
                         const Statements keptView{kept};
@@ -5046,6 +3481,7 @@ class DeadArmPruner {
                         if (once && *once && !residue) {
                             auto block = Fission::MakeShared<BlockStatementNode>();
                             block->body = std::move(loop->body->body);
+                            block->bEmitAsDoBlock = true;
                             statement = std::move(block);
                             --index;
                             continue;
@@ -5053,15 +3489,8 @@ class DeadArmPruner {
                     }
                 }
                 m_scopes.emplace_back();
-                const std::vector<std::shared_ptr<Statement>> test{Fission::MakeShared<ExpressionStatementNode>(loop->condition)};
-                m_continuation.emplace_back(test);
-                m_containers.push_back(nullptr);
-                m_bodyTest = test;
                 if (loop->body)
                     WalkBlock(loop->body->body);
-                m_bodyTest = {};
-                m_continuation.pop_back();
-                m_containers.pop_back();
                 TrimContinue(loop->body);
                 Simplify(loop->condition);
                 PopScope();
@@ -5167,7 +3596,7 @@ class DeadArmPruner {
             }
             case ASTNodeKind::FunctionDeclarationNode: {
                 const auto function = std::static_pointer_cast<FunctionDeclarationNode>(subject);
-                if (function->bIsLocalDeclaration)
+                if (BindsOwnName(*function))
                     Declare(function->functionName, Binding{});
                 WalkFunction(*function);
                 break;
@@ -5181,21 +3610,26 @@ class DeadArmPruner {
                     m_straight = outerStraight;
                 }
                 std::optional<Constant> value;
-                const bool fixed = declaration->value && m_unwritten.contains(&declaration->bConst);
+                const auto facts = LocalFacts(declaration->bConst);
+                const bool fixed = declaration->value && facts.unwritten;
                 if (fixed)
                     value = Evaluate(declaration->value);
-                Bind(declaration->identifier, std::move(value), fixed, m_numeric.contains(&declaration->bConst));
+                Bind(declaration->identifier, std::move(value), fixed, facts.number);
+                for (const auto &extra : declaration->extraIdentifiers)
+                    Bind(extra);
                 if (const auto *name = NameOf(declaration->identifier); name && !declaration->bExported) {
                     auto &binding = m_scopes.back().at(*name);
-                    binding.open = !m_captured.contains(&declaration->bConst);
-                    if (m_sealed.contains(&declaration->bConst))
+                    binding.open = facts.open;
+                    if (facts.sealed)
                         binding.table = AsLiteral<TableLiteralNode>(declaration->value);
                 }
                 break;
             }
             case ASTNodeKind::BlockStatement: {
                 const auto block = std::static_pointer_cast<BlockStatementNode>(subject);
-                if (m_deep && Splices(block->body, std::span(body).subspan(index + 1))) {
+                // a block printed without a scope shares its locals with what follows it
+                const bool joins = Splices(block->body, std::span(body).subspan(index + 1));
+                if (block->bEmitAsDoBlock ? m_deep && joins : m_deep || !joins) {
                     auto inner = std::move(block->body);
                     body.insert(body.begin() + static_cast<std::ptrdiff_t>(index) + 1, inner.begin(), inner.end());
                     edited();
@@ -5226,6 +3660,8 @@ class DeadArmPruner {
                     if (call->bIsLocalDeclaration) {
                         auto declaration = Fission::MakeShared<VariableDeclarationNode>(call->rets.front(), inlined);
                         declaration->bConst = call->bConst;
+                        m_locals.insert_or_assign(&declaration->bConst, LocalFacts(call->bConst));
+                        m_pinned.push_back(declaration);
                         statement = std::move(declaration);
                     } else {
                         statement = Fission::MakeShared<AssignmentStatementNode>(call->rets.front(), inlined);
@@ -5240,11 +3676,12 @@ class DeadArmPruner {
                 break;
             }
             default:
-                if (const auto cls = NodeCast<ClassDeclarationNode>(statement); cls && m_classNames.contains(cls->className))
-                {
+                if (const auto cls = NodeCast<ClassDeclarationNode>(statement)) {
+                    const bool followed = m_classNames.contains(cls->className);
                     Binding binding;
-                    binding.cls = cls.get();
-                    Declare(cls->className, binding);
+                    binding.cls = followed ? cls.get() : nullptr;
+                    if (followed || cls->bLocal || cls->bExported)
+                        Declare(cls->className, std::move(binding));
                 }
                 {
                     const Statements prefix{kept};
@@ -5263,13 +3700,6 @@ class DeadArmPruner {
             unreachable = unreachable || endless;
         }
         DropOverwrittenFields(kept);
-        // each pass can take out the last reader of what the other keeps
-        for (size_t before = kept.size() + 1; before != kept.size();) {
-            before = kept.size();
-            DropDeadJunk(kept, ownTest);
-            if (m_deep)
-                DropWriteOnlyLocals(kept, ownTest);
-        }
         MergeRepeatedGuards(kept);
         body = std::move(kept);
     }

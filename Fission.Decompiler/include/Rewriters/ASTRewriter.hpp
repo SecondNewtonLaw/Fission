@@ -41,7 +41,6 @@ class ASTRewriter {
 
     // the statement owning the block being rewritten; null at a function's top level
     const Statement *m_enclosingStatement = nullptr;
-    // shared keys keep every walked statement alive for the pass, so an address is never reused for another
 
     // the block is the then-arm of a test of `name`, or one arm of an if whose other arm also ends assigning it: one more term of a
     // short-circuit chain
@@ -156,11 +155,15 @@ class ASTRewriter {
                 m_functionStack.pop_back();
                 continue;
             }
-            if (!m_holdsNoFunction)
+            if (!m_holdsNoFunction) {
                 ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) {
                     if (MayHoldFunction(expr))
                         RewriteExpression(expr);
                 });
+                // a call can be a statement without a wrapper, and then has no slot
+                if (stmt && (stmt->nodeKind == ASTNodeKind::CallExpression || stmt->nodeKind == ASTNodeKind::MethodCallExpression))
+                    RewriteExpression(AsExpression(stmt));
+            }
             const auto repeat = stmt && stmt->nodeKind == ASTNodeKind::RepeatStatement ? std::static_pointer_cast<RepeatStatementNode>(stmt) : nullptr;
             const bool loop = IsLoopStatement(stmt);
             ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) {
@@ -170,8 +173,9 @@ class ASTRewriter {
                     PrepareLoopStatements(body);
                     m_tailScopeExpr = saved;
                 }
+                const auto *flat = NodeAs<BlockStatementNode>(stmt);
                 const auto *enclosing = std::exchange(m_enclosingStatement, stmt.get());
-                RewriteBlock(body, repeat ? repeat->condition : nullptr);
+                RewriteBlock(body, repeat ? repeat->condition : flat && !flat->bEmitAsDoBlock ? tailScope : nullptr);
                 m_enclosingStatement = enclosing;
                 if (loop) {
                     const auto saved = m_tailScopeExpr;
@@ -196,9 +200,11 @@ class ASTRewriter {
         if (auto *fn = expr->nodeKind == ASTNodeKind::FunctionDeclarationNode ? static_cast<FunctionDeclarationNode *>(expr.get()) : nullptr;
             fn && fn->lpFunctionBody) {
             m_functionStack.push_back(fn);
+            const auto *enclosing = std::exchange(m_enclosingStatement, nullptr);
             const bool holdsNone = std::exchange(m_holdsNoFunction, fn->lpFunctionBody->bHoldsNoFunction);
             RewriteBlock(fn->lpFunctionBody->body);
             m_holdsNoFunction = holdsNone;
+            m_enclosingStatement = enclosing;
             m_functionStack.pop_back();
         } else
             ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) {

@@ -4,6 +4,7 @@
 
 #include "../../Fission.Fuzzing/include/FuzzOracle.hpp"
 #include "../../Fission.Fuzzing/include/SemanticOracle.hpp"
+#include "IntegrationTestSupport.hpp"
 #include "ReplayDivergenceTestSupport.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <string>
@@ -1371,4 +1372,331 @@ print(f(true, 3), f(false, 3), f(true, 1)))LUA";
         INFO("optimization " << optimization);
         CheckSemanticParity(source, optimization, 2);
     }
+}
+
+TEST_CASE("Replay: an early return out of an inner while leaves both loops", "[Decompiler][ReplayDivergence][Loops]") {
+    const std::string source = R"LUA(
+local function scan(lines, limit)
+    local widths = {}
+    for number, line in ipairs(lines) do
+        local at, width = 1, 0
+        widths[number] = 0
+        while at <= #line do
+            local ch = string.sub(line, at, at)
+            if ch == "-" then
+                width += 2
+                if width > limit then
+                    return widths, number
+                end
+                widths[number] = width
+            else
+                widths[number] += 1
+            end
+            at += 1
+        end
+    end
+    return widths, 0
+end
+for limit = 2, 7 do
+    local widths, stopped = scan({ "ab-", "", "--c-", "abc" }, limit)
+    print(limit, stopped, table.concat(widths, ","))
+end)LUA";
+    integration_test::CheckWithFlags(source, DecompilerFlags::OmitFissionComments, {0, 1, 2}, {0, 1});
+}
+
+TEST_CASE("Replay: a state machine that reads its varargs keeps them", "[Decompiler][ReplayDivergence][Loops]") {
+    const std::string source = R"LUA(
+local function collect(limit, ...)
+    local state, at, found, count = 7, 1, {}, 0
+    while state ~= 0 do
+        if state == 7 then
+            count = #{ ... }
+            state = 9
+        elseif state == 9 then
+            if at > limit then
+                state = 4
+            else
+                found[#found + 1] = (select(at, ...)) or "none"
+                at += 1
+            end
+        elseif state == 4 then
+            state = 0
+        end
+    end
+    return table.concat(found, " "), count
+end
+print(collect(2, "a", "b", "c"))
+print(collect(4, "a", "b"))
+print(collect(0)))LUA";
+    integration_test::CheckWithFlags(source, DecompilerFlags::OmitFissionComments, {0, 1, 2}, {0, 1});
+}
+
+TEST_CASE("Replay: a state machine that never settles is not unrolled", "[Decompiler][ReplayDivergence][Loops]") {
+    const std::string source = R"LUA(
+local function turnsUntil(limit)
+    local state, turns = 1, 0
+    while state ~= 0 do
+        if state == 1 then
+            state = 2
+        elseif state == 2 then
+            state = 3
+        elseif state == 3 then
+            turns += 1
+            if turns > limit then
+                return turns
+            end
+            state = 2
+        end
+    end
+    return -1
+end
+local function nested(limit)
+    local state, seen = 1, {}
+    while state ~= 0 do
+        if state == 1 then
+            local inner = 5
+            while inner ~= 0 do
+                if inner == 5 then
+                    seen[#seen + 1] = #seen
+                    inner = 6
+                elseif inner == 6 then
+                    if #seen > limit then
+                        return table.concat(seen, " ")
+                    end
+                    inner = 5
+                elseif inner == 7 then
+                    inner = 0
+                end
+            end
+            state = 2
+        elseif state == 2 then
+            state = 1
+        elseif state == 3 then
+            state = 0
+        end
+    end
+    return "done"
+end
+print(turnsUntil(0), turnsUntil(3), nested(1), nested(4)))LUA";
+    integration_test::CheckWithFlags(source, DecompilerFlags::OmitFissionComments, {0, 1, 2}, {0, 1});
+}
+
+TEST_CASE("Replay: an inlined body is recovered only when its imports and operations agree", "[Decompiler][ReplayDivergence][Inline]") {
+    const std::string source = R"LUA(
+local function start(body)
+    return coroutine.create(body)
+end
+local function run(body)
+    local worker = start(body)
+    local ok, value = coroutine.resume(worker)
+    return ok, value, coroutine.status(worker)
+end
+print(run(function() return 5 end))
+print(run(function() coroutine.yield(6) end))
+do
+local function blend(give, take)
+    return (give + take) * 2
+end
+local function cost(from, to)
+    return from * to + from
+end
+local function span(low, high)
+    local mid = low + high
+    return mid * mid - low
+end
+local module = {}
+function module.both(a, b)
+    return blend(a, b) + blend(b, a)
+end
+function module.twice(a, b)
+    return cost(a, b) * 2
+end
+function module.sum(a, b)
+    return span(a, b) + span(b, a)
+end
+print(module.both(3, 4), module.twice(3, 4), module.sum(3, 4))
+print(module.both(1, 9), module.twice(5, 2), module.sum(6, 2))
+end)LUA";
+    integration_test::CheckWithFlags(source, DecompilerFlags::OmitFissionComments, {0, 1, 2}, {0, 1});
+}
+
+TEST_CASE("Replay: an argument an inlined helper only passes through stays an argument", "[Decompiler][ReplayDivergence][Inline]") {
+    const std::string source = R"LUA(
+local function advance(count, tag)
+    count = count + 1
+    return count, tag
+end
+local function swapIn(first, second, third)
+    return third, first * 2, second
+end
+local module = {}
+function module.next(count, tag)
+    local n, t = advance(count, tag)
+    return n * 10 + t
+end
+function module.back(count, tag)
+    local n, t = advance(tag, count)
+    return n - t
+end
+function module.turn(a, b, c)
+    local x, y, z = swapIn(a, b, c)
+    return x * 100 + y * 10 + z
+end
+print(module.next(1, 2), module.back(1, 2), module.turn(1, 2, 3)))LUA";
+    integration_test::CheckWithFlags(source, DecompilerFlags::OmitFissionComments, {0, 1, 2}, {0, 1});
+}
+
+TEST_CASE("Replay: an inner loop left plainly and through a flag breaks both ways", "[Decompiler][ReplayDivergence][Loops]") {
+    const std::string source = R"LUA(
+local function collect(rows)
+    local picked = {}
+    local found = nil
+    for r = 1, #rows do
+        local row = rows[r]
+        local stopped = false
+        for c = 1, #row do
+            local what
+            if row[c] == "-" then
+                what = "gap"
+            elseif row[c] == "!" then
+                what = "stop"
+            else
+                what = "mark"
+            end
+            if what == "gap" then
+                break
+            elseif what == "stop" then
+                found = r .. ":" .. c
+                stopped = true
+                break
+            end
+            picked[#picked + 1] = row[c]
+        end
+        if stopped then
+            break
+        end
+    end
+    return table.concat(picked, " "), found
+end
+print(collect({ { "a", "b" }, { "-", "c", "d" }, { "e", "!", "f" }, { "g" } }))
+print(collect({ { "x" }, { "y", "z" } }))
+do
+local function f(rows)
+    local out = {}
+    for r = 1, #rows do
+        local row = rows[r]
+        local stopped = false
+        for c = 1, #row do
+            local v = row[c]
+            if v == 1 then
+                break
+            elseif v == 2 then
+                stopped = true
+                break
+            end
+            out[#out + 1] = v
+        end
+        if stopped then
+            break
+        end
+    end
+    return table.concat(out, " ")
+end
+print(f({ { 5, 1, 6 }, { 7, 2, 8 }, { 9 } }))
+end
+do
+local function f(rows)
+    local out = {}
+    for r, row in rows do
+        local stopped = false
+        for c, v in row do
+            if v == 1 then
+                break
+            elseif v == 2 then
+                stopped = true
+                break
+            end
+            out[#out + 1] = v
+        end
+        if stopped then
+            break
+        end
+    end
+    return table.concat(out, " ")
+end
+print(f({ { 5, 1, 6 }, { 7, 2, 8 }, { 9 } }))
+end
+do
+local function f(rows)
+    local out = {}
+    local r = 1
+    while r <= #rows do
+        local row = rows[r]
+        local stopped = false
+        local c = 1
+        while c <= #row do
+            local v = row[c]
+            if v == 1 then
+                break
+            elseif v == 2 then
+                stopped = true
+                break
+            end
+            out[#out + 1] = v
+            c += 1
+        end
+        if stopped then
+            break
+        end
+        r += 1
+    end
+    return table.concat(out, " ")
+end
+print(f({ { 5, 1, 6 }, { 7, 2, 8 }, { 9 } }))
+end)LUA";
+    integration_test::CheckWithFlags(source, DecompilerFlags::OmitFissionComments, {0, 1, 2}, {0, 1});
+}
+
+TEST_CASE("Replay: a flag a closure sets is tested where the source tests it", "[Decompiler][ReplayDivergence][Loops]") {
+    const std::string source = R"LUA(
+local function ready(count, need)
+    return count >= need
+end
+local function pull(limit, need)
+    local out, count = {}, 0
+    repeat
+        local changed = false
+        local function mark()
+            changed = true
+        end
+        if not ready(count, need) then
+            mark()
+            count += 1
+        else
+            table.insert(out, "p" .. count)
+        end
+    until not changed or count >= limit
+    return #out, count
+end
+print(pull(5, 2), pull(1, 3), pull(5, 9))
+local function outer(items, visit)
+    local seen = 0
+    for i = 1, 3 do
+        local stop = false
+        for _, item in ipairs(items) do
+            visit(item, function() stop = true end)
+            seen += item
+            if stop then
+                break
+            end
+        end
+        if stop then
+            break
+        end
+    end
+    return seen
+end
+print(outer({ 1, 2, 3 }, function(item, halt) if item == 2 then halt() end end))
+print(outer({ 1, 2, 3 }, function() end)))LUA";
+    integration_test::CheckWithFlags(source, DecompilerFlags::OmitFissionComments, {0, 1, 2}, {0, 1});
 }

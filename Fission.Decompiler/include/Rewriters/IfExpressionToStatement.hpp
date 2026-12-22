@@ -5,6 +5,8 @@
 // those are left as expressions.
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Effects.hpp"
+#include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
 
 #include <functional>
@@ -88,7 +90,8 @@ class IfExpressionToStatement : public ASTRewriter {
             const auto &statement = stmts[index];
             std::shared_ptr<IfStatementNode> replacement;
             if (const auto assignment = NodeCast<AssignmentStatementNode>(statement);
-                assignment && assignment->right && assignment->right->nodeKind == ASTNodeKind::IfExpression && !IsObservableIdentifier(assignment->left)) {
+                assignment && assignment->right && assignment->right->nodeKind == ASTNodeKind::IfExpression && assignment->extraLeft.empty() &&
+                assignment->extraRight.empty() && !IsObservableIdentifier(assignment->left)) {
                 const auto target = CopyIdentifier(assignment->left);
                 if (target && HasSimpleArms(assignment->right))
                     replacement = Build(assignment->right, [target](const std::shared_ptr<Expression> &arm) {
@@ -99,8 +102,9 @@ class IfExpressionToStatement : public ASTRewriter {
                 ret && ret->valueRegister < 0 && ret->returnValues.size() == 1 && ret->returnValues.front() &&
                 ret->returnValues.front()->nodeKind == ASTNodeKind::IfExpression
             ) {
+                // the arm of an `if` expression gives one value, a returned call all of its own
                 replacement = Build(ret->returnValues.front(), [](const std::shared_ptr<Expression> &arm) {
-                    return Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{arm});
+                    return Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{Fission::AdjustedToOne(arm)});
                 });
             }
             if (replacement) {

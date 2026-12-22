@@ -4,7 +4,6 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
-#include <cctype>
 #include <memory>
 #include <string>
 #include <utility>
@@ -22,28 +21,6 @@ class ReverseFieldRenamer {
     }
 
   private:
-    // `v12`, `v3`, `v7_2`: the lifter's auto-names. Only these are retargeted.
-    static bool IsAutoName(const std::string &s) {
-        if (ScopeAwareRenamer::IsCapturedPlaceholder(s))
-            return true;
-        if (s.size() < 2 || s[0] != 'v' || !std::isdigit(static_cast<unsigned char>(s[1])))
-            return false;
-        size_t i = 1;
-        while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i])))
-            ++i;
-        if (i == s.size())
-            return true;
-        if (s[i] != '_')
-            return false;
-        ++i;
-        if (i == s.size())
-            return false;
-        for (; i < s.size(); ++i)
-            if (!std::isdigit(static_cast<unsigned char>(s[i])))
-                return false;
-        return true;
-    }
-
     // The field name written to: `obj.field` / `obj["field"]`.
     static std::string FieldKey(const std::shared_ptr<Expression> &lhs) {
         if (auto mem = NodeCast<MemberExpressionNode>(lhs)) {
@@ -74,7 +51,8 @@ class ReverseFieldRenamer {
                 if (const auto field = NodeCast<BinaryExpressionNode>(entry); field && field->op == "=")
                     if (const auto key = NodeCast<IdentifierExpressionNode>(field->left); key && key->identifier)
                         if (const auto value = NodeCast<IdentifierExpressionNode>(field->right);
-                            value && value->identifier && IsAutoName(value->identifier->name) && ScopeAwareRenamer::IsBareIdentifier(key->identifier->name))
+                            value && value->identifier && ScopeAwareRenamer::IsAutoName(value->identifier->name) &&
+                            ScopeAwareRenamer::IsBareIdentifier(key->identifier->name))
                             candidates.emplace_back(value->identifier->name, ScopeAwareRenamer::LowerFirst(key->identifier->name));
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectTableFields(child, candidates); });
     }
@@ -85,7 +63,7 @@ class ReverseFieldRenamer {
         if (!asn)
             return;
         auto rhs = NodeCast<IdentifierExpressionNode>(asn->right);
-        if (!rhs || !rhs->identifier || !IsAutoName(rhs->identifier->name))
+        if (!rhs || !rhs->identifier || !ScopeAwareRenamer::IsAutoName(rhs->identifier->name))
             return;
         const std::string key = FieldKey(asn->left);
         if (key.empty() || (key == "__index" && FieldOwner(asn->left) == rhs->identifier->name))

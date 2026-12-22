@@ -370,7 +370,7 @@ TEST_CASE("Lift: OptimizeIR preserves changing loop values", "[Decompiler][Optim
 
     INFO("optimized decompile:\n" << optimized);
     CHECK(CompilesOk(optimized));
-    CHECK(Contains(optimized, "while "));
+    CHECK_FALSE(Contains(optimized, "return 0"));
     CheckSameTrace(source, optimized);
 }
 
@@ -676,7 +676,10 @@ TEST_CASE("Lift: loop condition follows branch-to-body polarity", "[Decompiler][
     Luau::BytecodeBuilder bb{};
     const uint32_t main = bb.beginFunction(0, true);
     bb.emitAD(LOP_LOADN, 0, 1);
-    bb.emitAD(LOP_LOADN, 1, 0);
+    // a global, so that no pass can run the loop out
+    constexpr Luau::BytecodeBuilder::StringRef limit{"limit", 5};
+    bb.emitABC(LOP_GETGLOBAL, 1, 0, static_cast<uint8_t>(Luau::BytecodeBuilder::getStringHash(limit)));
+    bb.emitAux(static_cast<uint32_t>(bb.addConstantString(limit)));
     const size_t header = bb.emitLabel();
     const size_t branch = bb.emitLabel();
     bb.emitAD(LOP_JUMPIFNOTLE, 0, 0);
@@ -701,7 +704,7 @@ TEST_CASE("Lift: loop condition follows branch-to-body polarity", "[Decompiler][
     Luau::CompileOptions opts{};
     opts.optimizationLevel = 1;
     opts.debugLevel = 2;
-    const auto prelude = Luau::compile("", opts);
+    const auto prelude = Luau::compile("limit = 0", opts);
     const auto decompiled = fuzz::RunLuauTrace(Luau::compile(out, opts), prelude);
     REQUIRE(decompiled.status == fuzz::SemTrace::Status::Ok);
     CHECK(decompiled.trace == "return: 0\n");

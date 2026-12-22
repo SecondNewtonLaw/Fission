@@ -2,109 +2,60 @@
 
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "SafetyGuard.hpp"
 
+#include <cstdint>
 #include <memory>
-#include <string>
 #include <vector>
 
 class LoopVariableWriteFolder {
   public:
-    void Run(std::vector<std::shared_ptr<Statement>> &statements) { WalkBlock(statements); }
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) {
+        const Fission::ScopeMap map{statements};
+        WalkBlock(statements, map);
+    }
 
   private:
-    struct Scan {
-        const std::string &name;
-        size_t mentions = 0;
-        bool written = false;
-    };
-
-    static const std::string *NameOf(const std::shared_ptr<Expression> &expression) {
-        if (!expression || expression->nodeKind != ASTNodeKind::IdentifierExpression)
-            return nullptr;
-        const auto &identifier = std::static_pointer_cast<IdentifierExpressionNode>(expression)->identifier;
-        return identifier ? &identifier->name : nullptr;
-    }
-
-    static void ScanExpression(const std::shared_ptr<Expression> &expression, Scan &scan) {
-        if (!expression)
-            return;
-        if (const auto *name = NameOf(expression); name && *name == scan.name)
-            ++scan.mentions;
-        if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            if (const auto &body = std::static_pointer_cast<FunctionDeclarationNode>(expression)->lpFunctionBody)
-                ScanBlock(body->body, scan);
-            return;
-        }
-        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { ScanExpression(child, scan); });
-    }
-
-    static void ScanBlock(const std::vector<std::shared_ptr<Statement>> &body, Scan &scan) {
-        for (const auto &statement : body) {
-            if (!statement)
-                continue;
-            if (statement->nodeKind == ASTNodeKind::AssignmentStatement || statement->nodeKind == ASTNodeKind::CompoundAssignment) {
-                const auto &left = statement->nodeKind == ASTNodeKind::AssignmentStatement
-                                       ? std::static_pointer_cast<AssignmentStatementNode>(statement)->left
-                                       : std::static_pointer_cast<CompoundBinaryExpressionNode>(statement)->left;
-                if (const auto *name = NameOf(left); name && *name == scan.name)
-                    scan.written = true;
-            }
-            if (statement->nodeKind == ASTNodeKind::ForNumeric)
-                ScanExpression(std::static_pointer_cast<ForNumericNode>(statement)->loopVariable, scan);
-            if (statement->nodeKind == ASTNodeKind::ForGeneral)
-                for (const auto &variable : std::static_pointer_cast<ForGeneralNode>(statement)->loopVariables)
-                    ScanExpression(variable, scan);
-            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { ScanExpression(expression, scan); });
-            if (const auto expression = AsExpression(statement))
-                ScanExpression(expression, scan);
-            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { ScanBlock(nested, scan); });
-        }
-    }
-
-    static void Fold(ForNumericNode &loop) {
+    static void Fold(ForNumericNode &loop, const Fission::ScopeMap &map) {
         auto &body = loop.lpLoopBody->body;
-        if (body.empty() || !body.front() || body.front()->nodeKind != ASTNodeKind::VariableDeclaration)
+        const auto *declaration = body.empty() ? nullptr : NodeAs<VariableDeclarationNode>(body.front());
+        if (!declaration || declaration->bConst || declaration->bExported || declaration->type || !declaration->extraIdentifiers.empty() ||
+            !declaration->extraValues.empty())
             return;
-        const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(body.front());
-        const auto *loopName = NameOf(loop.loopVariable);
-        const auto *copyName = NameOf(declaration->identifier);
-        const auto *sourceName = NameOf(declaration->value);
-        if (!loopName || !copyName || !sourceName || *sourceName != *loopName || *copyName == *loopName || declaration->bConst || declaration->type)
+        const uint32_t counter = map.Of(loop.loopVariable), copy = map.Of(declaration->identifier);
+        if (counter == Fission::ScopeMap::kNone || copy == Fission::ScopeMap::kNone || map.Of(declaration->value) != counter)
             return;
-        Scan loopUses{*loopName};
-        ScanBlock(body, loopUses);
-        Scan copyUses{*copyName};
-        ScanBlock(body, copyUses);
+        const auto &from = map.Bindings()[counter];
+        const auto &to = map.Bindings()[copy];
         // the copy's own value is the loop variable's only mention, and the copy is written: the compiler made this copy
-        if (loopUses.mentions != 1 || loopUses.written || !copyUses.written)
+        if (!map.IsPrivate(counter) || from.reads != 1 || from.writes != 0 || to.uncertain || to.writes == 0)
             return;
         loop.loopVariable = declaration->identifier;
         body.erase(body.begin());
     }
 
-    void WalkBlock(std::vector<std::shared_ptr<Statement>> &body) {
+    static void WalkBlock(std::vector<std::shared_ptr<Statement>> &body, const Fission::ScopeMap &map) {
         for (const auto &statement : body) {
             Fission::CheckDecompileDeadline();
-            if (statement && statement->nodeKind == ASTNodeKind::ForNumeric)
-                if (const auto loop = std::static_pointer_cast<ForNumericNode>(statement); loop->lpLoopBody)
-                    Fold(*loop);
-            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { WalkExpression(expression); });
+            if (auto *loop = NodeAs<ForNumericNode>(statement); loop && loop->lpLoopBody)
+                Fold(*loop, map);
+            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { WalkExpression(expression, map); });
             if (const auto expression = AsExpression(statement))
-                WalkExpression(expression);
-            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &nested) { WalkBlock(nested); });
+                WalkExpression(expression, map);
+            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &nested) { WalkBlock(nested, map); });
         }
     }
 
-    void WalkExpression(const std::shared_ptr<Expression> &expression) {
+    static void WalkExpression(const std::shared_ptr<Expression> &expression, const Fission::ScopeMap &map) {
         if (!expression)
             return;
         if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
             if (const auto &body = std::static_pointer_cast<FunctionDeclarationNode>(expression)->lpFunctionBody)
-                WalkBlock(body->body);
+                WalkBlock(body->body, map);
             return;
         }
-        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { WalkExpression(child); });
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { WalkExpression(child, map); });
     }
 };

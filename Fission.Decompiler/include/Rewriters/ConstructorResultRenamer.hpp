@@ -4,7 +4,6 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
-#include <algorithm>
 #include <cctype>
 #include <memory>
 #include <string>
@@ -23,30 +22,6 @@ class ConstructorResultRenamer {
     }
 
   private:
-    static bool IsAutoName(const std::string &s) {
-        if (s.size() > 8 && s.rfind("captured", 0) == 0 && std::isdigit(static_cast<unsigned char>(s[8]))) {
-            return std::all_of(s.begin() + 8, s.end(), [](const char character) {
-                return std::isalnum(static_cast<unsigned char>(character)) != 0 || character == '_';
-            });
-        }
-        if (s.size() < 2 || s[0] != 'v' || !std::isdigit(static_cast<unsigned char>(s[1])))
-            return false;
-        size_t i = 1;
-        while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i])))
-            ++i;
-        if (i == s.size())
-            return true;
-        if (s[i] != '_')
-            return false;
-        ++i;
-        if (i == s.size())
-            return false;
-        for (; i < s.size(); ++i)
-            if (!std::isdigit(static_cast<unsigned char>(s[i])))
-                return false;
-        return true;
-    }
-
     static bool IsCapitalized(const std::string &s) { return !s.empty() && std::isupper(static_cast<unsigned char>(s[0])); }
 
     // `new`, or a `from<Upper>...` factory (`fromRGB`, `fromMatrix`, ...).
@@ -95,7 +70,7 @@ class ConstructorResultRenamer {
             return;
         // `local v = Type.new(...)` as a VariableDeclaration (value is the call).
         if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
-            if (auto id = NodeCast<IdentifierExpressionNode>(decl->identifier); id && id->identifier && IsAutoName(id->identifier->name))
+            if (auto id = NodeCast<IdentifierExpressionNode>(decl->identifier); id && id->identifier && ScopeAwareRenamer::IsAutoName(id->identifier->name))
                 if (const std::string leaf = ConstructorLeaf(decl->value); !leaf.empty())
                     candidates.emplace_back(id->identifier->name, leaf);
             return;
@@ -103,14 +78,14 @@ class ConstructorResultRenamer {
         // `local v = Type.new(...)` rendered as a call-with-return ExpressionStatement.
         if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
             if (auto call = NodeCast<CallExpressionNode>(es->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1)
-                if (auto rid = NodeCast<IdentifierExpressionNode>(call->rets[0]); rid && rid->identifier && IsAutoName(rid->identifier->name))
+                if (auto rid = NodeCast<IdentifierExpressionNode>(call->rets[0]); rid && rid->identifier && ScopeAwareRenamer::IsAutoName(rid->identifier->name))
                     if (const std::string leaf = ConstructorLeaf(es->expression); !leaf.empty())
                         candidates.emplace_back(rid->identifier->name, leaf);
             return;
         }
         // split form: `v = Type.new(...)`.
         if (auto asn = NodeCast<AssignmentStatementNode>(stmt)) {
-            if (auto lid = NodeCast<IdentifierExpressionNode>(asn->left); lid && lid->identifier && IsAutoName(lid->identifier->name))
+            if (auto lid = NodeCast<IdentifierExpressionNode>(asn->left); lid && lid->identifier && ScopeAwareRenamer::IsAutoName(lid->identifier->name))
                 if (const std::string leaf = ConstructorLeaf(asn->right); !leaf.empty())
                     candidates.emplace_back(lid->identifier->name, leaf);
             return;

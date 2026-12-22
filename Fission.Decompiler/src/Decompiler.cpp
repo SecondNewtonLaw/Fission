@@ -3,22 +3,24 @@
 #include "FissionAllocator.hpp"
 
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Analysis/ConstantPropagation.hpp"
 #include "Analysis/RobloxTypeInferer.hpp"
+#include "FloatingPointClassify.hpp"
 #include "LuauIdentifiers.hpp"
 #include "Luau/Bytecode.h"
-#include "Luau/Parser.h"
+#include "Luau/Common.h"
 #include "Rewriters/AttributeRenamer.hpp"
 #include "Rewriters/ChildLookupRenamer.hpp"
 #include "Rewriters/ClassMethodRewriter.hpp"
 #include "Rewriters/ConditionFolder.hpp"
 #include "Rewriters/CommutedNumberGuard.hpp"
 #include "Rewriters/ConstLocalMarker.hpp"
+#include "Rewriters/DeadStoreEliminator.hpp"
 #include "Rewriters/KnownLoopCleaner.hpp"
 #include "Rewriters/ConstLiteralFolder.hpp"
 #include "Rewriters/ParameterAliasEliminator.hpp"
-#include "Rewriters/ConstantConditionFolder.hpp"
 #include "Rewriters/ConstructorResultRenamer.hpp"
 #include "Rewriters/BoolStoreFolder.hpp"
 #include "Rewriters/DeadArmPruner.hpp"
@@ -32,6 +34,9 @@
 #include "Rewriters/ExportDeclarationRewriter.hpp"
 #include "Rewriters/GetterRenamer.hpp"
 #include "Rewriters/GlobalAssignmentRenamer.hpp"
+#include "Rewriters/GuardedArmOpener.hpp"
+#include "Rewriters/ExitFlagFolder.hpp"
+#include "Rewriters/StateMachineReducer.hpp"
 #include "Rewriters/IfChainSimplifier.hpp"
 #include "Rewriters/IfExpressionFolder.hpp"
 #include "Rewriters/IfExpressionToLogical.hpp"
@@ -42,6 +47,7 @@
 #include "Rewriters/LengthCountRenamer.hpp"
 #include "Rewriters/LocalDeclarationSplitter.hpp"
 #include "Rewriters/LocalFusion.hpp"
+#include "Rewriters/ImpliedTestFolder.hpp"
 #include "Rewriters/LoopVariableRenamer.hpp"
 #include "Rewriters/LoopReroller.hpp"
 #include "Rewriters/LoopStrideFolder.hpp"
@@ -64,7 +70,8 @@
 #include "Rewriters/ShortCircuitChainFolder.hpp"
 #include "Rewriters/ShortCircuitFolder.hpp"
 #include "Rewriters/TableConstructorRebuilder.hpp"
-#include "Rewriters/TandemLoopFolder.hpp"
+#include "Rewriters/SingleResultCalls.hpp"
+#include "Rewriters/ValueCaptureKeeper.hpp"
 #include "Rewriters/WhileTrueRepeatRewriter.hpp"
 #include "SafetyGuard.hpp"
 #include "SourceGenerator/AstJsonSerializer.hpp"
@@ -78,6 +85,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <new>
 #include <set>
 #include <unordered_set>
 #include <future>
@@ -95,6 +103,9 @@
 #else
 #include <pthread.h>
 #endif
+
+LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
+LUAU_FASTFLAG(LuauExportValueSyntax)
 
 // Private members are unnamed slots: name each once and rewrite its accesses to plain field operations.
 static void NamePrivateMembers(DeserializedBytecode &bytecode, Fission::InstructionDecoder *decoder) {
@@ -239,86 +250,15 @@ static bool ProgramUsesRobloxGlobals(const LiftedFunction &function) {
     return std::ranges::any_of(function.subfunctions, [&](const LiftedFunction &subfunction) { return ProgramUsesRobloxGlobals(subfunction); });
 }
 
-// True when the chunk declares or binds `name`, which would shadow a library table the generated
-// source reads. Reads of the library are not declarations.
-static bool StatementsDeclareName(const std::vector<std::shared_ptr<Statement>> &body, std::string_view name);
-
-static bool IdentifierNamed(const std::shared_ptr<Expression> &expression, std::string_view name) {
-    const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
-    return identifier && identifier->identifier && identifier->identifier->name == name;
-}
-
-static bool ExpressionDeclaresName(const std::shared_ptr<Expression> &expression, std::string_view name) {
-    if (!expression)
-        return false;
-    if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-        const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
-        if (function->functionName == name)
-            return true;
-        for (const auto &argument : function->argumentsNames | std::views::values)
-            if (argument && IdentifierNamed(argument->argumentName, name))
-                return true;
-        return function->lpFunctionBody && StatementsDeclareName(function->lpFunctionBody->body, name);
-    }
-    bool found = false;
-    ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { found = found || ExpressionDeclaresName(child, name); });
-    return found;
-}
-
-static bool StatementsDeclareName(const std::vector<std::shared_ptr<Statement>> &body, std::string_view name) {
-    for (const auto &statement : body) {
-        if (!statement)
-            continue;
-        switch (statement->nodeKind) {
-        case ASTNodeKind::VariableDeclaration: {
-            const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(statement);
-            if (IdentifierNamed(declaration->identifier, name) || ExpressionDeclaresName(declaration->value, name))
-                return true;
-            continue;
-        }
-        case ASTNodeKind::FunctionDeclarationNode: {
-            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
-            if (function->functionName == name)
-                return true;
-            for (const auto &argument : function->argumentsNames | std::views::values)
-                if (argument && IdentifierNamed(argument->argumentName, name))
-                    return true;
-            if (function->lpFunctionBody && StatementsDeclareName(function->lpFunctionBody->body, name))
-                return true;
-            continue;
-        }
-        case ASTNodeKind::ForNumeric: {
-            const auto loop = std::static_pointer_cast<ForNumericNode>(statement);
-            if (IdentifierNamed(loop->loopVariable, name) || ExpressionDeclaresName(loop->startVariable, name) ||
-                ExpressionDeclaresName(loop->increaseBy, name) || ExpressionDeclaresName(loop->maxIncreased, name))
-                return true;
-            if (loop->lpLoopBody && StatementsDeclareName(loop->lpLoopBody->body, name))
-                return true;
-            continue;
-        }
-        case ASTNodeKind::ForGeneral: {
-            const auto loop = std::static_pointer_cast<ForGeneralNode>(statement);
-            if (std::ranges::any_of(loop->loopVariables, [&](const std::shared_ptr<Expression> &binding) { return IdentifierNamed(binding, name); }) ||
-                ExpressionDeclaresName(loop->generator, name) || ExpressionDeclaresName(loop->state, name) || ExpressionDeclaresName(loop->index, name))
-                return true;
-            if (loop->body && StatementsDeclareName(loop->body->body, name))
-                return true;
-            continue;
-        }
-        default:
-            break;
-        }
-        bool found = false;
-        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) {
-            found = found || ExpressionDeclaresName(expression, name);
-        });
-        if (found)
-            return true;
-        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &child) { found = found || StatementsDeclareName(child, name); });
-        if (found)
-            return true;
-    }
-    return false;
+// Whether code here may find something else than the host's own table under a library's name. `_G` holds the globals of a
+// vanilla host only.
+static bool LibraryMayChange(const Fission::ScopeMap &names, const std::string &library, const bool vanillaHost) {
+    using Map = Fission::ScopeMap;
+    return names.GlobalsExposed() || (vanillaHost && !names.GlobalIsFixed(library)) ||
+           std::ranges::any_of(names.Bindings(), [&](const Map::Binding &binding) { return binding.name == library; }) ||
+           std::ranges::any_of(names.Occurrences(), [&](const Map::Occurrence &occurrence) {
+               return (occurrence.access != Map::Access::Read || occurrence.use == Map::Use::FieldWrite) && names.NameOf(occurrence) == library;
+           });
 }
 
 // True when a chunk reaches for Roblox-specific lookup/require contracts. Vanilla hosts treat these
@@ -330,46 +270,6 @@ static bool ProgramUsesEnvironmentSensitiveCalls(const DeserializedBytecode &byt
     return std::ranges::any_of(bytecode.stringTable, [](const std::string &value) {
         return std::ranges::any_of(kSensitive, [&](std::string_view candidate) { return value == candidate; });
     });
-}
-
-static bool StatementsAssignName(const std::vector<std::shared_ptr<Statement>> &body, std::string_view name) {
-    const auto targetIsName = [&](const std::shared_ptr<Expression> &target) {
-        if (const auto identifier = NodeCast<IdentifierExpressionNode>(target); identifier && identifier->identifier)
-            return identifier->identifier->name == name;
-        const auto member = NodeCast<MemberExpressionNode>(target);
-        if (member && IdentifierNamed(member->table, "_G")) {
-            const auto key = AsLiteral<StringLiteralNode>(member->key);
-            return key && key->value == name;
-        }
-        const auto index = NodeCast<IndexExpressionNode>(target);
-        if (index && IdentifierNamed(index->left, "_G")) {
-            const auto key = AsLiteral<StringLiteralNode>(index->right);
-            return key && key->value == name;
-        }
-        return false;
-    };
-    for (const auto &statement : body) {
-        if (!statement)
-            continue;
-        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement); assignment && targetIsName(assignment->left))
-            return true;
-        if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(statement); compound && targetIsName(compound->left))
-            return true;
-        bool found = false;
-        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &child) { found = found || StatementsAssignName(child, name); });
-        if (found)
-            return true;
-        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) {
-            if (found || !expression || expression->nodeKind != ASTNodeKind::FunctionDeclarationNode)
-                return;
-            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
-            if (function->lpFunctionBody)
-                found = StatementsAssignName(function->lpFunctionBody->body, name);
-        });
-        if (found)
-            return true;
-    }
-    return false;
 }
 
 std::string GetIndentation(int indentationLevel) {
@@ -1318,8 +1218,8 @@ static std::optional<bool> EvaluateBooleanConstant(const std::shared_ptr<Express
                 return left >= right;
             return std::nullopt;
         };
-        if (const auto left = AsLiteral<NumberLiteralNode>(binary->left))
-            if (const auto right = AsLiteral<NumberLiteralNode>(binary->right))
+        if (const auto left = AsLiteral<NumberLiteralNode>(binary->left); left && Fission::IsFiniteDouble(left->value))
+            if (const auto right = AsLiteral<NumberLiteralNode>(binary->right); right && Fission::IsFiniteDouble(right->value))
                 return compare(left->value, right->value);
         if (const auto left = AsLiteral<IntegerLiteralNode>(binary->left))
             if (const auto right = AsLiteral<IntegerLiteralNode>(binary->right))
@@ -1328,23 +1228,46 @@ static std::optional<bool> EvaluateBooleanConstant(const std::shared_ptr<Express
     return std::nullopt;
 }
 
-static void OptimizeStatements(std::vector<std::shared_ptr<Statement>> &stmts) {
+// Whether the statements declare a name in the block that holds them, which code after them in it can see.
+static bool DeclaresInBlock(const std::vector<std::shared_ptr<Statement>> &body) {
+    return std::ranges::any_of(body, [](const std::shared_ptr<Statement> &held) {
+        const auto *wrapped = NodeAs<ExpressionStatementNode>(held);
+        const std::shared_ptr<Statement> statement = wrapped ? std::shared_ptr<Statement>(wrapped->expression) : held;
+        if (const auto *block = NodeAs<BlockStatementNode>(statement))
+            return !block->bEmitAsDoBlock && DeclaresInBlock(block->body);
+        if (const auto *function = NodeAs<FunctionDeclarationNode>(statement))
+            return function->bIsLocalDeclaration || function->bExported;
+        const auto results = [](const auto *call) { return call && call->bIsLocalDeclaration && !call->rets.empty(); };
+        return NodeAs<VariableDeclarationNode>(statement) || results(NodeAs<CallExpressionNode>(statement)) ||
+               results(NodeAs<NameCallExpressionNode>(statement));
+    });
+}
+
+// `endsScope`: nothing after the statements can name what they declare
+static void OptimizeStatements(std::vector<std::shared_ptr<Statement>> &stmts, const bool endsScope = true) {
     for (size_t i = 0; i < stmts.size();) {
         if (auto fn = NodeCast<FunctionDeclarationNode>(stmts[i]); fn && fn->lpFunctionBody)
             OptimizeStatements(fn->lpFunctionBody->body);
-        ForEachChildBlock(stmts[i], OptimizeStatements);
+        const auto *block = NodeAs<BlockStatementNode>(stmts[i]);
+        const bool ownScope = !NodeAs<RepeatStatementNode>(stmts[i]) && (!block || block->bEmitAsDoBlock || (endsScope && i + 1 == stmts.size()));
+        ForEachChildBlock(stmts[i], [&](std::vector<std::shared_ptr<Statement>> &body) { OptimizeStatements(body, ownScope); });
         if (auto ifStmt = NodeCast<IfStatementNode>(stmts[i])) {
             auto cond = EvaluateBooleanConstant(ifStmt->condition);
             if (cond) {
+                const auto arm = *cond ? ifStmt->thenBranch : ifStmt->elseBranch;
+                const bool leaves = arm && !arm->body.empty() && (NodeAs<ReturnStatementNode>(arm->body.back()) ||
+                                                                  NodeAs<BreakStatementNode>(arm->body.back()) ||
+                                                                  NodeAs<ContinueStatementNode>(arm->body.back()));
+                const bool last = leaves || (endsScope && i + 1 == stmts.size());
                 std::vector<std::shared_ptr<Statement>> replacement;
-                if (*cond && ifStmt->thenBranch)
-                    replacement = ifStmt->thenBranch->body;
-                else if (!*cond && ifStmt->elseBranch)
-                    replacement = ifStmt->elseBranch->body;
+                if (arm && !last && DeclaresInBlock(arm->body)) {
+                    arm->bEmitAsDoBlock = true;
+                    replacement.push_back(arm);
+                } else if (arm) {
+                    replacement = arm->body;
+                }
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i));
-                if (!replacement.empty() && (NodeCast<ReturnStatementNode>(replacement.back()) ||
-                                             NodeCast<BreakStatementNode>(replacement.back()) ||
-                                             NodeCast<ContinueStatementNode>(replacement.back())))
+                if (leaves)
                     stmts.resize(i);
                 stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(i), replacement.begin(), replacement.end());
                 i += replacement.size();
@@ -1486,66 +1409,135 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
         return failure;
     }
 
-    try {
-        auto result = CommonDecompilerEntryImpl(bytecode, decoder, settings, targetBytecodeId, rewriterOptions);
+    struct Outcome {
+        DecompilationResult result{};
+        // it ran to its end and nothing is known to be wrong with it
+        bool sound = false;
+        // no other run would take it
+        bool refused = false;
+    };
+    const auto run = [&](Attempt attempt) {
+        Outcome outcome;
+        auto &result = outcome.result;
+        result.resultCode = DecompileResult::FailedToDecompile;
+        try {
+            result = CommonDecompilerEntryImpl(bytecode, decoder, attempt, targetBytecodeId, rewriterOptions);
+            outcome.sound = !attempt.faulty;
+        } catch (const std::exception &error) {
+            // A DecompilerError is the safety boundary declining malformed/unsupported input. That is a
+            // property of the input, not an internal failure, so hosts can distinguish a clean rejection
+            // (HTTP 4xx) from a genuine decompiler fault (HTTP 5xx). Keep the message; the server needs
+            // it to tell the client why the input was refused.
+            const bool malformedInput = dynamic_cast<const Fission::DecompilerError *>(&error) != nullptr;
+            result.resultCode = malformedInput ? DecompileResult::FailedToDeserialize : DecompileResult::FailedToDecompile;
+            result.errorMessage = error.what();
+            outcome.refused = (malformedInput && result.errorMessage.starts_with("malformed")) || dynamic_cast<const std::bad_alloc *>(&error) != nullptr;
+            m_debugNotes.Add(FissionDebugStage::Pipeline, "aborted: {}", error.what());
+#ifndef PRODUCTION_BUILD
+            result.decompilationOutput = std::string("--[[ Fission failed to decompile this chunk: ") + error.what() + " ]]";
+#endif
+        } catch (...) {
+            m_debugNotes.Add(FissionDebugStage::Pipeline, "aborted with a non-standard exception");
+        }
         result.debugNotes = m_debugNotes.Render();
-        return result;
-    } catch (const std::exception &error) {
+        return outcome;
+    };
+
+    const auto started = std::chrono::steady_clock::now();
+    auto outcome = run({settings});
+    // keeps what the second run made when that is an improvement
+    const auto runAgain = [&](Attempt attempt) {
+        const std::string reason = outcome.result.errorMessage;
+        astLifter.ReleaseRetainedState();
+        sourceGenerator.ReleaseRetainedState();
+        controlFlowAnalyzer.ForgetDispatchStates();
+        m_debugNotes.Reset(debugEnabled);
+        m_debugNotes.Add(FissionDebugStage::Pipeline, "the first run was set aside: {}", reason);
+        auto second = run(std::move(attempt));
+        if (second.result.resultCode == DecompileResult::Success && (second.sound || outcome.result.resultCode != DecompileResult::Success))
+            outcome = std::move(second);
+    };
+    if (outcome.result.resultCode != DecompileResult::Success && outcome.result.errorMessage.find("closure nesting is too deep") != std::string::npos) {
         // A legitimately deep closure chain is refused by the nesting guard; retry once with closure
         // body sharing, which collapses the DAG unfolding instead of refusing valid compiler output.
-        if (std::strstr(error.what(), "closure nesting is too deep") != nullptr) {
-            astLifter.ReleaseRetainedState();
-            m_debugNotes.Reset(debugEnabled);
-            SetForcedClosureLifting(true);
-            struct ResetForced {
-                ~ResetForced() { SetForcedClosureLifting(false); }
-            } resetForced;
-            try {
-                auto retried = CommonDecompilerEntryImpl(bytecode, decoder, settings, targetBytecodeId, rewriterOptions);
-                retried.debugNotes = m_debugNotes.Render();
-                return retried;
-            } catch (const std::exception &retryError) {
-                m_debugNotes.Add(FissionDebugStage::Pipeline, "sharing retry aborted: {}", retryError.what());
-            }
-        }
-        DecompilationResult failure{};
-        // A DecompilerError is the safety boundary declining malformed/unsupported input. That is a
-        // property of the input, not an internal failure, so hosts can distinguish a clean rejection
-        // (HTTP 4xx) from a genuine decompiler fault (HTTP 5xx). Keep the message; the server needs
-        // it to tell the client why the input was refused.
-        const bool malformedInput = dynamic_cast<const Fission::DecompilerError *>(&error) != nullptr;
-        failure.resultCode = malformedInput ? DecompileResult::FailedToDeserialize : DecompileResult::FailedToDecompile;
-        failure.errorMessage = error.what();
-        m_debugNotes.Add(FissionDebugStage::Pipeline, "aborted: {}", error.what());
-        failure.debugNotes = m_debugNotes.Render();
-#ifndef PRODUCTION_BUILD
-        failure.decompilationOutput = std::string("--[[ Fission failed to decompile this chunk: ") + error.what() + " ]]";
-#endif
-        return failure;
-    } catch (...) {
-        DecompilationResult failure{"", "", "", DecompileResult::FailedToDecompile};
-        m_debugNotes.Add(FissionDebugStage::Pipeline, "aborted with a non-standard exception");
-        failure.debugNotes = m_debugNotes.Render();
-        return failure;
+        SetForcedClosureLifting(true);
+        struct ResetForced {
+            ~ResetForced() { SetForcedClosureLifting(false); }
+        } resetForced;
+        runAgain({settings});
+    } else if (!outcome.sound && !outcome.refused && std::chrono::steady_clock::now() - started < m_decompileBudget) {
+        // Something in the pipeline could not place or print the program: run it on the code as compiled.
+        Attempt plain{settings, true};
+        plain.settings.flags &= ~(DecompilerFlags::OptimizeIR | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops);
+        plain.settings.deepDeadArms = false;
+        runAgain(std::move(plain));
     }
+    return std::move(outcome.result);
 }
 
-// Luau's parser caps nesting; source nested past that cap cannot be read back, so it is refused rather than returned
-static void RequireParsableNesting(const std::string &source, size_t deepestIndentation) {
-    constexpr size_t kParseCheckDepth = 100;
-    if (deepestIndentation < kParseCheckDepth)
-        return;
-    Luau::Allocator allocator;
-    Luau::AstNameTable names(allocator);
-    const auto parsed = Luau::Parser::parse(source.data(), source.size(), names, allocator, Luau::ParseOptions{});
-    for (const auto &error : parsed.errors)
-        if (error.getMessage().find("recursion") != std::string::npos)
-            throw Fission::DecompilerError(std::format("the decompiled source nests deeper than the Luau parser accepts: {}", error.getMessage()));
+struct SourceFault {
+    std::string reason;
+    // the program is written out right, but is more than the Luau compiler takes at once
+    bool tooLarge = false;
+};
+
+// A name the printed source gives another meaning than the tree does. A function printed on its own names the locals around it
+// without declaring them.
+static std::optional<std::string> MisreadName(const Fission::ScopeMap &names, const bool wholeChunk) {
+    using Map = Fission::ScopeMap;
+    const auto &occurrences = names.Occurrences();
+    const auto &bindings = names.Bindings();
+    if (!names.HiddenGlobals().empty())
+        return std::format("a local hides the global '{}' where it is used", names.NameOf(occurrences[names.HiddenGlobals().front()]));
+
+    std::unordered_set<std::string_view> declared;
+    bool reserved = false;
+    for (const auto &binding : bindings) {
+        declared.insert(binding.name);
+        reserved = reserved || binding.name.starts_with(kReservedNamePrefix);
+    }
+    for (const auto &occurrence : occurrences) {
+        const auto &name = names.NameOf(occurrence);
+        const bool unbound = wholeChunk && occurrence.binding == Map::kNone && !occurrence.global && occurrence.node;
+        if (unbound && occurrence.node->nodeKind == ASTNodeKind::IdentifierExpression && declared.contains(name) && !names.GlobalIsFixed(name))
+            return std::format("the local '{}' is used outside its scope", RestoreReservedNames(name));
+        if (!reserved)
+            continue;
+        // `v3` prints the same with and without the prefix
+        const auto alike = name.starts_with(kReservedNamePrefix) ? name.substr(kReservedNamePrefix.size()) : std::string{kReservedNamePrefix} + name;
+        const uint32_t hiding = names.ResolveAt(alike, occurrence.at);
+        if (hiding != Map::kNone && (occurrence.binding == Map::kNone || bindings[occurrence.binding].begin < bindings[hiding].begin))
+            return std::format("two variables are named '{}' in one place", RestoreReservedNames(name));
+    }
+    return std::nullopt;
+}
+
+// What is wrong with the printed source, as far as its names and the Luau compiler can tell.
+static std::optional<SourceFault>
+FindSourceFault(const std::string &source, const SourceGenerator &generator, const Fission::ScopeMap &names, const bool wholeChunk) {
+    if (auto misread = MisreadName(names, wholeChunk))
+        return SourceFault{std::move(*misread)};
+    // a parser without these would refuse correct source
+    if ((generator.SawClassSyntax() && !FFlag::DebugLuauUserDefinedClasses) || (generator.SawExportSyntax() && !FFlag::LuauExportValueSyntax))
+        return std::nullopt;
+    Luau::CompileOptions options{};
+    options.optimizationLevel = 1;
+    options.debugLevel = 0;
+    const std::string compiled = Luau::compile(source, options);
+    if (compiled.empty() || compiled.front() != '\0')
+        return std::nullopt;
+    // `:line: message`
+    const size_t position = compiled.find(": ");
+    const std::string reason = compiled.substr(position == std::string::npos ? 1 : position + 2);
+    if (reason.find("recursion depth") != std::string::npos)
+        throw Fission::DecompilerError(std::format("the decompiled source nests deeper than the Luau parser accepts: {}", reason));
+    return SourceFault{std::format("the source does not compile: {}", reason), reason.find("xceeded") != std::string::npos};
 }
 
 DecompilationResult
-Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, const DecompilerSettings &settings, uint32_t targetBytecodeId,
+Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::InstructionDecoder *decoder, Attempt &attempt, uint32_t targetBytecodeId,
                                       const Fission::RewriterOptions *rewriterOptions) {
+    const DecompilerSettings &settings = attempt.settings;
     const DecompilerFlags flags = settings.flags;
     DEBUG_ASSERT(decoder != nullptr);
     DecompilationResult res{};
@@ -1580,6 +1572,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         }
         deserializedBytecode->lpMainFunction = target;
     }
+    astLifter.SeedAnonymousNames(bytecode, deserializedBytecode->stringTable);
     NamePrivateMembers(*deserializedBytecode, decoder);
     const auto wants = [&](DecompilerFlags flag) { return (flags & flag) == flag; };
     const bool irOutput = !wants(DecompilerFlags::OmitIR) || wants(DecompilerFlags::PrintIR) || wants(DecompilerFlags::WriteIRToFile) ||
@@ -1602,9 +1595,11 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto basicBlockIdentificationEnd = std::chrono::steady_clock::now();
 
     const auto optimizeGraphStart = std::chrono::steady_clock::now();
-    controlFlowAnalyzer.DeferInlineSelects((flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline);
-    controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
-    controlFlowAnalyzer.DeferInlineSelects(false);
+    if (!attempt.plain) {
+        controlFlowAnalyzer.DeferInlineSelects((flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline);
+        controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
+        controlFlowAnalyzer.DeferInlineSelects(false);
+    }
     const auto optimizeGraphEnd = std::chrono::steady_clock::now();
 
     // Dead code after an infinite loop must not contribute back-edges or exits to live loops.
@@ -1664,7 +1659,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
 
     const auto astStart = std::chrono::steady_clock::now();
     astLifter.SetInlineSources(inlineSources);
-    astLifter.SetKeepUnreadLocals(!controlFlowAnalyzer.Flattened() && (flags & DecompilerFlags::OptimizeIR) != DecompilerFlags::OptimizeIR);
+    const bool deepArms = settings.deepDeadArms.value_or(controlFlowAnalyzer.Flattened() || (flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR);
+    astLifter.SetKeepUnreadLocals(!deepArms);
     auto liftedAST = astLifter.Lift(controlFlowAnalyzedFunction);
     const bool shuffledAllocator = astLifter.HadShuffledRegisters();
     if (auto impls = TakeHoistedClosureImpls(); !impls.empty())
@@ -1718,6 +1714,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     runRewriterExtensions(Fission::RewriterPhase::BeforeNaming);
     timeRewriter("Inline Region Marker", [&] { InlineRegionMarker{inlineSources}.Run(liftedAST.statements); });
     timeRewriter("Short-Circuit Chain Folder", [&] { ShortCircuitChainFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
+    timeRewriter("Guarded Arm Opener", [&] { GuardedArmOpener{}.Run(liftedAST.statements); });
     // Hoisting must run while names still identify registers and before later passes reshape scopes.
     timeRewriter("Pcall Result Renamer", [&] { PcallResultRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 1", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
@@ -1734,6 +1731,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Method reconstruction must precede dead-local elimination.
     timeRewriter("Class Method Rewriter", [&] { ClassMethodRewriter{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 2", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
+    timeRewriter("Value Capture Keeper", [&] { ValueCaptureKeeper{}.Run(liftedAST.statements); });
     // Hoister 2 promotes a reused register's first assignment back into a declaration; fuse that
     // binding into its immediate consumer so register recycling does not leave `v = expr` steps.
     timeRewriter("Local Fusion 2", [&] { LocalFusion{shuffledAllocator}.Run(liftedAST.statements); });
@@ -1751,7 +1749,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     rewriteStage = "Naming";
     std::unordered_map<std::string, std::string> splitNames;
     timeRewriter("Redeclaration Splitter", [&] { splitNames = ScopeAwareRenamer::SplitRedeclaredRegisterNames(liftedAST.statements); });
-    timeRewriter("Loop Variable Renamer", [&] { LoopVariableRenamer{}.Run(liftedAST.statements); });
+    timeRewriter("Loop Variable Renamer", [&] { LoopVariableRenamer{&splitNames}.Run(liftedAST.statements); });
     timeRewriter("Name Inference", [&] {
         std::vector<ScopeAwareRenamer::Pass> passes;
         if (robloxProgram) {
@@ -1797,12 +1795,35 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("If-Expression Folder 2", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
     timeRewriter("Write-Only Local Eliminator", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("Bool Store Folder", [&] { BoolStoreFolder{}.Run(liftedAST.statements); });
-    const bool allowLoopFolding = (flags & DecompilerFlags::RerollLoops) == DecompilerFlags::RerollLoops;
+    // junk loops and dispatchers go from an obfuscated program whether or not its unrolled loops are wanted back
+    const bool allowLoopFolding = deepArms || (flags & DecompilerFlags::RerollLoops) == DecompilerFlags::RerollLoops;
     timeRewriter("Const Literal Folder", [&] { if (allowLoopFolding) ConstLiteralFolder{}.Run(liftedAST.statements); });
-    const bool deepArms = settings.deepDeadArms.value_or(controlFlowAnalyzer.Flattened() || (flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR);
+    // each takes away what keeps the others from telling junk
+    if (deepArms)
+        timeRewriter("Junk Removal", [&] {
+            DeadStoreEliminator::RetainUnreadTables(liftedAST.statements);
+            DeadStoreEliminator{}.Run(liftedAST.statements);
+            if (KnownLoopCleaner{true, false}.Run(liftedAST.statements))
+                DeadStoreEliminator{}.Run(liftedAST.statements);
+        });
     timeRewriter("Dead Arm Pruner", [&] { DeadArmPruner{deepArms, true}.Run(liftedAST.statements); });
-    timeRewriter("Known Loop Cleaner", [&] { if (allowLoopFolding) KnownLoopCleaner{true}.Run(liftedAST.statements); });
-    timeRewriter("Write-Only Local Eliminator 2", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
+    if (deepArms)
+        timeRewriter("Dead Store Eliminator", [&] { DeadStoreEliminator{}.Run(liftedAST.statements); });
+    bool ranLoops = false;
+    timeRewriter("Known Loop Cleaner", [&] { ranLoops = allowLoopFolding && KnownLoopCleaner{deepArms}.Run(liftedAST.statements); });
+    // a dispatcher run out leaves its states' junk in straight code
+    if (ranLoops && deepArms)
+        timeRewriter("Junk Removal 2", [&] {
+            DeadStoreEliminator{}.Run(liftedAST.statements);
+            DeadArmPruner{true, true}.Run(liftedAST.statements);
+            DeadStoreEliminator{}.Run(liftedAST.statements);
+        });
+    if (allowLoopFolding)
+        timeRewriter("State Machine Reducer", [&] { StateMachineReducer{}.Run(liftedAST.statements); });
+    if (controlFlowAnalyzer.Flattened())
+        timeRewriter("Exit Flag Folder", [&] { ExitFlagFolder{}.Run(liftedAST.statements); });
+    timeRewriter("Implied Test Folder", [&] { ImpliedTestFolder{deepArms}.Run(liftedAST.statements); });
+    timeRewriter("Write-Only Local Eliminator 2", [&] { WriteOnlyLocalEliminator{deepArms}.Run(liftedAST.statements); });
     timeRewriter("Dead Local Eliminator 2", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("While-True Repeat Rewriter 2", [&] { WhileTrueRepeatRewriter{}.Run(liftedAST.statements); });
     // kind names collide across register-reused locals, which the name-keyed folders and pruner above would merge
@@ -1852,18 +1873,19 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Leading Declaration Sink (late)", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
     timeRewriter("Library Idiom Folder", [&] { LibraryIdiomFolder{}.Run(liftedAST.statements); });
     if (deepArms) {
-        timeRewriter("Tandem Loop Folder", [&] { TandemLoopFolder{}.Run(liftedAST.statements); });
+        timeRewriter("Dead Store Eliminator 2", [&] { DeadStoreEliminator{}.Run(liftedAST.statements); });
+        timeRewriter("Known Loop Cleaner 2", [&] { KnownLoopCleaner{true}.Run(liftedAST.statements); });
         timeRewriter("Counter Loop Folder", [&] { CounterLoopFolder{}.Run(liftedAST.statements); });
     }
     timeRewriter("Loop Stride Folder", [&] { LoopStrideFolder{}.Run(liftedAST.statements); });
     timeRewriter("Loop Variable Write Folder", [&] { LoopVariableWriteFolder{}.Run(liftedAST.statements); });
     if ((flags & DecompilerFlags::RerollLoops) == DecompilerFlags::RerollLoops)
         timeRewriter("Loop Reroller", [&] { LoopReroller{}.Run(liftedAST.statements); });
-    timeRewriter("Known Loop Cleaner 2", [&] { if (allowLoopFolding) KnownLoopCleaner{true}.Run(liftedAST.statements); });
+    timeRewriter("Known Loop Cleaner 3", [&] { if (allowLoopFolding) KnownLoopCleaner{deepArms}.Run(liftedAST.statements); });
     timeRewriter("Deep Chain Splitter", [&] { DeepChainSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Long If-Chain Splitter", [&] { LongIfChainSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Long Condition Splitter", [&] { LongConditionSplitter{}.Run(liftedAST.statements); });
-    timeRewriter("Known Loop Cleaner 3", [&] { if (allowLoopFolding) KnownLoopCleaner{true}.Run(liftedAST.statements); });
+    timeRewriter("Known Loop Cleaner 4", [&] { if (allowLoopFolding) KnownLoopCleaner{deepArms}.Run(liftedAST.statements); });
     timeRewriter("If-Expression To Logical 2", [&] { if (allowLoopFolding) IfExpressionToLogical{}.Run(liftedAST.statements, true); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
@@ -1908,30 +1930,32 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     ConstLocalMarker{}.Run(liftedAST.statements);
     timeRewriter("Multiple Assignment Folder", [&] { MultipleAssignmentFolder{}.Run(liftedAST.statements); });
     timeRewriter("Commuted Number Guard", [&] { CommutedNumberGuard{}.Run(liftedAST.statements); });
-    // ConstantConditionFolder{}.Run(liftedAST.statements);
     const auto robloxPropagationEnd = std::chrono::steady_clock::now();
 
     runRewriterExtensions(Fission::RewriterPhase::Final);
     // an unread local left in place for its possible metamethod gets a note saying why
     if ((flags & DecompilerFlags::OmitFissionComments) == static_cast<DecompilerFlags>(0))
         DeadLocalEliminator{true}.Run(liftedAST.statements);
+    if (inlineSources)
+        InlineRegionMarker{inlineSources}.NoteRecovered(liftedAST.statements);
 
     RootNode root{liftedAST.statements};
+    const Fission::ScopeMap names{liftedAST.statements};
+    SingleResultCalls{names}.Run(liftedAST.statements);
+    const bool vanillaHost = dynamic_cast<Fission::RobloxClientDecoder *>(decoder) == nullptr;
 
     sourceGenerator.bOmitInformationalComments = (flags & DecompilerFlags::OmitFissionComments) == DecompilerFlags::OmitFissionComments;
-    sourceGenerator.vectorConstructor = dynamic_cast<Fission::RobloxClientDecoder *>(decoder) ? "Vector3.new" : "vector.create";
-    sourceGenerator.m_bUseMathHugeForInfinity = !StatementsDeclareName(liftedAST.statements, "math");
+    sourceGenerator.vectorConstructor = vanillaHost ? "vector.create" : "Vector3.new";
+    sourceGenerator.m_bUseMathHugeForInfinity = !LibraryMayChange(names, "math", vanillaHost);
     const auto sgenStart = std::chrono::steady_clock::now();
     auto generator = sourceGenerator.GenerateSource(&root);
     if (sourceGenerator.SawVectorConstant()) {
-        const std::string_view constructorRoot = std::string_view(sourceGenerator.vectorConstructor).substr(0, sourceGenerator.vectorConstructor.find('.'));
+        const std::string constructorRoot = sourceGenerator.vectorConstructor.substr(0, sourceGenerator.vectorConstructor.find('.'));
         // The alias protects against user code rebinding the constructor table. Under --no-comments the
         // benchmark host asked for a minimal chunk; when the table is untouched, use it directly so the
         // output recompiles to the same vector-constant loads as the reference.
-        const bool constructorIsBound =
-            StatementsDeclareName(liftedAST.statements, constructorRoot) || StatementsAssignName(liftedAST.statements, constructorRoot);
         const bool minimalChunk = (flags & DecompilerFlags::OmitFissionComments) == DecompilerFlags::OmitFissionComments;
-        if (constructorIsBound || !minimalChunk) {
+        if (!minimalChunk || LibraryMayChange(names, constructorRoot, vanillaHost)) {
             std::string alias = "__fissionVectorCtor";
             while (generator.find(alias) != std::string::npos)
                 alias += '_';
@@ -2012,7 +2036,13 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     }
 
     res.irOutput = std::move(formattedIR);
-    RequireParsableNesting(generator, sourceGenerator.dwDeepestIndentation);
+    if (auto fault = FindSourceFault(generator, sourceGenerator, names, targetBytecodeId == UINT32_MAX)) {
+        std::ranges::replace_if(fault->reason, [](const unsigned char c) { return c < 0x20 || c >= 0x7f; }, ' ');
+        m_debugNotes.Add(FissionDebugStage::Pipeline, "the generated source is wrong: {}", fault->reason);
+        generator.insert(0, std::format("-- Fission: {}\n", fault->reason));
+        attempt.faulty = !fault->tooLarge;
+        res.errorMessage = std::move(fault->reason);
+    }
     // a hot comment only counts ahead of the first token
     if (deserializedBytecode->lpMainFunction->flags & LPF_NATIVE_MODULE)
         generator.insert(0, "--!native\n");

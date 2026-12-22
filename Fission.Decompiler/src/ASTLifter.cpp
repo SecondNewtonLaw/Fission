@@ -5,6 +5,7 @@
 #include "ASTLifter.hpp"
 #include "ASTLifterShared.hpp"
 #include "FissionAllocator.hpp"
+#include "Analysis/ChunkFacts.hpp"
 #include "Analysis/CorrelatedReads.hpp"
 #include "LuauIdentifiers.hpp"
 
@@ -50,6 +51,7 @@ bool ASTLifter::ClassIsLocal(const SSARef &classRef) const {
 #include <functional>
 #include <map>
 #include <numeric>
+#include <ranges>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -462,37 +464,60 @@ static bool NamesStringConstant(const DeserializedFunction &proto, const std::st
     return false;
 }
 
+// Whether `name` means something else where the child is made than the variable it goes into.
+static bool TakenByAnother(const AnalyzedFunction &parent, const AnalyzedFunction &child, const LiftedOperand &destination, const std::string &name) {
+    if (!child.enclosingNames.contains(name))
+        return false;
+    auto around = child.enclosingNames;
+    const auto own = static_cast<uint8_t>(destination.value.reg);
+    around.versions = nullptr;
+    return around.contains(name) || std::ranges::any_of(parent.variableNames, [&](const auto &entry) {
+               return entry.second == name && entry.first.regIndex != own && child.enclosingNames.defined.test(entry.first.regIndex);
+           });
+}
+
+std::string ASTLifter::ClosureName(const LiftedOperand &destination, const DeserializedFunction &proto, const AnalyzedFunction &child) {
+    if (!proto.debugName && !m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty())
+        if (const auto local = m_currentFunction->variableNames.find({static_cast<uint8_t>(destination.value.reg), destination.ssaVersion});
+            local != m_currentFunction->variableNames.end() && !TakenByAnother(*m_currentFunction, child, destination, local->second) && !m_globalNames.contains(local->second))
+            return local->second;
+    return GetFunctionName(&proto);
+}
+
+// Whether a merge joins the value, or what in-place updates of its register (`f *= x`) make of it: they carry the same local on.
+static bool FeedsMerge(const AnalyzedFunction &function, const LiftedOperand &value) {
+    std::vector<LiftedOperand> pending{value};
+    boost::unordered_flat_set<int32_t> seen{value.ssaVersion};
+    while (!pending.empty()) {
+        const LiftedOperand current = pending.back();
+        pending.pop_back();
+        if (function.IsConsumedByPhi(current))
+            return true;
+        const auto users = function.users.find({static_cast<uint8_t>(current.value.reg), current.ssaVersion});
+        if (users == function.users.end())
+            continue;
+        for (const auto *user : users->second)
+            if (user->operation != LiftedOperation::PHI && !user->operands.empty() && user->operands[0].type == LiftedOperandType::Register &&
+                user->operands[0].value.reg == current.value.reg && SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write &&
+                seen.insert(user->operands[0].ssaVersion).second)
+                pending.push_back(user->operands[0]);
+    }
+    return false;
+}
+
 static std::string DisambiguateClosureName(
     AnalyzedFunction &parent, const AnalyzedFunction &child, const std::unordered_set<std::string> &globalNames, const LiftedOperand &destination,
     int32_t bytecodeId, bool createsBinding, std::string name
 ) {
-    const auto occupied = [&](const std::string &candidate) { return child.enclosingNames.contains(candidate) || globalNames.contains(candidate); };
+    const auto occupied = [&](const std::string &candidate) {
+        return globalNames.contains(candidate) || TakenByAnother(parent, child, destination, candidate);
+    };
     // A name a global also spells captures that global's reads in the emitted source wherever the local
     // is spelt, so it must be disambiguated even when the destination register keeps an earlier binding
     // (a reused register, not a fresh local). Only an upper-scope name needs this write to open a
     // binding: otherwise the emitted name still refers to that scope's variable, not a new local.
     const bool shadowsGlobal = globalNames.contains(name);
-    // in-place updates of the register (`f *= x`) carry the same local on into a merge
-    const auto reachesPhi = [&] {
-        LiftedOperand current = destination;
-        for (int depth = 0; depth < 64; ++depth) {
-            if (parent.IsConsumedByPhi(current))
-                return true;
-            const auto users = parent.users.find({static_cast<uint8_t>(current.value.reg), current.ssaVersion});
-            if (users == parent.users.end())
-                return false;
-            const auto rewrite = std::ranges::find_if(users->second, [&](const LiftedInstruction *user) {
-                return user->operation != LiftedOperation::PHI && !user->operands.empty() && user->operands[0].type == LiftedOperandType::Register &&
-                       user->operands[0].value.reg == current.value.reg && user->operands[0].ssaVersion != current.ssaVersion &&
-                       SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write;
-            });
-            if (rewrite == users->second.end())
-                return false;
-            current = (*rewrite)->operands[0];
-        }
-        return false;
-    };
-    if (!occupied(name) || (!shadowsGlobal && !createsBinding) || reachesPhi())
+    if (!occupied(name) || (!shadowsGlobal && !createsBinding) || FeedsMerge(parent, destination))
         return name;
 
     const std::string base = std::format("{}_{}", name, bytecodeId);
@@ -1152,9 +1177,23 @@ const ASTLifterFunctionState::OlderValues &ASTLifter::OlderValuesOf(uint8_t reg)
         if (seenBlocks.insert(there).second)
             older.blocks.emplace_back(position, there);
         if (there >= 0)
-            for (const uint32_t loop : m_loopsOfBlock[there])
+            for (const uint32_t loop : m_loopsOfBlock[there]) {
                 if (seenLoops.insert(loop).second)
                     older.loops.emplace_back(position, loop);
+                if (std::ranges::contains(older.outlived, loop))
+                    continue;
+                // a read laid out before the back edge sits on a path that leaves from inside the body
+                const int32_t last = std::get<1>(LoopSpanOf(loop));
+                if (std::ranges::any_of(users, [&](const LiftedInstruction *user) {
+                        const bool merge = user->operation == LiftedOperation::PHI;
+                        if (merge && !m_livePhis.contains(user))
+                            return false;
+                        const int32_t at = merge ? DefinitionBlock(user) : BlockOf(user);
+                        const auto *place = !merge ? user : at >= 0 ? m_currentFunction->basicBlocks[at].lpHead : nullptr;
+                        return at >= 0 && place && place->instructionIndex > last && !std::ranges::contains(m_loopsOfBlock[at], loop);
+                    }))
+                    older.outlived.push_back(loop);
+            }
     }
     if (!older.blocks.empty() && older.blocks.front().second >= 0) {
         const auto &nest = m_loopsOfBlock[older.blocks.front().second];
@@ -1196,11 +1235,26 @@ static AnalyzedFunction *FindChildFunction(AnalyzedFunction &current, uint32_t b
 // copy can live at the top of the chunk and be shared by every closure site of the decompilation.
 static thread_local std::unordered_map<uint32_t, std::string> t_lambdaImpl;
 static thread_local std::unordered_set<std::string> t_lambdaImplNames;
-static thread_local std::vector<std::shared_ptr<Statement>> t_lambdaImplDecls;
+static thread_local std::vector<std::pair<uint32_t, std::shared_ptr<Statement>>> t_lambdaImplDecls;
 // Set only for the retry after a closure-nesting refusal: sharing bodies rewrites every closure
 // emission, so ordinary programs keep the normal path.
 
 void SetForcedClosureLifting(bool enabled) { t_forcedLambdaLift = enabled; }
+
+void ASTLifter::SeedAnonymousNames(const std::string &bytecode, const std::vector<std::string> &strings) {
+    uint64_t hash = 0xcbf29ce484222325ull;
+    for (const char byte : bytecode)
+        hash = (hash ^ static_cast<uint8_t>(byte)) * 0x100000001b3ull;
+    m_chunkHash = static_cast<uint32_t>(hash ^ (hash >> 32));
+    m_anonymousUses.clear();
+    // a chunk may spell the name out itself
+    const auto taken = [&] {
+        const auto prefix = std::format("anon_{}_", m_chunkHash);
+        return std::ranges::any_of(strings, [&](const std::string &text) { return text.starts_with(prefix); });
+    };
+    while (taken())
+        ++m_chunkHash;
+}
 
 ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
     if (t_pendingChildLifts)
@@ -1278,12 +1332,12 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
 }
 
 std::vector<std::shared_ptr<Statement>> TakeHoistedClosureImpls() {
-    auto impls = std::move(t_lambdaImplDecls);
+    // a body names the bodies of the functions in it, which the compiler numbered first
+    std::ranges::sort(t_lambdaImplDecls, {}, &std::pair<uint32_t, std::shared_ptr<Statement>>::first);
+    std::vector<std::shared_ptr<Statement>> impls;
+    for (auto &impl : t_lambdaImplDecls | std::views::values)
+        impls.push_back(std::move(impl));
     t_lambdaImplDecls.clear();
-    // Callers are created before the callees they forward to. Emitting them in that order would make
-    // each reference resolve to a later local (i.e. a global at definition time), so declare the
-    // callees first.
-    std::reverse(impls.begin(), impls.end());
     return impls;
 }
 
@@ -1397,7 +1451,7 @@ bool ASTLifter::TryLambdaLiftClosure(
         auto implDecl = Fission::MakeShared<FunctionDeclarationNode>(implName, proto.numparams + 1, args, proto.isvararg, body, true);
         implDecl->bIsHoistedImpl = true;
         implDecl->bNative = (proto.flags & LPF_NATIVE_FUNCTION) != 0;
-        t_lambdaImplDecls.push_back(implDecl);
+        t_lambdaImplDecls.emplace_back(id, implDecl);
         t_lambdaImpl.emplace(id, implName);
     }
 
@@ -1597,10 +1651,10 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             specialized.insert(specialized.end(), batch.begin(), batch.end());
         }
     // A shared value tail is legitimately lifted more than once, and each copy deep-clones the
-    // tail's AST. In an irreducible CFG the copies nest, so the cost doubles per level; stop
-    // duplicating once the copies outweigh the function instead of exhausting memory.
+    // tail's AST. In an irreducible CFG the copies nest, so the cost doubles per level; refuse
+    // the function once they outweigh it instead of exhausting memory.
     m_clonedNodes = 0;
-    m_cloneNodeBudget = std::max<std::size_t>(2048, analyzedFunction.lpLiftedFunction->instructions.size() * 4);
+    m_cloneNodeBudget = std::max<std::size_t>(65536, analyzedFunction.lpLiftedFunction->instructions.size() * 8);
     struct CloneCountScope {
         std::size_t *m_previous;
         explicit CloneCountScope(std::size_t &count) : m_previous(g_cloneNodeCount) { g_cloneNodeCount = &count; }
@@ -1876,45 +1930,6 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         m_pinnedBindings.erase(ref);
         m_splitBindings.insert(ref);
         analyzedFunction.ssaOverrides.Set(ref, std::format("v{}_{}", ref.regIndex, ref.version));
-    }
-
-    // A shuffled allocator reuses one register for unrelated lifetimes; a live merge joins versions of
-    // one variable, so give each merge component its own binding instead of the base register's name.
-    // Components touching a parameter's entry value keep the parameter as the merged variable.
-    if (m_registersShuffled) {
-        boost::unordered_flat_map<SSARef, std::vector<SSARef>, std::hash<SSARef>> components;
-        const auto addRef = [&](std::vector<SSARef> &refs, const SSARef &ref) {
-            if (std::ranges::find(refs, ref) == refs.end())
-                refs.push_back(ref);
-        };
-        for (const auto &block : analyzedFunction.basicBlocks)
-            for (const auto &phi : block.phiNodes) {
-                if (!m_livePhis.contains(&phi) || phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register)
-                    continue;
-                const SSARef output{static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion};
-                const SSARef root = VariableOf(output);
-                auto &refs = components[root];
-                addRef(refs, root);
-                addRef(refs, output);
-                for (size_t k = 1; k < phi.operands.size(); ++k)
-                    if (phi.operands[k].type == LiftedOperandType::Register && phi.operands[k].ssaVersion >= 0)
-                        addRef(refs, SSARef{static_cast<uint8_t>(phi.operands[k].value.reg), phi.operands[k].ssaVersion});
-            }
-        for (const auto &[root, refs] : components) {
-            const int32_t parameters = analyzedFunction.lpLiftedFunction->lpDeserialized->numparams;
-            bool sharesEntryParameter = false, split = false, renamed = false;
-            for (const auto &member : refs) {
-                if (member.version == 0 && member.regIndex < parameters)
-                    sharesEntryParameter = true;
-                split = split || m_splitBindings.contains(member);
-                renamed = renamed || analyzedFunction.ssaOverrides.contains(member);
-            }
-            if (sharesEntryParameter || split || renamed)
-                continue;
-            const std::string name = std::format("v{}_{}", root.regIndex, root.version);
-            for (const auto &member : refs)
-                analyzedFunction.ssaOverrides.Emplace(member, name);
-        }
     }
 
     // pre-pass: a VAL/REF closure capture aliases an upvalue to its source local's name. Set that
@@ -2705,6 +2720,45 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             }
         }
 
+        // A shuffled allocator reuses one register for unrelated lifetimes; a live merge joins versions of
+        // one variable, so give each merge component its own binding instead of the base register's name.
+        // Components touching a parameter's entry value keep the parameter as the merged variable, those a closure captured its name.
+        if (m_registersShuffled) {
+            boost::unordered_flat_map<SSARef, std::vector<SSARef>, std::hash<SSARef>> components;
+            const auto addRef = [&](std::vector<SSARef> &refs, const SSARef &ref) {
+                if (std::ranges::find(refs, ref) == refs.end())
+                    refs.push_back(ref);
+            };
+            for (const auto &block : analyzedFunction.basicBlocks)
+                for (const auto &phi : block.phiNodes) {
+                    if (!m_livePhis.contains(&phi) || phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register)
+                        continue;
+                    const SSARef output{static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion};
+                    const SSARef root = VariableOf(output);
+                    auto &refs = components[root];
+                    addRef(refs, root);
+                    addRef(refs, output);
+                    for (size_t k = 1; k < phi.operands.size(); ++k)
+                        if (phi.operands[k].type == LiftedOperandType::Register && phi.operands[k].ssaVersion >= 0)
+                            addRef(refs, SSARef{static_cast<uint8_t>(phi.operands[k].value.reg), phi.operands[k].ssaVersion});
+                }
+            for (const auto &[root, refs] : components) {
+                const int32_t parameters = analyzedFunction.lpLiftedFunction->lpDeserialized->numparams;
+                bool sharesEntryParameter = false, split = false, renamed = false;
+                for (const auto &member : refs) {
+                    if (member.version == 0 && member.regIndex < parameters)
+                        sharesEntryParameter = true;
+                    split = split || m_splitBindings.contains(member);
+                    renamed = renamed || analyzedFunction.ssaOverrides.contains(member);
+                }
+                if (sharesEntryParameter || split || renamed)
+                    continue;
+                const std::string name = std::format("v{}_{}", root.regIndex, root.version);
+                for (const auto &member : refs)
+                    analyzedFunction.ssaOverrides.Emplace(member, name);
+            }
+        }
+
         // Debug locals name every value written inside their range. Lifted scopes are flatter than the source's, so a
         // local that overlaps a same-named local in another register (a shadow) keeps a distinct name.
         const auto &locals = analyzedFunction.lpLiftedFunction->lpDeserialized->locvars;
@@ -3484,7 +3538,7 @@ void ASTLifter::ExplainKeep(
 
 std::shared_ptr<Expression> ASTLifter::LiftCondition(const LiftedInstruction *inst) {
     if (!inst)
-        return Fission::MakeShared<BooleanLiteralNode>(false);
+        throw Fission::DecompilerError("a branch without a test has no condition");
 
     // The compiler canonicalizes `a > b` to LT(b, a), losing source operand order. When both
     // operands inline effectful defs, emitting them re-swapped changes evaluation (and first-error)
@@ -3561,79 +3615,11 @@ std::shared_ptr<Expression> ASTLifter::LiftCondition(const LiftedInstruction *in
         return LiftExpression(inst->operands[0]);
     case LiftedOperation::JUMPIFNOT:
         return Fission::MakeShared<UnaryExpressionNode>("not ", LiftExpression(inst->operands[0]));
-    case LiftedOperation::JUMPXEQK: {
-        if (inst->operands[2].type == LiftedOperandType::ImmediateConstant) {
-            auto kIdx = inst->operands[2].value.imm.k;
-            auto notFlag = inst->operands[3].value.imm.b;
-            std::shared_ptr<Expression> rhs;
-            const auto &k = ConstantAt(kIdx);
-            switch (k.kType) {
-            case LUA_TNIL:
-                rhs = Fission::MakeShared<NilLiteralNode>();
-                break;
-            case LUA_TBOOLEAN:
-                rhs = Fission::MakeShared<BooleanLiteralNode>(std::get<bool>(k.constantData));
-                break;
-            case LUA_TNUMBER:
-                rhs = Fission::MakeShared<NumberLiteralNode>(std::get<double>(k.constantData));
-                break;
-            case LUA_TSTRING:
-                rhs = Fission::MakeShared<StringLiteralNode>(std::get<std::string>(k.constantData));
-                break;
-            default:
-                rhs = Fission::MakeShared<NilLiteralNode>();
-                break;
-            }
-
-            if (notFlag)
-                return Fission::MakeShared<BinaryExpressionNode>("~=", LiftExpression(inst->operands[0]), rhs);
-
-            return Fission::MakeShared<BinaryExpressionNode>("==", LiftExpression(inst->operands[0]), rhs);
-        }
-        if (inst->operands[2].type == LiftedOperandType::ImmediateBool) {
-            auto bValue = inst->operands[2].value.imm.b;
-            auto notFlag = inst->operands[3].value.imm.b;
-            std::shared_ptr<Expression> rhs = Fission::MakeShared<BooleanLiteralNode>(bValue);
-            if (notFlag)
-                return Fission::MakeShared<BinaryExpressionNode>("~=", LiftExpression(inst->operands[0]), rhs);
-
-            return Fission::MakeShared<BinaryExpressionNode>("==", LiftExpression(inst->operands[0]), rhs);
-        }
-
-        if (inst->operands[2].type == LiftedOperandType::ImmediateNil) {
-            auto notFlag = inst->operands[3].value.imm.b;
-            std::shared_ptr<Expression> rhs = Fission::MakeShared<NilLiteralNode>();
-            if (notFlag)
-                return Fission::MakeShared<BinaryExpressionNode>("~=", LiftExpression(inst->operands[0]), rhs);
-
-            return Fission::MakeShared<BinaryExpressionNode>("==", LiftExpression(inst->operands[0]), rhs);
-        }
-        return Fission::MakeShared<BooleanLiteralNode>(false);
-    }
+    case LiftedOperation::JUMPXEQK:
+        return Fission::MakeShared<BinaryExpressionNode>(inst->operands[3].value.imm.b ? "~=" : "==", LiftExpression(inst->operands[0]), LiftExpression(inst->operands[2]));
     default:
-        return Fission::MakeShared<BooleanLiteralNode>(false);
+        throw Fission::DecompilerError(std::format("_{} {} is no branch with a condition", inst->instructionIndex, OperationToString(inst->operation)));
     }
-}
-std::optional<uint32_t> ASTLifter::DetectInfiniteWhileLatch(uint32_t headerId, uint32_t innerLatchId) {
-    if (headerId >= m_currentFunction->basicBlocks.size())
-        return std::nullopt;
-    const auto &header = m_currentFunction->basicBlocks[headerId];
-    for (uint32_t predId : header.predecessors) {
-        if (predId == headerId || predId == innerLatchId || predId >= m_currentFunction->basicBlocks.size())
-            continue;
-        const auto &pred = m_currentFunction->basicBlocks[predId];
-        // a predecessor edge already proves pred jumps to the header; an unconditional
-        // LoopLatch with a plain JUMP is the testless back-edge of an outer `while true`.
-        if (pred.bType != BlockType::LoopLatch || pred.bTerminator != BlockTerminator::Unconditional)
-            continue;
-        if (!pred.lpTail || pred.lpTail->operation != LiftedOperation::JUMP)
-            continue;
-        // a back-edge only the body reaches is another latch of this loop, not an enclosing one
-        if (header.loopExit && !CanReach(*header.loopExit, predId, headerId, {headerId}))
-            continue;
-        return predId;
-    }
-    return std::nullopt;
 }
 
 // FORxLOOP exits through its forward successor; the other edge returns to the loop header or body.
@@ -3707,15 +3693,465 @@ static uint32_t ResolveLoopExitFromLatch(const std::vector<BasicBlock> &blocks, 
     return firstNonHeader;
 }
 
+uint32_t ASTLifter::LoopToOpen(uint32_t blockId) const {
+    const auto &table = m_currentFunction->loopTable;
+    uint32_t outermost = Fission::LoopTable::kNone;
+    for (uint32_t at = table.LoopOf(blockId); at != Fission::LoopTable::kNone && table.loops[at].header == blockId && !std::ranges::contains(m_openLoops, at);
+         at = table.loops[at].parent.value_or(Fission::LoopTable::kNone))
+        outermost = at;
+    return outermost;
+}
+
+bool ASTLifter::Branches(uint32_t blockId) const {
+    const auto &block = m_currentFunction->basicBlocks[blockId];
+    if (block.bTerminator != BlockTerminator::Conditional || !block.ifStatementTrue || !block.ifStatementFalse)
+        return false;
+    const auto &loops = m_currentFunction->loopTable.loops;
+    return block.bType == BlockType::IfHeader ||
+           (std::ranges::any_of(m_openLoops, [&](uint32_t loop) { return loops[loop].header == blockId && !loops[loop].IsCounted(); }) &&
+            std::ranges::none_of(m_openLoops, [&](uint32_t loop) {
+                return loops[loop].kind == Fission::LoopInfo::Kind::Repeat && std::ranges::contains(loops[loop].tests, blockId);
+            }));
+}
+
+bool ASTLifter::IsNameTaken(const std::string &name) const {
+    const auto named = [&](const auto &names) { return std::ranges::any_of(names, [&](const auto &item) { return item.second == name; }); };
+    const auto &deserialized = *m_currentFunction->lpLiftedFunction->lpDeserialized;
+    return m_currentFunction->enclosingNames.contains(name) || named(m_currentFunction->variableNames) || m_currentFunction->ssaOverrides.Holds(name) ||
+           named(m_currentFunction->globalRegNames) || named(m_currentFunction->upvalueNames) ||
+           std::ranges::any_of(deserialized.locvars, [&](const auto &local) { return local.varname == name; }) ||
+           std::ranges::any_of(deserialized.constants, [&](const auto &constant) {
+               return constant.kType == LUA_TSTRING && std::get<std::string>(constant.constantData) == name;
+           });
+}
+
+bool ASTLifter::LeaveSeveralLoops(uint32_t to, std::vector<std::shared_ptr<Statement>> &nodes) {
+    const auto &table = m_currentFunction->loopTable;
+    if (m_openLoops.size() < 2 || table.Contains(m_openLoops.back(), to))
+        return false;
+    for (size_t level = m_openLoops.size() - 1; level-- > 0;) {
+        const uint32_t around = m_openLoops[level];
+        const bool leaves = table.loops[around].follow == to;
+        if (!leaves && to != table.loops[around].header && table.RoleOf(around, to) != Fission::EdgeRole::Continue)
+            continue;
+        auto leave = std::ranges::find_if(m_leaves, [&](const LoopLeave &known) { return known.target == to && known.level == level; });
+        if (leave == m_leaves.end()) {
+            std::string flag = std::format("__fission_leave_{}", to);
+            for (int suffix = 2; IsNameTaken(flag); ++suffix)
+                flag = std::format("__fission_leave_{}_{}", to, suffix);
+            leave = m_leaves.insert(leave, LoopLeave{to, level, !leaves, std::move(flag)});
+        }
+        nodes.push_back(Fission::MakeShared<AssignmentStatementNode>(
+            Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(leave->flag)), Fission::MakeShared<BooleanLiteralNode>(true)
+        ));
+        nodes.push_back(Fission::MakeShared<BreakStatementNode>());
+        return true;
+    }
+    return false;
+}
+
+void ASTLifter::DeclareSharedCells(uint32_t loop, std::vector<std::shared_ptr<Statement>> &nodes) {
+    const auto &blocks = m_currentFunction->basicBlocks;
+    const auto &info = m_currentFunction->loopTable.loops[loop];
+    if ((m_referenceCaptureStarts.empty() && m_valueCapturedValues.empty()) || !blocks[info.latch].lpTail)
+        return;
+    int32_t loopEnd = blocks[info.latch].lpTail->instructionIndex;
+    // a repeat's back edge follows its `until` test; the close before that jump sits in a block of NOPs
+    if (info.follow && blocks[*info.follow].lpHead)
+        loopEnd = std::max(loopEnd, blocks[*info.follow].lpHead->instructionIndex - 1);
+    const auto &closes = m_currentFunction->lpLiftedFunction->upvalueCloses;
+    const auto members = NaturalLoopBlocks(blocks, info.header, info.latch);
+    // a value the loop leaves behind for a closure made after it
+    const auto outlives = [&](const SSARef &value) {
+        const auto users = m_currentFunction->users.find(value);
+        return m_valueCapturedValues.contains(value) && users != m_currentFunction->users.end() &&
+               std::ranges::none_of(users->second, [&](const LiftedInstruction *user) { return members.contains(static_cast<uint32_t>(BlockOf(user))); });
+    };
+    for (const uint32_t id : members) {
+        const auto &member = blocks[id];
+        if (!member.lpHead || !member.lpTail)
+            continue;
+        for (const auto *inst = member.lpHead; inst <= member.lpTail; ++inst) {
+            if (inst->operands.empty() || inst->operands[0].type != LiftedOperandType::Register)
+                continue;
+            const auto &target = inst->operands[0];
+            const SSARef targetRef{static_cast<uint8_t>(target.value.reg), target.ssaVersion};
+            const bool leftBehind = outlives(targetRef);
+            if (!leftBehind && !m_referenceCaptureStarts.contains(targetRef))
+                continue;
+            // a local of the register in a closed scope is not the one this write opens
+            if (m_definedRegisters.contains(target.value.reg) &&
+                (!m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() || OlderLocalEncloses(targetRef, static_cast<int32_t>(id))))
+                continue;
+            // a comparison or store reads its first operand; only a definition opens the cell here
+            if (const auto defs = m_defsByInstruction.find(inst); defs == m_defsByInstruction.end() || !std::ranges::contains(defs->second, targetRef))
+                continue;
+            if (!leftBehind && std::ranges::any_of(closes, [&](const auto &close) {
+                    return close.first > inst->instructionIndex && close.first <= loopEnd && close.second <= target.value.reg;
+                }))
+                continue;
+            nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(
+                Fission::MakeShared<Identifier>(m_currentFunction->GetVarName(target.value.reg, target.ssaVersion))
+            ));
+            m_definedRegisters.insert(target.value.reg);
+            m_hoistedRegisters.insert(target.value.reg);
+        }
+    }
+}
+
+std::shared_ptr<Expression> ASTLifter::LiftLoopTests(const Fission::LoopCondition &condition, std::pair<size_t, bool> part) {
+    using Term = Fission::LoopCondition::Term;
+    const auto &blocks = m_currentFunction->basicBlocks;
+    const auto &terms = condition.terms;
+    std::function<std::shared_ptr<Expression>(std::pair<size_t, bool>)> render = [&](std::pair<size_t, bool> part) -> std::shared_ptr<Expression> {
+        Fission::CheckDecompileDeadline();
+        const auto [index, negate] = part;
+        const auto &term = terms[index];
+        const auto side = [&](size_t at) { return render({term.parts[at].first, term.parts[at].second != negate}); };
+        if (term.kind == Term::Kind::Test) {
+            auto test = LiftCondition(blocks[term.block].lpTail);
+            return negate ? InvertCondition(test) : test;
+        }
+        if (term.kind == Term::Kind::Choice) {
+            auto test = render(term.parts[0]);
+            auto yes = side(1);
+            return Fission::MakeShared<IfExpressionNode>(test, yes, side(2));
+        }
+        auto left = side(0);
+        return Fission::MakeShared<BinaryExpressionNode>((term.kind == Term::Kind::And) != negate ? "and" : "or", left, side(1));
+    };
+    return render(part);
+}
+
+std::shared_ptr<Expression> ASTLifter::SettleLoopTests(
+    const Fission::LoopCondition &condition, const boost::unordered_flat_map<uint32_t, std::vector<std::shared_ptr<Statement>>> &between,
+    std::vector<std::shared_ptr<Statement>> &body
+) {
+    using Term = Fission::LoopCondition::Term;
+    using Part = std::pair<size_t, bool>;
+    const auto &terms = condition.terms;
+    // a term comes after its parts
+    std::vector<char> runsCode;
+    for (const auto &term : terms)
+        runsCode.push_back(
+            term.kind == Term::Kind::Test ? between.contains(term.block)
+                                          : std::ranges::any_of(term.parts, [&](const Part &part) { return runsCode[part.first] != 0; })
+        );
+    std::function<std::shared_ptr<Expression>(Part, std::vector<std::shared_ptr<Statement>> &)> settle =
+        [&](Part part, std::vector<std::shared_ptr<Statement>> &into) -> std::shared_ptr<Expression> {
+        Fission::CheckDecompileDeadline();
+        const auto &term = terms[part.first];
+        const auto side = [&](size_t at) { return Part{term.parts[at].first, term.parts[at].second != part.second}; };
+        if (term.kind == Term::Kind::Test) {
+            if (const auto code = between.find(term.block); code != between.end())
+                into.insert(into.end(), code->second.begin(), code->second.end());
+            return LiftLoopTests(condition, part);
+        }
+        if (!runsCode[part.first])
+            return LiftLoopTests(condition, part);
+        const bool choice = term.kind == Term::Kind::Choice, both = (term.kind == Term::Kind::And) != part.second;
+        auto first = settle(choice ? term.parts[0] : side(0), into);
+        if (!choice && !runsCode[term.parts[1].first])
+            return Fission::MakeShared<BinaryExpressionNode>(both ? "and" : "or", first, LiftLoopTests(condition, side(1)));
+        std::string name = std::format("__fission_done_{}", part.first);
+        for (int suffix = 2; IsNameTaken(name); ++suffix)
+            name = std::format("__fission_done_{}_{}", part.first, suffix);
+        const auto done = [&] { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name)); };
+        const auto arm = [&](size_t at) {
+            std::vector<std::shared_ptr<Statement>> statements;
+            auto value = settle(side(at), statements);
+            statements.push_back(Fission::MakeShared<AssignmentStatementNode>(done(), value));
+            return CreateBlock(statements);
+        };
+        into.push_back(Fission::MakeShared<VariableDeclarationNode>(done(), choice ? nullptr : first));
+        auto branch = Fission::MakeShared<IfStatementNode>();
+        branch->condition = choice ? first : both ? std::shared_ptr<Expression>(done()) : InvertCondition(done());
+        branch->thenBranch = arm(1);
+        if (choice)
+            branch->elseBranch = arm(2);
+        into.push_back(branch);
+        return done();
+    };
+
+    // any of these ends the loop, so what stands ahead of code is a `break`
+    std::vector<Part> ends, pending{condition.whole};
+    while (!pending.empty()) {
+        const Part part = pending.back();
+        pending.pop_back();
+        const auto &term = terms[part.first];
+        if ((term.kind == Term::Kind::And || term.kind == Term::Kind::Or) && (term.kind == Term::Kind::And) == part.second)
+            for (const size_t at : {1, 0})
+                pending.emplace_back(term.parts[at].first, term.parts[at].second != part.second);
+        else
+            ends.push_back(part);
+    }
+    std::shared_ptr<Expression> any;
+    for (const Part &part : ends) {
+        if (any && runsCode[part.first]) {
+            auto leave = Fission::MakeShared<IfStatementNode>();
+            leave->condition = std::exchange(any, nullptr);
+            leave->thenBranch = CreateBlock({Fission::MakeShared<BreakStatementNode>()});
+            body.push_back(leave);
+        }
+        auto test = settle(part, body);
+        any = any ? Fission::MakeShared<BinaryExpressionNode>("or", any, test) : test;
+    }
+    return any;
+}
+
+std::vector<std::string> ASTLifter::ShareUntilValues(const Fission::LoopInfo &loop, std::vector<std::pair<uint8_t, bool>> &registers) {
+    std::vector<std::string> shared;
+    const auto &blocks = m_currentFunction->basicBlocks;
+    for (const auto &phi : blocks[loop.continueAt].phiNodes) {
+        if (phi.operands.size() < 3 || phi.operands[0].type != LiftedOperandType::Register || !m_livePhis.contains(&phi) ||
+            std::ranges::any_of(phi.operands, [&](const LiftedOperand &version) {
+                const SSARef ref{static_cast<uint8_t>(version.value.reg), version.ssaVersion};
+                return version.type == LiftedOperandType::Register && (m_valueCapturedValues.contains(ref) || m_referenceCapturedValues.contains(ref));
+            }))
+            continue;
+        const uint8_t reg = static_cast<uint8_t>(phi.operands[0].value.reg);
+        const auto users = m_currentFunction->users.find(SSARef{reg, phi.operands[0].ssaVersion});
+        if (users == m_currentFunction->users.end() || users->second.empty() || m_currentFunction->IsConsumedByPhi(phi.operands[0]) ||
+            !std::ranges::all_of(users->second, [&](const LiftedInstruction *user) {
+                return m_deferToConditionInline.contains(user) || std::ranges::any_of(loop.tests, [&](uint32_t id) { return blocks[id].lpTail == user; });
+            }))
+            continue;
+        const bool armsInBody = std::all_of(phi.operands.begin() + 1, phi.operands.end(), [&](const LiftedOperand &input) {
+            const auto *definition = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr;
+            const int32_t at = definition ? DefinitionBlock(definition) : -1;
+            return at >= 0 && at != static_cast<int32_t>(loop.continueAt) && BlockDominates(static_cast<int32_t>(loop.header), at);
+        });
+        if (!armsInBody)
+            continue;
+        const std::string name = m_currentFunction->GetVarName(reg, phi.operands[0].ssaVersion);
+        for (size_t k = 1; k < phi.operands.size(); ++k)
+            m_currentFunction->SetVariableName(reg, phi.operands[k].ssaVersion, name);
+        shared.push_back(name);
+        // only the test reads the merge, so an older local in the register is dead here
+        registers.emplace_back(reg, m_definedRegisters.erase(reg) != 0);
+    }
+    return shared;
+}
+
+// Turns the arms' declarations of `name` into assignments; whether there were any.
+static bool AssignInstead(std::vector<std::shared_ptr<Statement>> &statements, const std::string &name) {
+    bool found = false;
+    for (auto it = statements.begin(); it != statements.end();) {
+        const auto declaration = NodeCast<VariableDeclarationNode>(*it);
+        const auto target = declaration ? NodeCast<IdentifierExpressionNode>(declaration->identifier) : nullptr;
+        if (target && target->identifier && target->identifier->name == name) {
+            found = true;
+            if (!declaration->value) {
+                it = statements.erase(it);
+                continue;
+            }
+            *it = Fission::MakeShared<AssignmentStatementNode>(declaration->identifier, declaration->value);
+        } else if (const auto expression = NodeCast<ExpressionStatementNode>(*it)) {
+            const auto single = [&](const std::vector<std::shared_ptr<Expression>> &rets) {
+                const auto ret = rets.size() == 1 ? NodeCast<IdentifierExpressionNode>(rets[0]) : nullptr;
+                return ret && ret->identifier && ret->identifier->name == name;
+            };
+            if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration && single(call->rets))
+                call->bIsLocalDeclaration = false, found = true;
+            else if (const auto method = NodeCast<NameCallExpressionNode>(expression->expression);
+                     method && method->bIsLocalDeclaration && single(method->rets))
+                method->bIsLocalDeclaration = false, found = true;
+        } else if (const auto branch = NodeCast<IfStatementNode>(*it)) {
+            if (branch->thenBranch)
+                found |= AssignInstead(branch->thenBranch->body, name);
+            if (branch->elseBranch)
+                found |= AssignInstead(branch->elseBranch->body, name);
+        } else if (const auto nested = NodeCast<BlockStatementNode>(*it)) {
+            found |= AssignInstead(nested->body, name);
+        }
+        ++it;
+    }
+    return found;
+}
+
+ControlFlowTask ASTLifter::LiftLoop(uint32_t index, boost::unordered_flat_set<uint32_t> &visited) {
+    using Kind = Fission::LoopInfo::Kind;
+    const auto &blocks = m_currentFunction->basicBlocks;
+    auto loop = m_currentFunction->loopTable.loops[index];
+    const auto condition = loop.tests.empty() ? std::nullopt : Fission::FoldLoopTests(blocks, loop);
+    if (!loop.tests.empty() && !condition)
+        throw Fission::DecompilerError(std::format("the tests of the loop at B{} are no one condition", loop.header));
+    const auto keepsValue = [&](uint32_t id) {
+        return std::any_of(blocks[id].lpHead, blocks[id].lpTail, [&](const LiftedInstruction &instruction) {
+            const bool closure = instruction.operation == LiftedOperation::NEWCLOSURE || instruction.operation == LiftedOperation::DUPCLOSURE;
+            return instruction.operation != LiftedOperation::NOP && instruction.operation != LiftedOperation::CAPTURE && !IsFastCall(instruction.operation) &&
+                   !ShouldInline(&instruction) && (closure || !m_deferToConditionInline.contains(&instruction));
+        });
+    };
+    // a later test that keeps a value in a local cannot stand in a condition; as code of the body it can
+    if (loop.kind == Kind::While && std::ranges::any_of(loop.tests, [&](uint32_t id) { return id != loop.header && keepsValue(id); })) {
+        loop.kind = Kind::Endless;
+        loop.tests.clear();
+    }
+    std::vector<std::shared_ptr<Statement>> nodes, body;
+    const auto append = [](std::vector<std::shared_ptr<Statement>> &to, const std::vector<std::shared_ptr<Statement>> &from) {
+        to.insert(to.end(), from.begin(), from.end());
+    };
+
+    DeclareSharedCells(index, nodes);
+    m_openLoops.push_back(index);
+    m_loopExitStack.push_back(loop.follow.value_or(InvalidBlockId));
+    visited.insert(loop.tests.begin(), loop.tests.end());
+    visited.insert(loop.latch);
+
+    const auto outerDeferred = std::exchange(m_deferToConditionInline, {});
+    for (const uint32_t id : loop.kind == Kind::Repeat ? loop.tests : std::vector<uint32_t>{}) {
+        std::vector<std::pair<LiftedOperand, const LiftedInstruction *>> pending;
+        for (const auto &operand : blocks[id].lpTail->operands)
+            pending.emplace_back(operand, blocks[id].lpTail);
+        while (!pending.empty()) {
+            const auto [operand, reader] = pending.back();
+            pending.pop_back();
+            const auto *definition = operand.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(operand) : nullptr;
+            if (definition && BlockOf(definition) == static_cast<int>(id))
+                DeferIntoCondition(*definition, {static_cast<uint8_t>(operand.value.reg), operand.ssaVersion}, reader, pending);
+        }
+    }
+    // then the tests run on from the body, which no `continue` can get to
+    if (loop.kind == Kind::Repeat && std::ranges::any_of(loop.tests, [&](uint32_t id) { return id != loop.continueAt && keepsValue(id); }))
+        loop.joinsAtTest = m_currentFunction->loopTable.loops[index].joinsAtTest = true;
+    // what the first test's block runs ahead of the test, and what others run ahead of theirs
+    const auto liftTests = [&](uint32_t entry, boost::unordered_flat_map<uint32_t, std::vector<std::shared_ptr<Statement>>> &between) {
+        auto ahead = LiftBlockInstructions(blocks[entry]);
+        for (const uint32_t id : loop.tests)
+            if (id != entry)
+                for (auto &statement : LiftBlockInstructions(blocks[id]))
+                    (statement->nodeKind == ASTNodeKind::Comment ? ahead : between[id]).push_back(std::move(statement));
+        return ahead;
+    };
+
+    if (loop.kind == Kind::Repeat) {
+        std::vector<std::pair<uint8_t, bool>> sharedRegisters;
+        const auto sharedNames = ShareUntilValues(loop, sharedRegisters);
+        if (loop.continueAt != loop.header) {
+            m_enteredHeader = loop.header;
+            body = co_await LiftControlFlow(loop.header, loop.continueAt, visited);
+        }
+        // the test reads locals the body ends with; past an arm that left the loop they belong to the body itself
+        while (!body.empty()) {
+            const auto branch = NodeCast<IfStatementNode>(body.back());
+            const auto leaves = [](const std::shared_ptr<BlockStatementNode> &arm) {
+                return !arm->body.empty() &&
+                       (arm->body.back()->nodeKind == ASTNodeKind::BreakStatement || arm->body.back()->nodeKind == ASTNodeKind::ReturnExpression);
+            };
+            if (!branch || !branch->thenBranch || !branch->elseBranch)
+                break;
+            if (!leaves(branch->thenBranch) && leaves(branch->elseBranch)) {
+                branch->condition = InvertCondition(branch->condition);
+                std::swap(branch->thenBranch, branch->elseBranch);
+            }
+            if (!leaves(branch->thenBranch))
+                break;
+            append(body, std::exchange(branch->elseBranch, nullptr)->body);
+        }
+        boost::unordered_flat_map<uint32_t, std::vector<std::shared_ptr<Statement>>> between;
+        append(body, liftTests(loop.continueAt, between));
+        if (!between.empty() && !loop.joinsAtTest)
+            throw Fission::DecompilerError(std::format("B{} runs code between the tests of a loop", between.begin()->first));
+        auto repeatNode = Fission::MakeShared<RepeatStatementNode>();
+        repeatNode->condition = between.empty() ? LiftLoopTests(*condition, condition->whole) : SettleLoopTests(*condition, between, body);
+        for (const auto &[reg, wasDefined] : sharedRegisters)
+            if (wasDefined)
+                m_definedRegisters.insert(reg);
+            else
+                m_definedRegisters.erase(reg);
+        for (const auto &name : sharedNames)
+            if (AssignInstead(body, name))
+                body.insert(body.begin(), Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(name)));
+        repeatNode->body = CreateBlock(body);
+        nodes.push_back(repeatNode);
+    } else {
+        auto whileNode = Fission::MakeShared<WhileStatementNode>();
+        whileNode->condition = Fission::MakeShared<BooleanLiteralNode>(true);
+        if (loop.kind == Kind::While) {
+            boost::unordered_flat_map<uint32_t, std::vector<std::shared_ptr<Statement>>> between;
+            body = liftTests(loop.header, between);
+            if (!between.empty())
+                throw Fission::DecompilerError(std::format("B{} runs code between the tests of a loop", between.begin()->first));
+            auto goesOn = LiftLoopTests(*condition, condition->whole);
+            // what the header runs ahead of its test has to run on every pass
+            if (body.empty()) {
+                whileNode->condition = goesOn;
+            } else {
+                auto leave = Fission::MakeShared<IfStatementNode>();
+                leave->condition = InvertCondition(goesOn);
+                leave->thenBranch = CreateBlock({Fission::MakeShared<BreakStatementNode>()});
+                body.push_back(leave);
+            }
+            append(body, co_await LiftControlFlow(condition->body, loop.latch, visited));
+        } else if (loop.latch != loop.header) {
+            if (loop.follow)
+                // a value first written by the loop's break arms is read after it: declare it ahead of the loop
+                for (const auto &phi : blocks[*loop.follow].phiNodes) {
+                    if (phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register || m_definedRegisters.contains(phi.operands[0].value.reg) ||
+                        !std::all_of(phi.operands.begin() + 1, phi.operands.end(), [&](const LiftedOperand &input) {
+                            const auto *definition = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr;
+                            return definition && BlockDominates(static_cast<int32_t>(loop.header), BlockOf(definition));
+                        }))
+                        continue;
+                    nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(
+                        Fission::MakeShared<Identifier>(m_currentFunction->GetVarName(phi.operands[0].value.reg, phi.operands[0].ssaVersion))
+                    ));
+                    m_definedRegisters.insert(phi.operands[0].value.reg);
+                    m_hoistedRegisters.insert(phi.operands[0].value.reg);
+                }
+            m_enteredHeader = loop.header;
+            body = co_await LiftControlFlow(loop.header, loop.latch, visited);
+        }
+        append(body, LiftBlockInstructions(blocks[loop.latch]));
+        whileNode->body = CreateBlock(body);
+        nodes.push_back(whileNode);
+    }
+
+    m_deferToConditionInline = outerDeferred;
+    m_loopExitStack.pop_back();
+    m_openLoops.pop_back();
+    co_return nodes;
+}
+
 ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t stopBlockId, boost::unordered_flat_set<uint32_t> &visited) {
     std::vector<std::shared_ptr<Statement>> nodes;
-    const auto markEarlyForExit = [&](uint32_t target) {
+    const auto markEarlyForExitIn = [&](std::vector<std::shared_ptr<Statement>> &into, uint32_t target) {
         for (auto it = m_earlyForExits.rbegin(); it != m_earlyForExits.rend(); ++it)
             if (it->first == target && !it->second.empty()) {
                 auto name = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(it->second));
-                nodes.push_back(Fission::MakeShared<AssignmentStatementNode>(name, Fission::MakeShared<BooleanLiteralNode>(true)));
+                into.push_back(Fission::MakeShared<AssignmentStatementNode>(name, Fission::MakeShared<BooleanLiteralNode>(true)));
                 break;
             }
+    };
+    const auto markEarlyForExit = [&](uint32_t target) { markEarlyForExitIn(nodes, target); };
+    // ends each way out through several loops at the loop just closed, whose nodes begin at `start`
+    const auto closeLoop = [&](size_t start) {
+        const size_t level = m_openLoops.size();
+        std::erase_if(m_leaves, [&](const LoopLeave &leave) {
+            const auto flag = [&] { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(leave.flag)); };
+            const bool here = leave.level + 1 == level;
+            std::vector<std::shared_ptr<Statement>> way;
+            if (here && leave.continues) {
+                if (leave.target != m_currentFunction->loopTable.loops[m_openLoops.back()].header)
+                    way.push_back(LatchCopy(leave.target));
+                way.push_back(Fission::MakeShared<ContinueStatementNode>());
+            } else {
+                if (here)
+                    markEarlyForExitIn(way, leave.target);
+                way.push_back(Fission::MakeShared<BreakStatementNode>());
+            }
+            auto guard = Fission::MakeShared<IfStatementNode>();
+            guard->condition = flag();
+            guard->thenBranch = CreateBlock(way);
+            nodes.push_back(guard);
+            if (here)
+                nodes.insert(
+                    nodes.begin() + static_cast<std::ptrdiff_t>(start),
+                    Fission::MakeShared<VariableDeclarationNode>(flag(), Fission::MakeShared<BooleanLiteralNode>(false))
+                );
+            return here;
+        });
     };
 
     const auto breaksToNaturalExit = [&](uint32_t id) {
@@ -3730,6 +4166,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
     // true only for the first block of this call (the branch/region entry). A visited block met here is
     // a shared branch arm; met later in the linear walk it is a genuine convergence that must stop.
     bool atEntryBlock = true;
+    // the walk starts a pass of the innermost open loop
+    bool entering = std::exchange(m_enteredHeader, InvalidBlockId) == currentBlockId;
     // blocks this walk has lifted; a visited block outside it was lifted by another arm
     boost::unordered_flat_set<uint32_t> walked;
     const auto blockHasEffect = [&](uint32_t id) {
@@ -3740,8 +4178,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
         const auto &candidate = m_currentFunction->basicBlocks[id];
         bool effect = false;
         for (const LiftedInstruction *instruction = candidate.lpHead; instruction && instruction <= candidate.lpTail; ++instruction)
-            if (CanOperationRaise(instruction->operation) || instruction->operation == LiftedOperation::CALL ||
-                instruction->operation == LiftedOperation::CALLFB || StaysAsStatement(instruction)) {
+            // the block's own test renders as the condition, and a store into a fresh table as its member
+            if ((instruction != candidate.lpTail || candidate.successors.size() < 2) &&
+                (StaysAsStatement(instruction) ||
+                 (CanOperationRaise(instruction->operation) && instruction->operation != LiftedOperation::SETTABLE &&
+                  instruction->operation != LiftedOperation::SETTABLEKS && instruction->operation != LiftedOperation::SETTABLEN))) {
                 effect = true;
                 break;
             }
@@ -3754,80 +4195,10 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                    return instruction.operation == LiftedOperation::RETURN || instruction.operation == LiftedOperation::NOP;
                });
     };
-    const auto reachesContinuationOrReturns = [&](uint32_t start, uint32_t continuation) {
-        // the walk only climbs block ids, so a continuation below the start is never reached
-        if (continuation < start)
-            return false;
-        const auto &blocks = m_currentFunction->basicBlocks;
-        boost::unordered_flat_set<uint32_t> seen;
-        std::vector<uint32_t> pending{start};
-        bool reachesContinuation = false;
-        bool reachesReturn = false;
-        while (!pending.empty()) {
-            const uint32_t id = pending.back();
-            pending.pop_back();
-            if (id == continuation) {
-                reachesContinuation = true;
-                continue;
-            }
-            if (!m_loopExitStack.empty() && id == m_loopExitStack.back()) {
-                reachesReturn = true;
-                continue;
-            }
-            if (id >= blocks.size())
-                return false;
-            if (!seen.insert(id).second)
-                continue;
-            const auto &candidate = blocks[id];
-            if (candidate.successors.empty()) {
-                if (candidate.bType != BlockType::Return || candidate.bTerminator != BlockTerminator::Return)
-                    return false;
-                reachesReturn = true;
-                continue;
-            }
-            for (const uint32_t successor : candidate.successors) {
-                if (successor >= blocks.size())
-                    return false;
-                if (successor <= id)
-                    return false;
-                pending.push_back(successor);
-            }
-        }
-        return reachesContinuation && reachesReturn;
-    };
-
     // the innermost loop's latch is the one exiting to the innermost loop exit
     const auto isInnermostLatch = [&](uint32_t id) { return IsInnermostLoopLatch(id); };
 
     std::shared_ptr<BlockLift> previousLift;
-
-    // A shared block can be an outer loop's latch and still lie on an inner loop body's path. In
-    // that context it must lift as the conditional branch it is, not as an early continue/break.
-    const auto isForeignForBodyLatch = [&](uint32_t current, uint32_t stop) {
-        if (stop == InvalidBlockId || current >= m_currentFunction->basicBlocks.size() || stop >= m_currentFunction->basicBlocks.size())
-            return false;
-        const auto &currentBlock = m_currentFunction->basicBlocks[current];
-        const auto &stopBlock = m_currentFunction->basicBlocks[stop];
-        if (currentBlock.bType != BlockType::LoopLatch)
-            return false;
-        const bool stopIsForLatch =
-            stopBlock.lpTail && (stopBlock.lpTail->operation == LiftedOperation::FORNLOOP || stopBlock.lpTail->operation == LiftedOperation::FORGLOOP);
-        // A raw back-edge latch may have no recorded header; it is still foreign to this for body.
-        const bool differentLoop = !currentBlock.loopHeader || !stopBlock.loopHeader || *currentBlock.loopHeader != *stopBlock.loopHeader;
-        return stopIsForLatch && differentLoop && currentBlock.ifStatementTrue.has_value() && currentBlock.ifStatementFalse.has_value();
-    };
-
-    struct BlockTypeOverride {
-        ASTLifterFunctionState &state;
-        BasicBlock *block;
-        BlockType type;
-        uint32_t flags;
-        ~BlockTypeOverride() {
-            block->bType = type;
-            block->dwBlockFlags = flags;
-            ++state.m_cfGraphEpoch;
-        }
-    };
 
     // iterative tail-traversal: recursing the linear `after` continuation overflows the stack on long
     // `if .. return end; ...` chains. branch/loop bodies still recurse (bounded by nesting depth).
@@ -3964,16 +4335,26 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
         }
 
         // don't mark visited; exit is still lifted once after the loop.
-        if (!m_loopExitStack.empty() && (currentBlockId == m_loopExitStack.back() || breaksToNaturalExit(currentBlockId))) {
+        if (!entering && !m_loopExitStack.empty() && (currentBlockId == m_loopExitStack.back() || breaksToNaturalExit(currentBlockId))) {
             markEarlyForExit(currentBlockId);
             nodes.push_back(Fission::MakeShared<BreakStatementNode>());
             recordTrailer();
             break;
         }
+        if (!entering && !m_openLoops.empty()) {
+            const auto &open = m_currentFunction->loopTable.loops[m_openLoops.back()];
+            if (currentBlockId == open.header && currentBlockId != open.continueAt && !open.IsCounted()) {
+                if (open.kind == Fission::LoopInfo::Kind::Repeat)
+                    throw Fission::DecompilerError(std::format("a pass of the loop at B{} ends without its test", currentBlockId));
+                if (currentBlockId != stopBlockId)
+                    nodes.push_back(Fission::MakeShared<ContinueStatementNode>());
+                recordTrailer();
+                break;
+            }
+        }
         // reaching the latch before this region ends skips the rest of the iteration
-        std::optional<BlockTypeOverride> typeOverride;
-        const bool foreignBodyLatch = currentBlockId != stopBlockId && isForeignForBodyLatch(currentBlockId, stopBlockId);
-        if (!foreignBodyLatch && currentBlockId != stopBlockId && stopBlockId != InvalidBlockId && isInnermostLatch(currentBlockId)) {
+        if (!entering && currentBlockId != stopBlockId && !m_openLoops.empty() &&
+            m_currentFunction->loopTable.RoleOf(m_openLoops.back(), currentBlockId) == Fission::EdgeRole::Continue) {
             // `continue` skips what the source places before the loop test, so the latch's own statements run here too
             nodes.push_back(LatchCopy(currentBlockId));
             // a FORNLOOP whose back edge falls through ends the loop, so reaching it leaves
@@ -3985,16 +4366,14 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
             recordTrailer();
             break;
         }
-        if (foreignBodyLatch) {
-            auto &overridden = m_currentFunction->basicBlocks[currentBlockId];
-            typeOverride.emplace(BlockTypeOverride{*this, &overridden, overridden.bType, overridden.dwBlockFlags});
-            overridden.bType = BlockType::IfHeader;
-            ++m_cfGraphEpoch;
+        if (!entering && currentBlockId != stopBlockId && LeaveSeveralLoops(currentBlockId, nodes)) {
+            recordTrailer();
+            break;
         }
 
         // Duplicate only return-only merges; every other merge may carry an effect. Arms jumping to a shared exit leave it
         // to render once after them.
-        if (currentBlockId == stopBlockId &&
+        if (!entering && currentBlockId == stopBlockId &&
             (currentBlockId == m_joinReturnStop || !isReturnOnly(currentBlockId) || !m_currentFunction->basicBlocks[currentBlockId].phiNodes.empty() ||
              std::ranges::any_of(m_currentFunction->basicBlocks[currentBlockId].predecessors, [&](uint32_t pred) {
                  const auto *tail = m_currentFunction->basicBlocks[pred].lpTail;
@@ -4010,6 +4389,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 std::vector<int32_t> unrendered;
                 for (const uint32_t id : region) {
                     regionVisited.erase(id);
+                    m_renderedBlocks.erase(id);
                     const auto &regionBlock = m_currentFunction->basicBlocks[id];
                     for (const LiftedInstruction *instruction = regionBlock.lpHead; instruction && instruction <= regionBlock.lpTail; ++instruction) {
                         if (!m_emission.Emitted(instruction->instructionIndex))
@@ -4019,21 +4399,21 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 }
                 return unrendered;
             };
-            if (visited.contains(currentBlockId)) {
+            if (!entering && visited.contains(currentBlockId)) {
                 // another arm already closed this loop; entering its header runs another iteration of the loop it heads
                 if (const auto lift = m_blockLifts.find(currentBlockId); lift != m_blockLifts.end() && lift->second->loopWrapper && appendLiftedWalk())
                     break;
 
                 // every path into a shared break block runs its statements and leaves
-                if (m_currentFunction->basicBlocks[currentBlockId].bType == BlockType::Break) {
+                if (m_currentFunction->basicBlocks[currentBlockId].bType == BlockType::Break && !m_loopExitStack.empty() &&
+                    m_currentFunction->basicBlocks[currentBlockId].successors.front() == m_loopExitStack.back()) {
                     if (appendLiftedWalk())
                         break;
                     // A visited shared break tail was not cached: lift a fresh copy for this path so
                     // its statements and early-exit marker still run before the break.
                     auto breakStmts = LiftBlockInstructions(m_currentFunction->basicBlocks[currentBlockId]);
                     nodes.insert(nodes.end(), breakStmts.begin(), breakStmts.end());
-                    if (!m_currentFunction->basicBlocks[currentBlockId].successors.empty())
-                        markEarlyForExit(m_currentFunction->basicBlocks[currentBlockId].successors.front());
+                    markEarlyForExit(m_loopExitStack.back());
                     nodes.push_back(Fission::MakeShared<BreakStatementNode>());
                     break;
                 }
@@ -4055,15 +4435,18 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     }
                 }
                 // Re-lift a visited pure value region when exclusive branches share it.
-                constexpr uint32_t kMaxValueArmDuplications = 8192;
                 const bool duplicationBudgetLeft = m_clonedNodes < m_cloneNodeBudget;
-                const bool canDup = atEntryBlock && duplicationBudgetLeft && m_valueArmDuplications < kMaxValueArmDuplications;
+                const bool canDup = atEntryBlock && duplicationBudgetLeft;
                 // A nested arm can reach a shared pure value block mid-walk: the arm's entry was a
                 // jump bridge and the block was lifted by the sibling arm (the shared `or` value
                 // tail). Re-lifting a single pure load into this arm is a semantic no-op and gives
                 // that path the value it needs (`if c then x = n else x = 0 end`).
-                const bool canDupValueArm =
-                    (atEntryBlock || !m_liftingBlocks.empty()) && duplicationBudgetLeft && m_valueArmDuplications < kMaxValueArmDuplications;
+                const bool canDupValueArm = (atEntryBlock || !m_liftingBlocks.empty()) && duplicationBudgetLeft;
+                // what is lifted again costs as much as what is cloned
+                const auto charge = [&](const std::vector<uint32_t> &region) {
+                    for (const uint32_t id : region)
+                        m_clonedNodes += m_currentFunction->basicBlocks[id].lpTail - m_currentFunction->basicBlocks[id].lpHead + 1;
+                };
                 // a sibling arm lifted this forward-entered block: it is a tail shared by exclusive paths, not a convergence
                 const auto &visitedBlock = m_currentFunction->basicBlocks[currentBlockId];
                 // a long tail is copied only when it rejoins this region's stop, never when it runs on to a return or out of a loop;
@@ -4095,7 +4478,6 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     return std::nullopt;
                 };
                 const bool siblingTail = !atEntryBlock && !walked.contains(currentBlockId) && duplicationBudgetLeft &&
-                                         m_valueArmDuplications < kMaxValueArmDuplications &&
                                          std::ranges::all_of(
                                              visitedBlock.predecessors,
                                              [&](uint32_t p) {
@@ -4105,7 +4487,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                          );
                 if (canDupValueArm && IsDuplicableValueArm(currentBlockId, stopBlockId)) {
                     // single pure value block whose successor IS the merge: fall through and re-lift inline.
-                    ++m_valueArmDuplications;
+                    charge({currentBlockId});
                 } else if ((canDup || (siblingTail && visitedBlock.bType == BlockType::IfHeader)) && IsDuplicablePureRegion(currentBlockId, stopBlockId)) {
                     // deeper shape (`a and (b or c) and d or e`): the shared value block is followed by
                     // further truthiness tests before the merge, so its successor is not the merge and the
@@ -4113,8 +4495,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     // into this branch with a FRESH visited set, so the inner tests are not short-circuited
                     // away. every block in the region is a load/move or truthiness branch, so re-lifting
                     // duplicates no store, call, or raising op; semantically a no-op. bounded by the
-                    // region-size cap in IsDuplicablePureRegion plus the global duplication cap.
-                    ++m_valueArmDuplications;
+                    // region-size cap in IsDuplicablePureRegion plus the clone budget.
+                    m_clonedNodes += kMaxPureRegionBlocks;
                     boost::unordered_flat_set<uint32_t> regionVisited;
                     auto regionNodes = co_await LiftControlFlow(currentBlockId, stopBlockId, regionVisited);
                     nodes.insert(nodes.end(), regionNodes.begin(), regionNodes.end());
@@ -4127,10 +4509,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                                     .or_else([&] { return closedTailRegion(); })
                                                     .or_else([&] { return loopFreeTailRegion(); })
                                               : std::nullopt;
-                    // a pure tail reached through pure tests folds back into one short-circuit value; one that breaks or continues never rejoins
+                    // a pure tail reached through pure tests folds back into one short-circuit value; one that returns, breaks or continues never rejoins
                     region && (canDup || std::ranges::any_of(*region, blockHasEffect) || std::ranges::any_of(walked, blockHasEffect) ||
                                std::ranges::any_of(*region, [&](uint32_t id) {
-                                   return std::ranges::any_of(m_currentFunction->basicBlocks[id].successors, [&](uint32_t successor) {
+                                   return m_currentFunction->basicBlocks[id].bType == BlockType::Return ||
+                                          std::ranges::any_of(m_currentFunction->basicBlocks[id].successors, [&](uint32_t successor) {
                                        return successor != stopBlockId &&
                                               ((!m_loopExitStack.empty() && successor == m_loopExitStack.back()) || IsInnermostLoopLatch(successor));
                                    });
@@ -4139,9 +4522,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     // a small effectful tail shared by two exclusive branch edges: each path runs it once,
                     // so emitting it in both branches keeps every effect single. clear its processed marks
                     // (as for shared return blocks) so the second copy is complete.
-                    ++m_valueArmDuplications;
                     if (appendLiftedWalk())
                         break;
+                    charge(*region);
                     // blocks outside the region stay visited so flow leaving it (a loop's exit) is not lifted again
                     auto regionVisited = visited;
                     const auto unrendered = reopenRegion(*region, regionVisited);
@@ -4153,21 +4536,13 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     break;
                 } else if (auto region = [&]() -> std::optional<std::vector<uint32_t>> {
                                // a tail running into a second latch of the loop ends there, as at the latch itself
-                               if (!(canDup || siblingTail) || m_latchByHeader)
+                               if (!(canDup || siblingTail))
                                    return std::nullopt;
-                               m_latchByHeader = true;
-                               auto found = SharedTailRegion(currentBlockId, stopBlockId).or_else([&] { return closedTailRegion(); });
-                               m_latchByHeader = false;
-                               return found;
+                               return SharedTailRegion(currentBlockId, stopBlockId).or_else([&] { return closedTailRegion(); });
                            }()) {
-                    ++m_valueArmDuplications;
                     if (appendLiftedWalk())
                         break;
-                    struct LatchByHeaderScope {
-                        bool &flag;
-                        ~LatchByHeaderScope() { flag = false; }
-                    } latchByHeader{m_latchByHeader};
-                    m_latchByHeader = true;
+                    charge(*region);
                     auto regionVisited = visited;
                     const auto unrendered = reopenRegion(*region, regionVisited);
                     auto regionNodes = co_await LiftControlFlow(currentBlockId, stopBlockId, regionVisited);
@@ -4177,7 +4552,10 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     recordTrailer();
                     break;
                 } else {
-                    break;
+                    throw Fission::DecompilerError(std::format(
+                        "B{} is shared by more paths than copies of it are allowed for{}", currentBlockId,
+                        duplicationBudgetLeft ? "" : ": the copies already outweigh the function"
+                    ));
                 }
             }
         }
@@ -4205,31 +4583,19 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
         auto &block = m_currentFunction->basicBlocks[currentBlockId];
         const OriginStamp stamp{nodes, nodes.size(), block.lpTail ? block.lpTail->instructionIndex : -1};
 
-        if (block.bType == BlockType::Return && block.predecessors.size() > 1 && currentBlockId != stopBlockId)
+        if (block.bType == BlockType::Return && block.predecessors.size() > 1 && currentBlockId != stopBlockId) {
+            // each path into a `return` runs its own copy
+            const bool copied = m_renderedBlocks.erase(currentBlockId) != 0;
             for (auto *instruction = block.lpHead; instruction && instruction <= block.lpTail; ++instruction)
-                if ((instruction->operation == LiftedOperation::CALL || instruction->operation == LiftedOperation::CALLFB ||
-                     instruction->operation == LiftedOperation::NAMECALL || instruction->operation == LiftedOperation::NAMECALLUDATA))
+                if (copied || instruction->operation == LiftedOperation::CALL || instruction->operation == LiftedOperation::CALLFB ||
+                    instruction->operation == LiftedOperation::NAMECALL || instruction->operation == LiftedOperation::NAMECALLUDATA)
                     m_emission.Reopen(instruction->instructionIndex);
+        }
 
-        // repeat-until headers are lifted inside the repeat path itself; pre-lifting here is
-        // discarded there but still poisons m_definedRegisters, turning the re-lifted body decls
-        // into bare (global) assignments.
-        const bool isRepeatHeader = block.bType == BlockType::LoopHeader && block.loopLatch.has_value() &&
-                                    (block.dwBlockFlags & LoopBlockFlags::RepeatUntilLoop) == LoopBlockFlags::RepeatUntilLoop;
-        // a header exits by itself only when one of its arms is the loop exit; an arm that runs code before
-        // leaving (an inlined `return`) is a break arm of a `while true`
-        const bool deferredWhileHeader =
-            block.bType == BlockType::LoopHeader && block.loopLatch && (block.dwBlockFlags & LoopBlockFlags::WhileLoop) == LoopBlockFlags::WhileLoop &&
-            block.successors.size() == 2 &&
-            (std::all_of(
-                 block.successors.begin(), block.successors.end(),
-                 [&](uint32_t successor) { return CanReach(successor, *block.loopLatch, currentBlockId, {currentBlockId}); }
-             ) ||
-             (block.loopExit && *block.loopExit != *block.loopLatch && std::ranges::find(block.successors, *block.loopExit) == block.successors.end()) ||
-             // no exit at all: the header's test is an ordinary branch inside `while true`
-             (!block.loopExit && *block.loopLatch < m_currentFunction->basicBlocks.size() &&
-              m_currentFunction->basicBlocks[*block.loopLatch].bTerminator == BlockTerminator::Unconditional));
-        auto stmts = isRepeatHeader || deferredWhileHeader ? std::vector<std::shared_ptr<Statement>>{} : LiftBlockInstructions(block);
+        const uint32_t opens = LoopToOpen(currentBlockId);
+        const bool counted = opens != Fission::LoopTable::kNone && m_currentFunction->loopTable.loops[opens].IsCounted();
+        // LiftLoop lifts the header itself
+        auto stmts = opens != Fission::LoopTable::kNone && !counted ? std::vector<std::shared_ptr<Statement>>{} : LiftBlockInstructions(block);
 
         // Linear continuation for the next iteration; -1 terminates the loop.
         uint32_t nextBlockId = InvalidBlockId;
@@ -4252,21 +4618,19 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 if (previous)
                     previous->successor = lift;
                 previous = lift;
-                if (const auto [cached, fresh] = lifts.try_emplace(block, lift); !fresh && loop && !cached->second->loopWrapper)
+                // the outermost loop a header opens is lifted last
+                if (const auto [cached, fresh] = lifts.try_emplace(block, lift); !fresh && loop)
                     cached->second = std::move(lift);
             }
         };
         const LiftRecord liftRecord{m_blockLifts, previousLift, nodes, nextBlockId, headsLiftedLoop, iterationStart, currentBlockId};
 
-        // A backward conditional test is a LoopLatch only when a loop encloses it. In a shuffled
-        // `elseif` chain the next test can be laid out earlier, making the jump backward without any
-        // loop existing; lift those as ordinary conditional headers so the walk continues.
-        const bool isRepeatLatch = (block.dwBlockFlags & LoopBlockFlags::RepeatUntilLoop) == LoopBlockFlags::RepeatUntilLoop && block.loopHeader.has_value() &&
-                                   *block.loopHeader == block.dwBlockId && block.loopExit.has_value();
-        const bool latchWithoutLoop = block.bType == BlockType::LoopLatch && m_loopExitStack.empty() && !isRepeatLatch &&
-                                      block.bTerminator == BlockTerminator::Conditional && block.ifStatementTrue.has_value() &&
-                                      block.ifStatementFalse.has_value();
-        switch (latchWithoutLoop ? BlockType::IfHeader : block.bType) {
+        const bool branches = block.bTerminator == BlockTerminator::Conditional && block.ifStatementTrue && block.ifStatementFalse;
+        // a jump becomes a `break` or `continue` where it lands
+        switch (opens != Fission::LoopTable::kNone                                      ? BlockType::LoopHeader
+                : block.bType == BlockType::Return || block.bType == BlockType::IfHeader ? block.bType
+                : branches                                                              ? BlockType::IfHeader
+                                                                                        : BlockType::Standard) {
         case BlockType::IfHeader: {
             nodes.insert(nodes.end(), stmts.begin(), stmts.end()); // Body before conditional statement.
 
@@ -4574,485 +4938,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         }
                     }
                 }
-                // Code both arms reach before the latch joins them; an arm's lifted `continue` only skips that code.
-                // Likewise an unrolled loop's `break` jumps straight to the shared `return`, skipping the next iteration.
-                bool joinSkipsLoopJumps = false;
-                const auto jumpedReturn = [&](uint32_t id) {
-                    const auto &candidate = m_currentFunction->basicBlocks[id];
-                    return isReturnOnly(id) && std::ranges::any_of(candidate.predecessors, [&](uint32_t pred) {
-                               const auto *tail = m_currentFunction->basicBlocks[pred].lpTail;
-                               return tail && tail->operation == LiftedOperation::JUMP;
-                           });
-                };
-                const bool loopJumpMerge = mergeIdx == InvalidBlockId || isInnermostLatch(mergeIdx);
-                // an arm with code before its jump to the latch joins there as `if`/`else`; only a bare jump is `continue`
-                const auto armJoinsAtLatch = [&](int32_t join) {
-                    if (mergeIdx == InvalidBlockId)
-                        return false;
-                    return std::ranges::any_of(std::array{trueIdx, falseIdx}, [&](uint32_t arm) {
-                        const auto &block = m_currentFunction->basicBlocks[arm];
-                        return arm != static_cast<uint32_t>(join) && block.lpHead &&
-                               std::any_of(
-                                   block.lpHead, block.lpTail + 1,
-                                   [](const LiftedInstruction &instruction) {
-                                       return instruction.operation != LiftedOperation::NOP && instruction.operation != LiftedOperation::JUMP;
-                                   }
-                               ) &&
-                               !CanReach(arm, static_cast<uint32_t>(join), currentBlockId, {currentBlockId});
-                    });
-                };
-                // an arm that opens a loop the join runs back into holds the join in its body, not after this `if`
-                const auto insideArmLoop = [&](int32_t join) {
-                    return std::ranges::any_of(std::array{trueIdx, falseIdx}, [&](uint32_t arm) {
-                        const auto &header = m_currentFunction->basicBlocks[arm];
-                        return arm != static_cast<uint32_t>(join) && header.bType == BlockType::LoopHeader && header.loopLatch &&
-                               BlockDominates(static_cast<int32_t>(arm), join) &&
-                               (static_cast<uint32_t>(join) == *header.loopLatch || CanReach(static_cast<uint32_t>(join), *header.loopLatch, currentBlockId, {currentBlockId}));
-                    });
-                };
-                if (loopJumpMerge || jumpedReturn(mergeIdx))
-                    if (const int32_t join = FindMergeBlock(trueIdx, falseIdx, true);
-                        join >= 0 && !isInnermostLatch(static_cast<uint32_t>(join)) && !(loopJumpMerge && armJoinsAtLatch(join)) && !insideArmLoop(join) &&
-                        (stopBlockId == InvalidBlockId || static_cast<uint32_t>(join) == stopBlockId ||
-                         CanReach(static_cast<uint32_t>(join), stopBlockId, currentBlockId, {currentBlockId})) &&
-                        // an `elseif` chain's arms jump to their shared return too; its only other join sits inside one arm
-                        (loopJumpMerge || (CanReach(trueIdx, static_cast<uint32_t>(join), currentBlockId, {currentBlockId}) &&
-                                           CanReach(falseIdx, static_cast<uint32_t>(join), currentBlockId, {currentBlockId}) &&
-                                           // an arm one test's failure falls into is a short-circuit target, not where both arms meet
-                                           static_cast<uint32_t>(join) != trueIdx && static_cast<uint32_t>(join) != falseIdx))) {
-                        mergeIdx = static_cast<uint32_t>(join);
-                        joinSkipsLoopJumps = true;
-                    }
-                // A merge past this region's end means one arm leaves early; the other arm joins at the region end.
-                if (stopBlockId != InvalidBlockId && mergeIdx != stopBlockId && trueIdx != stopBlockId && falseIdx != stopBlockId &&
-                    (mergeIdx == InvalidBlockId || CanReach(stopBlockId, mergeIdx, currentBlockId, {currentBlockId})) &&
-                    CanReach(trueIdx, stopBlockId, currentBlockId, {currentBlockId}) != CanReach(falseIdx, stopBlockId, currentBlockId, {currentBlockId}))
-                    mergeIdx = stopBlockId;
-                const bool mergeFromGraph = mergeIdx != InvalidBlockId;
-
-                // An arm that is the enclosing region's end is empty; the join is that end. Return arms have no
-                // merge of their own, and a merge found past the stop would pull the enclosing join into this if.
-                // The stop is not necessarily an end: when it is a glue block that only computes
-                // values and falls straight into the merge FindMergeBlock found, both arms still
-                // meet at that merge. Joining at the stop would lift the other arm past it and
-                // absorb the shared consumer into one arm.
-                const auto stopArmIsGlueIntoMerge = [&] {
-                    if (mergeIdx == InvalidBlockId || mergeIdx == stopBlockId || stopBlockId >= m_currentFunction->basicBlocks.size())
-                        return false;
-                    // Only when the glue falls into the other arm: that arm is then the real join of
-                    // both paths. A glue that jumps to a third block is the end of a loop body whose
-                    // join (if any) lies past it, and the stop stays the region end.
-                    if (mergeIdx != trueIdx && mergeIdx != falseIdx)
-                        return false;
-                    const auto &stopBlock = m_currentFunction->basicBlocks[stopBlockId];
-                    if (stopBlock.bType != BlockType::Standard || stopBlock.successors.size() != 1 || stopBlock.successors.front() != mergeIdx ||
-                        !stopBlock.lpHead || stopBlock.lpHead > stopBlock.lpTail)
-                        return false;
-                    for (const LiftedInstruction *instruction = stopBlock.lpHead; instruction && instruction <= stopBlock.lpTail; ++instruction)
-                        if (instruction->operation == LiftedOperation::CALL || instruction->operation == LiftedOperation::CALLFB ||
-                            instruction->operation == LiftedOperation::RETURN || CanOperationRaise(instruction->operation) || StaysAsStatement(instruction))
-                            return false;
-                    return true;
-                };
-                if (stopBlockId != InvalidBlockId && !isReturnOnly(stopBlockId) && (trueIdx == stopBlockId || falseIdx == stopBlockId) &&
-                    !stopArmIsGlueIntoMerge()) {
-                    const uint32_t otherArm = trueIdx == stopBlockId ? falseIdx : trueIdx;
-                    // A test whose taken arm jumps to the loop's own latch is the source's `continue`:
-                    // present it as a guard (`if c then continue end`) with the other arm after it.
-                    const bool latchGuard = isInnermostLatch(stopBlockId) && otherArm != stopBlockId && !isInnermostLatch(otherArm) &&
-                                            (m_loopExitStack.empty() || otherArm != m_loopExitStack.back());
-                    mergeIdx = latchGuard ? otherArm : stopBlockId;
-                }
-                // A returned value merge is still this test's join when the other arm computes into its phi.
-                if (stopBlockId != InvalidBlockId && isReturnOnly(stopBlockId) && !m_currentFunction->basicBlocks[stopBlockId].phiNodes.empty() &&
-                    (trueIdx == stopBlockId || falseIdx == stopBlockId) &&
-                    CanReach(trueIdx == stopBlockId ? falseIdx : trueIdx, stopBlockId, currentBlockId, {currentBlockId}))
-                    mergeIdx = stopBlockId;
-
-                if (mergeIdx == InvalidBlockId) {
-                    const auto terminalReturn = [&](uint32_t id) {
-                        const auto &candidate = m_currentFunction->basicBlocks[id];
-                        return candidate.bType == BlockType::Return && candidate.bTerminator == BlockTerminator::Return && candidate.successors.empty();
-                    };
-                    const bool trueIsReturn = terminalReturn(trueIdx);
-                    const bool falseIsReturn = terminalReturn(falseIdx);
-
-                    const auto armTerminatesInReturn = [&](uint32_t startId, uint32_t otherArm, bool innerLoops = false) {
-                        if (otherArm <= startId)
-                            return false;
-                        const auto &blocks = m_currentFunction->basicBlocks;
-                        boost::unordered_flat_set<uint32_t> seen;
-                        std::vector<uint32_t> pending{startId};
-                        while (!pending.empty()) {
-                            const uint32_t id = pending.back();
-                            pending.pop_back();
-                            if (id >= otherArm)
-                                return false;
-                            if (!seen.insert(id).second)
-                                continue;
-                            const auto &candidate = blocks[id];
-                            if (candidate.bType == BlockType::Return)
-                                continue;
-                            if (candidate.successors.empty())
-                                return false;
-                            for (const uint32_t successor : candidate.successors) {
-                                // a loop inside the arm jumps back to a block of the arm itself
-                                if ((successor <= id && (!innerLoops || successor < startId)) || successor >= otherArm)
-                                    return false;
-                                pending.push_back(successor);
-                            }
-                        }
-                        return true;
-                    };
-                    if (reachesContinuationOrReturns(trueIdx, falseIdx)) {
-                        mergeIdx = falseIdx;
-                    } else if (reachesContinuationOrReturns(falseIdx, trueIdx)) {
-                        mergeIdx = trueIdx;
-                    } else if (trueIsReturn && !falseIsReturn) {
-                        // The jump target is a return. When the other arm falls into it the return is
-                        // the statement's join (`if c then body end; return`); otherwise it is the
-                        // guard and the other arm is the continuation. A guard is laid out before its
-                        // continuation, so a returning arm laid out first closes an if/else.
-                        if (CanReach(falseIdx, trueIdx, stopBlockId, {currentBlockId}))
-                            mergeIdx = trueIdx;
-                        else if (!armTerminatesInReturn(falseIdx, trueIdx, true))
-                            mergeIdx = falseIdx;
-                    } else if (!trueIsReturn && falseIsReturn) {
-                        if (CanReach(trueIdx, falseIdx, stopBlockId, {currentBlockId}))
-                            mergeIdx = falseIdx;
-                        else if (!armTerminatesInReturn(trueIdx, falseIdx, true))
-                            mergeIdx = trueIdx;
-                    } else if (trueIsReturn && falseIsReturn) {
-                        // both arms end in a bare `return`, so `if`/`else` and a guard compile alike; a compound test reads as a guard
-                        const auto bareReturn = [&](uint32_t id) {
-                            const auto *tail = m_currentFunction->basicBlocks[id].lpTail;
-                            return tail->operands.size() > 1 && tail->operands[1].value.imm.n == 1;
-                        };
-                        if (compoundTest && bareReturn(trueIdx) && bareReturn(falseIdx))
-                            mergeIdx = falseIdx;
-                    }
-
-                    // An arm whose every path ends in a return before the other arm is a guard clause:
-                    // the other arm is the continuation, so the statement lifts as
-                    // `if c then <guard, return> end` and the walk resumes after it. Presenting that
-                    // as if/else duplicates the join and inverts the inner condition. Direct return
-                    // arms are already decided above (a closing if/else keeps its arm order).
-                    if (mergeIdx == InvalidBlockId && !trueIsReturn && !falseIsReturn) {
-                        if (armTerminatesInReturn(trueIdx, falseIdx))
-                            mergeIdx = falseIdx;
-                        else if (armTerminatesInReturn(falseIdx, trueIdx))
-                            mergeIdx = trueIdx;
-                    }
-                }
-
-                // Loop exits are break targets, not convergences. A direct arm is likewise not a merge when
-                // the other arm reaches it only after returning through this header on a later iteration.
-                const bool mergeTargetsLoopExit = mergeIdx != InvalidBlockId && !m_loopExitStack.empty() &&
-                                                  std::find(m_loopExitStack.begin(), m_loopExitStack.end(), mergeIdx) != m_loopExitStack.end();
-                const bool mergeTargetsActiveLoopExit = !m_loopExitStack.empty() && mergeIdx == m_loopExitStack.back();
-                if (mergeTargetsActiveLoopExit) {
-                    if (mergeIdx == trueIdx)
-                        mergeIdx = falseIdx;
-                    else if (mergeIdx == falseIdx)
-                        mergeIdx = trueIdx;
-                    else if (reachesContinuationOrReturns(trueIdx, falseIdx))
-                        mergeIdx = falseIdx;
-                    else if (reachesContinuationOrReturns(falseIdx, trueIdx))
-                        mergeIdx = trueIdx;
-                    else
-                        mergeIdx = InvalidBlockId;
-                }
-
-                const bool mergeIsDirectArm = mergeIdx == trueIdx || mergeIdx == falseIdx;
-                const uint32_t otherArm = mergeIdx == trueIdx ? falseIdx : trueIdx;
-                const bool otherArmBreaks = !m_loopExitStack.empty() && otherArm == m_loopExitStack.back();
-                const bool mergeIsNextIterationArm = !joinSkipsLoopJumps && !mergeTargetsLoopExit && mergeFromGraph && mergeIsDirectArm &&
-                                                     mergeIdx != stopBlockId && !otherArmBreaks &&
-                                                     !CanReach(otherArm, mergeIdx, currentBlockId, {currentBlockId});
-                if ((mergeTargetsLoopExit && !mergeTargetsActiveLoopExit) || mergeIsNextIterationArm)
-                    mergeIdx = InvalidBlockId;
-                // one arm flows to this region's end while the other jumps into the latch: join at the region end and
-                // let the latch edge lift as `continue`
-                const uint32_t latchArm = isInnermostLatch(trueIdx) ? trueIdx : falseIdx;
-                const uint32_t flowingArm = latchArm == trueIdx ? falseIdx : trueIdx;
-                if (mergeIdx != stopBlockId && stopBlockId != InvalidBlockId && (mergeIdx == InvalidBlockId || isInnermostLatch(mergeIdx)) &&
-                    isInnermostLatch(latchArm) && (flowingArm == stopBlockId || CanReach(flowingArm, stopBlockId, latchArm, {currentBlockId})))
-                    mergeIdx = stopBlockId;
-
-                // A shuffled layout often leaves FindMergeBlock empty for a short-circuit `and`
-                // (`if A and B then ... end`): both tests jump to the statement after the body, and the
-                // body falls into that same block. Reaching the other arm there is ordinary flow, not an
-                // else, so the reached block is the continuation (`if A then B end; C`). Early exits
-                // (continue/break/latch/loop-exit) are reached by both arms, so they never qualify.
-                const auto armIsEarlyExit = [&](uint32_t id) {
-                    if (isInnermostLatch(id) || (!m_loopExitStack.empty() && id == m_loopExitStack.back()))
-                        return true;
-                    // `continue`/`break` only leave something while a loop encloses this statement. At
-                    // top level those block types are ordinary unconditional jumps; treating them as
-                    // early exits hides the join of a plain `if/else` in a shuffled layout.
-                    // `continue`/`break` only leave something while a loop encloses this statement. At
-                    // top level those block types are ordinary unconditional jumps; treating them as
-                    // early exits hides the join of a plain `if/else` in a shuffled layout.
-                    if (m_loopExitStack.empty())
-                        return false;
-                    const auto type = m_currentFunction->basicBlocks[id].bType;
-                    return type == BlockType::Continue || type == BlockType::Break;
-                };
-                // Reachability here must stay inside this region: traversing an inner loop header or
-                // its back-edge would let any two blocks "reach" each other.
-                const auto flowsWithinRegion = [&](uint32_t from, uint32_t to) {
-                    if (from == to)
-                        return true;
-                    const auto &regionBlocks = m_currentFunction->basicBlocks;
-                    boost::unordered_flat_set<uint32_t> seen;
-                    std::vector<uint32_t> pending{from};
-                    while (!pending.empty()) {
-                        const uint32_t id = pending.back();
-                        pending.pop_back();
-                        if (id == to)
-                            return true;
-                        if (id >= regionBlocks.size() || id == currentBlockId || !seen.insert(id).second)
-                            continue;
-                        const auto &regionBlock = regionBlocks[id];
-                        // A loop inside the arm finishes before the arm can reach the continuation, so
-                        // continue the search from the loop's exit instead of entering its body (which
-                        // would follow the back-edge and make every block reach every other).
-                        if (id != from && regionBlock.bType == BlockType::LoopHeader) {
-                            if (regionBlock.loopExit.has_value() && *regionBlock.loopExit < regionBlocks.size())
-                                pending.push_back(*regionBlock.loopExit);
-                            continue;
-                        }
-                        for (const uint32_t succ : regionBlock.successors) {
-                            if (regionBlock.bType == BlockType::LoopLatch && succ < id)
-                                continue;
-                            pending.push_back(succ);
-                        }
-                    }
-                    return false;
-                };
-                // A join cannot be a while loop's latch reached by walking one arm's loop: the
-                // walk passes it every iteration, and the other arm only reaches it after entering
-                // the same body. A repeat-until latch is the body's own until test and stays a
-                // legitimate join. Treating a while latch as 'no merge' lets the flow/post-dominator
-                // fallbacks find the statement's real continuation (gen 1702's shared body).
-                if (mergeIdx != InvalidBlockId && mergeIdx != stopBlockId && mergeIdx < m_currentFunction->basicBlocks.size() &&
-                    m_currentFunction->basicBlocks[mergeIdx].bType == BlockType::LoopLatch &&
-                    (m_currentFunction->basicBlocks[mergeIdx].dwBlockFlags & static_cast<uint32_t>(LoopBlockFlags::RepeatUntilLoop)) == 0)
-                    mergeIdx = InvalidBlockId;
-
-                // The computed merge is the join only when every arm reaches it. When the merge is
-                // one arm and the other arm can reach the enclosing stop without passing it, the
-                // merge sits inside that arm's tail and the statement really joins at the stop;
-                // keeping the merge would lift the other arm past it and absorb the shared consumer.
-                // The stop arm itself is trivial (it already is the end), a continue/break arm
-                // leaves the region by design, and a loop latch/header as the stop is a
-                // back-edge target, so none of those count as a bypass.
-                if (stopBlockId != InvalidBlockId && mergeIdx != InvalidBlockId && mergeIdx != stopBlockId && (mergeIdx == trueIdx || mergeIdx == falseIdx)) {
-                    const uint32_t otherArm = mergeIdx == trueIdx ? falseIdx : trueIdx;
-                    const auto stopType = m_currentFunction->basicBlocks[stopBlockId].bType;
-                    if (otherArm != stopBlockId && stopType != BlockType::LoopLatch && stopType != BlockType::LoopHeader && !armIsEarlyExit(otherArm) &&
-                        CanReach(otherArm, stopBlockId, mergeIdx, {currentBlockId}))
-                        mergeIdx = stopBlockId;
-                }
-
-                if (mergeIdx == InvalidBlockId && !armIsEarlyExit(trueIdx) && !armIsEarlyExit(falseIdx)) {
-                    uint32_t armMerge = InvalidBlockId;
-                    if (flowsWithinRegion(trueIdx, falseIdx)) {
-                        armMerge = falseIdx;
-                    } else if (flowsWithinRegion(falseIdx, trueIdx)) {
-                        armMerge = trueIdx;
-                    }
-                    // A merge reached through another test of the same condition is an `or` body,
-                    // not the statement's continuation. Walk the straight-line predecessors of the
-                    // candidate to find the test that feeds it, and reject when that test checks the
-                    // same SSA value as this header and lies on the reaching arm.
-                    if (armMerge != InvalidBlockId && m_loopExitStack.empty()) {
-                        const uint32_t from = armMerge == falseIdx ? trueIdx : falseIdx;
-                        const auto testedValue = [&](uint32_t id) -> const LiftedOperand * {
-                            const auto &candidate = m_currentFunction->basicBlocks[id];
-                            if (!candidate.lpTail || candidate.lpTail->operands.empty() || candidate.lpTail->operands[0].type != LiftedOperandType::Register)
-                                return nullptr;
-                            return &candidate.lpTail->operands[0];
-                        };
-                        const auto *headTest = testedValue(currentBlockId);
-                        // Tests that feed the candidate through unconditional blocks. Walk the
-                        // straight-line predecessor chain, remembering which block we came from so a
-                        // multi-hop chain (body <- jump <- test) is followed correctly.
-                        std::vector<uint32_t> feeders;
-                        boost::unordered_flat_set<uint32_t> seenFeeders;
-                        struct FeedStep {
-                            uint32_t block;
-                            uint32_t toward;
-                        };
-                        std::vector<FeedStep> pendingSteps;
-                        for (const uint32_t pred : m_currentFunction->basicBlocks[armMerge].predecessors)
-                            pendingSteps.push_back({pred, armMerge});
-                        for (size_t index = 0; index < pendingSteps.size() && seenFeeders.size() < 256; ++index) {
-                            const FeedStep step = pendingSteps[index];
-                            if (step.block == currentBlockId || step.block >= m_currentFunction->basicBlocks.size() || !seenFeeders.insert(step.block).second)
-                                continue;
-                            const auto &candidate = m_currentFunction->basicBlocks[step.block];
-                            if (candidate.bType == BlockType::IfHeader) {
-                                feeders.push_back(step.block);
-                                continue;
-                            }
-                            if (candidate.bTerminator == BlockTerminator::Conditional || candidate.successors.size() != 1 ||
-                                candidate.successors.front() != step.toward)
-                                continue;
-                            for (const uint32_t grand : candidate.predecessors)
-                                pendingSteps.push_back({grand, step.block});
-                        }
-                        for (const uint32_t feeder : feeders) {
-                            const auto *test = testedValue(feeder);
-                            if (headTest == nullptr || test == nullptr || test->value.reg != headTest->value.reg || test->ssaVersion != headTest->ssaVersion)
-                                continue;
-                            // the feeder must be reached from the arm that was credited with the merge
-                            boost::unordered_flat_set<uint32_t> seen;
-                            std::vector<uint32_t> pending{from};
-                            bool reachable = false;
-                            // BFS: the test that feeds the body is usually a few hops away, while the
-                            // continuation branch is huge; a depth-first walk would exhaust its budget.
-                            for (size_t head = 0; head < pending.size() && pending.size() < 100000 && !reachable; ++head) {
-                                const uint32_t id = pending[head];
-                                if (id == feeder) {
-                                    reachable = true;
-                                    break;
-                                }
-                                if (id == currentBlockId || id >= m_currentFunction->basicBlocks.size() || !seen.insert(id).second)
-                                    continue;
-                                for (const uint32_t succ : m_currentFunction->basicBlocks[id].successors)
-                                    pending.push_back(succ);
-                            }
-                            if (reachable) {
-                                armMerge = InvalidBlockId;
-                                break;
-                            }
-                        }
-                    }
-                    mergeIdx = armMerge;
-                }
-                // A merge that is one of the arms is a legitimate join for a statement arm, but not for a
-                // materialised short-circuit value: `x and y` store the value in a register and the arm then
-                // tests that very register, so the arm's join sits past this merge and it keeps flowing into
-                // another test. Lifting the arm up to the merge would walk past it and duplicate the
-                // following statements. Both halves are required: the arm computes the value it tests, and
-                // something past the merge still tests (an arm that merely flows into the continuation keeps
-                // the direct merge).
-                // Both edges lead to the same block: there is no separate arm whose value could be
-                // materialised, and invalidating the merge would make both arms lift that shared
-                // block (a duplicated declaration the later code cannot see). Keep the join.
-                const bool sameArm = trueIdx == falseIdx;
-                if ((mergeIdx == trueIdx || mergeIdx == falseIdx) && mergeIdx != InvalidBlockId && mergeIdx != stopBlockId && !sameArm) {
-                    const uint32_t armId = mergeIdx == trueIdx ? falseIdx : trueIdx;
-                    if (armId < m_currentFunction->basicBlocks.size()) {
-                        const auto &armBlock = m_currentFunction->basicBlocks[armId];
-                        const auto *armTail = armBlock.lpTail;
-                        bool materialisesTestedValue = false;
-                        if (armTail && (armTail->operation == LiftedOperation::JUMPIF || armTail->operation == LiftedOperation::JUMPIFNOT) &&
-                            !armTail->operands.empty() && armTail->operands[0].type == LiftedOperandType::Register) {
-                            const LiftedOperand tested = armTail->operands[0];
-                            // an arm that calls or stores between tests is a statement arm (an inlined predicate), not a value
-                            const bool valueArm =
-                                std::none_of(static_cast<const LiftedInstruction *>(armBlock.lpHead), armTail, [](const LiftedInstruction &instruction) {
-                                    switch (instruction.operation) {
-                                    case LiftedOperation::CALL:
-                                    case LiftedOperation::CALLFB:
-                                    case LiftedOperation::NAMECALL:
-                                    case LiftedOperation::NAMECALLUDATA:
-                                    case LiftedOperation::SETTABLE:
-                                    case LiftedOperation::SETTABLEKS:
-                                    case LiftedOperation::SETTABLEN:
-                                    case LiftedOperation::SETGLOBAL:
-                                    case LiftedOperation::SETUPVAL:
-                                        return true;
-                                    default:
-                                        return false;
-                                    }
-                                });
-                            for (const LiftedInstruction *instruction = armBlock.lpHead; valueArm && instruction && instruction < armTail; ++instruction)
-                                if (!instruction->operands.empty() && instruction->operands[0].type == LiftedOperandType::Register &&
-                                    instruction->operands[0].value.reg == tested.value.reg && instruction->operands[0].ssaVersion == tested.ssaVersion) {
-                                    materialisesTestedValue = true;
-                                    break;
-                                }
-                        }
-                        if (materialisesTestedValue) {
-                            const uint32_t loopExit = m_loopExitStack.empty() ? InvalidBlockId : m_loopExitStack.back();
-                            boost::unordered_flat_set<uint32_t> seen;
-                            std::vector<uint32_t> pending{armId};
-                            bool escapes = false;
-                            for (size_t index = 0; index < pending.size() && index < 512 && !escapes; ++index) {
-                                const uint32_t id = pending[index];
-                                if (id >= m_currentFunction->basicBlocks.size() || !seen.insert(id).second)
-                                    continue;
-                                const bool beyondMerge = id > mergeIdx;
-                                for (const uint32_t succ : m_currentFunction->basicBlocks[id].successors) {
-                                    if (succ <= id || succ == mergeIdx)
-                                        continue; // a back-edge continues a loop; the merge ends the region
-                                    if (succ > mergeIdx) {
-                                        const auto type =
-                                            succ < m_currentFunction->basicBlocks.size() ? m_currentFunction->basicBlocks[succ].bType : BlockType::Dead;
-                                        // A test just past the merge means the arm did not join at the
-                                        // merge: it flows into that test's own join.
-                                        if (type == BlockType::IfHeader && succ != stopBlockId && succ != loopExit) {
-                                            escapes = true;
-                                            break;
-                                        }
-                                        // one hop past the merge only; deeper code is the continuation.
-                                        if (!beyondMerge && pending.size() < 4096)
-                                            pending.push_back(succ);
-                                        continue;
-                                    }
-                                    pending.push_back(succ);
-                                }
-                            }
-                            if (escapes)
-                                mergeIdx = InvalidBlockId;
-                        }
-                    }
-                }
-
-                if (mergeIdx == InvalidBlockId && !armIsEarlyExit(trueIdx) && !armIsEarlyExit(falseIdx)) {
-                    // The layout-ordered walk above misses joins when blocks are shuffled. The nearest common
-                    // post-dominator of the two arms is the merge by definition; take it when it is a real
-                    // block both arms can enter and is laid out after them (a loop latch would mean a
-                    // `continue`, not a join).
-                    const int32_t join = NearestCommonPostDominator(trueIdx, falseIdx);
-                    const auto &joinBlock = join >= 0 ? m_currentFunction->basicBlocks[static_cast<uint32_t>(join)] : block;
-                    const bool layoutAfter = join >= 0 && joinBlock.lpHead && block.lpHead &&
-                                             joinBlock.lpHead->instructionIndex > block.lpHead->instructionIndex && joinBlock.predecessors.size() > 1;
-                    // Shuffling can put the join before this header. At script/function top level the
-                    // arms cannot leave through a loop or an enclosing arm, so the common post-dominator
-                    // of both arms is this statement's join regardless of layout order.
-                    const auto armType = [&](uint32_t arm) { return m_currentFunction->basicBlocks[arm].bType; };
-                    const bool armIsLoopBoundary = armType(trueIdx) == BlockType::LoopHeader || armType(trueIdx) == BlockType::LoopLatch ||
-                                                   armType(falseIdx) == BlockType::LoopHeader || armType(falseIdx) == BlockType::LoopLatch;
-                    const bool topLevelJoin = stopBlockId == InvalidBlockId && m_loopExitStack.empty() && join >= 0 && joinBlock.predecessors.size() > 1 &&
-                                              !armIsLoopBoundary && flowsWithinRegion(trueIdx, static_cast<uint32_t>(join)) &&
-                                              flowsWithinRegion(falseIdx, static_cast<uint32_t>(join));
-                    const bool afterArms = layoutAfter || topLevelJoin;
-                    if (join >= 0 && static_cast<uint32_t>(join) != trueIdx && static_cast<uint32_t>(join) != falseIdx && afterArms &&
-                        (stopBlockId == InvalidBlockId || static_cast<uint32_t>(join) <= stopBlockId))
-                        mergeIdx = static_cast<uint32_t>(join);
-                }
-
-                // A test that joins at the loop's own latch is a `continue` arm plus the rest of the
-                // body: present it as `if c then continue end` instead of nesting the rest under the
-                // inverted condition.
-                if ((mergeIdx == trueIdx || mergeIdx == falseIdx) && isInnermostLatch(mergeIdx)) {
-                    const uint32_t otherArm = mergeIdx == trueIdx ? falseIdx : trueIdx;
-                    // Only a direct comparison reads as a guard; a materialized boolean chain or a
-                    // short-circuit test keeps its nested form (negating it would rewrite the
-                    // expression the source wrote).
-                    const auto *tail = block.lpTail;
-                    const bool directComparison = tail && (tail->operation == LiftedOperation::JUMPXEQK || tail->operation == LiftedOperation::JUMPIFEQ ||
-                                                           tail->operation == LiftedOperation::JUMPIFNOTEQ || tail->operation == LiftedOperation::JUMPIFLE ||
-                                                           tail->operation == LiftedOperation::JUMPIFNOTLE || tail->operation == LiftedOperation::JUMPIFLT ||
-                                                           tail->operation == LiftedOperation::JUMPIFNOTLT);
-                    if (directComparison && otherArm != mergeIdx && !armIsEarlyExit(otherArm) && !isInnermostLatch(otherArm) &&
-                        (m_loopExitStack.empty() || otherArm != m_loopExitStack.back()))
-                        mergeIdx = otherArm;
-                }
+                mergeIdx = JoinOfArms(currentBlockId, trueIdx, falseIdx, stopBlockId, compoundTest);
 
             auto ifStmt = Fission::MakeShared<IfStatementNode>();
                 ifStmt->conditionTemp = conditionTemp;
@@ -5071,6 +4957,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 // snapshot regs declared BEFORE branches: HoistPhiLocals tests "already in outer scope?"
                 // against this, not the post-branch set (branch assigns would wrongly suppress the hoist).
                 const auto definedBeforeBranches = m_definedRegisters;
+                boost::unordered_flat_set<int32_t> definedInFirst;
 
                 // A return block that joins the arms renders once after the statement; mark it so an
                 // arm that falls into it does not duplicate it.
@@ -5187,7 +5074,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             ifStmt->bEmptyThen = true;
                         } else if (arm.size() == 1 && NodeCast<IfStatementNode>(arm.front()) &&
                             std::ranges::any_of(m_currentFunction->basicBlocks[falseIdx].predecessors, [&](uint32_t test) {
-                                return m_currentFunction->basicBlocks[test].lpTail && LeavesEmptyArm(m_currentFunction->basicBlocks[test]);
+                                const auto &last = m_currentFunction->basicBlocks[test];
+                                return last.lpTail && (LeavesEmptyArm(last) || JumpsPastEmptyArm(last, mergeIdx));
                             })) {
                             ifStmt->condition = InvertCondition(ifStmt->condition);
                             ifStmt->thenBranch = CreateBlock({});
@@ -5249,11 +5137,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         ifStmt->condition = (trueCond);
                         if (falseIdx < m_currentFunction->basicBlocks.size() && m_currentFunction->basicBlocks[falseIdx].bType == BlockType::IfHeader) {
                             elseStmts = co_await LiftControlFlow(falseIdx, armStop, visited);
-                            m_definedRegisters = definedBeforeBranches;
+                            definedInFirst = std::exchange(m_definedRegisters, definedBeforeBranches);
                             ifStmt->thenBranch = CreateBlock(co_await LiftControlFlow(trueIdx, armStop, visited));
                         } else {
                             ifStmt->thenBranch = CreateBlock(co_await LiftControlFlow(trueIdx, armStop, visited));
-                            m_definedRegisters = definedBeforeBranches;
+                            definedInFirst = std::exchange(m_definedRegisters, definedBeforeBranches);
                             elseStmts = co_await LiftControlFlow(falseIdx, armStop, visited);
                         }
                         // the arm the test falls into is the source's `then`; an or-chain's body can be that fallthrough itself
@@ -5293,6 +5181,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 if (maskedMerge)
                     visited.erase(mergeIdx);
 
+                // where one arm leaves, the locals of the other that are read past the join stay open there
+                for (const int32_t reg : definedInFirst)
+                    if (!m_definedRegisters.contains(reg) && ArmLocalOutlives(currentBlockId, mergeIdx, reg))
+                        m_definedRegisters.insert(reg);
+
                 // Restore scope: a register written only inside the branches that does not survive to the
                 // merge (it has no phi there) was a branch-local temporary. Drop it from m_definedRegisters
                 // so a later instruction reusing that slot emits a fresh `local` instead of a bare assignment
@@ -5319,7 +5212,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             survivesMerge.insert(phi.operands[0].value.reg);
                     std::vector<int32_t> branchTemps;
                     for (const auto reg : m_definedRegisters)
-                        if (!definedBeforeBranches.contains(reg) && !survivesMerge.contains(reg) && !m_capturedRegisters.contains(reg))
+                        if (!definedBeforeBranches.contains(reg) && !survivesMerge.contains(reg) && !m_capturedRegisters.contains(reg) &&
+                            !ArmLocalOutlives(currentBlockId, mergeIdx, reg))
                             branchTemps.push_back(reg);
                     for (const auto reg : branchTemps)
                         m_definedRegisters.erase(reg);
@@ -5332,328 +5226,28 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     nextBlockId = mergeIdx;
 
             } else {
-                nodes.push_back(Fission::MakeShared<CommentNode>("Fission: Warning - Malformed IfHeader", true));
+                throw Fission::DecompilerError(std::format("B{} branches without both of its ways", currentBlockId));
             }
             break;
         }
         case BlockType::LoopHeader: {
             headsLiftedLoop = true;
-            struct SharedRepeat {
-                uint32_t condition, latch, exit;
-                bool compound = false;
-                std::vector<uint32_t> tree;
-            };
-            // enclosing repeats whose bodies open with this one share its header, innermost first
-            std::vector<SharedRepeat> sharedOuterRepeats;
-            std::optional<uint32_t> sharedInnerExit;
-            if (block.bTerminator == BlockTerminator::Conditional && block.loopLatch) {
-                for (const uint32_t successor : block.successors) {
-                    if (successor == currentBlockId || CanReach(successor, *block.loopLatch, currentBlockId, {currentBlockId}))
-                        continue;
-                    sharedInnerExit = successor;
-                    break;
-                }
-            }
-            if (block.loopLatch && block.loopExit) {
-                std::vector<SharedRepeat> candidates;
-                for (uint32_t predId : block.predecessors) {
-                    if (predId == *block.loopLatch || predId >= m_currentFunction->basicBlocks.size())
-                        continue;
-                    const auto &bridge = m_currentFunction->basicBlocks[predId];
-                    // an outer test whose own block is typed the latch leaves the back-jump typed Continue
-                    if ((bridge.bType != BlockType::LoopLatch && bridge.bType != BlockType::Continue) || bridge.bTerminator != BlockTerminator::Unconditional ||
-                        (bridge.bType == BlockType::LoopLatch && bridge.loopHeader != currentBlockId) || bridge.successors.size() != 1 ||
-                        bridge.successors.front() != currentBlockId || bridge.predecessors.size() != 1)
-                        continue;
-                    const uint32_t conditionId = bridge.predecessors.front();
-                    if (conditionId >= m_currentFunction->basicBlocks.size())
-                        continue;
-                    const auto &conditionBlock = m_currentFunction->basicBlocks[conditionId];
-                    if (conditionBlock.bTerminator != BlockTerminator::Conditional || conditionBlock.successors.size() != 2)
-                        continue;
-                    if (std::find(conditionBlock.successors.begin(), conditionBlock.successors.end(), predId) == conditionBlock.successors.end())
-                        continue;
-                    const uint32_t exit = conditionBlock.successors.front() == predId ? conditionBlock.successors.back() : conditionBlock.successors.front();
-                    if (exit == currentBlockId || exit == *block.loopLatch)
-                        continue;
-                    candidates.push_back(SharedRepeat{conditionId, predId, exit, false, {}});
-                }
-                std::ranges::sort(candidates, {}, &SharedRepeat::condition);
-                uint32_t from = sharedInnerExit.value_or(*block.loopExit);
-                for (size_t i = 0; i < candidates.size(); ++i) {
-                    const auto &candidate = candidates[i];
-                    if (!CanReach(from, candidate.condition, currentBlockId, {currentBlockId}))
-                        continue;
-                    // an exit that runs back into the header through a latch other than an enclosing repeat's is not one
-                    if (std::ranges::any_of(block.predecessors, [&](uint32_t latch) {
-                            return latch != candidate.latch &&
-                                   std::ranges::none_of(candidates.begin() + static_cast<std::ptrdiff_t>(i) + 1, candidates.end(),
-                                                        [&](const SharedRepeat &outer) { return outer.latch == latch; }) &&
-                                   BlockDominates(static_cast<int32_t>(currentBlockId), static_cast<int32_t>(latch)) &&
-                                   CanReach(candidate.exit, latch, currentBlockId, {currentBlockId});
-                        }))
-                        continue;
-                    sharedOuterRepeats.push_back(candidate);
-                    from = candidate.exit;
-                    Explain(block, "reconstruct outer repeat: B{} tests exit B{} and reaches this shared header through latch B{}", candidate.condition,
-                            candidate.exit, candidate.latch);
-                }
-                // A compound until condition (`if a then false else b`) splits its back-edge
-                // across several predecessors; recover it from the inner loop's exit through the
-                // acyclic boolean tree to one enclosing latch and one exit.
-                if (sharedOuterRepeats.empty() && block.loopExit) {
-                    for (const uint32_t predId : block.predecessors) {
-                        if (predId == *block.loopLatch || predId == currentBlockId || predId >= m_currentFunction->basicBlocks.size())
-                            continue;
-                        const auto &latch = m_currentFunction->basicBlocks[predId];
-                        if (latch.bType != BlockType::LoopLatch || latch.bTerminator != BlockTerminator::Unconditional ||
-                            latch.successors.size() != 1 || latch.successors.front() != currentBlockId ||
-                            (latch.loopHeader && *latch.loopHeader != currentBlockId))
-                            continue;
-                        const uint32_t root = *block.loopExit;
-                        if (root == predId || root == currentBlockId || root >= m_currentFunction->basicBlocks.size())
-                            continue;
-                        const auto &rootBlock = m_currentFunction->basicBlocks[root];
-                        if (rootBlock.bType == BlockType::Return || rootBlock.bTerminator != BlockTerminator::Conditional)
-                            continue;
-                        boost::unordered_flat_map<uint32_t, uint8_t> state;
-                        std::vector<uint32_t> reachable;
-                        std::vector<uint32_t> stack{root};
-                        bool valid = true;
-                        while (!stack.empty() && valid && reachable.size() < 64) {
-                            const uint32_t id = stack.back();
-                            stack.pop_back();
-                            if (id == predId)
-                                continue;
-                            if (id == currentBlockId || id >= m_currentFunction->basicBlocks.size()) {
-                                valid = false;
-                                break;
-                            }
-                            if (state.emplace(id, 1).second) {
-                                reachable.push_back(id);
-                                const auto &candidate = m_currentFunction->basicBlocks[id];
-                                if (candidate.bTerminator == BlockTerminator::Conditional) {
-                                    if (candidate.successors.size() != 2 || !candidate.ifStatementTrue || !candidate.ifStatementFalse) {
-                                        valid = false;
-                                        break;
-                                    }
-                                    stack.push_back(*candidate.ifStatementTrue);
-                                    stack.push_back(*candidate.ifStatementFalse);
-                                } else if (candidate.successors.size() == 1) {
-                                    stack.push_back(candidate.successors.front());
-                                } else if (candidate.bType != BlockType::Return) {
-                                    valid = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!valid || reachable.empty())
-                            continue;
-                        uint32_t exit = InvalidBlockId;
-                        bool ambiguous = false;
-                        for (const uint32_t id : reachable) {
-                            const auto &candidate = m_currentFunction->basicBlocks[id];
-                            if (candidate.bType == BlockType::Return) {
-                                if (exit != InvalidBlockId && exit != id)
-                                    ambiguous = true;
-                                exit = id;
-                            }
-                            for (const uint32_t succ : candidate.successors)
-                                if (succ != predId && succ != currentBlockId && std::ranges::find(reachable, succ) == reachable.end())
-                                    if (succ < m_currentFunction->basicBlocks.size() &&
-                                        m_currentFunction->basicBlocks[succ].bType != BlockType::Return)
-                                        valid = false;
-                        }
-                        if (!valid || ambiguous || exit == InvalidBlockId)
-                            continue;
-                        const auto conditionBlockClean = [&](const BasicBlock &b, bool conditional) {
-                            std::set<std::pair<int, int>> needed;
-                            const auto addOperands = [&](const LiftedInstruction *inst) {
-                                for (const auto &op : inst->operands)
-                                    if (op.type == LiftedOperandType::Register)
-                                        needed.emplace(op.value.reg, op.ssaVersion);
-                            };
-                            if (conditional)
-                                addOperands(b.lpTail);
-                            for (const LiftedInstruction *inst = b.lpTail; inst && inst >= b.lpHead; --inst) {
-                                if (conditional && inst == b.lpTail)
-                                    continue;
-                                bool used = false;
-                                if (const auto defs = m_defsByInstruction.find(inst); defs != m_defsByInstruction.end())
-                                    for (const auto &def : defs->second)
-                                        if (needed.contains({def.regIndex, def.version})) {
-                                            used = true;
-                                            break;
-                                        }
-                                const bool observable = [&] {
-                                    switch (inst->operation) {
-                                    case LiftedOperation::CALL:
-                                    case LiftedOperation::CALLFB:
-                                    case LiftedOperation::NAMECALL:
-                                    case LiftedOperation::NAMECALLUDATA:
-                                    case LiftedOperation::SETTABLE:
-                                    case LiftedOperation::SETTABLEKS:
-                                    case LiftedOperation::SETTABLEN:
-                                    case LiftedOperation::SETGLOBAL:
-                                    case LiftedOperation::SETUPVAL:
-                                    case LiftedOperation::SETLIST:
-                                        return true;
-                                    default:
-                                        return CanOperationRaise(inst->operation) || StaysAsStatement(inst);
-                                    }
-                                }();
-                                if (observable && !used)
-                                    return false;
-                                if (used) {
-                                    addOperands(inst);
-                                    if (inst->operation == LiftedOperation::CALL || inst->operation == LiftedOperation::CALLFB ||
-                                        inst->operation == LiftedOperation::NAMECALL || inst->operation == LiftedOperation::NAMECALLUDATA)
-                                        for (const LiftedInstruction *arg = b.lpHead; arg && arg <= inst; ++arg)
-                                            addOperands(arg);
-                                }
-                            }
-                            return true;
-                        };
-                        bool cleanTree = true;
-                        for (const uint32_t id : reachable) {
-                            if (id == root || id == predId || id == exit)
-                                continue;
-                            const auto &treeBlock = m_currentFunction->basicBlocks[id];
-                            if (!conditionBlockClean(treeBlock, treeBlock.bTerminator == BlockTerminator::Conditional)) {
-                                cleanTree = false;
-                                break;
-                            }
-                        }
-                        if (!cleanTree)
-                            continue;
-                        SharedRepeat candidate{root, predId, exit, true, reachable};
-                        sharedOuterRepeats.push_back(candidate);
-                        Explain(block, "reconstruct outer repeat: B{} tests exit B{} and reaches this shared header through latch B{}", root, exit,
-                                predId);
-                    }
-                }
-            }
-
-            // `while <const> do <inner loop> end`: the testless outer shares this header with the inner
-            // loop (only a back-edge). detect it so the inner loop wraps in `while true`, else it's dropped.
-            std::optional<uint32_t> infiniteWhileLatch;
-            if (block.loopLatch.has_value() && sharedOuterRepeats.empty())
-                infiniteWhileLatch = DetectInfiniteWhileLatch(currentBlockId, *block.loopLatch);
-            // around a repeat, only a back-edge the code after `until` flows into is an enclosing loop; others are inner loops
-            if (infiniteWhileLatch && isRepeatHeader && (!block.loopExit || !CanReach(*block.loopExit, *infiniteWhileLatch, currentBlockId, {currentBlockId})))
-                infiniteWhileLatch.reset();
-            if (infiniteWhileLatch)
-                Explain(block, "wrap inner loop in while true because enclosing latch B{} returns to this shared header", *infiniteWhileLatch);
             const size_t loopNodesStart = nodes.size();
-            const auto occupied = [&](const std::string &candidate) {
-                const auto named = [&](const auto &names) {
-                    return std::ranges::any_of(names, [&](const auto &item) { return item.second == candidate; });
-                };
-                return m_currentFunction->enclosingNames.contains(candidate) || named(m_currentFunction->variableNames) ||
-                       m_currentFunction->ssaOverrides.Holds(candidate) || named(m_currentFunction->globalRegNames) ||
-                       named(m_currentFunction->upvalueNames) ||
-                       std::ranges::any_of(
-                           m_currentFunction->lpLiftedFunction->lpDeserialized->locvars,
-                           [&](const auto &local) { return local.varname == candidate; }
-                       ) ||
-                       std::ranges::any_of(m_currentFunction->lpLiftedFunction->lpDeserialized->constants, [&](const auto &constant) {
-                           return constant.kType == LUA_TSTRING && std::get<std::string>(constant.constantData) == candidate;
-                       });
-            };
-
-            // a body jump to the enclosing loop's back-edge leaves this loop too: break out flagged, then continue there
-            std::vector<uint32_t> outerLatches;
-            constexpr uint32_t kCountedLoop = static_cast<uint32_t>(LoopBlockFlags::ForNumericLoop) | static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop) |
-                                              static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop_Pairs) |
-                                              static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop_Indexed);
-            if (block.loopLatch && block.loopExit && sharedOuterRepeats.empty() && (block.dwBlockFlags & kCountedLoop) == 0 && !isRepeatHeader) {
-                const auto &blocks = m_currentFunction->basicBlocks;
-                boost::unordered_flat_set<uint32_t> seen{currentBlockId, *block.loopLatch, *block.loopExit};
-                if (infiniteWhileLatch)
-                    seen.insert(*infiniteWhileLatch);
-                std::vector<uint32_t> pending(block.successors.begin(), block.successors.end());
-                bool ambiguous = false;
-                while (!pending.empty() && !ambiguous && seen.size() < 4096) {
-                    const uint32_t id = pending.back();
-                    pending.pop_back();
-                    if (id >= blocks.size() || !seen.insert(id).second)
-                        continue;
-                    const auto &member = blocks[id];
-                    if (member.bType == BlockType::LoopLatch && member.bTerminator == BlockTerminator::Unconditional && member.successors.size() == 1 &&
-                        member.successors.front() != currentBlockId && member.successors.front() != *block.loopExit && IsInnermostLoopLatch(id)) {
-                        ambiguous = !outerLatches.empty() && blocks[outerLatches.front()].successors.front() != member.successors.front();
-                        outerLatches.push_back(id);
-                        continue;
-                    }
-                    // a nested loop's body leaves only through its exit
-                    if (member.bType == BlockType::LoopHeader && member.loopExit)
-                        pending.push_back(*member.loopExit);
-                    else
-                        pending.insert(pending.end(), member.successors.begin(), member.successors.end());
-                }
-                if (ambiguous)
-                    outerLatches.clear();
+            if (!counted) {
+                const auto lifted = co_await LiftLoop(opens, visited);
+                nodes.insert(nodes.end(), lifted.begin(), lifted.end());
+                closeLoop(loopNodesStart);
+                nextBlockId = m_currentFunction->loopTable.loops[opens].follow.value_or(InvalidBlockId);
+                break;
             }
-            std::string outerContinueFlag;
-            std::deque<BlockTypeOverride> outerLatchBreaks;
-            if (!outerLatches.empty()) {
-                outerContinueFlag = std::format("__fission_continue_{}", currentBlockId);
-                for (int suffix = 2; occupied(outerContinueFlag); ++suffix)
-                    outerContinueFlag = std::format("__fission_continue_{}_{}", currentBlockId, suffix);
-                for (const uint32_t id : outerLatches) {
-                    auto &latch = m_currentFunction->basicBlocks[id];
-                    outerLatchBreaks.emplace_back(BlockTypeOverride{*this, &latch, latch.bType, latch.dwBlockFlags});
-                    latch.bType = BlockType::Break;
-                }
-                ++m_cfGraphEpoch;
-                m_earlyForExits.emplace_back(m_currentFunction->basicBlocks[outerLatches.front()].successors.front(), outerContinueFlag);
-            }
-
-            if (block.loopLatch.has_value()) {
-                uint32_t latchIdx = block.loopLatch.value();
-                uint32_t exitIdx = block.loopLatch.value();
-                // a by-reference captured cell no CLOSEUPVALS ends inside the loop is shared by every iteration
-                if (!m_referenceCaptureStarts.empty() && latchIdx < m_currentFunction->basicBlocks.size() &&
-                    m_currentFunction->basicBlocks[latchIdx].lpTail) {
-                    int32_t loopEnd = m_currentFunction->basicBlocks[latchIdx].lpTail->instructionIndex;
-                    // a repeat's back edge follows its `until` test; the close before that jump sits in a block of NOPs
-                    if (block.loopExit && *block.loopExit < m_currentFunction->basicBlocks.size() && m_currentFunction->basicBlocks[*block.loopExit].lpHead)
-                        loopEnd = std::max(loopEnd, m_currentFunction->basicBlocks[*block.loopExit].lpHead->instructionIndex - 1);
-                    for (const uint32_t b : NaturalLoopBlocks(m_currentFunction->basicBlocks, currentBlockId, latchIdx)) {
-                        const auto &member = m_currentFunction->basicBlocks[b];
-                        if (!member.lpHead || !member.lpTail)
-                            continue;
-                        for (const auto *inst = member.lpHead; inst <= member.lpTail; ++inst) {
-                            if (inst->operands.empty() || inst->operands[0].type != LiftedOperandType::Register)
-                                continue;
-                            const auto &target = inst->operands[0];
-                            const SSARef targetRef{static_cast<uint8_t>(target.value.reg), target.ssaVersion};
-                            if (m_definedRegisters.contains(target.value.reg) || !m_referenceCaptureStarts.contains(targetRef))
-                                continue;
-                            // a comparison or store reads its first operand; only a definition opens the cell here
-                            if (const auto defs = m_defsByInstruction.find(inst);
-                                defs == m_defsByInstruction.end() || !std::ranges::contains(defs->second, targetRef))
-                                continue;
-                            const auto &closes = m_currentFunction->lpLiftedFunction->upvalueCloses;
-                            const bool closedInLoop = std::ranges::any_of(closes, [&](const auto &close) {
-                                return close.first > inst->instructionIndex && close.first <= loopEnd && close.second <= target.value.reg;
-                            });
-                            if (closedInLoop)
-                                continue;
-                            nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(
-                                Fission::MakeShared<Identifier>(m_currentFunction->GetVarName(target.value.reg, target.ssaVersion))
-                            ));
-                            m_definedRegisters.insert(target.value.reg);
-                            m_hoistedRegisters.insert(target.value.reg);
-                        }
-                    }
-                }
+            {
+                const uint32_t latchIdx = m_currentFunction->loopTable.loops[opens].latch;
+                const auto loopExit = m_currentFunction->loopTable.loops[opens].follow;
+                uint32_t exitIdx = latchIdx;
+                DeclareSharedCells(opens, nodes);
                 std::optional<std::pair<uint32_t, std::string>> earlyForExit;
                 std::optional<uint32_t> pastExit;
-                constexpr uint32_t kForFlags = static_cast<uint32_t>(LoopBlockFlags::ForNumericLoop) | static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop) |
-                                               static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop_Pairs) |
-                                               static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop_Indexed);
-                if ((block.dwBlockFlags & kForFlags) != 0 && block.loopExit) {
+                if (block.loopExit) {
                     uint32_t natural = ResolveLoopExitFromLatch(m_currentFunction->basicBlocks, latchIdx, currentBlockId);
                     // a bare jump runs no code between the natural exit and the one a threaded break takes
                     for (int hops = 0; hops < 8 && natural != InvalidBlockId && natural != *block.loopExit; ++hops) {
@@ -5680,7 +5274,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     const uint32_t joinExit = pastExit.value_or(*block.loopExit);
                     if (natural != InvalidBlockId && natural != joinExit && CanReach(natural, joinExit, currentBlockId, {currentBlockId})) {
                         std::string name = std::format("__fission_early_for_{}", currentBlockId);
-                        for (int suffix = 2; occupied(name); ++suffix)
+                        for (int suffix = 2; IsNameTaken(name); ++suffix)
                             name = std::format("__fission_early_for_{}_{}", currentBlockId, suffix);
                         earlyForExit = std::make_pair(natural, name);
                         nodes.push_back(
@@ -5714,441 +5308,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     }
                 }
 
-                const auto &loopVisited = visited;
-
-                bool isRepeatUntil = (block.dwBlockFlags & LoopBlockFlags::RepeatUntilLoop) == LoopBlockFlags::RepeatUntilLoop;
-
-                if (isRepeatUntil) {
-                    // use recorded exit only if real; analyzer sometimes records the latch as exit.
-                    // else fall back to the non-latch header successor, or post-loop stmts leak into the body.
-                    if (block.loopExit.has_value() && block.loopExit.value() != latchIdx)
-                        exitIdx = block.loopExit.value();
-                    else {
-                        for (auto s : block.successors)
-                            if (s != latchIdx) {
-                                exitIdx = s;
-                                break;
-                            }
-                    }
-
-                    auto repeatNode = Fission::MakeShared<RepeatStatementNode>();
-                    auto &latch = m_currentFunction->basicBlocks[latchIdx];
-
-                    // two repeat-until shapes: cond in latch (JUMPIF) vs cond in header (latch is plain JUMP).
-                    bool condInLatch = latch.lpTail && latch.lpTail->operation != LiftedOperation::JUMP;
-
-                    if (condInLatch) {
-                        std::optional<uint32_t> sharedWhileLatch;
-                        std::optional<uint32_t> sharedWhileExit;
-                        for (uint32_t predId : block.predecessors) {
-                            if (predId == latchIdx || predId >= m_currentFunction->basicBlocks.size())
-                                continue;
-                            const auto &pred = m_currentFunction->basicBlocks[predId];
-                            // an enclosing loop jumps back after this repeat's `until`; an earlier back-edge closes an inner loop
-                            if (pred.bType != BlockType::LoopLatch || pred.bTerminator != BlockTerminator::Unconditional ||
-                                (pred.dwBlockFlags & LoopBlockFlags::WhileLoop) != LoopBlockFlags::WhileLoop || pred.loopHeader != currentBlockId ||
-                                pred.lpTail->instructionIndex < latch.lpTail->instructionIndex)
-                                continue;
-
-                            uint32_t testId = InvalidBlockId;
-                            // Index the conditional blocks once: the scan below only ever takes the entry with
-                            // the highest tail index that passes, so visiting the eligible prefix in descending
-                            // index (ascending block id within a tie) finds the same block with no per-pred scan.
-                            if (!m_cfConditionalBlocksBuilt) {
-                                m_cfConditionalBlocksBuilt = true;
-                                for (size_t index = 0; index < m_currentFunction->basicBlocks.size(); ++index) {
-                                    const auto &candidate = m_currentFunction->basicBlocks[index];
-                                    if (candidate.bTerminator != BlockTerminator::Conditional || candidate.successors.size() != 2 || !candidate.lpTail)
-                                        continue;
-                                    m_cfConditionalBlocks.emplace_back(candidate.lpTail->instructionIndex, static_cast<uint32_t>(index));
-                                }
-                                std::ranges::stable_sort(m_cfConditionalBlocks, [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
-                            }
-                            const auto eligible = std::lower_bound(
-                                m_cfConditionalBlocks.begin(), m_cfConditionalBlocks.end(), pred.lpTail->instructionIndex,
-                                [](const std::pair<int32_t, uint32_t> &entry, int32_t value) { return entry.first < value; }
-                            );
-                            for (size_t groupEnd = static_cast<size_t>(eligible - m_cfConditionalBlocks.begin()); groupEnd > 0 && testId == InvalidBlockId;) {
-                                const int32_t testIndex = m_cfConditionalBlocks[groupEnd - 1].first;
-                                size_t groupStart = groupEnd - 1;
-                                while (groupStart > 0 && m_cfConditionalBlocks[groupStart - 1].first == testIndex)
-                                    --groupStart;
-                                for (size_t at = groupStart; at < groupEnd && testId == InvalidBlockId; ++at) {
-                                    const auto &candidate = m_currentFunction->basicBlocks[m_cfConditionalBlocks[at].second];
-                                    const bool firstLoops = CanReach(candidate.successors[0], predId, currentBlockId, {currentBlockId});
-                                    const bool secondLoops = CanReach(candidate.successors[1], predId, currentBlockId, {currentBlockId});
-                                    if (firstLoops == secondLoops)
-                                        continue;
-                                    const uint32_t other = firstLoops ? candidate.successors[1] : candidate.successors[0];
-                                    if (other != latchIdx && !CanReach(other, latchIdx, currentBlockId, {currentBlockId, predId}))
-                                        continue;
-                                    testId = candidate.dwBlockId;
-                                    sharedWhileExit = other;
-                                }
-                                groupEnd = groupStart;
-                            }
-                            if (testId != InvalidBlockId) {
-                                sharedWhileLatch = predId;
-                                Explain(block, "preserve enclosing while through shared repeat header; latch B{} exits through B{}", predId, *sharedWhileExit);
-                                break;
-                            }
-                        }
-
-                        m_deferToConditionInline.clear();
-                        std::vector<std::pair<LiftedOperand, const LiftedInstruction *>> pendingConditionDefs;
-                        for (const auto &conditionOperand : latch.lpTail->operands)
-                            pendingConditionDefs.emplace_back(conditionOperand, latch.lpTail);
-
-                        while (!pendingConditionDefs.empty()) {
-                            const auto [conditionOperand, expectedUser] = pendingConditionDefs.back();
-                            pendingConditionDefs.pop_back();
-                            if (conditionOperand.type != LiftedOperandType::Register)
-                                continue;
-
-                            const auto *conditionDef = m_currentFunction->GetDefinition(conditionOperand);
-                            if (!conditionDef || BlockOf(conditionDef) != static_cast<int>(latch.dwBlockId))
-                                continue;
-
-                            DeferIntoCondition(
-                                *conditionDef, {static_cast<uint8_t>(conditionOperand.value.reg), conditionOperand.ssaVersion}, expectedUser,
-                                pendingConditionDefs
-                            );
-                        }
-
-                        // a value the `until` test merges from several body arms is one local every arm assigns; a
-                        // `continue` reaching the test must not jump over its declaration
-                        std::vector<std::string> untilMerges;
-                        std::vector<std::pair<uint8_t, bool>> untilMergeRegisters;
-                        for (const auto &phi : latch.phiNodes) {
-                            if (phi.operands.size() < 3 || phi.operands[0].type != LiftedOperandType::Register || !m_livePhis.contains(&phi) ||
-                                std::ranges::any_of(phi.operands, [&](const LiftedOperand &version) {
-                                    const SSARef ref{static_cast<uint8_t>(version.value.reg), version.ssaVersion};
-                                    return version.type == LiftedOperandType::Register &&
-                                           (m_valueCapturedValues.contains(ref) || m_referenceCapturedValues.contains(ref));
-                                }))
-                                continue;
-                            const uint8_t reg = static_cast<uint8_t>(phi.operands[0].value.reg);
-                            const auto users = m_currentFunction->users.find(SSARef{reg, phi.operands[0].ssaVersion});
-                            if (users == m_currentFunction->users.end() || users->second.empty() || m_currentFunction->IsConsumedByPhi(phi.operands[0]) ||
-                                !std::ranges::all_of(users->second, [&](const LiftedInstruction *user) {
-                                    return user == latch.lpTail || m_deferToConditionInline.contains(user);
-                                }))
-                                continue;
-                            const bool armsInBody = std::all_of(phi.operands.begin() + 1, phi.operands.end(), [&](const LiftedOperand &input) {
-                                const auto *definition = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr;
-                                const int32_t at = definition ? DefinitionBlock(definition) : -1;
-                                return at >= 0 && at != static_cast<int32_t>(latchIdx) && BlockDominates(static_cast<int32_t>(currentBlockId), at);
-                            });
-                            if (!armsInBody)
-                                continue;
-                            const std::string name = m_currentFunction->GetVarName(reg, phi.operands[0].ssaVersion);
-                            for (size_t k = 1; k < phi.operands.size(); ++k)
-                                m_currentFunction->SetVariableName(reg, phi.operands[k].ssaVersion, name);
-                            untilMerges.push_back(name);
-                            // only the test reads the merge, so an older local in the register is dead here
-                            untilMergeRegisters.emplace_back(reg, m_definedRegisters.erase(reg) != 0);
-                        }
-
-                        std::vector<std::shared_ptr<Statement>> bodyStmts;
-                        if (sharedWhileLatch && sharedWhileExit) {
-                            const bool hasRepeatExit = exitIdx != InvalidBlockId && exitIdx != latchIdx;
-                            if (hasRepeatExit)
-                                m_loopExitStack.push_back(exitIdx);
-                            auto &headerBlock = m_currentFunction->basicBlocks[currentBlockId];
-                            const uint32_t savedFlags = headerBlock.dwBlockFlags;
-                            const auto savedLatch = headerBlock.loopLatch;
-                            const auto savedExit = headerBlock.loopExit;
-                            headerBlock.dwBlockFlags = static_cast<uint32_t>(LoopBlockFlags::WhileLoop);
-                            headerBlock.loopLatch = *sharedWhileLatch;
-                            headerBlock.loopExit = *sharedWhileExit;
-                            ++m_cfGraphEpoch;
-
-                            boost::unordered_flat_set<uint32_t> bodyVisited = loopVisited;
-                            bodyVisited.erase(currentBlockId);
-                            bodyVisited.insert(latchIdx);
-                            bodyVisited.insert(exitIdx);
-                            bodyStmts = co_await LiftControlFlow(currentBlockId, *sharedWhileExit, bodyVisited);
-
-                            headerBlock.dwBlockFlags = savedFlags;
-                            headerBlock.loopLatch = savedLatch;
-                            headerBlock.loopExit = savedExit;
-                            ++m_cfGraphEpoch;
-                            if (*sharedWhileExit != latchIdx) {
-                                boost::unordered_flat_set<uint32_t> tailVisited = loopVisited;
-                                tailVisited.insert(latchIdx);
-                                auto tailStmts = co_await LiftControlFlow(*sharedWhileExit, latchIdx, tailVisited);
-                                bodyStmts.insert(bodyStmts.end(), tailStmts.begin(), tailStmts.end());
-                            }
-                            if (hasRepeatExit)
-                                m_loopExitStack.pop_back();
-                        } else if (block.bTerminator == BlockTerminator::Conditional && latchIdx != currentBlockId) {
-                            auto &headerBlock = m_currentFunction->basicBlocks[currentBlockId];
-                            constexpr uint32_t kAllLoopFlags =
-                                static_cast<uint32_t>(LoopBlockFlags::WhileLoop) | static_cast<uint32_t>(LoopBlockFlags::ForNumericLoop) |
-                                static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop) | static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop_Pairs) |
-                                static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop_Indexed) | static_cast<uint32_t>(LoopBlockFlags::RepeatUntilLoop);
-                            const uint32_t savedFlags = headerBlock.dwBlockFlags;
-                            const auto savedLatch = headerBlock.loopLatch;
-                            const auto savedHeader = headerBlock.loopHeader;
-                            const BlockType savedType = headerBlock.bType;
-                            headerBlock.dwBlockFlags &= ~kAllLoopFlags;
-                            headerBlock.loopLatch.reset();
-                            headerBlock.loopHeader.reset();
-                            headerBlock.bType = BlockType::IfHeader;
-                            ++m_cfGraphEpoch;
-
-                            boost::unordered_flat_set<uint32_t> bodyVisited = loopVisited;
-                            bodyVisited.erase(currentBlockId);
-                            bodyVisited.insert(latchIdx);
-                            bodyVisited.insert(exitIdx);
-                            m_loopExitStack.push_back(exitIdx);
-                            bodyStmts = co_await LiftControlFlow(currentBlockId, latchIdx, bodyVisited);
-                            m_loopExitStack.pop_back();
-
-                            headerBlock.dwBlockFlags = savedFlags;
-                            headerBlock.loopLatch = savedLatch;
-                            headerBlock.loopHeader = savedHeader;
-                            headerBlock.bType = savedType;
-                            ++m_cfGraphEpoch;
-                        } else {
-                            stmts = LiftBlockInstructions(block);
-                            uint32_t bodyStart = InvalidBlockId;
-                            for (auto s : block.successors)
-                                if (s != latchIdx && s != exitIdx) {
-                                    bodyStart = s;
-                                    break;
-                                }
-                            boost::unordered_flat_set<uint32_t> bodyVisited = loopVisited;
-                            bodyVisited.insert(latchIdx);
-                            bodyVisited.insert(exitIdx);
-                            if (bodyStart != InvalidBlockId) {
-                                m_loopExitStack.push_back(exitIdx);
-                                bodyStmts = co_await LiftControlFlow(bodyStart, latchIdx, bodyVisited);
-                                m_loopExitStack.pop_back();
-                            }
-                            bodyStmts.insert(bodyStmts.begin(), stmts.begin(), stmts.end());
-                        }
-                        if (latchIdx != currentBlockId) {
-                            auto latchStmts = LiftBlockInstructions(latch);
-                            bodyStmts.insert(bodyStmts.end(), latchStmts.begin(), latchStmts.end());
-                        }
-                        // a latch laid out to fall into its header (shuffled code) always loops back
-                        if (latch.bTerminator != BlockTerminator::Conditional) {
-                            repeatNode->condition = Fission::MakeShared<BooleanLiteralNode>(false);
-                        } else {
-                            auto condition = LiftCondition(latch.lpTail);
-                            m_deferToConditionInline.clear();
-                            if (!latch.ifStatementTrue.has_value() || latch.ifStatementTrue.value() != exitIdx)
-                                condition = InvertCondition(condition);
-                            repeatNode->condition = condition;
-                        }
-                        repeatNode->body = CreateBlock(bodyStmts);
-                        for (const auto &[reg, wasDefined] : untilMergeRegisters)
-                            if (wasDefined)
-                                m_definedRegisters.insert(reg);
-                            else
-                                m_definedRegisters.erase(reg);
-                        for (const auto &name : untilMerges) {
-                            const auto assigns = [&](this const auto &self, std::vector<std::shared_ptr<Statement>> &statements) -> bool {
-                                bool found = false;
-                                for (auto it = statements.begin(); it != statements.end();) {
-                                    const auto declaration = NodeCast<VariableDeclarationNode>(*it);
-                                    const auto target = declaration ? NodeCast<IdentifierExpressionNode>(declaration->identifier) : nullptr;
-                                    if (target && target->identifier && target->identifier->name == name) {
-                                        found = true;
-                                        if (!declaration->value) {
-                                            it = statements.erase(it);
-                                            continue;
-                                        }
-                                        *it = Fission::MakeShared<AssignmentStatementNode>(declaration->identifier, declaration->value);
-                                    } else if (const auto expression = NodeCast<ExpressionStatementNode>(*it)) {
-                                        const auto single = [&](const std::vector<std::shared_ptr<Expression>> &rets) {
-                                            const auto ret = rets.size() == 1 ? NodeCast<IdentifierExpressionNode>(rets[0]) : nullptr;
-                                            return ret && ret->identifier && ret->identifier->name == name;
-                                        };
-                                        if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration && single(call->rets))
-                                            call->bIsLocalDeclaration = false, found = true;
-                                        else if (const auto method = NodeCast<NameCallExpressionNode>(expression->expression);
-                                                 method && method->bIsLocalDeclaration && single(method->rets))
-                                            method->bIsLocalDeclaration = false, found = true;
-                                    } else if (const auto branch = NodeCast<IfStatementNode>(*it)) {
-                                        if (branch->thenBranch)
-                                            found |= self(branch->thenBranch->body);
-                                        if (branch->elseBranch)
-                                            found |= self(branch->elseBranch->body);
-                                    } else if (const auto nested = NodeCast<BlockStatementNode>(*it)) {
-                                        found |= self(nested->body);
-                                    }
-                                    ++it;
-                                }
-                                return found;
-                            };
-                            if (assigns(repeatNode->body->body))
-                                repeatNode->body->body.insert(
-                                    repeatNode->body->body.begin(), Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(name))
-                                );
-                        }
-                    } else {
-                        // Pattern 2: latch is plain JUMP back to header. exit cond is in the header
-                        // or decomposed into trailing if-return blocks (`until a or b`); lift body then scan.
-                        bool infiniteHandled = false;
-
-                        // Special case; INFINITE repeat (`until <false const>`, e.g. `until nil`): the compiler
-                        // folds it to an unconditional back-edge with no real exit. If the header carries a
-                        // truthiness branch, that is an INNER `if`, not the until; the generic code below would
-                        // take the header's if AS the until-condition and DROP the body (losing its effects and
-                        // throws). Detect it; the computed "exit" still reaches the latch, i.e. it is inside the
-                        // loop; and reconstruct `repeat <header if + body> until false`, rendering the inner if.
-                        // Restricted to the 1-word JUMPIF/JUMPIFNOT headers where `lpTail + 1` reliably locates
-                        // the fall-through body (2-word comparison headers carry an auxiliary word).
-                        if (block.lpTail && (block.lpTail->operation == LiftedOperation::JUMPIF || block.lpTail->operation == LiftedOperation::JUMPIFNOT) &&
-                            exitIdx != InvalidBlockId && exitIdx < m_currentFunction->basicBlocks.size() &&
-                            CanReach(exitIdx, latchIdx, currentBlockId, boost::unordered_flat_set<uint32_t>{currentBlockId})) {
-                            const LiftedInstruction *fallThrough = block.lpTail + 1;
-                            uint32_t bodyBlk = InvalidBlockId, skipBlk = InvalidBlockId;
-                            for (auto s : block.successors) {
-                                if (s < m_currentFunction->basicBlocks.size() && m_currentFunction->basicBlocks[s].lpHead == fallThrough)
-                                    bodyBlk = s;
-                                else
-                                    skipBlk = s;
-                            }
-                            if (bodyBlk != InvalidBlockId) {
-                                // header pre-branch statements (the condition's operands inline, not emitted here)
-                                std::vector<std::shared_ptr<Statement>> bodyStmts = LiftBlockInstructions(block);
-                                auto innerIf = Fission::MakeShared<IfStatementNode>();
-                                innerIf->condition = InvertCondition(LiftCondition(block.lpTail)); // body runs on the not-jump path
-                                const uint32_t thenStop = (skipBlk != InvalidBlockId) ? skipBlk : latchIdx;
-                                boost::unordered_flat_set<uint32_t> ifVisited = loopVisited;
-                                ifVisited.insert(latchIdx);
-                                ifVisited.insert(thenStop);
-                                innerIf->thenBranch = CreateBlock(co_await LiftControlFlow(bodyBlk, thenStop, ifVisited));
-                                bodyStmts.push_back(innerIf);
-                                // continuation after the inner if (the merge = skip target) up to the latch
-                                if (skipBlk != InvalidBlockId && skipBlk != latchIdx) {
-                                    boost::unordered_flat_set<uint32_t> tailVisited = loopVisited;
-                                    tailVisited.insert(latchIdx);
-                                    auto tailStmts = co_await LiftControlFlow(skipBlk, latchIdx, tailVisited);
-                                    bodyStmts.insert(bodyStmts.end(), tailStmts.begin(), tailStmts.end());
-                                }
-                                repeatNode->condition = Fission::MakeShared<BooleanLiteralNode>(false); // `until false`; infinite
-                                repeatNode->body = CreateBlock(bodyStmts);
-                                Explain(block, "emit repeat-until-false because both header branches remain inside loop and B{} is its latch", latchIdx);
-                                infiniteHandled = true;
-                            }
-                        }
-
-                        if (!infiniteHandled) {
-                            uint32_t bodyStart = InvalidBlockId;
-                            for (auto s : block.successors) {
-                                if (s != exitIdx) {
-                                    bodyStart = s;
-                                    break;
-                                }
-                            }
-
-                            boost::unordered_flat_set<uint32_t> bodyVisited = loopVisited;
-                            bodyVisited.insert(latchIdx);
-                            bodyVisited.insert(exitIdx);
-
-                            std::vector<std::shared_ptr<Statement>> bodyStmts;
-                            if (bodyStart != InvalidBlockId) {
-                                bodyStmts = co_await LiftControlFlow(bodyStart, latchIdx, bodyVisited);
-                            }
-
-                            // A header instruction whose ONLY consumer is this block's terminator (the
-                            // until-condition, lifted separately below) must not be force-emitted as a body
-                            // statement: it would ALSO be re-lifted into the condition, so an effectful def
-                            // (`repeat until f()`) runs twice. Defer it so the header skips emitting it and the
-                            // condition inlines it once. Restricted to sole-terminator use; header values that
-                            // also flow out of the loop still get force-materialized (why `forceDefinitions`
-                            // exists). NOT the same as marking it processed: that would make the condition
-                            // reference it by name (a register alias, dropping the call), not inline it.
-                            m_deferToConditionInline.clear();
-                            if (block.lpTail) {
-                                std::vector<std::pair<LiftedOperand, const LiftedInstruction *>> pendingConditionDefs;
-                                for (const auto &conditionOperand : block.lpTail->operands)
-                                    pendingConditionDefs.emplace_back(conditionOperand, block.lpTail);
-
-                                while (!pendingConditionDefs.empty()) {
-                                    const auto [conditionOperand, expectedUser] = pendingConditionDefs.back();
-                                    pendingConditionDefs.pop_back();
-                                    if (conditionOperand.type != LiftedOperandType::Register)
-                                        continue;
-                                    const auto *conditionDef = m_currentFunction->GetDefinition(conditionOperand);
-                                    if (!conditionDef || BlockOf(conditionDef) != static_cast<int>(block.dwBlockId))
-                                        continue;
-                                    // A loop-carried register must stay materialized: `x = x - 1 until x <= 0`
-                                    // reads x next iteration, so dropping the store breaks the loop. This single-
-                                    // block repeat has no phi nodes and the back-edge read is not in `users`, so
-                                    // neither is a reliable signal. The robust test is live-in: if this register
-                                    // is READ before it is written within the header, its value flows in from a
-                                    // previous iteration and must be stored. `repeat until f()` writes its result
-                                    // register fresh (GETIMPORT/CALL) before any read, so it is dead on entry and
-                                    // safe to inline once into the condition.
-                                    const uint8_t reg = static_cast<uint8_t>(conditionOperand.value.reg);
-                                    bool liveInToHeader = false;
-                                    for (const LiftedInstruction *hp = block.lpHead; hp && hp <= block.lpTail && !liveInToHeader; ++hp) {
-                                        for (size_t oi = 0; oi < hp->operands.size(); ++oi) {
-                                            if (hp->operands[oi].type != LiftedOperandType::Register || hp->operands[oi].value.reg != reg)
-                                                continue;
-                                            const AccessType acc = SSABuilder::GetRegisterAccess(*hp, oi);
-                                            if (acc == AccessType::Read || acc == AccessType::ReadWrite)
-                                                liveInToHeader = true; // read before any write -> flows in from prior iteration
-                                            break;                     // first access to `reg` in this instruction decides
-                                        }
-                                        if (hp->operands.size() && hp->operands[0].type == LiftedOperandType::Register && hp->operands[0].value.reg == reg &&
-                                            SSABuilder::GetRegisterAccess(*hp, 0) == AccessType::Write)
-                                            break; // first write to `reg` reached without a prior read -> not live-in
-                                    }
-                                    if (liveInToHeader)
-                                        continue;
-                                    DeferIntoCondition(*conditionDef, {reg, conditionOperand.ssaVersion}, expectedUser, pendingConditionDefs);
-                                }
-                            }
-
-                            // prepend header: in repeat-until it's also the first body block, so its
-                            // mutating defs must survive even when used by the trailing cond/return.
-                            auto headerStmts = LiftBlockInstructions(block, true);
-                            bodyStmts.insert(bodyStmts.begin(), headerStmts.begin(), headerStmts.end());
-
-                            // Append latch instructions if latch is not the current block.
-                            if (latchIdx != currentBlockId) {
-                                auto latchStmts = LiftBlockInstructions(m_currentFunction->basicBlocks[latchIdx]);
-                                bodyStmts.insert(bodyStmts.end(), latchStmts.begin(), latchStmts.end());
-                            }
-
-                            // scan trailing if-return blocks: Luau decomposes `until a or b` into separate exit checks.
-                            std::vector<std::shared_ptr<Expression>> exitConds;
-                            while (!bodyStmts.empty()) {
-                                auto ifStmt = NodeCast<IfStatementNode>(bodyStmts.back());
-                                if (!ifStmt || ifStmt->elseBranch || !ifStmt->thenBranch)
-                                    break;
-                                if (ifStmt->thenBranch->body.size() != 1)
-                                    break;
-                                auto retStmt = NodeCast<ReturnStatementNode>(ifStmt->thenBranch->body[0]);
-                                if (!retStmt || retStmt->returnValues.empty())
-                                    break;
-                                exitConds.push_back(ifStmt->condition);
-                                bodyStmts.pop_back();
-                            }
-
-                            if (!exitConds.empty()) {
-                                auto combined = exitConds[0];
-                                for (size_t i = 1; i < exitConds.size(); ++i) {
-                                    combined = Fission::MakeShared<BinaryExpressionNode>("or", combined, exitConds[i]);
-                                }
-                                repeatNode->condition = combined;
-                            } else {
-                                repeatNode->condition = LiftCondition(block.lpTail);
-                            }
-                            m_deferToConditionInline.clear();
-
-                            repeatNode->body = CreateBlock(bodyStmts);
-                        }
-                    }
-                    nodes.push_back(repeatNode);
-                    // Preserve repeat-body definitions until declaration hoisting handles escaping values.
-                } else if ((block.dwBlockFlags & LoopBlockFlags::ForNumericLoop) == LoopBlockFlags::ForNumericLoop) {
+                if (m_currentFunction->loopTable.loops[opens].kind == Fission::LoopInfo::Kind::Numeric) {
                     // a numeric-for's body is the FORNPREP fall-through; the other successor (the prep's
                     // jump target) is the skip/exit taken when the range is empty. picking "any successor
                     // != latch" breaks an EMPTY-bodied for: the fall-through IS the FORNLOOP latch, so that
@@ -6172,8 +5332,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         }
                     if (pastExit)
                         exitIdx = *pastExit;
-                    else if (block.loopExit.has_value() && block.loopExit.value() != bodyIdx && block.loopExit.value() != block.loopLatch.value_or(InvalidBlockId))
-                        exitIdx = block.loopExit.value();
+                    else if (loopExit)
+                        exitIdx = *loopExit;
                     else if (
                         block.loopLatch.has_value() && *block.loopLatch < m_currentFunction->basicBlocks.size() &&
                         !m_currentFunction->basicBlocks[*block.loopLatch].predecessors.empty()
@@ -6255,13 +5415,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                     if (scopeId > block.dwBlockId && scopeId <= latchIdx && phi->operands[0].type == LiftedOperandType::Register)
                                         m_currentFunction->SetVariableName(loopVariableReg, phi->operands[0].ssaVersion, loopVarName);
                             // expose this loop's exit so body branches to it become `break` (real exit only).
-                            const bool hasBreakTarget = (exitIdx != InvalidBlockId && exitIdx != latchIdx && exitIdx != bodyIdx);
-                            if (hasBreakTarget)
-                                m_loopExitStack.push_back(exitIdx);
+                            const bool hasBreakTarget = exitIdx != InvalidBlockId && exitIdx != latchIdx;
+                            m_loopExitStack.push_back(hasBreakTarget ? exitIdx : InvalidBlockId);
                             if (earlyForExit) {
                                 m_earlyForExits.emplace_back(exitIdx, earlyForExit->second);
-                                if (pastExit)
-                                    m_earlyForExits.emplace_back(earlyForExit->first, std::string{});
+                                m_earlyForExits.emplace_back(earlyForExit->first, std::string{});
                             }
                             const auto definedBeforeLoopBody = m_definedRegisters;
                             if (lowerToWhile) {
@@ -6269,12 +5427,13 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                 for (int r = controlBase; r <= controlBase + 2; ++r)
                                     m_definedRegisters.insert(r);
                             }
+                            m_openLoops.push_back(opens);
                             forNode->lpLoopBody = CreateBlock(co_await LiftControlFlow(bodyIdx, *block.loopLatch, visited));
+                            m_openLoops.pop_back();
                             m_definedRegisters = definedBeforeLoopBody;
-                            if (hasBreakTarget)
-                                m_loopExitStack.pop_back();
+                            m_loopExitStack.pop_back();
                             if (earlyForExit)
-                                m_earlyForExits.resize(m_earlyForExits.size() - (pastExit ? 2 : 1));
+                                m_earlyForExits.resize(m_earlyForExits.size() - 2);
 
                             // use the body's string, not LiftExpression (may inline a LOAD const). route via
                             // ResolveVariableName so its m_definedRegisters bookkeeping still runs.
@@ -6313,29 +5472,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             if (effDef && effDef->operation == LiftedOperation::LOAD) {
                                 m_emission.MarkEmitted(effDef->instructionIndex);
                                 auto &valOp = effDef->operands[1];
-                                if (valOp.type == LiftedOperandType::ImmediateInteger)
-                                    return Fission::MakeShared<NumberLiteralNode>(valOp.value.imm.n);
-                                if (valOp.type == LiftedOperandType::ImmediateNil)
-                                    return Fission::MakeShared<NilLiteralNode>();
-                                if (valOp.type == LiftedOperandType::ImmediateBool)
-                                    return Fission::MakeShared<BooleanLiteralNode>(valOp.value.imm.b);
-                                if (valOp.type == LiftedOperandType::ImmediateConstant) {
-                                    const auto &k = ConstantAt(valOp.value.imm.k);
-                                    switch (k.kType) {
-                                    case LUA_TNIL:
-                                        return Fission::MakeShared<NilLiteralNode>();
-                                    case LUA_TBOOLEAN:
-                                        return Fission::MakeShared<BooleanLiteralNode>(std::get<bool>(k.constantData));
-                                    case LUA_TNUMBER:
-                                        return Fission::MakeShared<NumberLiteralNode>(std::get<double>(k.constantData));
-                                    case LUA_TSTRING:
-                                        return Fission::MakeShared<StringLiteralNode>(std::get<std::string>(k.constantData));
-                                    case LUA_TVECTOR:
-                                        return LiftVectorConstant(k);
-                                    default:
-                                        return Fission::MakeShared<NilLiteralNode>();
-                                    }
-                                }
+                                if (valOp.type != LiftedOperandType::Register)
+                                    return LiftExpression(valOp);
                             }
                             LiftedOperand lop;
                             lop.type = LiftedOperandType::Register;
@@ -6569,351 +5707,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     }
                     if (!loopVariableWasDefined)
                         m_definedRegisters.erase(loopVariableReg);
-                } else if ((block.dwBlockFlags & LoopBlockFlags::WhileLoop) == LoopBlockFlags::WhileLoop) {
-                    auto whileNode = Fission::MakeShared<WhileStatementNode>();
-                    const bool infiniteWhile = block.bTerminator != BlockTerminator::Conditional;
-
-                    if (block.loopExit.has_value())
-                        exitIdx = block.loopExit.value();
-                    if (!sharedOuterRepeats.empty() && sharedInnerExit)
-                        exitIdx = *sharedInnerExit;
-                    if (infiniteWhile) {
-                        // A header with no test of its own still has a real exit when its body breaks out
-                        // of it: the analyzer records that block as the loop exit, and the body's jumps to
-                        // it are `break`s. Discarding it (falling back to the latch) made the walk treat
-                        // the exit as an ordinary merge, so the rest of the function was lifted INTO one
-                        // arm of the break test and lifted a second time after the loop. Only blocks that
-                        // cannot reach the latch again are exits; anything else is still inside the loop.
-                        const bool recordedExitIsReal = exitIdx != InvalidBlockId && exitIdx != latchIdx && exitIdx != currentBlockId &&
-                                                        exitIdx < m_currentFunction->basicBlocks.size() &&
-                                                        !CanReach(exitIdx, latchIdx, currentBlockId, {currentBlockId});
-                        if (!recordedExitIsReal)
-                            exitIdx = latchIdx;
-                    }
-
-                    // A header diamond can precede the actual exit test, including across a nested for-loop.
-                    bool compoundHandled = false;
-                    const auto &bb2 = m_currentFunction->basicBlocks;
-                    // follow single-successor (pass-through) blocks from an arm to the first branching block.
-                    auto followToBranch = [&](uint32_t start) -> uint32_t {
-                        uint32_t cur = start;
-                        for (int guard = 0; guard < 8; ++guard) {
-                            if (cur >= bb2.size() || cur >= latchIdx || cur <= currentBlockId)
-                                return InvalidBlockId;
-                            const auto &nested = bb2[cur];
-                            if (nested.loopLatch && nested.lpTail &&
-                                (nested.lpTail->operation == LiftedOperation::FORNPREP || nested.lpTail->operation == LiftedOperation::FORGPREP ||
-                                 nested.lpTail->operation == LiftedOperation::FORGPREP_NEXT || nested.lpTail->operation == LiftedOperation::FORGPREP_INEXT)) {
-                                cur = ResolveLoopExitFromLatch(bb2, *nested.loopLatch, cur);
-                                continue;
-                            }
-                            if (bb2[cur].successors.size() != 1)
-                                return cur;
-                            cur = bb2[cur].successors[0];
-                        }
-                        return InvalidBlockId;
-                    };
-                    auto reachesLatch = [&](uint32_t start) -> bool {
-                        std::set<uint32_t> seen;
-                        std::queue<uint32_t> q;
-                        q.push(start);
-                        while (!q.empty()) {
-                            const uint32_t n = q.front();
-                            q.pop();
-                            if (n == latchIdx)
-                                return true;
-                            if (n == currentBlockId || n >= bb2.size() || seen.count(n))
-                                continue;
-                            seen.insert(n);
-                            for (uint32_t s : bb2[n].successors)
-                                q.push(s);
-                        }
-                        return false;
-                    };
-                    // a header that does not exit itself (`while a or b`) lifts as `while true` whose exit edges break
-                    const bool deferredExit = deferredWhileHeader && block.loopExit && *block.loopExit != latchIdx && *block.loopExit != currentBlockId;
-                    if (deferredWhileHeader && (!block.loopExit || deferredExit)) {
-                        whileNode->condition = Fission::MakeShared<BooleanLiteralNode>(true);
-                        auto &headerBlock = m_currentFunction->basicBlocks[currentBlockId];
-                        constexpr uint32_t kAllLoopFlags =
-                            static_cast<uint32_t>(LoopBlockFlags::WhileLoop) | static_cast<uint32_t>(LoopBlockFlags::ForNumericLoop) |
-                            static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop) | static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop_Pairs) |
-                            static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop_Indexed) | static_cast<uint32_t>(LoopBlockFlags::RepeatUntilLoop);
-                        const uint32_t savedFlags = headerBlock.dwBlockFlags;
-                        const auto savedLatch = headerBlock.loopLatch;
-                        const auto savedHeader = headerBlock.loopHeader;
-                        const BlockType savedType = headerBlock.bType;
-                        headerBlock.dwBlockFlags &= ~kAllLoopFlags;
-                        headerBlock.loopLatch.reset();
-                        headerBlock.loopHeader.reset();
-                        headerBlock.bType = BlockType::IfHeader;
-                        ++m_cfGraphEpoch;
-
-                        boost::unordered_flat_set<uint32_t> bodyVisited = visited;
-                        bodyVisited.erase(currentBlockId);
-                        bodyVisited.insert(latchIdx);
-                        std::vector<uint32_t> repeatedTails;
-                        if (deferredExit) {
-                            for (const uint32_t successor : headerBlock.successors) {
-                                if (successor == *block.loopExit || !bodyVisited.contains(successor) ||
-                                    CanReach(successor, latchIdx, currentBlockId, {currentBlockId}) ||
-                                    !CanReach(successor, *block.loopExit, currentBlockId, {currentBlockId}))
-                                    continue;
-                                if (const auto region = SharedTailRegion(
-                                        successor, *block.loopExit, m_currentFunction->lpLiftedFunction->instructions.size(),
-                                        m_currentFunction->basicBlocks.size()
-                                    )) {
-                                    if (m_blockLifts.contains(successor)) {
-                                        if (m_repeatedTails.try_emplace(successor, *block.loopExit).second)
-                                            repeatedTails.push_back(successor);
-                                        continue;
-                                    }
-                                    for (const uint32_t id : *region) {
-                                        bodyVisited.erase(id);
-                                        const auto &tail = m_currentFunction->basicBlocks[id];
-                                        for (const LiftedInstruction *instruction = tail.lpHead; instruction && instruction <= tail.lpTail; ++instruction)
-                                            m_emission.Reopen(instruction->instructionIndex);
-                                    }
-                                }
-                            }
-                            bodyVisited.insert(*block.loopExit);
-                            m_loopExitStack.push_back(*block.loopExit);
-                            // a value first written by the loop's break arms is read after it: declare it ahead of the loop
-                            for (const auto &phi : m_currentFunction->basicBlocks[*block.loopExit].phiNodes) {
-                                if (phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register ||
-                                    m_definedRegisters.contains(phi.operands[0].value.reg))
-                                    continue;
-                                const bool writtenInLoop = std::all_of(phi.operands.begin() + 1, phi.operands.end(), [&](const LiftedOperand &input) {
-                                    const auto *def = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr;
-                                    return def && BlockOf(def) > static_cast<int32_t>(currentBlockId);
-                                });
-                                if (!writtenInLoop)
-                                    continue;
-                                nodes.push_back(
-                                    Fission::MakeShared<VariableDeclarationNode>(
-                                        Fission::MakeShared<Identifier>(m_currentFunction->GetVarName(phi.operands[0].value.reg, phi.operands[0].ssaVersion))
-                                    )
-                                );
-                                m_definedRegisters.insert(phi.operands[0].value.reg);
-                                m_hoistedRegisters.insert(phi.operands[0].value.reg);
-                            }
-                        }
-                        auto bodyStmts = co_await LiftControlFlow(currentBlockId, latchIdx, bodyVisited);
-                        for (const uint32_t id : repeatedTails)
-                            m_repeatedTails.erase(id);
-                        if (deferredExit) {
-                            m_loopExitStack.pop_back();
-                            exitIdx = *block.loopExit;
-                        }
-                        if (latchIdx != currentBlockId) {
-                            auto latchStmts = LiftBlockInstructions(m_currentFunction->basicBlocks[latchIdx]);
-                            bodyStmts.insert(bodyStmts.end(), latchStmts.begin(), latchStmts.end());
-                        }
-
-                        headerBlock.dwBlockFlags = savedFlags;
-                        headerBlock.loopLatch = savedLatch;
-                        headerBlock.loopHeader = savedHeader;
-                        headerBlock.bType = savedType;
-                        ++m_cfGraphEpoch;
-                        whileNode->body = CreateBlock(bodyStmts);
-                        nodes.push_back(whileNode);
-                        // the recursive body lift cached this header as a plain block; shared entries need the loop itself
-                        auto loopLift = Fission::MakeShared<BlockLift>();
-                        loopLift->block = currentBlockId;
-                        loopLift->next = InvalidBlockId;
-                        loopLift->statements.push_back(whileNode);
-                        loopLift->loopWrapper = true;
-                        m_blockLifts[currentBlockId] = std::move(loopLift);
-                        compoundHandled = true;
-                    } else if (block.bTerminator == BlockTerminator::Conditional && block.successors.size() == 2) {
-                        const uint32_t armA = block.successors[0];
-                        const uint32_t armB = block.successors[1];
-                        const uint32_t common = FindMergeBlock(armA, armB);
-                        uint32_t mergeM = common != InvalidBlockId && common > currentBlockId && common < latchIdx ? followToBranch(common) : InvalidBlockId;
-                        if (mergeM != InvalidBlockId) {
-                            if (mergeM < bb2.size() && bb2[mergeM].bTerminator == BlockTerminator::Conditional && bb2[mergeM].successors.size() == 2) {
-                                uint32_t realExit = InvalidBlockId;
-                                for (uint32_t s : bb2[mergeM].successors)
-                                    if (!reachesLatch(s)) {
-                                        realExit = s;
-                                        break;
-                                    }
-                                const bool exitIsHeaderSucc = realExit != InvalidBlockId &&
-                                                              std::find(block.successors.begin(), block.successors.end(), realExit) != block.successors.end();
-                                if (realExit != InvalidBlockId && !exitIsHeaderSucc) {
-                                    whileNode->condition = Fission::MakeShared<BooleanLiteralNode>(true);
-                                    auto &hdr = m_currentFunction->basicBlocks[currentBlockId];
-                                    if (deferredWhileHeader)
-                                        stmts = LiftBlockInstructions(hdr);
-                                    constexpr uint32_t kAllLoopFlags =
-                                        static_cast<uint32_t>(LoopBlockFlags::WhileLoop) | static_cast<uint32_t>(LoopBlockFlags::ForNumericLoop) |
-                                        static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop) | static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop_Pairs) |
-                                        static_cast<uint32_t>(LoopBlockFlags::ForGeneralLoop_Indexed) | static_cast<uint32_t>(LoopBlockFlags::RepeatUntilLoop);
-                                    const uint32_t savedFlags = hdr.dwBlockFlags;
-                                    const auto savedLatch = hdr.loopLatch;
-                                    const auto savedHeader = hdr.loopHeader;
-                                    const BlockType savedType = hdr.bType;
-                                    auto *savedHead = hdr.lpHead;
-                                    hdr.dwBlockFlags &= ~kAllLoopFlags;
-                                    hdr.loopLatch.reset();
-                                    hdr.loopHeader.reset();
-                                    hdr.bType = BlockType::IfHeader;
-                                    hdr.lpHead = hdr.lpTail;
-                                    ++m_cfGraphEpoch;
-
-                                    boost::unordered_flat_set<uint32_t> cflow = visited;
-                                    cflow.erase(currentBlockId);
-                                    cflow.insert(latchIdx);
-                                    cflow.insert(realExit);
-                                    m_loopExitStack.push_back(realExit);
-                                    auto bodyStmts = co_await LiftControlFlow(currentBlockId, latchIdx, cflow);
-                                    m_loopExitStack.pop_back();
-                                    bodyStmts.insert(bodyStmts.begin(), stmts.begin(), stmts.end());
-                                    if (latchIdx != currentBlockId) {
-                                        auto latchStmts = LiftBlockInstructions(m_currentFunction->basicBlocks[latchIdx]);
-                                        bodyStmts.insert(bodyStmts.end(), latchStmts.begin(), latchStmts.end());
-                                    }
-                                    hdr.dwBlockFlags = savedFlags;
-                                    hdr.loopLatch = savedLatch;
-                                    hdr.loopHeader = savedHeader;
-                                    hdr.bType = savedType;
-                                    hdr.lpHead = savedHead;
-                                    ++m_cfGraphEpoch;
-
-                                    whileNode->body = CreateBlock(bodyStmts);
-                                    nodes.push_back(whileNode);
-                                    exitIdx = realExit; // common loop-tail below sets nextBlockId from exitIdx
-                                    compoundHandled = true;
-                                }
-                            }
-                        }
-                    }
-
-                    if (!compoundHandled) {
-                        if (deferredWhileHeader)
-                            stmts = LiftBlockInstructions(block);
-                        uint32_t bodyStart = InvalidBlockId;
-                        for (auto s : block.successors)
-                            if (infiniteWhile || s != exitIdx)
-                                bodyStart = s;
-
-                        std::shared_ptr<Expression> whileOrCondition;
-                        if (stmts.empty() && bodyStart != InvalidBlockId && exitIdx < bb2.size() && block.ifStatementTrue.has_value() &&
-                            block.ifStatementFalse.has_value()) {
-                            std::vector<uint32_t> rhsBlocks;
-                            std::set<uint32_t> guard;
-                            uint32_t rhsIdx = exitIdx;
-                            while (rhsIdx < bb2.size() && guard.insert(rhsIdx).second) {
-                                const auto &rhs = bb2[rhsIdx];
-                                const bool link = rhs.bType == BlockType::IfHeader && rhs.bTerminator == BlockTerminator::Conditional && rhs.lpTail &&
-                                                  rhs.ifStatementTrue.has_value() && rhs.ifStatementFalse.has_value() &&
-                                                  (rhs.ifStatementTrue.value() == bodyStart || rhs.ifStatementFalse.value() == bodyStart);
-                                bool clean = link;
-                                for (auto *inst = rhs.lpHead; clean && inst && inst < rhs.lpTail; ++inst)
-                                    clean = inst->operation == LiftedOperation::NOP || inst->operation == LiftedOperation::PHI || ShouldInline(inst);
-                                if (!clean) {
-                                    if (link)
-                                        rhsBlocks.clear();
-                                    break;
-                                }
-
-                                rhsBlocks.push_back(rhsIdx);
-                                rhsIdx = rhs.ifStatementTrue.value() == bodyStart ? rhs.ifStatementFalse.value() : rhs.ifStatementTrue.value();
-                            }
-                            if (!rhsBlocks.empty() && rhsIdx < bb2.size() && std::find(rhsBlocks.begin(), rhsBlocks.end(), rhsIdx) == rhsBlocks.end()) {
-                                auto condition =
-                                    block.ifStatementTrue.value() == bodyStart ? LiftCondition(block.lpTail) : InvertCondition(LiftCondition(block.lpTail));
-                                for (uint32_t id : rhsBlocks) {
-                                    const auto &rhs = bb2[id];
-                                    auto term =
-                                        rhs.ifStatementTrue.value() == bodyStart ? LiftCondition(rhs.lpTail) : InvertCondition(LiftCondition(rhs.lpTail));
-                                    condition = Fission::MakeShared<BinaryExpressionNode>("or", condition, term);
-                                }
-                                whileOrCondition = condition;
-                                visited.insert(rhsBlocks.begin(), rhsBlocks.end());
-                                exitIdx = rhsIdx;
-                            }
-                        }
-
-                        // header with stmts before its exit test: folding the test into the cond would reorder
-                        // it ahead of them. keep `while true` and emit the test as a `break` at its real spot.
-                        const bool headerHasBody = !stmts.empty();
-                        // a header with no conditional exit (unconditional back-edge, or fallthrough into
-                        // the body) has no test == infinite `while true`; LiftCondition on its
-                        // non-comparison tail would yield `false`, rendering `while not false`.
-                        if (whileOrCondition)
-                            whileNode->condition = whileOrCondition;
-                        else if (headerHasBody || infiniteWhile)
-                            whileNode->condition = Fission::MakeShared<BooleanLiteralNode>(true);
-                        else if (block.ifStatementTrue.has_value() && block.ifStatementTrue.value() == bodyStart)
-                            whileNode->condition = LiftCondition(block.lpTail);
-                        else
-                            whileNode->condition = InvertCondition(LiftCondition(block.lpTail));
-
-                        // The recorded exit is the header's own arm, which may be a bare jump bridge
-                        // (`if <c> then break end` lowers the break to `JUMP continue`). The loop's real
-                        // continuation is where every exit path lands, so follow the bridge: a body exit
-                        // that jumps past it (the `until` test of a folded repeat) then still lifts as
-                        // `break`, and the continuation stays after the loop instead of inside an arm.
-                        uint32_t breakTarget = exitIdx;
-                        if (breakTarget != InvalidBlockId && breakTarget != currentBlockId) {
-                            for (int hops = 0; hops < 8; ++hops) {
-                                const auto &bridge = bb2[breakTarget];
-                                if (bridge.lpHead != bridge.lpTail || !bridge.lpTail || bridge.lpTail->operation != LiftedOperation::JUMP ||
-                                    bridge.successors.size() != 1)
-                                    break;
-                                const uint32_t next = bridge.successors.front();
-                                if (next == breakTarget || next == latchIdx || next < breakTarget || next >= bb2.size() || bb2[next].predecessors.size() < 2)
-                                    break;
-                                // Only when another exit path from this loop body reconverges on `next`:
-                                // a lone bridge jumps to the next statement of the enclosing region, and
-                                // following it would fold that statement into the loop's exit arm.
-                                const bool sharedWithBody = std::ranges::any_of(bb2[next].predecessors, [&](uint32_t pred) {
-                                    return pred != breakTarget && pred > currentBlockId && pred < latchIdx;
-                                });
-                                if (!sharedWithBody)
-                                    break;
-                                breakTarget = next;
-                            }
-                        }
-
-                        if (bodyStart != InvalidBlockId) {
-                            boost::unordered_flat_set<uint32_t> cloopVisited = visited;
-                            cloopVisited.insert(latchIdx);
-                            cloopVisited.insert(breakTarget);
-                            const bool hasBreakTarget = (breakTarget != InvalidBlockId && breakTarget != latchIdx && breakTarget != bodyStart);
-                            if (hasBreakTarget)
-                                m_loopExitStack.push_back(breakTarget);
-                            auto bodyStmts = co_await LiftControlFlow(bodyStart, latchIdx, cloopVisited);
-                            if (hasBreakTarget)
-                                m_loopExitStack.pop_back();
-
-                            if (latchIdx != currentBlockId) {
-                                auto latchStmts = LiftBlockInstructions(m_currentFunction->basicBlocks[latchIdx]);
-                                bodyStmts.insert(bodyStmts.end(), latchStmts.begin(), latchStmts.end());
-                            }
-
-                            if (headerHasBody && block.bTerminator == BlockTerminator::Conditional) {
-                                // header body -> `if <exit cond> then break end` -> rest of body.
-                                auto breakIf = Fission::MakeShared<IfStatementNode>();
-                                const bool exitOnFalse = block.ifStatementFalse.has_value() && block.ifStatementFalse.value() == exitIdx;
-                                breakIf->condition = exitOnFalse ? InvertCondition(LiftCondition(block.lpTail)) : LiftCondition(block.lpTail);
-                                breakIf->thenBranch = CreateBlock({Fission::MakeShared<BreakStatementNode>()});
-                                bodyStmts.insert(bodyStmts.begin(), breakIf);
-                            }
-                            bodyStmts.insert(bodyStmts.begin(), stmts.begin(), stmts.end());
-                            whileNode->body = CreateBlock(bodyStmts);
-                        } else {
-                            whileNode->body = CreateBlock(stmts);
-                        }
-                        exitIdx = breakTarget;
-                        nodes.push_back(whileNode);
-                    }
-                } else if (
-                    (block.dwBlockFlags & LoopBlockFlags::ForGeneralLoop) == LoopBlockFlags::ForGeneralLoop ||
-                    (block.dwBlockFlags & LoopBlockFlags::ForGeneralLoop_Pairs) == LoopBlockFlags::ForGeneralLoop_Pairs ||
-                    (block.dwBlockFlags & LoopBlockFlags::ForGeneralLoop_Indexed) == LoopBlockFlags::ForGeneralLoop_Indexed
-                ) {
+                } else {
                     uint32_t bodyIdx = InvalidBlockId;
                     for (auto succ : block.successors) {
                         if (succ != block.loopLatch.value_or(InvalidBlockId)) {
@@ -6923,8 +5717,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     }
                     if (pastExit)
                         exitIdx = *pastExit;
-                    else if (block.loopExit.has_value() && block.loopExit.value() != bodyIdx && block.loopExit.value() != block.loopLatch.value_or(InvalidBlockId))
-                        exitIdx = block.loopExit.value();
+                    else if (loopExit)
+                        exitIdx = *loopExit;
                     else if (block.loopLatch.has_value()) {
                         const uint32_t resolved = ResolveLoopExitFromLatch(m_currentFunction->basicBlocks, *block.loopLatch, block.dwBlockId);
                         if (resolved != InvalidBlockId)
@@ -6973,13 +5767,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             }
                         }
 
-                        const bool hasBreakTarget = (exitIdx != InvalidBlockId && exitIdx != block.loopLatch.value_or(InvalidBlockId) && exitIdx != bodyIdx);
-                        if (hasBreakTarget)
-                            m_loopExitStack.push_back(exitIdx);
+                        const bool hasBreakTarget = exitIdx != InvalidBlockId && exitIdx != latchIdx;
+                        m_loopExitStack.push_back(hasBreakTarget ? exitIdx : InvalidBlockId);
                         if (earlyForExit) {
                             m_earlyForExits.emplace_back(exitIdx, earlyForExit->second);
-                            if (pastExit)
-                                m_earlyForExits.emplace_back(earlyForExit->first, std::string{});
+                            m_earlyForExits.emplace_back(earlyForExit->first, std::string{});
                         }
                         const auto definedBeforeLoopBody = m_definedRegisters;
                         // the loop variables are bound by the `for`; a write in the body assigns them
@@ -7004,12 +5796,13 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             for (int r = baseReg; r <= baseReg + 2; ++r)
                                 m_definedRegisters.insert(r);
                         }
+                        m_openLoops.push_back(opens);
                         forNode->body = CreateBlock(co_await LiftControlFlow(bodyIdx, *block.loopLatch, visited));
+                        m_openLoops.pop_back();
                         m_definedRegisters = definedBeforeLoopBody;
-                        if (hasBreakTarget)
-                            m_loopExitStack.pop_back();
+                        m_loopExitStack.pop_back();
                         if (earlyForExit)
-                            m_earlyForExits.resize(m_earlyForExits.size() - (pastExit ? 2 : 1));
+                            m_earlyForExits.resize(m_earlyForExits.size() - 2);
 
                         for (int i = 0; i < numVars; ++i) {
                             LiftedOperand varOp;
@@ -7187,6 +5980,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             m_definedRegisters.erase(baseReg + 3 + i);
                 }
 
+                closeLoop(loopNodesStart);
                 if (earlyForExit) {
                     auto normalVisited = visited;
                     auto normal = co_await LiftControlFlow(earlyForExit->first, exitIdx, normalVisited);
@@ -7200,228 +5994,12 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     }
                 }
 
-                // A chosen "exit" with no path beyond the loop is actually inside the loop body.
-                bool exitInBody = false;
-                if (exitIdx != InvalidBlockId && exitIdx < m_currentFunction->basicBlocks.size() && block.loopLatch.has_value()) {
-                    bool hasLoopBack = false;
-                    bool hasPostLoopPath = false;
-                    for (uint32_t s : m_currentFunction->basicBlocks[exitIdx].successors)
-                        if (s == block.loopLatch.value() || s == currentBlockId)
-                            hasLoopBack = true;
-                        else
-                            hasPostLoopPath = true;
-                    exitInBody = hasLoopBack && !hasPostLoopPath;
-                }
-                nextBlockId = exitInBody ? InvalidBlockId : exitIdx;
-            }
-
-            std::string wrapContinueFlag;
-            if (!outerLatchBreaks.empty()) {
-                outerLatchBreaks.clear();
-                m_earlyForExits.pop_back();
-                bool declared = false, assigned = false;
-                ScanBinding({nodes.begin() + static_cast<std::ptrdiff_t>(loopNodesStart), nodes.end()}, outerContinueFlag, declared, assigned);
-                if (assigned) {
-                    const auto flag = [&] { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(outerContinueFlag)); };
-                    auto guard = Fission::MakeShared<IfStatementNode>();
-                    guard->condition = flag();
-                    // inside a `while true` wrap the flag leaves the wrap first; the continue follows it
-                    if (infiniteWhileLatch) {
-                        guard->thenBranch = CreateBlock({Fission::MakeShared<BreakStatementNode>()});
-                        wrapContinueFlag = outerContinueFlag;
-                    } else {
-                        nodes.insert(
-                            nodes.begin() + static_cast<std::ptrdiff_t>(loopNodesStart),
-                            Fission::MakeShared<VariableDeclarationNode>(flag(), Fission::MakeShared<BooleanLiteralNode>(false))
-                        );
-                        guard->thenBranch = CreateBlock({Fission::MakeShared<ContinueStatementNode>()});
-                    }
-                    nodes.push_back(guard);
-                }
-            }
-
-            for (const auto &outer : sharedOuterRepeats) {
-                if (nodes.size() <= loopNodesStart)
-                    break;
-                std::vector<std::shared_ptr<Statement>> loopBody(nodes.begin() + static_cast<std::ptrdiff_t>(loopNodesStart), nodes.end());
-                if (nextBlockId != InvalidBlockId && nextBlockId != outer.condition) {
-                    auto tailVisited = visited;
-                    tailVisited.insert(outer.latch);
-                    tailVisited.insert(outer.exit);
-                    m_loopExitStack.push_back(outer.exit);
-                    auto tail = co_await LiftControlFlow(nextBlockId, outer.condition, tailVisited);
-                    m_loopExitStack.pop_back();
-                    loopBody.insert(loopBody.end(), tail.begin(), tail.end());
-                }
-
-                auto &conditionBlock = m_currentFunction->basicBlocks[outer.condition];
-                auto conditionStatements = LiftBlockInstructions(conditionBlock);
-                loopBody.insert(loopBody.end(), conditionStatements.begin(), conditionStatements.end());
-                std::shared_ptr<Expression> condition;
-                if (!outer.compound) {
-                    condition = LiftCondition(conditionBlock.lpTail);
-                    if (!conditionBlock.ifStatementTrue || *conditionBlock.ifStatementTrue != outer.exit)
-                        condition = InvertCondition(condition);
-                } else {
-                    std::function<std::shared_ptr<Expression>(uint32_t)> buildCondition = [&](uint32_t id) -> std::shared_ptr<Expression> {
-                        if (id == outer.latch)
-                            return Fission::MakeShared<BooleanLiteralNode>(false);
-                        if (id == outer.exit)
-                            return Fission::MakeShared<BooleanLiteralNode>(true);
-                        const auto &candidate = m_currentFunction->basicBlocks[id];
-                        if (candidate.bTerminator != BlockTerminator::Conditional || candidate.successors.size() != 2 ||
-                            !candidate.ifStatementTrue || !candidate.ifStatementFalse) {
-                            if (candidate.successors.size() == 1)
-                                return buildCondition(candidate.successors.front());
-                            return Fission::MakeShared<BooleanLiteralNode>(false);
-                        }
-                        auto cond = LiftCondition(candidate.lpTail);
-                        auto onTrue = buildCondition(*candidate.ifStatementTrue);
-                        auto onFalse = buildCondition(*candidate.ifStatementFalse);
-                        const auto isBool = [](const std::shared_ptr<Expression> &e, bool value) {
-                            const auto lit = AsLiteral<BooleanLiteralNode>(e);
-                            return lit && lit->value == value;
-                        };
-                        if (isBool(onTrue, true) && isBool(onFalse, false))
-                            return cond;
-                        if (isBool(onTrue, false) && isBool(onFalse, true))
-                            return InvertCondition(cond);
-                        if (isBool(onFalse, false))
-                            return Fission::MakeShared<BinaryExpressionNode>("and", cond, onTrue);
-                        if (isBool(onFalse, true))
-                            return Fission::MakeShared<BinaryExpressionNode>("or", cond, onTrue);
-                        if (isBool(onTrue, false))
-                            return Fission::MakeShared<BinaryExpressionNode>(
-                                "and", InvertCondition(cond), onFalse
-                            );
-                        if (isBool(onTrue, true))
-                            return Fission::MakeShared<BinaryExpressionNode>(
-                                "or", InvertCondition(cond), onFalse
-                            );
-                        return Fission::MakeShared<IfExpressionNode>(cond, onTrue, onFalse);
-                    };
-                    condition = buildCondition(outer.condition);
-                }
-
-                nodes.erase(nodes.begin() + static_cast<std::ptrdiff_t>(loopNodesStart), nodes.end());
-                auto repeatNode = Fission::MakeShared<RepeatStatementNode>();
-                repeatNode->body = CreateBlock(loopBody);
-                repeatNode->condition = condition;
-                nodes.push_back(repeatNode);
-                visited.insert(outer.condition);
-                visited.insert(outer.latch);
-                for (const uint32_t id : outer.tree)
-                    if (id != outer.exit && id != outer.latch)
-                        visited.insert(id);
-                nextBlockId = outer.exit;
-            }
-
-            if (infiniteWhileLatch.has_value() && nodes.size() > loopNodesStart) {
-                // include any post-inner-loop tail that flows back to the outer back-edge: that's the
-                // until-check of a run-once `repeat ... until <truthy>` wrapping the inner loop, lifted
-                // as a trailing if-return or fall-through to the latch. without this the wrap looks
-                // genuinely infinite and the until-check/return is silently dropped.
-                std::vector<std::shared_ptr<Statement>> tail;
-                // a tail branch that can no longer reach the back-edge leaves the wrap (a `repeat` test lifted as this shape)
-                uint32_t wrapExit = InvalidBlockId;
-                if (nextBlockId != InvalidBlockId && nextBlockId < m_currentFunction->basicBlocks.size() && nextBlockId != *infiniteWhileLatch) {
-                    const auto reachesOuterLatch = [&](uint32_t start) {
-                        boost::unordered_flat_set<uint32_t> pathSeen;
-                        std::vector<uint32_t> path{start};
-                        while (!path.empty()) {
-                            const uint32_t id = path.back();
-                            path.pop_back();
-                            // any back-edge into the shared header keeps the path inside the wrap
-                            if (id == *infiniteWhileLatch ||
-                                (std::ranges::contains(block.predecessors, id) && BlockDominates(static_cast<int32_t>(currentBlockId), static_cast<int32_t>(id))))
-                                return true;
-                            if (id == currentBlockId || id >= m_currentFunction->basicBlocks.size() || !pathSeen.insert(id).second)
-                                continue;
-                            const auto &successors = m_currentFunction->basicBlocks[id].successors;
-                            path.insert(path.end(), successors.begin(), successors.end());
-                        }
-                        return false;
-                    };
-                    boost::unordered_flat_set<uint32_t> seen{nextBlockId};
-                    std::vector<uint32_t> pending{nextBlockId};
-                    while (!pending.empty() && wrapExit == InvalidBlockId && seen.size() < 256) {
-                        const uint32_t id = pending.back();
-                        pending.pop_back();
-                        // a nested loop's body cannot leave the wrap except through the nested loop's exit
-                        const auto &expanded = m_currentFunction->basicBlocks[id];
-                        const std::vector<uint32_t> nestedExit{expanded.loopExit.value_or(InvalidBlockId)};
-                        const bool nestedHeader = expanded.bType == BlockType::LoopHeader && expanded.loopExit && id != currentBlockId;
-                        for (const uint32_t succ : nestedHeader ? nestedExit : expanded.successors) {
-                            if (succ == *infiniteWhileLatch || succ == currentBlockId || succ >= m_currentFunction->basicBlocks.size() ||
-                                !seen.insert(succ).second)
-                                continue;
-                            // An inner loop's latch may be the only path from its body to the outer latch.
-                            const auto &candidate = m_currentFunction->basicBlocks[succ];
-                            const bool innerLatch = candidate.bType == BlockType::LoopLatch && candidate.loopHeader && seen.contains(*candidate.loopHeader);
-                            if (candidate.bType != BlockType::Return && !innerLatch && !reachesOuterLatch(succ)) {
-                                wrapExit = succ;
-                                break;
-                            }
-                            pending.push_back(succ);
-                        }
-                    }
-                    // a `break` lifts as a lone jump into the code after the wrap; that code, not the jump, is the exit
-                    for (int hops = 0; wrapExit != InvalidBlockId && hops < 8; ++hops) {
-                        const auto &bridge = m_currentFunction->basicBlocks[wrapExit];
-                        if (bridge.bTerminator != BlockTerminator::Unconditional || bridge.successors.size() != 1 || bridge.lpHead != bridge.lpTail ||
-                            !bridge.lpTail || bridge.lpTail->operation != LiftedOperation::JUMP ||
-                            bridge.successors.front() >= m_currentFunction->basicBlocks.size())
-                            break;
-                        wrapExit = bridge.successors.front();
-                    }
-                    if (wrapExit != InvalidBlockId)
-                        m_loopExitStack.push_back(wrapExit);
-                    auto tailVisited = visited;
-                    tail = co_await LiftControlFlow(nextBlockId, *infiniteWhileLatch, tailVisited);
-                    if (wrapExit != InvalidBlockId)
-                        m_loopExitStack.pop_back();
-                }
-                std::vector<std::shared_ptr<Statement>> loopBody(nodes.begin() + static_cast<std::ptrdiff_t>(loopNodesStart), nodes.end());
-                loopBody.insert(loopBody.end(), tail.begin(), tail.end());
-                nodes.erase(nodes.begin() + static_cast<std::ptrdiff_t>(loopNodesStart), nodes.end());
-                auto whileNode = Fission::MakeShared<WhileStatementNode>();
-                whileNode->condition = Fission::MakeShared<BooleanLiteralNode>(true);
-                whileNode->body = CreateBlock(loopBody);
-                if (!wrapContinueFlag.empty()) {
-                    const auto flag = [&] { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(wrapContinueFlag)); };
-                    nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(flag(), Fission::MakeShared<BooleanLiteralNode>(false)));
-                    nodes.push_back(whileNode);
-                    auto guard = Fission::MakeShared<IfStatementNode>();
-                    guard->condition = flag();
-                    guard->thenBranch = CreateBlock({Fission::MakeShared<ContinueStatementNode>()});
-                    nodes.push_back(guard);
-                } else
-                    nodes.push_back(whileNode);
-                nextBlockId = wrapExit;
+                nextBlockId = exitIdx == latchIdx ? InvalidBlockId : exitIdx;
             }
             break;
         }
-        case BlockType::Break:
-            Explain(block, "emit break for edge to B{}", block.successors.empty() ? InvalidBlockId : block.successors.front());
-            nodes.insert(nodes.end(), stmts.begin(), stmts.end());
-            if (!block.successors.empty())
-                markEarlyForExit(block.successors.front());
-            nodes.push_back(Fission::MakeShared<BreakStatementNode>());
-            break;
         case BlockType::Return:
             nodes.insert(nodes.end(), stmts.begin(), stmts.end());
-            break;
-        case BlockType::LoopLatch:
-            if ((block.dwBlockFlags & LoopBlockFlags::RepeatUntilLoop) == LoopBlockFlags::RepeatUntilLoop && block.loopHeader == block.dwBlockId &&
-                block.loopExit.has_value()) {
-                auto repeatNode = Fission::MakeShared<RepeatStatementNode>();
-                repeatNode->condition = InvertCondition(LiftCondition(block.lpTail));
-                repeatNode->body = CreateBlock(stmts);
-                nodes.push_back(repeatNode);
-                nextBlockId = block.loopExit.value();
-            } else {
-                nodes.insert(nodes.end(), stmts.begin(), stmts.end());
-            }
             break;
         default: {
             nodes.insert(nodes.end(), stmts.begin(), stmts.end());
@@ -7433,7 +6011,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
 
         if (nextBlockId == InvalidBlockId)
             break;
-        atEntryBlock = false; // past the entry: any further visited block is a real convergence.
+        atEntryBlock = entering = false; // past the entry: any further visited block is a real convergence.
         currentBlockId = nextBlockId;
     }
 
@@ -7517,9 +6095,37 @@ void ASTLifter::SpliceLatchCopies(std::vector<std::shared_ptr<Statement>> &state
         splice(statements);
 }
 
+// `function name() ... end` stores the closure as it is made; one stored later is a value until then.
+void ASTLifter::NameGlobalFunction(const LiftedInstruction &closure, FunctionDeclarationNode &function) {
+    const auto &made = closure.operands[0];
+    const auto users = m_currentFunction->users.find({static_cast<uint8_t>(made.value.reg), made.ssaVersion});
+    if (users == m_currentFunction->users.end() || users->second.empty())
+        return;
+    const auto *store = users->second.front();
+    if (store->operation != LiftedOperation::SETGLOBAL || store->operands.size() < 2 || store->instructionIndex <= closure.instructionIndex ||
+        BlockOf(store) != BlockOf(&closure) || !std::ranges::all_of(users->second, [&](const auto *other) { return other == store; }) ||
+        !std::all_of(&closure + 1, store, [](const LiftedInstruction &between) {
+            return between.operation == LiftedOperation::NOP || between.operation == LiftedOperation::CAPTURE || between.operation == LiftedOperation::LOAD ||
+                   between.operation == LiftedOperation::MOVE;
+        }))
+        return;
+    const auto &name = ConstantAt(store->operands[1].value.imm.k);
+    if (name.kType != LUA_TSTRING)
+        return;
+    function.bIsLocalDeclaration = false;
+    function.functionName = std::get<std::string>(name.constantData);
+    m_emission.MarkEmitted(store->instructionIndex);
+}
+
 std::vector<std::shared_ptr<Statement>> ASTLifter::LiftBlockInstructions(const BasicBlock &block, bool forceDefinitions) {
+    if (block.lpHead && !m_renderedBlocks.insert(block.dwBlockId).second)
+        for (const auto *instruction = block.lpHead; instruction <= block.lpTail; ++instruction)
+            if (m_emission.Spent(instruction->instructionIndex) && StaysAsStatement(instruction))
+                throw Fission::DecompilerError(std::format("B{} runs on two paths but was only written out on one", block.dwBlockId));
     auto statements = EmitBlockInstructions(block, forceDefinitions);
-    if (block.bType != BlockType::LoopLatch || !block.lpHead)
+    const auto &table = m_currentFunction->loopTable;
+    const uint32_t loop = table.LoopOf(block.dwBlockId);
+    if (!block.lpHead || loop == Fission::LoopTable::kNone || (block.dwBlockId != table.loops[loop].latch && block.dwBlockId != table.loops[loop].continueAt))
         return statements;
     auto &copies = m_latchCopies[BlockOf(block.lpHead)];
     if (copies.lifted)
@@ -8038,6 +6644,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     // the receiver (register 0) already renders as `self` in both the param list and the
                     // body: SetReceiverName was applied before this closure's body was sub-lifted.
                     pc->second->methods.push_back(std::move(fn));
+                    // what the method captures can be set between the class and its member
+                    if (const auto at = std::ranges::find(statements, std::static_pointer_cast<Statement>(pc->second)); at != statements.end())
+                        std::rotate(at, at + 1, statements.end());
                 }
                 break;
             }
@@ -8385,12 +6994,14 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 std::string upName;
                 bool hasDebugName;
                 bool willPropagate;
-                bool shouldEmit;
             };
             std::vector<CaptureAction> captureActions;
             bool capturesSelf = false;
 
-            std::string funcName = this->GetFunctionName(duplicatedFunction);
+            // one declaration serves every site that shares the closure
+            const auto sites = m_sharedClosures.find(inst.operands[1].value.imm.k);
+            std::string funcName = sites != m_sharedClosures.end() && sites->second.count > 1 ? GetFunctionName(duplicatedFunction)
+                                                                                              : ClosureName(inst.operands[0], *duplicatedFunction, *targetFunc);
             if (const auto name = m_currentFunction->ssaOverrides.find({inst.operands[0].value.reg, inst.operands[0].ssaVersion});
                 name != m_currentFunction->ssaOverrides.end())
                 funcName = name->second;
@@ -8429,7 +7040,6 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
                 // with a debug name, rename the source reg too so both read the meaningful name.
                 action.willPropagate = action.hasDebugName && (captureMode == 0 || captureMode == 1) && srcIsRegister;
-                action.shouldEmit = false; // captures are aliased, never copied
 
                 // resolve the closure's GETUPVAL: VAL/REF (0/1) -> alias above; LCT_UPVAL (2) -> parent's
                 // upvalue at that index. override survives the sub-lift's PopulateNames().
@@ -8453,42 +7063,6 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     m_currentFunction->SetGlobalName(srcOp.value.reg, act.upName);
                 statements.push_back(
                     Fission::MakeShared<CommentNode>(std::format("Fission: INFO: Name '{}' propagated from upvalue names.", act.upName), true, true)
-                );
-            }
-
-            // emit `local up = expr` only for non-propagated captures; skip marker comments if none.
-            bool anyEmit = false;
-            for (const auto &act : captureActions)
-                if (act.shouldEmit) {
-                    anyEmit = true;
-                    break;
-                }
-
-            if (anyEmit) {
-                statements.push_back(
-                    Fission::MakeShared<CommentNode>(
-                        std::format("Fission: Beginning captures for function with name '{}'", this->GetFunctionName(duplicatedFunction)), true, true
-                    )
-                );
-                for (const auto &act : captureActions) {
-                    if (!act.shouldEmit)
-                        continue;
-                    statements.push_back(
-                        Fission::MakeShared<CommentNode>(
-                            act.hasDebugName ? "Fission: name from debug information." : "Fission: autogenerated name.", true, true
-                        )
-                    );
-                    statements.push_back(
-                        Fission::MakeShared<VariableDeclarationNode>(
-                            Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(act.upName)),
-                            this->LiftExpression(act.capInst->operands[1])
-                        )
-                    );
-                }
-                statements.push_back(
-                    Fission::MakeShared<CommentNode>(
-                        std::format("Fission: Ending captures for function with name '{}'", this->GetFunctionName(duplicatedFunction)), true, true
-                    )
                 );
             }
 
@@ -8520,7 +7094,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // global that drops the merge target, leaving the local nil.
             const bool outlivesLoop = ReadAfterEnclosingLoop(*m_currentFunction, inst, inst.operands[0]);
             const bool fillsDeclaration = m_definedRegisters.contains(inst.operands[0].value.reg) && ClassifyRegisterWrite(inst).fills;
-            if (!m_currentFunction->IsConsumedByPhi(inst.operands[0]) && !outlivesLoop && !fillsDeclaration)
+            const bool feedsMerge = FeedsMerge(*m_currentFunction, inst.operands[0]);
+            if (!feedsMerge && !outlivesLoop && !fillsDeclaration)
                 m_currentFunction->SetVariableName(inst.operands[0].value.reg, inst.operands[0].ssaVersion, funcName);
 
             std::unordered_map<int32_t, std::shared_ptr<FunctionArgumentExpression>> argNames;
@@ -8552,8 +7127,12 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             fnDecl->bNative = (duplicatedFunction->flags & LPF_NATIVE_FUNCTION) != 0;
             fnDecl->bAnonymousInSource = !duplicatedFunction->debugName && !duplicatedFunction->lineinfo.empty();
             fnDecl->bCapturesSelf = capturesSelf;
-            for (const auto &capture : captureActions)
+            fnDecl->protoId = duplicatedFunction->bytecodeId;
+            for (const auto &capture : captureActions) {
                 fnDecl->capturedNames.insert(capture.upName);
+                if (EffectiveCaptureMode(*capture.capInst) == LCT_VAL)
+                    fnDecl->valueCaptures.insert(capture.upName);
+            }
             auto &shared = m_sharedClosures[constantIndex];
             const auto sharedClosureName = [&](const std::string &base) {
                 if (!m_definedRegisters.contains(inst.operands[0].value.reg))
@@ -8628,8 +7207,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // inline map is consumed-and-erased on first lookup, so later
             // emissions resolve to an unbound register name. Emitting as a
             // proper named declaration sidesteps that.
-            if (IsSingleUseCallArgument(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion) ||
-                IsSingleUseClassMemberValue(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion)) {
+            if ((IsSingleUseCallArgument(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion) ||
+                 IsSingleUseClassMemberValue(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion)) &&
+                !CapturesStaleAt(inst, SoleUser({static_cast<uint8_t>(saveWhere.value.reg), saveWhere.ssaVersion}))) {
                 fnDecl->bAnonymousInline = true;
                 fnDecl->bIsLocalDeclaration = false;
                 m_inlineableClosures[SSARef{static_cast<uint8_t>(saveWhere.value.reg), saveWhere.ssaVersion}] = fnDecl;
@@ -8640,7 +7220,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             const auto localName = activeLocalName(inst, saveWhere);
             // a later write into a by-reference capture assigns the captured local whether or not a debug range opened it
             const bool cellWrite = m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion});
-            if (m_currentFunction->IsConsumedByPhi(saveWhere) || outlivesLoop || cellWrite || fillsDeclaration ||
+            if (feedsMerge || outlivesLoop || cellWrite || fillsDeclaration ||
                 (m_definedRegisters.contains(saveWhere.value.reg) && (localName || IsParameterRegister(saveWhere.value.reg)))) {
                 if (localName) {
                     m_currentFunction->SetVariableName(saveWhere.value.reg, saveWhere.ssaVersion, *localName);
@@ -8666,32 +7246,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
             statements.push_back(fnDecl);
 
-            if (this->m_currentFunction->users.contains({saveWhere.value.reg, saveWhere.ssaVersion})) {
-                auto users = this->m_currentFunction->users[{saveWhere.value.reg, saveWhere.ssaVersion}];
-                for (const auto &user : users) {
-                    if (user->operation == LiftedOperation::SETGLOBAL &&
-                        std::all_of(users.begin(), users.end(), [&](const auto *other) { return other == user; })) {
-                        // set to global, not a local function.
-                        auto fDec = NodeCast<FunctionDeclarationNode>(statements.back());
-                        // local functions may have a debug name. This is exactly to prevent this
-                        fDec->bIsLocalDeclaration = false;
-
-                        // Name the declaration after the global it is assigned to. `foo = function() end`
-                        // has an ANONYMOUS closure (funcName == anon_...); emitting `function anon_N()`
-                        // binds the wrong global and drops the `foo` assignment entirely (foo stays nil).
-                        // `function <global>()` binds the intended global. (A named closure already
-                        // carries this name via its debug name, so this is a no-op there.)
-                        if (fDec && user->operands.size() >= 2 && user->operands[1].type == LiftedOperandType::ImmediateConstant) {
-                            const auto &gk = ConstantAt(user->operands[1].value.imm.k);
-                            if (gk.kType == LUA_TSTRING)
-                                fDec->functionName = std::get<std::string>(gk.constantData);
-                        }
-
-                        // instruction is consumed, else we will emit ghost definitions after the declaration.
-                        m_emission.MarkEmitted(user->instructionIndex);
-                    }
-                }
-            }
+            NameGlobalFunction(inst, *fnDecl);
 
             if (auto fDec = NodeCast<FunctionDeclarationNode>(statements.back()); fDec->bIsLocalDeclaration) {
                 m_definedRegisters.insert(inst.operands[0].value.reg);
@@ -8737,12 +7292,11 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 std::string upName;
                 bool hasDebugName;
                 bool willPropagate;
-                bool shouldEmit;
             };
             std::vector<CaptureAction> captureActions;
             bool capturesSelf = false;
 
-            std::string funcName = this->GetFunctionName(proto);
+            std::string funcName = ClosureName(inst.operands[0], *proto, *targetFunc);
             if (const auto name = m_currentFunction->ssaOverrides.find({inst.operands[0].value.reg, inst.operands[0].ssaVersion});
                 name != m_currentFunction->ssaOverrides.end())
                 funcName = name->second;
@@ -8779,7 +7333,6 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
                 // with a debug name, rename the source reg too so both read the meaningful name.
                 action.willPropagate = action.hasDebugName && (captureMode == 0 || captureMode == 1) && srcIsRegister;
-                action.shouldEmit = false; // captures are aliased, never copied
 
                 // resolve the closure's GETUPVAL: VAL/REF (0/1) -> alias above; LCT_UPVAL (2) -> parent's
                 // upvalue at that index. override survives the sub-lift's PopulateNames().
@@ -8804,41 +7357,6 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 );
             }
 
-            bool anyEmit = false;
-            for (const auto &act : captureActions)
-                if (act.shouldEmit) {
-                    anyEmit = true;
-                    break;
-                }
-
-            if (anyEmit) {
-                statements.push_back(
-                    Fission::MakeShared<CommentNode>(
-                        std::format("Fission: Beginning captures for function with name '{}'", this->GetFunctionName(proto)), true, true
-                    )
-                );
-                for (const auto &act : captureActions) {
-                    if (!act.shouldEmit)
-                        continue;
-                    statements.push_back(
-                        Fission::MakeShared<CommentNode>(
-                            act.hasDebugName ? "Fission: name from debug information." : "Fission: autogenerated name.", true, true
-                        )
-                    );
-                    statements.push_back(
-                        Fission::MakeShared<VariableDeclarationNode>(
-                            Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(act.upName)),
-                            this->LiftExpression(act.capInst->operands[1])
-                        )
-                    );
-                }
-                statements.push_back(
-                    Fission::MakeShared<CommentNode>(
-                        std::format("Fission: Ending captures for function with name '{}'", this->GetFunctionName(proto)), true, true
-                    )
-                );
-            }
-
             if (isUnobservedInlineCopy(inst, proto)) {
                 m_emission.MarkEmitted(i);
                 break;
@@ -8853,9 +7371,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             }
             auto bodyBlock = Fission::MakeShared<BlockStatementNode>();
             DeferChildLift(*targetFunc, bodyBlock);
-            // an upvalue-free NEWCLOSURE in a loop yields a distinct function each iteration; the compiler
+            // an upvalue-free NEWCLOSURE in a loop yields a distinct function each iteration; an optimizing compiler
             // only keeps that (instead of sharing one DUPCLOSURE) when the closure captures a loop local
-            if (proto->nups == 0 && static_cast<size_t>(BlockOf(&inst)) < m_loopsOfBlock.size() && !m_loopsOfBlock[BlockOf(&inst)].empty()) {
+            if (proto->nups == 0 && !(Chunk() && Chunk()->Unoptimized()) && static_cast<size_t>(BlockOf(&inst)) < m_loopsOfBlock.size() && !m_loopsOfBlock[BlockOf(&inst)].empty()) {
                 const std::string anchor = std::format("identity_{}", proto->bytecodeId);
                 auto cell = Fission::MakeShared<VariableDeclarationNode>(
                     Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(anchor)),
@@ -8905,8 +7423,12 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             fnDecl->bNative = (proto->flags & LPF_NATIVE_FUNCTION) != 0;
             fnDecl->bAnonymousInSource = !proto->debugName && !proto->lineinfo.empty();
             fnDecl->bCapturesSelf = capturesSelf;
-            for (const auto &capture : captureActions)
+            fnDecl->protoId = proto->bytecodeId;
+            for (const auto &capture : captureActions) {
                 fnDecl->capturedNames.insert(capture.upName);
+                if (EffectiveCaptureMode(*capture.capInst) == LCT_VAL)
+                    fnDecl->valueCaptures.insert(capture.upName);
+            }
             if (RenderClosureInPlace(inst, fnDecl, !proto->debugName.has_value(), capturesSelf))
                 break;
 
@@ -8930,7 +7452,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             const bool fillsDeclaration = m_definedRegisters.contains(saveWhere.value.reg) && ClassifyRegisterWrite(inst).fills;
             if (!m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion}) &&
                 (IsSingleUseCallArgument(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion) ||
-                 IsSingleUseClassMemberValue(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion))) {
+                 IsSingleUseClassMemberValue(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion)) &&
+                !CapturesStaleAt(inst, SoleUser({static_cast<uint8_t>(saveWhere.value.reg), saveWhere.ssaVersion}))) {
                 fnDecl->bAnonymousInline = true;
                 fnDecl->bIsLocalDeclaration = false;
                 m_inlineableClosures[SSARef{static_cast<uint8_t>(saveWhere.value.reg), saveWhere.ssaVersion}] = fnDecl;
@@ -8941,7 +7464,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             const auto localName = activeLocalName(inst, saveWhere);
             // a later write into a by-reference capture assigns the captured local whether or not a debug range opened it
             const bool cellWrite = m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion});
-            if (m_currentFunction->IsConsumedByPhi(saveWhere) || outlivesLoop || cellWrite || fillsDeclaration ||
+            const bool feedsMerge = FeedsMerge(*m_currentFunction, saveWhere);
+            if (feedsMerge || outlivesLoop || cellWrite || fillsDeclaration ||
                 (m_definedRegisters.contains(saveWhere.value.reg) && (localName || IsParameterRegister(saveWhere.value.reg)))) {
                 if (localName) {
                     m_currentFunction->SetVariableName(saveWhere.value.reg, saveWhere.ssaVersion, *localName);
@@ -8967,35 +7491,10 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
             statements.push_back(fnDecl);
 
-            if (this->m_currentFunction->users.contains({saveWhere.value.reg, saveWhere.ssaVersion})) {
-                auto users = this->m_currentFunction->users[{saveWhere.value.reg, saveWhere.ssaVersion}];
-                for (const auto &user : users) {
-                    if (user->operation == LiftedOperation::SETGLOBAL &&
-                        std::all_of(users.begin(), users.end(), [&](const auto *other) { return other == user; })) {
-                        // set to global, not a local function.
-                        auto fDec = NodeCast<FunctionDeclarationNode>(statements.back());
-                        // local functions may have a debug name. This is exactly to prevent this
-                        fDec->bIsLocalDeclaration = false;
-
-                        // Name the declaration after the global it is assigned to. `foo = function() end`
-                        // has an ANONYMOUS closure (funcName == anon_...); emitting `function anon_N()`
-                        // binds the wrong global and drops the `foo` assignment entirely (foo stays nil).
-                        // `function <global>()` binds the intended global. (A named closure already
-                        // carries this name via its debug name, so this is a no-op there.)
-                        if (fDec && user->operands.size() >= 2 && user->operands[1].type == LiftedOperandType::ImmediateConstant) {
-                            const auto &gk = ConstantAt(user->operands[1].value.imm.k);
-                            if (gk.kType == LUA_TSTRING)
-                                fDec->functionName = std::get<std::string>(gk.constantData);
-                        }
-
-                        // instruction is consumed, else we will emit ghost definitions after the declaration.
-                        m_emission.MarkEmitted(user->instructionIndex);
-                    }
-                }
-            }
+            NameGlobalFunction(inst, *fnDecl);
 
             if (auto fDec = NodeCast<FunctionDeclarationNode>(statements.back());
-                fDec->bIsLocalDeclaration && !m_currentFunction->IsConsumedByPhi(inst.operands[0])) {
+                fDec->bIsLocalDeclaration && !feedsMerge) {
                 m_definedRegisters.insert(inst.operands[0].value.reg);
                 // Pin the closure name to this SSA version only - see DUPCLOSURE comment.
                 m_currentFunction->SetVariableName(inst.operands[0].value.reg, inst.operands[0].ssaVersion, funcName);
@@ -9113,6 +7612,11 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         previous && !ShouldInline(previous) && !m_splitBindings.contains({inst.operands[1].value.reg, inst.operands[1].ssaVersion})) {
                         const SSARef updated{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
                         auto name = ResolveVariableName(inst.operands[1], false);
+                        // a merge reads the update under the name of the variable it joins
+                        if (const auto users = m_currentFunction->users.find(updated); users != m_currentFunction->users.end())
+                            for (const auto *user : users->second)
+                                if (m_livePhis.contains(user))
+                                    name = ResolveVariableName(user->operands[0], false);
                         auto &overrides = m_currentFunction->ssaOverrides;
                         // the captured cell's other writes carry the name this update gives up
                         if (const auto cell = overrides.find(updated); cell != overrides.end() && m_referenceCapturedValues.contains(updated) && cell->second != name) {
@@ -9454,6 +7958,11 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         // assigns that variable (e.g. a loop accumulator) rather than declaring a new one
         if (startsNewBinding && constructor && here >= 0 && MergeSpansWrite(current.regIndex, here, current.version))
             startsNewBinding = false;
+        // a loop body's local ends with the body: while a value of the register is read past the loop, the enclosing local holds it
+        if (startsNewBinding && !shuffledReuse && here >= 0 && !history.outlived.empty() &&
+            std::ranges::any_of(m_loopsOfBlock[here], [&](const uint32_t loop) { return std::ranges::contains(history.outlived, loop); }) &&
+            OlderLocalEncloses(current, here))
+            startsNewBinding = false;
         if ((startsNewBinding && scopeEnded) ||
             (OnlyBoundsNumericFor(inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg)))
             isDefined = false;
@@ -9555,7 +8064,7 @@ bool ASTLifter::CanReach(uint32_t start, uint32_t target, uint32_t stopBlock, co
 
     // When the stop dominates the target (a loop header above its latch, queried for every
     // while header), search backward from the target: the barrier cuts the region to the loop
-    // body, while forward search scans downstream to the 5000-block cap per loop. Reversal
+    // body, while forward search scans everything downstream per loop. Reversal
     // keeps the answer: the same edges are skipped (a latch's back-edge either way) and the
     // same barriers apply.
     const bool reverse = stopBlock < blocks.size() && stopBlock != target &&
@@ -9568,13 +8077,11 @@ bool ASTLifter::CanReach(uint32_t start, uint32_t target, uint32_t stopBlock, co
         m_cfReachStamp = 1;
     }
     const uint32_t stamp = m_cfReachStamp;
-    size_t visitedCount = 0;
     // marks `id` visited; false when it already was
     const auto visit = [&](uint32_t id) {
         if (m_cfReachMarks[id] == stamp)
             return false;
         m_cfReachMarks[id] = stamp;
-        ++visitedCount;
         return true;
     };
 
@@ -9587,8 +8094,6 @@ bool ASTLifter::CanReach(uint32_t start, uint32_t target, uint32_t stopBlock, co
                 return true;
             if (curr == stopBlock || curr >= blocks.size())
                 continue;
-            if (visitedCount > 5000)
-                return false;
             if (!visit(curr))
                 continue;
             for (const uint32_t prev : blocks[curr].predecessors) {
@@ -9617,9 +8122,6 @@ bool ASTLifter::CanReach(uint32_t start, uint32_t target, uint32_t stopBlock, co
             return true;
         if (curr == stopBlock)
             continue;
-
-        if (visitedCount > 5000)
-            return false;
 
         const auto &block = m_currentFunction->basicBlocks[curr];
 

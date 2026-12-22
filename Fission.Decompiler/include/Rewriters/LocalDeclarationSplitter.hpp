@@ -123,10 +123,9 @@ class LocalDeclarationSplitter : public ASTRewriter {
         // A write that is the first thing at this level declares the binding here; every later use in
         // this block resolves to it.
         if (const auto assignment = NodeCast<AssignmentStatementNode>(body[mentions.front()]);
-            assignment && IdentifierName(assignment->left) == name) {
-            if (DeclarationHoister::Mentions(assignment->right, name)) {
+            assignment && assignment->extraLeft.empty() && IdentifierName(assignment->left) == name) {
+            if (DeclarationHoister::Mentions(assignment->right, name) || !DeclarationHoister::CanDeclareAt(body, mentions.front(), name, tailExpr))
                 return false;
-            }
             plan.push_back({&body, mentions.front(), MakeDeclaration(name, assignment->right)});
             return true;
         }
@@ -185,7 +184,7 @@ class LocalDeclarationSplitter : public ASTRewriter {
     void SplitBlock(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tailExpr) {
         for (size_t index = 0; index < stmts.size(); ++index) {
             const auto declaration = NodeCast<VariableDeclarationNode>(stmts[index]);
-            if (!declaration || declaration->value || declaration->bExported)
+            if (!declaration || declaration->value || declaration->bExported || !declaration->extraIdentifiers.empty())
                 continue;
             const std::string name = IdentifierName(declaration->identifier);
             // the bytecode loads nil into a held declaration: folding it into its first write drops that load

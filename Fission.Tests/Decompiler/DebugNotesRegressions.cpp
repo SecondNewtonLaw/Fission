@@ -35,7 +35,7 @@ TEST_CASE("Debug notes retain final shared-loop decisions", "[Decompiler][DebugN
     const auto result = DecompileForNotes(std::string(std::istreambuf_iterator<char>(input), {}));
     REQUIRE(result.resultCode == DecompileResult::Success);
     CHECK(result.debugNotes.find("preserve inner latch") != std::string::npos);
-    CHECK(result.debugNotes.find("reconstruct outer repeat") != std::string::npos);
+    CHECK(result.debugNotes.find("jumps back here for the loop around") != std::string::npos);
     CHECK(result.debugNotes.find("(_start) B1:") != std::string::npos);
     CHECK(result.debugNotes.find("phi R1 input[0] from B0 = R1#") != std::string::npos);
     CHECK(result.debugNotes.find("phi R1 input[1] from B7 = R1#") != std::string::npos);
@@ -139,4 +139,23 @@ TEST_CASE("DecompilerSettings default matches flags-only output and gates rewrit
     CHECK(run(required) == baseline);
     CHECK(DecompilerSettings::IsRequiredRewriter("Shadow Renamer"));
     CHECK_FALSE(DecompilerSettings::IsRequiredRewriter("Name Inference"));
+}
+
+TEST_CASE("Decompiler: an anonymous function is named after its chunk, the same on every run", "[Decompiler][Naming]") {
+    fuzz::EnableLuauFlags();
+    const auto compile = [](const std::string &tail) {
+        return Luau::compile("local function make(k) return function(x) return x + k end end\nprint(make(1)(2), make(3)(4))" + tail, Luau::CompileOptions{1, 0});
+    };
+    const auto name = [](Decompiler &decompiler, const std::string &bytecode) {
+        static const std::regex anonymous(R"(anon_\d+_\d+\b)");
+        const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OmitFissionComments);
+        std::smatch match;
+        return std::regex_search(result.decompilationOutput, match, anonymous) ? match.str() : std::string{};
+    };
+    Decompiler first, second;
+    const auto expected = name(first, compile(""));
+    REQUIRE_FALSE(expected.empty());
+    CHECK(name(first, compile(" print(1)")) != expected);
+    CHECK(name(first, compile("")) == expected);
+    CHECK(name(second, compile("")) == expected);
 }

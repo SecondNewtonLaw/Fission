@@ -158,6 +158,8 @@ namespace {
         bool visit(Luau::AstExprFunction *node) override {
             if (!node)
                 return true;
+            if (node->self)
+                m_allNames.insert("self");
             const std::string declaration = std::exchange(m_pendingDeclaration, {});
             const std::size_t functionDepth = m_functionStack.size() + 1;
             std::string functionName = node->debugname.value ? node->debugname.value : "";
@@ -191,8 +193,10 @@ namespace {
             if (!node)
                 return true;
             const std::string path = CalleePath(node->name);
-            if (node->name)
+            if (node->name) {
+                m_writtenExpressions.insert(node->name);
                 node->name->visit(this);
+            }
             if (node->func) {
                 const std::string previous = std::exchange(m_pendingDeclaration, path);
                 node->func->visit(this);
@@ -430,15 +434,20 @@ namespace {
         return offset <= source.size() ? offset : kNoOffset;
     }
 
-    void AppendEdits(std::vector<TextEdit> &edits, std::string_view source, const std::vector<std::size_t> &lineStarts, Luau::Location location,
-                     std::string_view oldName, std::string_view newName) {
-        const std::size_t begin = OffsetOf(source, lineStarts, location.begin);
-        const std::size_t end = OffsetOf(source, lineStarts, location.end);
-        if (begin == kNoOffset || end == kNoOffset || end < begin || end > source.size())
-            return;
-        if (end - begin != oldName.size() || source.substr(begin, oldName.size()) != oldName)
-            return;
-        edits.push_back({begin, end, std::string(newName)});
+    // One edit for each place that spells the name, or none: a variable renamed in part is two variables.
+    bool AppendEdits(std::vector<TextEdit> &edits, std::string_view source, const std::vector<std::size_t> &lineStarts,
+                     const std::vector<Luau::Location> &places, std::string_view oldName, std::string_view newName) {
+        const std::size_t before = edits.size();
+        for (const auto &place : places) {
+            const std::size_t begin = OffsetOf(source, lineStarts, place.begin);
+            const std::size_t end = OffsetOf(source, lineStarts, place.end);
+            if (begin == kNoOffset || end == kNoOffset || end < begin || source.substr(begin, end - begin) != oldName) {
+                edits.resize(before);
+                return false;
+            }
+            edits.push_back({begin, end, std::string(newName)});
+        }
+        return true;
     }
 
     template <class Callback> void ForEachHint(const std::vector<HintOwned> &owned, Callback &&callback) {
@@ -529,13 +538,13 @@ namespace {
                 continue;
             if (allNames.contains(*candidate) || claimed.contains(*candidate))
                 continue;
-            claimed.insert(*candidate);
 
-            const auto oldName = binding.name;
-            AppendEdits(edits, source, lineStarts, binding.local->location, oldName, *candidate);
-            for (const auto &use : binding.uses)
-                AppendEdits(edits, source, lineStarts, use, oldName, *candidate);
-            ++renamedBindings;
+            std::vector<Luau::Location> places{binding.local->location};
+            places.insert(places.end(), binding.uses.begin(), binding.uses.end());
+            if (AppendEdits(edits, source, lineStarts, places, binding.name, *candidate)) {
+                claimed.insert(*candidate);
+                ++renamedBindings;
+            }
         }
 
         if (options.renameGlobals) {
@@ -554,10 +563,10 @@ namespace {
                     continue;
                 if (allNames.contains(*suggestion) || claimed.contains(*suggestion))
                     continue;
-                claimed.insert(*suggestion);
-                for (const auto &use : global.uses)
-                    AppendEdits(edits, source, lineStarts, use, name, *suggestion);
-                ++renamedBindings;
+                if (AppendEdits(edits, source, lineStarts, global.uses, name, *suggestion)) {
+                    claimed.insert(*suggestion);
+                    ++renamedBindings;
+                }
             }
         }
 
@@ -655,6 +664,8 @@ namespace {
         module.debugNotes = std::move(result.debugNotes);
         module.timing = std::move(result.timingStatistics);
         module.stats.total = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
+        if (!result.errorMessage.empty())
+            module.diagnostics.push_back(MakeDiagnostic(Diagnostic::Severity::Warning, std::move(result.errorMessage)));
 
         if (HasRenameWork(options.rename)) {
             auto renamed = RenameSourceImpl(module.source, options.rename);

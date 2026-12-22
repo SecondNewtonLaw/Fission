@@ -1,40 +1,45 @@
-// Names pcall and xpcall results `ok` and `result`, with per-scope collision suffixes.
+// Names pcall and xpcall results `ok` and `result`, numbered past the names each function already spells.
 
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
+#include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 #include "SafetyGuard.hpp"
 
-#include <cctype>
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 class PcallResultRenamer {
   public:
-    void Run(std::vector<std::shared_ptr<Statement>> &statements) { ProcessScope(statements); }
+    // Runs before locals are declared, where a name stands for one register of its function.
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) {
+        Fission::ScopeMap map{statements};
+        for (uint32_t id = 0; id < map.Functions().size(); ++id) {
+            Fission::CheckDecompileDeadline();
+            const auto &function = map.Functions()[id];
+            if (function.node && !function.node->lpFunctionBody)
+                continue;
+            Results results;
+            for (const auto &statement : function.node ? function.node->lpFunctionBody->body : statements)
+                CollectResults(statement, results);
+            std::unordered_set<std::string> named;
+            for (const auto &[from, base] : results)
+                if (named.insert(from).second)
+                    if (const std::string to = Pick(map, {function.begin, function.end}, base); !to.empty())
+                        map.RenameRegister(id, from, to);
+        }
+    }
 
   private:
-    // The lifter's register auto-names: `vN` / `vN_M`.
-    static bool IsAutoName(const std::string &s) {
-        if (ScopeAwareRenamer::IsCapturedPlaceholder(s))
-            return true;
-        if (s.size() < 2 || s[0] != 'v' || !std::isdigit(static_cast<unsigned char>(s[1])))
-            return false;
-        size_t i = 1;
-        while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i])))
-            ++i;
-        if (i == s.size())
-            return true;
-        if (s[i] != '_')
-            return false;
-        for (++i; i < s.size(); ++i)
-            if (!std::isdigit(static_cast<unsigned char>(s[i])))
-                return false;
-        return i > 0;
-    }
+    // an automatic name and what the call puts in it
+    using Results = std::vector<std::pair<std::string, const char *>>;
 
     static bool IsProtectedCall(const std::shared_ptr<Expression> &callee) {
         auto id = NodeCast<IdentifierExpressionNode>(callee);
@@ -44,93 +49,36 @@ class PcallResultRenamer {
         return n == "pcall" || n == "xpcall" || n == "ypcall";
     }
 
-    static std::string AutoNameOf(const std::shared_ptr<Expression> &e) {
-        if (auto id = NodeCast<IdentifierExpressionNode>(e); id && id->identifier && IsAutoName(id->identifier->name))
-            return id->identifier->name;
+    static void AddResult(const std::shared_ptr<Expression> &target, const char *base, Results &out) {
+        if (const auto *id = NodeAs<IdentifierExpressionNode>(target); id && id->identifier && ScopeAwareRenamer::IsAutoName(id->identifier->name))
+            out.emplace_back(id->identifier->name, base);
+    }
+
+    static std::string Pick(const Fission::ScopeMap &map, const Fission::ScopeMap::Span &function, const std::string &base) {
+        for (int number = 1; number < 1000; ++number)
+            if (std::string name = number == 1 ? base : base + std::to_string(number); !map.Spells(name, function))
+                return name;
         return "";
     }
 
-    // The ordered return-target auto-names of one pcall local-declaration (slot empty -> "").
-    static bool PcallRets(const std::shared_ptr<Statement> &stmt, std::vector<std::string> &rets) {
-        if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
-            if (auto call = NodeCast<CallExpressionNode>(es->expression);
-                call && call->bIsLocalDeclaration && !call->rets.empty() && IsProtectedCall(call->callee)) {
-                for (const auto &r : call->rets)
-                    rets.push_back(AutoNameOf(r));
-                return true;
+    // the calls in this function's own blocks
+    static void CollectResults(const std::shared_ptr<Statement> &statement, Results &out) {
+        if (const auto *held = NodeAs<ExpressionStatementNode>(statement)) {
+            if (const auto *call = NodeAs<CallExpressionNode>(held->expression); call && call->bIsLocalDeclaration && IsProtectedCall(call->callee)) {
+                static constexpr const char *kBases[] = {"ok", "result"};
+                for (size_t index = 0; index < std::min<size_t>(call->rets.size(), 2); ++index)
+                    AddResult(call->rets[index], kBases[index], out);
             }
-            return false;
-        }
-        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
-            if (auto call = NodeCast<CallExpressionNode>(decl->value); call && IsProtectedCall(call->callee)) {
-                rets.push_back(AutoNameOf(decl->identifier));
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // Append numeric suffixes until the name is unclaimed and unused.
-    static std::string Pick(const std::string &base, const std::unordered_set<std::string> &claimed, const std::unordered_set<std::string> &taken) {
-        auto free = [&](const std::string &c) { return !claimed.count(c) && !taken.count(c); };
-        if (free(base))
-            return base;
-        for (int n = 2; n < 1000; ++n)
-            if (const std::string c = base + std::to_string(n); free(c))
-                return c;
-        return "";
-    }
-
-    // Collect pcall return-name lists in this scope (descends control-flow blocks, NOT nested functions).
-    void CollectPcalls(const std::shared_ptr<Statement> &stmt, std::vector<std::vector<std::string>> &out) {
-        if (!stmt)
-            return;
-        if (std::vector<std::string> rets; PcallRets(stmt, rets)) {
-            out.push_back(std::move(rets));
             return;
         }
-        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
-            for (const auto &s : body)
-                CollectPcalls(s, out);
+        if (const auto *declaration = NodeAs<VariableDeclarationNode>(statement)) {
+            if (const auto *call = NodeAs<CallExpressionNode>(declaration->value); call && IsProtectedCall(call->callee))
+                AddResult(declaration->identifier, "ok", out);
+            return;
+        }
+        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &inner : body)
+                CollectResults(inner, out);
         });
-    }
-
-    void ProcessScope(std::vector<std::shared_ptr<Statement>> &scope) {
-        std::vector<std::vector<std::string>> pcalls;
-        for (const auto &s : scope) {
-            Fission::CheckDecompileDeadline();
-            CollectPcalls(s, pcalls);
-        }
-
-        if (!pcalls.empty()) {
-            std::unordered_set<std::string> taken; // names already used somewhere in the scope
-            for (const auto &s : scope)
-                ScopeAwareRenamer::CollectIdentifierNames(s, taken);
-
-            std::unordered_set<std::string> claimed;
-            std::unordered_map<std::string, std::string> rename;
-            for (const auto &rets : pcalls) {
-                for (size_t idx = 0; idx < rets.size() && idx < 2; ++idx) {
-                    const std::string &from = rets[idx];
-                    if (from.empty() || rename.contains(from)) // non-auto slot, or a duplicated-block reuse
-                        continue;
-                    const std::string base = (idx == 0) ? "ok" : "result";
-                    if (const std::string to = Pick(base, claimed, taken); !to.empty()) {
-                        rename[from] = to;
-                        claimed.insert(to);
-                    }
-                }
-            }
-            for (const auto &[from, to] : rename)
-                for (const auto &s : scope)
-                    ScopeAwareRenamer::RenameInStatement(s, from, to);
-        }
-
-        std::vector<std::shared_ptr<FunctionDeclarationNode>> fns;
-        for (const auto &s : scope)
-            ScopeAwareRenamer::CollectNestedFunctions(s, fns);
-        for (const auto &fn : fns)
-            if (fn->lpFunctionBody)
-                ProcessScope(fn->lpFunctionBody->body);
     }
 };

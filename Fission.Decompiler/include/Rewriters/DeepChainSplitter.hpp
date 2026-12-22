@@ -4,6 +4,7 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
+#include "Rewriters/ScopedRewriter.hpp"
 
 #include <memory>
 #include <span>
@@ -54,17 +55,9 @@ class DeepChainSplitter : public ASTRewriter {
     }
 
     static size_t DeclaredCount(const std::shared_ptr<Statement> &statement) {
-        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
-            return 1 + declaration->extraIdentifiers.size();
-        if (const auto function = NodeCast<FunctionDeclarationNode>(statement))
-            return function->bIsLocalDeclaration ? 1 : 0;
-        if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
-            if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
-                return call->rets.size();
-            if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
-                return call->rets.size();
-        }
-        return 0;
+        size_t count = 0;
+        Fission::ForEachDeclaredName(statement, [&](const std::string &) { ++count; });
+        return count;
     }
 
     // hoists the spine of statement `i` when it cannot compile in the registers left; returns the statements inserted
@@ -105,7 +98,8 @@ class DeepChainSplitter : public ASTRewriter {
             return &ret->returnValues.front();
         if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
             return &declaration->value;
-        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement); assignment && NodeCast<IdentifierExpressionNode>(assignment->left))
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement);
+            assignment && assignment->extraLeft.empty() && NodeCast<IdentifierExpressionNode>(assignment->left))
             return &assignment->right;
         return nullptr;
     }

@@ -1,23 +1,28 @@
 // Gives typed `argN` parameters a conventional name (boolean -> flag, number -> value, ...).
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
+#include <algorithm>
 #include <boost/unordered/unordered_flat_map.hpp>
-#include <boost/unordered/unordered_flat_set.hpp>
 #include <cctype>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 class ParameterRenamer {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements, bool inferUntyped = false) {
-        m_inferUntyped = inferUntyped;
-        ProcessStatements(statements);
+        auto map = ScopeAwareRenamer::Resolve(statements);
+        std::unordered_set<const FunctionDeclarationNode *> finallyCallbacks;
+        for (const auto &statement : statements)
+            CollectFinallyCallbacks(statement, finallyCallbacks);
+        for (uint32_t function = 1; function < map.Functions().size(); ++function)
+            RenameParameters(map, function, inferUntyped, finallyCallbacks.contains(map.Functions()[function].node));
     }
 
     // `coroutine.finally(co, callback)`: the callback runs as `callback(status, ...)` once `co` finishes, errors or closes.
@@ -31,8 +36,6 @@ class ParameterRenamer {
     }
 
   private:
-    bool m_inferUntyped = false;
-    std::unordered_set<const FunctionDeclarationNode *> m_finallyCallbacks;
     static bool IsGeneratedArgument(const std::string &name) {
         if (name.size() < 4 || name.compare(0, 3, "arg") != 0 || !std::isdigit(static_cast<unsigned char>(name[3])))
             return false;
@@ -212,101 +215,60 @@ class ParameterRenamer {
         return "any";
     }
 
-
-    void RenameFunction(const std::shared_ptr<FunctionDeclarationNode> &function) {
-        if (!function || !function->lpFunctionBody || std::ranges::none_of(function->argumentsNames, [](const auto &entry) {
-                const auto identifier = entry.second ? NodeCast<IdentifierExpressionNode>(entry.second->argumentName) : nullptr;
-                return identifier && identifier->identifier && IsGeneratedArgument(identifier->identifier->name);
-            }))
+    static void RenameParameters(Fission::ScopeMap &map, uint32_t function, bool inferUntyped, bool finallyCallback) {
+        const auto &node = *map.Functions()[function].node;
+        if (!node.lpFunctionBody)
             return;
-        std::unordered_set<std::string> usedLeaves;
-        boost::unordered_flat_set<std::string> occupiedNames;
-        for (const auto &statement : function->lpFunctionBody->body)
-            ScopeAwareRenamer::CollectIdentifierNames(statement, occupiedNames);
-        std::vector<std::pair<std::string, std::string>> candidates;
+        struct Generated {
+            int32_t index;
+            uint32_t binding;
+            std::string type;
+        };
+        std::vector<Generated> parameters;
         Usages usages;
-        if (m_inferUntyped) {
-            for (const auto &[index, argument] : function->argumentsNames)
-                if (const auto identifier = argument ? NodeCast<IdentifierExpressionNode>(argument->argumentName) : nullptr;
-                    identifier && identifier->identifier && IsGeneratedArgument(identifier->identifier->name))
-                    usages.try_emplace(identifier->identifier->name);
-            if (!usages.empty())
-                for (const auto &statement : function->lpFunctionBody->body)
-                    ScanStatement(statement, usages);
+        for (const auto &[index, argument] : node.argumentsNames) {
+            const uint32_t binding = argument ? map.Of(argument->argumentName) : Fission::ScopeMap::kNone;
+            if (binding == Fission::ScopeMap::kNone || !IsGeneratedArgument(map.Bindings()[binding].name))
+                continue;
+            parameters.push_back({index, binding, argument->type ? TypeName(*argument->type) : std::string{}});
+            usages.try_emplace(map.Bindings()[binding].name);
         }
-        for (const auto &[index, argument] : function->argumentsNames) {
-            if (!argument)
-                continue;
-            const auto identifier = NodeCast<IdentifierExpressionNode>(argument->argumentName);
-            if (!identifier || !identifier->identifier || !IsGeneratedArgument(identifier->identifier->name))
-                continue;
-            std::string type = argument->type ? TypeName(*argument->type) : std::string{};
-            if (type.empty() && m_inferUntyped)
-                type = TypeOfUsage(usages[identifier->identifier->name]);
-            const std::vector<std::string> leaves =
-                index == 0 && m_finallyCallbacks.contains(function.get()) ? std::vector<std::string>{"status"} : PreferredNames(type);
-            bool chosen = false;
-            for (const std::string &leaf : leaves) {
-                if (usedLeaves.contains(leaf) || occupiedNames.contains(leaf))
-                    continue;
-                usedLeaves.insert(leaf);
-                candidates.emplace_back(identifier->identifier->name, leaf);
-                chosen = true;
-                break;
-            }
-            if (chosen || leaves.empty())
-                continue;
-            for (size_t suffix = 2; suffix < 1000; ++suffix) {
-                const std::string candidate = leaves.front() + std::to_string(suffix);
-                if (usedLeaves.contains(candidate) || occupiedNames.contains(candidate))
-                    continue;
-                usedLeaves.insert(candidate);
-                candidates.emplace_back(identifier->identifier->name, candidate);
-                break;
-            }
-        }
-        if (candidates.empty())
+        if (parameters.empty())
             return;
-        auto *body = &function->lpFunctionBody->body;
-        bool occupiedReady = true;
-        ScopeAwareRenamer::Run(
-            function->lpFunctionBody->body,
-            [body, candidates](const std::vector<std::shared_ptr<Statement>> &scope) {
-                return &scope == body ? candidates : std::vector<std::pair<std::string, std::string>>{};
-            },
-            /*includeParams=*/true, function, nullptr, &occupiedNames, &occupiedReady
+        std::ranges::sort(parameters, {}, &Generated::index);
+        if (inferUntyped) {
+            for (const auto &statement : node.lpFunctionBody->body)
+                ScanStatement(statement, usages);
+            for (auto &parameter : parameters)
+                if (parameter.type.empty())
+                    parameter.type = TypeOfUsage(usages[map.Bindings()[parameter.binding].name]);
+        }
+        const Fission::ScopeMap::Span whole{map.Functions()[function].begin, map.Functions()[function].end};
+        for (const auto &parameter : parameters) {
+            const auto name = [&](const std::string &wanted) { return !map.Spells(wanted, whole) && map.Rename(parameter.binding, wanted); };
+            const std::vector<std::string> leaves =
+                parameter.index == 0 && finallyCallback ? std::vector<std::string>{"status"} : PreferredNames(parameter.type);
+            bool named = map.Bindings()[parameter.binding].uncertain || leaves.empty() || std::ranges::any_of(leaves, name);
+            for (size_t suffix = 2; !named && suffix < 1000; ++suffix)
+                named = name(leaves.front() + std::to_string(suffix));
+        }
+    }
+
+    static void CollectFinallyCallbacks(const std::shared_ptr<Statement> &statement, std::unordered_set<const FunctionDeclarationNode *> &out) {
+        ScopeAwareRenamer::ForEachPart(
+            statement, [&](const std::shared_ptr<Statement> &inner) { CollectFinallyCallbacks(inner, out); },
+            [&](const std::shared_ptr<Expression> &expression) { CollectFinallyCallbacksIn(expression, out); }
         );
     }
 
-    void ProcessExpression(const std::shared_ptr<Expression> &expression) {
-        if (!expression)
-            return;
-        if (expression->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            const auto function = std::static_pointer_cast<FunctionDeclarationNode>(expression);
-            RenameFunction(function);
-            if (function->lpFunctionBody)
-                ProcessStatements(function->lpFunctionBody->body);
+    static void CollectFinallyCallbacksIn(const std::shared_ptr<Expression> &expression, std::unordered_set<const FunctionDeclarationNode *> &out) {
+        if (const auto *function = NodeAs<FunctionDeclarationNode>(expression)) {
+            CollectFinallyCallbacks(function->lpFunctionBody, out);
             return;
         }
-        if (const auto call = NodeCast<CallExpressionNode>(expression); call && call->arguments.size() >= 2 && IsCoroutineFinally(call->callee))
-            if (const auto callback = NodeCast<FunctionDeclarationNode>(call->arguments[1]))
-                m_finallyCallbacks.insert(callback.get());
-        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { ProcessExpression(child); });
-    }
-
-    void ProcessStatements(std::vector<std::shared_ptr<Statement>> &statements) {
-        for (const auto &statement : statements) {
-            if (!statement)
-                continue;
-            if (statement->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                const auto function = std::static_pointer_cast<FunctionDeclarationNode>(statement);
-                RenameFunction(function);
-                if (function->lpFunctionBody)
-                    ProcessStatements(function->lpFunctionBody->body);
-                continue;
-            }
-            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { ProcessExpression(expression); });
-            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { ProcessStatements(body); });
-        }
+        if (const auto *call = NodeAs<CallExpressionNode>(expression); call && call->arguments.size() >= 2 && IsCoroutineFinally(call->callee))
+            if (const auto *callback = NodeAs<FunctionDeclarationNode>(call->arguments[1]))
+                out.insert(callback);
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectFinallyCallbacksIn(child, out); });
     }
 };

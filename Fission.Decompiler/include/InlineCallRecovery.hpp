@@ -55,6 +55,6 @@ void AssignInlineOrigins(LiftedFunction &root, const InlineSourceMap &map);
 // Sets LiftedFunction::inlinedElsewhere on every function some inlineOrigin in the tree names.
 void MarkInlinedCallees(LiftedFunction &root, const InlineSourceMap &map);
 
-// Rewrites each inlined body that aligns with its callee into a call of the callee's closure. True when an instruction stream changed, after
+// Rewrites each inlined body proven to do what its callee does into a call of the callee's closure. True when an instruction stream changed, after
 // which the tree's CFA and SSA must be rebuilt.
 bool RecoverInlinedCalls(AnalyzedFunction &root, const InlineSourceMap &map);

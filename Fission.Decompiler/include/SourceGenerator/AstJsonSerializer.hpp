@@ -105,6 +105,17 @@ class AstJsonSerializer : public Visitor {
         return out;
     }
 
+    static std::string Names(const std::vector<std::string> &names) {
+        std::string out = "[";
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (i > 0)
+                out += ",";
+            out += Quote(names[i]);
+        }
+        out += "]";
+        return out;
+    }
+
     // Match the internal ASTNodeKind classification.
     static const char *KindName(ASTNodeKind kind) {
         switch (kind) {
@@ -240,31 +251,21 @@ class AstJsonSerializer : public Visitor {
              {"isVararg", Bool(lpNode->bIsVarArg)},
              {"isLocal", Bool(lpNode->bIsLocalDeclaration)},
              {"anonymousInline", Bool(lpNode->bAnonymousInline)},
-             {"body", Render(lpNode->lpFunctionBody)}});
+             {"body", Render(lpNode->lpFunctionBody)},
+             {"native", Bool(lpNode->bNative)},
+             {"private", Bool(lpNode->bPrivateMember)}});
     }
 
     void Visit(ClassDeclarationNode *lpNode) override {
-        std::string props = "[";
-        for (size_t i = 0; i < lpNode->propertyNames.size(); ++i) {
-            if (i > 0)
-                props += ",";
-            props += Quote(lpNode->propertyNames[i]);
-        }
-        props += "]";
-        std::string methods = "[";
-        for (size_t i = 0; i < lpNode->methods.size(); ++i) {
-            if (i > 0)
-                methods += ",";
-            methods += Render(lpNode->methods[i]);
-        }
-        methods += "]";
         Obj(lpNode, "ClassDeclaration",
             {{"name", Quote(lpNode->className)},
              {"exported", Bool(lpNode->bExported)},
              {"open", Bool(lpNode->bOpen)},
              {"superclass", Render(lpNode->superclass)},
-             {"properties", props},
-             {"methods", methods}});
+             {"properties", Names(lpNode->propertyNames)},
+             {"methods", Arr(lpNode->methods)},
+             {"isLocal", Bool(lpNode->bLocal)},
+             {"privateProperties", Names(lpNode->privatePropertyNames)}});
     }
 
     void Visit(CallExpressionNode *lpNode) override {
@@ -274,7 +275,11 @@ class AstJsonSerializer : public Visitor {
              {"rets", Arr(lpNode->rets)},
              {"isVariadicCall", Bool(lpNode->bIsVariadicCall)},
              {"inlineCall", Bool(lpNode->inlineCall)},
-             {"isLocal", Bool(lpNode->bIsLocalDeclaration)}});
+             {"isLocal", Bool(lpNode->bIsLocalDeclaration)},
+             {"isConst", Bool(lpNode->bConst)},
+             {"retTypes", Arr(lpNode->retTypes)},
+             {"adjustToOne", Bool(lpNode->bAdjustToOne)},
+             {"spreadsVarArgs", Bool(lpNode->bSpreadsVarArgs)}});
     }
 
     void Visit(NameCallExpressionNode *lpNode) override {
@@ -285,7 +290,10 @@ class AstJsonSerializer : public Visitor {
              {"rets", Arr(lpNode->rets)},
              {"isVariadicCall", Bool(lpNode->bIsVariadicCall)},
              {"inlineCall", Bool(lpNode->inlineCall)},
-             {"isLocal", Bool(lpNode->bIsLocalDeclaration)}});
+             {"isLocal", Bool(lpNode->bIsLocalDeclaration)},
+             {"isConst", Bool(lpNode->bConst)},
+             {"retTypes", Arr(lpNode->retTypes)},
+             {"adjustToOne", Bool(lpNode->bAdjustToOne)}});
     }
 
     void Visit(UnaryExpressionNode *lpNode) override { Obj(lpNode, "UnaryExpression", {{"op", Quote(lpNode->op)}, {"operand", Render(lpNode->operand)}}); }
@@ -308,7 +316,9 @@ class AstJsonSerializer : public Visitor {
         Obj(lpNode, "ContinueStatement", {});
     }
 
-    void Visit(BlockStatementNode *lpNode) override { Obj(lpNode, "BlockStatement", {{"body", Arr(lpNode->body)}}); }
+    void Visit(BlockStatementNode *lpNode) override {
+        Obj(lpNode, "BlockStatement", {{"body", Arr(lpNode->body)}, {"isDo", Bool(lpNode->bEmitAsDoBlock)}});
+    }
 
     void Visit(WhileStatementNode *lpNode) override {
         Obj(lpNode, "WhileStatement", {{"condition", Render(lpNode->condition)}, {"body", Render(lpNode->body)}});
@@ -373,7 +383,8 @@ class AstJsonSerializer : public Visitor {
     void Visit(VariableDeclarationNode *lpNode) override {
         Obj(lpNode, "VariableDeclaration",
             {{"identifier", Render(lpNode->identifier)}, {"value", Render(lpNode->value)}, {"type", Render(lpNode->type)}, {"exported", Bool(lpNode->bExported)},
-             {"extraIdentifiers", Arr(lpNode->extraIdentifiers)}, {"extraValues", Arr(lpNode->extraValues)}});
+             {"extraIdentifiers", Arr(lpNode->extraIdentifiers)}, {"extraValues", Arr(lpNode->extraValues)},
+             {"extraTypes", Arr(lpNode->extraTypes)}, {"isConst", Bool(lpNode->bConst)}});
     }
 
     void Visit(NoExpressionNode *lpNode) override {
@@ -381,10 +392,7 @@ class AstJsonSerializer : public Visitor {
         Obj(lpNode, "NoExpression", {});
     }
 
-    void Visit(VarArgExpression *lpNode) override {
-        (void)lpNode;
-        Obj(lpNode, "VarArg", {});
-    }
+    void Visit(VarArgExpression *lpNode) override { Obj(lpNode, "VarArg", {{"adjustToOne", Bool(lpNode->bAdjustToOne)}}); }
 
     void Visit(ForNumericNode *lpNode) override {
         Obj(lpNode, "ForNumeric",

@@ -356,11 +356,8 @@ TEST_CASE("Lift: feedback calls (CALLFB) render as ordinary calls", "[Decompiler
     CHECK(CompilesOk(out));
 }
 
-// CMPPROTO is a V11 native-codegen closure-specialization guard: it is never emitted by Luau::compile
-// (only appears inside CodeGen's internal bytecode graph) and has no Luau source form, so the lifter
-// elides it. Decompiling bytecode that contains one must not crash or corrupt the surrounding code; the
-// guarded closure and the code around it must still come out as valid Luau. Hand-assembled because no
-// source produces this opcode.
+// The runtime inliner pastes a callee's body behind a CMPPROTO check that jumps to the ordinary call. No source produces
+// the opcode, so these are assembled by hand.
 TEST_CASE("Lift: CMPPROTO is elided without crashing or corrupting surrounding code", "[Decompiler][CMPPROTO]") {
     EnableLuauFFlagsOnce();
     Luau::BytecodeBuilder bb{};
@@ -375,7 +372,7 @@ TEST_CASE("Lift: CMPPROTO is elided without crashing or corrupting surrounding c
     // jump target is relative to the word after the primary insn; CMPPROTO carries an AUX word, so a
     // jump of 1 lands on the following RETURN (the fall-through target) rather than the AUX word. jump 0
     // would target the AUX and fails Luau's debug BytecodeBuilder validation.
-    bb.emitAD(LOP_CMPPROTO, 0, /*jump*/ 1);   // guard on R0 (elided)
+    bb.emitAD(LOP_CMPPROTO, 0, /*jump*/ 1);   // guard on R0
     bb.emitAux(static_cast<uint32_t>(child)); // AUX = proto id
     bb.emitABC(LOP_RETURN, 0, 2, 0);          // return R0
     bb.endFunction(/*maxstacksize*/ 1, /*numupvalues*/ 0);
@@ -387,6 +384,48 @@ TEST_CASE("Lift: CMPPROTO is elided without crashing or corrupting surrounding c
     CHECK(Contains(out, "function")); // the guarded closure survived
     CHECK(Contains(out, "return"));   // and is returned
     CHECK(CompilesOk(out));           // the output is valid Luau
+}
+
+TEST_CASE("Lift: a runtime-inlined call lifts as the call its check falls back to", "[Decompiler][CMPPROTO]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder bb{};
+
+    const uint32_t child = bb.beginFunction(1, false);
+    bb.emitABC(LOP_RETURN, 0, 2, 0);
+    bb.endFunction(1, 0);
+
+    const uint32_t main = bb.beginFunction(1, true);
+    const auto key = bb.addConstantString({"area", 4});
+    const auto hash = static_cast<uint8_t>(Luau::BytecodeBuilder::getStringHash({"area", 4}));
+    bb.emitAD(LOP_NEWCLOSURE, 1, bb.addChildFunction(child));
+    bb.emitABC(LOP_MOVE, 2, 0, 0);
+    bb.emitAD(LOP_CMPPROTO, 1, 3);
+    bb.emitAux(child);
+    bb.emitAD(LOP_LOADN, 1, 111);
+    bb.emitAD(LOP_JUMP, 0, 1);
+    bb.emitABC(LOP_CALL, 1, 2, 2);
+    bb.emitABC(LOP_MOVE, 3, 0, 0);
+    bb.emitABC(LOP_GETTABLEKS, 2, 3, hash);
+    bb.emitAux(key);
+    bb.emitAD(LOP_CMPPROTO, 2, 3);
+    bb.emitAux(child);
+    bb.emitAD(LOP_LOADN, 2, 222);
+    bb.emitAD(LOP_JUMP, 0, 3);
+    bb.emitABC(LOP_NAMECALL, 2, 3, hash);
+    bb.emitAux(key);
+    bb.emitABC(LOP_CALL, 2, 2, 2);
+    bb.emitABC(LOP_RETURN, 1, 3, 0);
+    bb.endFunction(4, 0);
+    bb.setMainFunction(main);
+    bb.finalize();
+
+    const auto out = DecompileVanillaOrFail(bb.getBytecode());
+    INFO("decompile:\n" << out);
+    CHECK_FALSE(Contains(out, "111"));
+    CHECK_FALSE(Contains(out, "222"));
+    CHECK(Contains(out, ":area()"));
+    CHECK_FALSE(Contains(out, ".area"));
+    CHECK(CompilesOk(out));
 }
 
 TEST_CASE("Lift: a read of a slot no instruction writes is refused", "[Decompiler][UndefinedSlot]") {

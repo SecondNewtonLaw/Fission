@@ -78,7 +78,7 @@ class LeadingDeclarationSink : public ASTRewriter {
 
     bool TrySink(std::vector<std::shared_ptr<Statement>> &stmts, size_t index) {
         const auto declaration = NodeCast<VariableDeclarationNode>(stmts[index]);
-        if (!declaration || declaration->value || declaration->type.has_value() || declaration->bExported)
+        if (!declaration || declaration->value || declaration->type.has_value() || declaration->bExported || !declaration->extraIdentifiers.empty())
             return false;
         const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier);
         // a bare `local` the bytecode loads nil into is its own statement
@@ -88,10 +88,13 @@ class LeadingDeclarationSink : public ASTRewriter {
         for (size_t next = index + 1; next < stmts.size(); ++next) {
             if (!m_mentions.Mentions(stmts[next], name))
                 continue;
+            if (!DeclarationHoister::CanDeclareAt(stmts, next, name, m_tailScopeExpr))
+                return false;
             if (EffectsOf(stmts[next]).written.contains(name) && KeepsReferenceCapture(stmts, next + 1, name))
                 return false;
             if (const auto assignment = NodeCast<AssignmentStatementNode>(stmts[next]);
-                assignment && IsBareName(assignment->left, name) && assignment->right && !DeclarationHoister::ExpressionMentions(assignment->right, name)) {
+                assignment && assignment->extraLeft.empty() && IsBareName(assignment->left, name) && assignment->right &&
+                !DeclarationHoister::ExpressionMentions(assignment->right, name)) {
                 m_mentions.Forget(stmts[next].get());
                 m_mentions.Forget(stmts[index].get());
                 m_effects.Forget(stmts[next].get());

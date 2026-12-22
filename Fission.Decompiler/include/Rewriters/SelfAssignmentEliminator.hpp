@@ -23,7 +23,7 @@ class SelfAssignmentEliminator : public ASTRewriter {
   private:
     static bool IsSelfAssign(const std::shared_ptr<Statement> &stmt) {
         auto asn = NodeCast<AssignmentStatementNode>(stmt);
-        if (!asn)
+        if (!asn || !asn->extraLeft.empty() || !asn->extraRight.empty())
             return false;
         auto l = NodeCast<IdentifierExpressionNode>(asn->left);
         auto r = NodeCast<IdentifierExpressionNode>(asn->right);

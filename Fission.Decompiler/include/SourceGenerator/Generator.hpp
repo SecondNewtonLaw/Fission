@@ -5,6 +5,8 @@
 #pragma once
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
 #include "AbstractSyntaxTree/Nodes/RootNode.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
+#include "AbstractSyntaxTree/Traversal.hpp"
 #include "AbstractSyntaxTree/Visitor.hpp"
 #include "SafetyGuard.hpp"
 #include "Utf8Text.hpp"
@@ -13,18 +15,20 @@
 #include <bit>
 #include <cstdint>
 #include <format>
-#include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <variant>
+#include <vector>
 
 class SourceGenerator : public Visitor {
   public:
     std::stringstream buffer;
     size_t dwIndentationLevel = 0;
-    // uncapped, unlike the rendered indentation
-    size_t dwDeepestIndentation = 0;
     static constexpr size_t kIndentationSpaceCount = 4;
     // Past this depth the leading whitespace dominates the output (a nested-table bomb costs O(depth) bytes per
     // line), so deeper levels share the cap. Structure is still visible through the braces themselves.
@@ -36,8 +40,15 @@ class SourceGenerator : public Visitor {
     int m_minPrecedence = 0;
     int m_optionalParens = 0;
 
-    // Luau rejects a disambiguating semicolon before a block's first statement.
-    bool m_firstStmtInBlock = false;
+    // The scope being printed; a block without `do` prints into the one around it.
+    struct LexicalBlock {
+        bool printed = false;
+        // its last statement leaves it, and Luau takes nothing after
+        bool closed = false;
+    };
+    LexicalBlock m_block;
+    // the call that stands as a statement of its own
+    const ASTNode *m_statementCall = nullptr;
 
     // Cached one-line table renderings; `multiline` once a newline or the column limit is certain, after which `text` is partial.
     struct TableInlineForm {
@@ -52,9 +63,14 @@ class SourceGenerator : public Visitor {
     bool m_packHoistedImpls = false;
     bool m_hoistedImplTableEmitted = false;
     std::string m_hoistedImplTable;
-    std::unordered_set<std::string> m_hoistedImplNames;
+    std::unordered_set<const ASTNode *> m_hoistedImplReads;
+    bool m_sawClassSyntax = false;
+    bool m_sawExportSyntax = false;
 
     bool SawVectorConstant() const { return m_sawVectorConstant; }
+    // syntax the Luau parser takes only behind a flag
+    bool SawClassSyntax() const { return m_sawClassSyntax; }
+    bool SawExportSyntax() const { return m_sawExportSyntax; }
 
     void ReleaseRetainedState() {
         buffer = std::stringstream{};
@@ -62,13 +78,16 @@ class SourceGenerator : public Visitor {
         decltype(m_tableInlineCache){}.swap(m_tableInlineCache);
         m_vectorConstructorAlias.clear();
         m_vectorConstructorAlias.shrink_to_fit();
+        decltype(m_hoistedImplReads){}.swap(m_hoistedImplReads);
         dwIndentationLevel = 0;
-        dwDeepestIndentation = 0;
         m_minPrecedence = 0;
         m_optionalParens = 0;
-        m_firstStmtInBlock = false;
+        m_block = {};
+        m_statementCall = nullptr;
         m_measuring = 0;
         m_measureMultiline = false;
+        m_classMethod = false;
+        m_superTempCounter = 0;
     }
 
     // Luau precedence from lparser.cpp; lower numbers bind less tightly.
@@ -155,29 +174,12 @@ class SourceGenerator : public Visitor {
         buffer << ")";
     }
 
-    // A parenthesized statement can attach to the preceding line as call arguments.
-    bool StartsWithOpenParen(const std::shared_ptr<Expression> &e) {
-        if (e == nullptr)
-            return false;
-        if (!IsPrefixSafe(e))
-            return true;
-        if (auto m = NodeCast<MemberExpressionNode>(e))
-            return StartsWithOpenParen(m->table);
-        if (auto i = NodeCast<IndexExpressionNode>(e))
-            return StartsWithOpenParen(i->left);
-        if (auto c = NodeCast<CallExpressionNode>(e))
-            return StartsWithOpenParen(c->callee);
-        if (auto n = NodeCast<NameCallExpressionNode>(e))
-            return StartsWithOpenParen(n->calledOn);
-        return false;
-    }
-
     std::string GetIndentation() {
         return std::string(std::min(this->dwIndentationLevel, kMaxIndentationLevel) * kIndentationSpaceCount, ' ');
     } // NOLINT(*-return-braced-init-list)
 
     void NextLine() { buffer << "\n"; }
-    void IncreaseIndentation() { this->dwDeepestIndentation = std::max(this->dwDeepestIndentation, ++this->dwIndentationLevel); }
+    void IncreaseIndentation() { ++this->dwIndentationLevel; }
     void DecreaseIndentation() {
         ASSERT(this->dwIndentationLevel > 0, "indentation out of range. Overpopped");
         this->dwIndentationLevel--;
@@ -353,7 +355,7 @@ class SourceGenerator : public Visitor {
     template <typename Body> void BeginStatement(StatementSpacing &spacing, const Body &body, size_t index) {
         if (!spacing.decided) {
             size_t next = index;
-            while (next < body.size() && NodeCast<CommentNode>(body[next]))
+            while (next < body.size() && (!body[next] || NodeCast<CommentNode>(body[next])))
                 ++next;
             // a comment leads the statement it annotates
             if (next < body.size() && spacing.NeedsBlankBefore(GroupOf(body[next])))
@@ -373,28 +375,108 @@ class SourceGenerator : public Visitor {
         spacing.multiline = std::ranges::count(emitted, '\n') > 1;
     }
 
-    void Visit(RootNode *lpNode) override {
-        (void)lpNode;
-        // Header comments do not end first-statement context.
-        bool first = true;
-        StatementSpacing spacing;
-        for (size_t i = 0; i < lpNode->programBody.size(); ++i) {
-            const auto &body = lpNode->programBody[i];
-            if (m_packHoistedImpls && !m_hoistedImplTableEmitted)
-                if (const auto fn = NodeCast<FunctionDeclarationNode>(body); fn && fn->bIsHoistedImpl) {
-                    m_hoistedImplTableEmitted = true;
-                    buffer << "local " << m_hoistedImplTable << " = {}\n\n";
-                }
-            if (first && !m_vectorConstructorAlias.empty() && !NodeCast<CommentNode>(body)) {
-                buffer << "local " << m_vectorConstructorAlias << " = " << vectorConstructor << "\n";
-                first = false;
+    // A line opening with `(` would read as arguments for what ends the line above it; a block may not open with `;`.
+    void SeparateFromPrevious(std::streampos start) {
+        const auto emitted = buffer.view().substr(static_cast<size_t>(start));
+        const size_t first = emitted.find_first_not_of(" \n");
+        if (first == std::string_view::npos || emitted.substr(first).starts_with("--"))
+            return;
+        if (m_block.printed && emitted[first] == '(') {
+            const std::string text(emitted.substr(first));
+            buffer.seekp(start + static_cast<std::streamoff>(first));
+            buffer << ';' << text;
+        }
+        m_block.printed = true;
+    }
+
+    // Luau has no bare expression statements: anything but a call is stored where no one sees it.
+    void EmitExpressionStatement(const std::shared_ptr<Expression> &expression) {
+        if (!expression)
+            return;
+        switch (expression->nodeKind) {
+        case ASTNodeKind::CallExpression:
+        case ASTNodeKind::MethodCallExpression:
+            m_statementCall = expression.get();
+            expression->Accept(this);
+            return;
+        case ASTNodeKind::CompoundAssignment:
+        case ASTNodeKind::Comment:
+        case ASTNodeKind::NoExpression:
+            expression->Accept(this);
+            return;
+        case ASTNodeKind::FunctionDeclarationNode:
+            if (!static_cast<const FunctionDeclarationNode *>(expression.get())->bAnonymousInline) {
+                expression->Accept(this);
+                return;
             }
-            BeginStatement(spacing, lpNode->programBody, i);
-            m_firstStmtInBlock = first;
-            body->Accept(this);
-            EndStatement(spacing, body);
-            if (!NodeCast<CommentNode>(body))
-                first = false;
+            break;
+        default:
+            break;
+        }
+        buffer << this->GetIndentation() << "do local _ = ";
+        EmitWithPrecedence(0, expression.get());
+        buffer << " end";
+        this->NextLine();
+    }
+
+    void EmitStatement(StatementSpacing &spacing, const std::vector<std::shared_ptr<Statement>> &body, size_t index) {
+        const auto &statement = body[index];
+        BeginStatement(spacing, body, index);
+        if (const auto *block = NodeAs<BlockStatementNode>(statement); block && !block->bEmitAsDoBlock) {
+            EmitStatements(block->body);
+        } else {
+            if (const auto expression = AsExpression(statement))
+                EmitExpressionStatement(expression);
+            else
+                statement->Accept(this);
+            SeparateFromPrevious(spacing.start);
+            m_block.closed = m_block.closed || statement->nodeKind == ASTNodeKind::BreakStatement || statement->nodeKind == ASTNodeKind::ContinueStatement ||
+                             statement->nodeKind == ASTNodeKind::ReturnExpression;
+        }
+        EndStatement(spacing, statement);
+    }
+
+    // Prints into the block at hand, up to the statement that leaves it.
+    void EmitStatements(const std::vector<std::shared_ptr<Statement>> &body) {
+        StatementSpacing spacing;
+        for (size_t i = 0; i < body.size() && !m_block.closed; ++i)
+            if (body[i])
+                EmitStatement(spacing, body, i);
+    }
+
+    // The block a statement or a function encloses, one level in.
+    void EmitBody(const std::shared_ptr<BlockStatementNode> &body) {
+        this->IncreaseIndentation();
+        if (body)
+            EmitWithPrecedence(0, body.get());
+        this->DecreaseIndentation();
+    }
+
+    void EmitList(const std::vector<std::shared_ptr<Expression>> &values) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (i > 0)
+                buffer << ", ";
+            EmitWithPrecedence(0, values[i].get());
+        }
+    }
+
+    void Visit(RootNode *lpNode) override {
+        const auto &body = lpNode->programBody;
+        bool aliased = m_vectorConstructorAlias.empty();
+        StatementSpacing spacing;
+        for (size_t i = 0; i < body.size(); ++i) {
+            const bool comment = NodeCast<CommentNode>(body[i]) != nullptr;
+            if (!body[i] || (m_block.closed && !comment))
+                continue;
+            if (m_packHoistedImpls && !m_hoistedImplTableEmitted && IsHoistedImpl(body[i].get())) {
+                m_hoistedImplTableEmitted = m_block.printed = true;
+                buffer << "local " << m_hoistedImplTable << " = {}\n\n";
+            }
+            if (!aliased && !comment) {
+                aliased = m_block.printed = true;
+                buffer << "local " << m_vectorConstructorAlias << " = " << vectorConstructor << "\n";
+            }
+            EmitStatement(spacing, body, i);
         }
     }
 
@@ -424,8 +506,30 @@ class SourceGenerator : public Visitor {
         }
     }
 
+    // From the parameters to `end`; the text up to the opening parenthesis is out.
+    void EmitFunctionRest(FunctionDeclarationNode *lpNode) {
+        EmitFunctionArguments(lpNode);
+        buffer << ")";
+        this->NextLine();
+        EmitBody(lpNode->lpFunctionBody);
+        buffer << this->GetIndentation() << "end";
+    }
+
+    // An attribute belongs right before `function`.
+    void EmitFunctionValue(FunctionDeclarationNode *lpNode) {
+        buffer << (lpNode->bNative ? "@native function(" : "function(");
+        EmitFunctionRest(lpNode);
+    }
+
     void Visit(FunctionDeclarationNode *lpNode) override {
-        (void)lpNode;
+        const auto name = RestoreReservedNames(lpNode->functionName);
+        if (m_classMethod) {
+            // class members take neither attributes nor `local`
+            buffer << this->GetIndentation() << (lpNode->bPrivateMember ? "private function " : "function ") << name << "(";
+            EmitFunctionRest(lpNode);
+            this->NextLine();
+            return;
+        }
 
         // Caller owns punctuation around an inline anonymous function.
         if (lpNode->bAnonymousInline) {
@@ -433,68 +537,34 @@ class SourceGenerator : public Visitor {
                 m_measureMultiline = true; // a body always spans lines
                 return;
             }
-            if (lpNode->bNative)
-                buffer << "@native ";
-            buffer << "function(";
-            EmitFunctionArguments(lpNode);
-            buffer << ")";
-            this->NextLine();
-
-            this->IncreaseIndentation();
-            lpNode->lpFunctionBody->Accept(this);
-            this->DecreaseIndentation();
-            buffer << this->GetIndentation() << "end";
+            EmitFunctionValue(lpNode);
             return;
         }
 
-        if (m_packHoistedImpls && lpNode->bIsHoistedImpl) {
-            const auto name = RestoreReservedNames(lpNode->functionName);
-            buffer << this->GetIndentation();
-            if (lpNode->bNative)
-                buffer << "@native ";
-            buffer << m_hoistedImplTable << "[\"" << name << "\"] = function(";
-            EmitFunctionArguments(lpNode);
-            buffer << ")";
-            this->NextLine();
-            this->IncreaseIndentation();
-            lpNode->lpFunctionBody->Accept(this);
-            this->DecreaseIndentation();
-            buffer << this->GetIndentation() << "end";
-            this->NextLine();
-            return;
-        }
         buffer << this->GetIndentation();
-        if (lpNode->bAnonymousInSource && !lpNode->bExported) {
-            const auto name = RestoreReservedNames(lpNode->functionName);
+        if (m_packHoistedImpls && lpNode->bIsHoistedImpl) {
+            buffer << m_hoistedImplTable << "[\"" << name << "\"] = ";
+            EmitFunctionValue(lpNode);
+        } else if (lpNode->bAnonymousInSource && !lpNode->bExported && name.find(':') == std::string::npos) {
             // the body reads the local it is stored into, so the name must be in scope before it
             if (lpNode->bIsLocalDeclaration && lpNode->bCapturesSelf)
                 buffer << "local " << name << "\n" << this->GetIndentation() << name << " = ";
             else
                 buffer << (lpNode->bIsLocalDeclaration ? "local " : "") << name << " = ";
-            if (lpNode->bNative)
-                buffer << "@native ";
-            buffer << "function(";
+            EmitFunctionValue(lpNode);
         } else {
             if (lpNode->bNative)
                 buffer << "@native ";
-            if (lpNode->bExported)
+            if (lpNode->bExported) {
+                m_sawExportSyntax = true;
                 buffer << "export ";
-            else if (lpNode->bIsLocalDeclaration)
+            } else if (lpNode->bIsLocalDeclaration)
                 buffer << "local ";
             else if (lpNode->bPrivateMember)
                 buffer << "private ";
-            buffer << std::format("function {}(", RestoreReservedNames(lpNode->functionName));
+            buffer << "function " << name << "(";
+            EmitFunctionRest(lpNode);
         }
-
-        EmitFunctionArguments(lpNode);
-
-        buffer << ")";
-        this->NextLine();
-
-        this->IncreaseIndentation();
-        lpNode->lpFunctionBody->Accept(this);
-        this->DecreaseIndentation();
-        buffer << this->GetIndentation() << "end";
         this->NextLine();
     }
 
@@ -512,12 +582,12 @@ class SourceGenerator : public Visitor {
     }
 
     void Visit(ClassDeclarationNode *lpNode) override {
+        m_sawClassSyntax = true;
         std::string superName;
         if (lpNode->superclass && !IsClassReference(lpNode->superclass)) {
             superName = std::format("__fission_super_{}", m_superTempCounter++);
             buffer << this->GetIndentation() << "local " << superName << " = ";
-            if (lpNode->superclass)
-                EmitPrefix(lpNode->superclass);
+            EmitPrefix(lpNode->superclass);
             this->NextLine();
         }
         buffer << this->GetIndentation();
@@ -563,7 +633,7 @@ class SourceGenerator : public Visitor {
     bool bOmitInformationalComments = false;
     // Roblox compiles `Vector3.new` to vector constants; stock Luau only has `vector.create`.
     std::string vectorConstructor = "Vector3.new";
-    // `math.huge` reads the library table, so it is only emitted when the chunk does not bind `math`.
+    // `math.huge` reads the library table, so it is only emitted when nothing in the chunk can change what that holds.
     bool m_bUseMathHugeForInfinity = false;
     int m_superTempCounter = 0;
 
@@ -621,56 +691,50 @@ class SourceGenerator : public Visitor {
         }
     }
 
-    void Visit(CallExpressionNode *lpNode) override {
-        (void)lpNode;
-        if (!lpNode->inlineCall) {
-            buffer << this->GetIndentation();
-            if (!m_firstStmtInBlock && lpNode->rets.empty() && StartsWithOpenParen(lpNode->callee))
-                buffer << ";"; // a bare `(expr)(...)` statement would merge with the previous line
-            if (!lpNode->rets.empty()) {
-                if (lpNode->bIsLocalDeclaration)
-                    buffer << (lpNode->bConst ? "const " : "local ");
-                for (size_t i = 0; i < lpNode->rets.size(); i++) {
-                    lpNode->rets.at(i)->Accept(this);
-                    if (lpNode->bIsLocalDeclaration && i < lpNode->retTypes.size() && lpNode->retTypes[i] != nullptr &&
-                        ShouldEmitTypeAnnotation(lpNode->retTypes[i])) {
-                        buffer << ": ";
-                        lpNode->retTypes[i]->Accept(this);
-                    }
-                    if (i < lpNode->rets.size() - 1)
-                        buffer << ", ";
-                }
-                buffer << " = ";
-            }
-            if (lpNode->bSpreadsVarArgs) {
-                buffer << "...";
-                this->NextLine();
-                return;
-            }
-            EmitPrefix(lpNode->callee);
-            buffer << "(";
-            for (size_t i = 0; i < lpNode->arguments.size(); i++) {
-                lpNode->arguments.at(i)->Accept(this);
-                if (i < lpNode->arguments.size() - 1)
-                    buffer << ", ";
-            }
+    // Where a call sits decides its form; its own flag speaks only for one printed by itself.
+    template <typename Call> bool StandsAlone(const Call *call) {
+        const bool placed = std::exchange(m_statementCall, nullptr) == call;
+        return placed || !call->inlineCall;
+    }
 
-            buffer << ")";
-            this->NextLine();
+    template <typename Call> void EmitResults(const Call &call) {
+        if (call.rets.empty())
+            return;
+        if (call.bIsLocalDeclaration)
+            buffer << (call.bConst ? "const " : "local ");
+        for (size_t i = 0; i < call.rets.size(); ++i) {
+            if (i > 0)
+                buffer << ", ";
+            call.rets[i]->Accept(this);
+            if (call.bIsLocalDeclaration && i < call.retTypes.size() && call.retTypes[i] != nullptr && ShouldEmitTypeAnnotation(call.retTypes[i])) {
+                buffer << ": ";
+                call.retTypes[i]->Accept(this);
+            }
+        }
+        buffer << " = ";
+    }
+
+    void Visit(CallExpressionNode *lpNode) override {
+        const bool statement = StandsAlone(lpNode);
+        if (statement && lpNode->bSpreadsVarArgs && lpNode->rets.empty())
+            return;
+        if (statement) {
+            buffer << this->GetIndentation();
+            EmitResults(*lpNode);
+        }
+        if (lpNode->bSpreadsVarArgs) {
+            buffer << "...";
         } else {
-            if (lpNode->bAdjustToOne)
+            const bool wrapOne = !statement && lpNode->bAdjustToOne;
+            if (wrapOne)
                 buffer << "("; // truncate a multiret call to one value in a spread position
             EmitPrefix(lpNode->callee);
             buffer << "(";
-            for (size_t i = 0; i < lpNode->arguments.size(); i++) {
-                EmitWithPrecedence(0, lpNode->arguments.at(i).get());
-                if (i < lpNode->arguments.size() - 1)
-                    buffer << ", ";
-            }
-            buffer << ")";
-            if (lpNode->bAdjustToOne)
-                buffer << ")";
+            EmitList(lpNode->arguments);
+            buffer << (wrapOne ? "))" : ")");
         }
+        if (statement)
+            this->NextLine();
     }
 
     void Visit(UnaryExpressionNode *lpNode) override {
@@ -755,25 +819,14 @@ class SourceGenerator : public Visitor {
     }
 
     void Visit(ReturnStatementNode *lpNode) override {
-        (void)lpNode;
-        buffer << this->GetIndentation();
-        buffer << "return";
-
-        if (!lpNode->returnValues.empty()) {
+        buffer << this->GetIndentation() << "return";
+        if (!lpNode->returnValues.empty())
             buffer << " ";
-            for (size_t i = 0; i < lpNode->returnValues.size(); i++) {
-                lpNode->returnValues.at(i)->Accept(this);
-                if (i < lpNode->returnValues.size() - 1)
-                    buffer << ", ";
-            }
-        }
+        EmitList(lpNode->returnValues);
         this->NextLine();
     }
 
-    void Visit(ExpressionStatementNode *lpNode) override {
-        (void)lpNode;
-        lpNode->expression->Accept(this);
-    }
+    void Visit(ExpressionStatementNode *lpNode) override { EmitExpressionStatement(lpNode->expression); }
 
     void Visit(BreakStatementNode *lpNode) override {
         (void)lpNode;
@@ -795,22 +848,9 @@ class SourceGenerator : public Visitor {
             this->NextLine();
             this->IncreaseIndentation();
         }
-        // Leading comments do not end first-statement context.
-        bool first = true;
-        StatementSpacing spacing;
-        for (size_t i = 0; i < lpNode->body.size(); ++i) {
-            const auto &node = lpNode->body[i];
-            BeginStatement(spacing, lpNode->body, i);
-            m_firstStmtInBlock = first;
-            node->Accept(this);
-            EndStatement(spacing, node);
-            if (!NodeCast<CommentNode>(node))
-                first = false;
-            // a block must end at break/continue/return; anything after is unreachable
-            if (node->nodeKind == ASTNodeKind::BreakStatement || node->nodeKind == ASTNodeKind::ContinueStatement ||
-                NodeCast<ReturnStatementNode>(node))
-                break;
-        }
+        const auto enclosing = std::exchange(m_block, LexicalBlock{});
+        EmitStatements(lpNode->body);
+        m_block = enclosing;
         if (asDo) {
             this->DecreaseIndentation();
             buffer << this->GetIndentation() << "end";
@@ -819,78 +859,38 @@ class SourceGenerator : public Visitor {
     }
 
     void Visit(WhileStatementNode *lpNode) override {
-        (void)lpNode;
         buffer << this->GetIndentation() << "while ";
         lpNode->condition->Accept(this);
         buffer << " do";
         this->NextLine();
-        this->IncreaseIndentation();
-        lpNode->body->Accept(this);
-        this->DecreaseIndentation();
+        EmitBody(lpNode->body);
         buffer << this->GetIndentation() << "end";
         this->NextLine();
     }
 
     void Visit(IfStatementNode *lpNode) override {
-        (void)lpNode;
-        if (lpNode->thenBranch == nullptr && lpNode->elseBranch == nullptr) {
-            buffer << this->GetIndentation()
-                   << "--[[ Fission: conditional branches not lifted. This could indicate bad decompilation if the instructions inside these branches modified "
-                      "outer state. ]]";
-            this->NextLine();
-            return;
-        }
-        // Preserve an else-only recovered branch.
-        if (lpNode->thenBranch == nullptr) {
-            buffer << this->GetIndentation() << "if ";
-            lpNode->condition->Accept(this);
-            buffer << " then";
-            this->NextLine();
-            this->IncreaseIndentation();
-            lpNode->elseBranch->Accept(this);
-            this->DecreaseIndentation();
-            buffer << this->GetIndentation() << "end";
-            this->NextLine();
-            return;
-        }
-
         // Flatten single-if else branches into elseif chains.
-        IfStatementNode *cur = lpNode;
-        bool first = true;
-        while (true) {
-            buffer << this->GetIndentation() << (first ? "if " : "elseif ");
-            first = false;
+        const IfStatementNode *cur = lpNode;
+        for (const char *keyword = "if ";; keyword = "elseif ") {
+            buffer << this->GetIndentation() << keyword;
             cur->condition->Accept(this);
             buffer << " then";
             this->NextLine();
-            this->IncreaseIndentation();
-            if (cur->thenBranch != nullptr)
-                cur->thenBranch->Accept(this);
-            this->DecreaseIndentation();
+            EmitBody(cur->thenBranch);
 
-            IfStatementNode *nextIf = nullptr;
-            if (cur->elseBranch != nullptr && cur->elseBranch->body.size() == 1)
-                if (auto n = NodeCast<IfStatementNode>(cur->elseBranch->body[0]); n && n->thenBranch != nullptr)
-                    nextIf = n.get();
-
-            if (nextIf != nullptr) {
-                cur = nextIf;
-                continue;
-            }
-
-            if (cur->elseBranch != nullptr && !cur->elseBranch->body.empty()) {
+            const auto &rest = cur->elseBranch;
+            if (rest && rest->body.size() == 1)
+                if (const auto *next = NodeAs<IfStatementNode>(rest->body.front())) {
+                    cur = next;
+                    continue;
+                }
+            if ((rest && !rest->body.empty()) || cur->bEmptyElse) {
                 buffer << this->GetIndentation() << "else";
                 this->NextLine();
-                this->IncreaseIndentation();
-                cur->elseBranch->Accept(this);
-                this->DecreaseIndentation();
-            } else if (cur->bEmptyElse) {
-                buffer << this->GetIndentation() << "else";
-                this->NextLine();
+                EmitBody(rest);
             }
             break;
         }
-
         buffer << this->GetIndentation() << "end";
         this->NextLine();
     }
@@ -902,23 +902,12 @@ class SourceGenerator : public Visitor {
         if (const auto function = NodeCast<FunctionDeclarationNode>(lpNode->right);
             target && target->identifier && function && lpNode->extraLeft.empty() && lpNode->extraRight.empty() && !function->bAnonymousInSource &&
             function->functionName == target->identifier->name) {
-            buffer << this->GetIndentation();
-            if (function->bNative)
-                buffer << "@native ";
-            buffer << std::format("function {}(", RestoreReservedNames(function->functionName));
-            EmitFunctionArguments(function.get());
-            buffer << ")";
-            this->NextLine();
-            this->IncreaseIndentation();
-            function->lpFunctionBody->Accept(this);
-            this->DecreaseIndentation();
-            buffer << this->GetIndentation() << "end";
+            buffer << this->GetIndentation() << (function->bNative ? "@native function " : "function ") << RestoreReservedNames(function->functionName) << "(";
+            EmitFunctionRest(function.get());
             this->NextLine();
             return;
         }
         buffer << this->GetIndentation();
-        if (!m_firstStmtInBlock && StartsWithOpenParen(lpNode->left))
-            buffer << ";"; // `(expr).f = v` as a statement would merge with the previous line
         // Assignment targets never wrap; values use statement precedence.
         EmitWithPrecedence(0, lpNode->left.get());
         for (const auto &target : lpNode->extraLeft) {
@@ -1080,11 +1069,37 @@ class SourceGenerator : public Visitor {
 
     void Visit(IdentifierExpressionNode *lpNode) override {
         (void)lpNode;
-        if (m_packHoistedImpls && lpNode->identifier && !lpNode->identifier->bIsGlobal && m_hoistedImplNames.contains(lpNode->identifier->name)) {
+        if (m_packHoistedImpls && m_hoistedImplReads.contains(lpNode)) {
             buffer << m_hoistedImplTable << "[\"" << RestoreReservedNames(lpNode->identifier->name) << "\"]";
             return;
         }
         lpNode->identifier->Accept(this);
+    }
+
+    static bool IsHoistedImpl(const Statement *statement) {
+        return statement && statement->nodeKind == ASTNodeKind::FunctionDeclarationNode &&
+               static_cast<const FunctionDeclarationNode *>(statement)->bIsHoistedImpl;
+    }
+
+    // The lifted bodies outnumber the locals a chunk may have: they become fields of one table, and so does every use of one.
+    void PackHoistedImpls(const RootNode &root) {
+        m_packHoistedImpls = true;
+        std::unordered_set<std::string> impls;
+        for (const auto &statement : root.programBody)
+            if (IsHoistedImpl(statement.get()))
+                impls.insert(static_cast<const FunctionDeclarationNode *>(statement.get())->functionName);
+        const Fission::ScopeMap names{root.programBody};
+        const auto taken = [&](const Fission::ScopeMap::Occurrence &occurrence) { return names.NameOf(occurrence) == m_hoistedImplTable; };
+        while (std::ranges::any_of(names.Occurrences(), taken))
+            m_hoistedImplTable += '_';
+        for (const auto &occurrence : names.Occurrences()) {
+            if (!occurrence.node || occurrence.node->nodeKind != ASTNodeKind::IdentifierExpression || occurrence.global)
+                continue;
+            // one body may use another declared further down
+            if (occurrence.binding == Fission::ScopeMap::kNone ? impls.contains(names.NameOf(occurrence))
+                                                               : IsHoistedImpl(names.Bindings()[occurrence.binding].declaration))
+                m_hoistedImplReads.insert(occurrence.node);
+        }
     }
 
     std::string GenerateSource(RootNode *lpRoot, std::string vectorConstructorAlias = {}) {
@@ -1092,23 +1107,22 @@ class SourceGenerator : public Visitor {
         buffer.str("");
         buffer.clear();
         m_vectorConstructorAlias = std::move(vectorConstructorAlias);
-        m_sawVectorConstant = false;
+        m_sawVectorConstant = m_sawClassSyntax = m_sawExportSyntax = false;
         m_packHoistedImpls = false;
         m_hoistedImplTableEmitted = false;
         m_hoistedImplTable = "__fission_impls";
-        m_hoistedImplNames.clear();
-        std::vector<std::string> hoistedImpls;
-        for (const auto &statement : lpRoot->programBody)
-            if (const auto fn = NodeCast<FunctionDeclarationNode>(statement); fn && fn->bIsHoistedImpl)
-                hoistedImpls.push_back(fn->functionName);
-        if (hoistedImpls.size() > 64) {
-            m_packHoistedImpls = true;
-            m_hoistedImplNames.insert(hoistedImpls.begin(), hoistedImpls.end());
-        }
+        m_hoistedImplReads.clear();
+        if (std::ranges::count_if(lpRoot->programBody, [](const std::shared_ptr<Statement> &statement) { return IsHoistedImpl(statement.get()); }) > 64)
+            PackHoistedImpls(*lpRoot);
         dwIndentationLevel = 0;
         m_minPrecedence = 0;
+        m_optionalParens = 0;
+        m_block = {};
+        m_statementCall = nullptr;
         m_measuring = 0;
         m_measureMultiline = false;
+        m_classMethod = false;
+        m_superTempCounter = 0;
         m_tableInlineCache.clear();
         lpRoot->Accept(this);
         return buffer.str();
@@ -1117,8 +1131,10 @@ class SourceGenerator : public Visitor {
     void Visit(VariableDeclarationNode *lpNode) override {
         (void)lpNode;
         buffer << this->GetIndentation();
-        if (lpNode->bExported)
+        if (lpNode->bExported) {
+            m_sawExportSyntax = true;
             buffer << "export ";
+        }
         buffer << (lpNode->bConst ? "const " : "local ");
         lpNode->identifier->Accept(this);
         if (lpNode->type && ShouldEmitTypeAnnotation(*lpNode->type)) {
@@ -1247,62 +1263,24 @@ class SourceGenerator : public Visitor {
     }
 
     void Visit(NameCallExpressionNode *lpNode) override {
-        if (lpNode->rets.empty()) {
-            if (!lpNode->inlineCall)
-                buffer << this->GetIndentation();
-            if (!m_firstStmtInBlock && !lpNode->inlineCall && StartsWithOpenParen(lpNode->calledOn))
-                buffer << ";"; // a bare `(expr):m(...)` statement would merge with the previous line
-            if (lpNode->inlineCall && TryEmitInterpolation(lpNode))
-                return;
-            const bool wrapOne = lpNode->inlineCall && lpNode->bAdjustToOne;
+        const bool statement = StandsAlone(lpNode);
+        if (statement) {
+            buffer << this->GetIndentation();
+            EmitResults(*lpNode);
+        }
+        // a string is one value and no statement
+        if ((statement && lpNode->rets.size() != 1) || !TryEmitInterpolation(lpNode)) {
+            const bool wrapOne = !statement && lpNode->bAdjustToOne;
             if (wrapOne)
                 buffer << "("; // truncate a multiret method call to one value in a spread position
             EmitPrefix(lpNode->calledOn);
             buffer << ":";
             lpNode->callWhat->Accept(this);
             buffer << "(";
-            for (size_t i = 0; i < lpNode->arguments.size(); i++) {
-                EmitWithPrecedence(0, lpNode->arguments.at(i).get());
-                if (i < lpNode->arguments.size() - 1)
-                    buffer << ", ";
-            }
-
-            buffer << ")";
-            if (wrapOne)
-                buffer << ")";
-
-            if (!lpNode->inlineCall)
-                this->NextLine();
-            return;
+            EmitList(lpNode->arguments);
+            buffer << (wrapOne ? "))" : ")");
         }
-        buffer << this->GetIndentation();
-        if (lpNode->bIsLocalDeclaration)
-            buffer << (lpNode->bConst ? "const " : "local ");
-        for (size_t i = 0; i < lpNode->rets.size(); i++) {
-            lpNode->rets.at(i)->Accept(this);
-            if (lpNode->bIsLocalDeclaration && i < lpNode->retTypes.size() && lpNode->retTypes[i] != nullptr && ShouldEmitTypeAnnotation(lpNode->retTypes[i])) {
-                buffer << ": ";
-                lpNode->retTypes[i]->Accept(this);
-            }
-            if (i < lpNode->rets.size() - 1)
-                buffer << ", ";
-        }
-        buffer << " = ";
-        if (lpNode->rets.size() > 1 || !TryEmitInterpolation(lpNode)) {
-            EmitPrefix(lpNode->calledOn);
-            buffer << ":";
-            lpNode->callWhat->Accept(this);
-            buffer << "(";
-            for (size_t i = 0; i < lpNode->arguments.size(); i++) {
-                EmitWithPrecedence(0, lpNode->arguments.at(i).get());
-                if (i < lpNode->arguments.size() - 1)
-                    buffer << ", ";
-            }
-
-            buffer << ")";
-        }
-
-        if (!lpNode->inlineCall)
+        if (statement)
             this->NextLine();
     }
 
@@ -1315,16 +1293,14 @@ class SourceGenerator : public Visitor {
         buffer << ", ";
         lpNode->maxIncreased->Accept(this);
         // an omitted step compiles to the same `LOADN 1`
-        if (const auto step = dynamic_cast<NumberLiteralNode *>(lpNode->increaseBy.get()); !step || step->value != 1) {
+        const auto step = AsLiteral<NumberLiteralNode>(lpNode->increaseBy);
+        if (lpNode->increaseBy && (!step || step->value != 1)) {
             buffer << ", ";
             lpNode->increaseBy->Accept(this);
         }
         buffer << " do";
         this->NextLine();
-        this->IncreaseIndentation();
-        if (lpNode->lpLoopBody != nullptr)
-            lpNode->lpLoopBody->Accept(this);
-        this->DecreaseIndentation();
+        EmitBody(lpNode->lpLoopBody);
         buffer << this->GetIndentation();
         buffer << "end";
         this->NextLine();
@@ -1339,18 +1315,20 @@ class SourceGenerator : public Visitor {
         }
         buffer << " in ";
         lpNode->generator->Accept(this);
-        for (const auto &value : {lpNode->state, lpNode->index}) {
-            if (!value)
-                break;
+        if (lpNode->state || lpNode->index) {
             buffer << ", ";
-            value->Accept(this);
+            if (lpNode->state)
+                lpNode->state->Accept(this);
+            else
+                buffer << "nil";
+        }
+        if (lpNode->index) {
+            buffer << ", ";
+            lpNode->index->Accept(this);
         }
         buffer << " do";
         this->NextLine();
-        this->IncreaseIndentation();
-        if (lpNode->body != nullptr)
-            lpNode->body->Accept(this);
-        this->DecreaseIndentation();
+        EmitBody(lpNode->body);
         buffer << this->GetIndentation() << "end";
         this->NextLine();
     }
@@ -1358,8 +1336,6 @@ class SourceGenerator : public Visitor {
     void Visit(CompoundBinaryExpressionNode *lpNode) override {
         (void)lpNode;
         buffer << this->GetIndentation();
-        if (!m_firstStmtInBlock && StartsWithOpenParen(lpNode->left))
-            buffer << ";"; // `(expr).f op= v` as a statement would merge with the previous line
         // Luau lacks compound logical assignments.
         const std::string &op = lpNode->op;
         const bool compoundable = op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%" || op == "^" || op == "..";
@@ -1382,10 +1358,7 @@ class SourceGenerator : public Visitor {
         (void)lpNode;
         buffer << this->GetIndentation() << "repeat";
         this->NextLine();
-        this->IncreaseIndentation();
-        if (lpNode->body) // defensive: a malformed (null-body) loop must not segfault the generator
-            lpNode->body->Accept(this);
-        this->DecreaseIndentation();
+        EmitBody(lpNode->body);
         buffer << this->GetIndentation() << "until ";
         if (lpNode->condition)
             EmitWithPrecedence(0, lpNode->condition.get());

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <type_traits>
@@ -165,6 +166,11 @@ class DeclarationHoister {
                     CollectExprMentions(expression, set);
                     merge(set.everything ? Names{} : Names{std::move(set.names)});
                 });
+                if (const auto expression = AsExpression(statement)) {
+                    CachedMentionSet set{{}, false, &m_closures, &m_interner};
+                    CollectExprMentions(expression, set);
+                    merge(set.everything ? Names{} : Names{std::move(set.names)});
+                }
                 ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) {
                     for (const auto &child : body)
                         if (child)
@@ -392,6 +398,13 @@ class DeclarationHoister {
         return captured;
     }
 
+    // whether `name` may be declared at `index` of a repeat's body: no `continue` may jump over a local its `until` reads
+    static bool CanDeclareAt(
+        const std::vector<std::shared_ptr<Statement>> &body, size_t index, const std::string &name, const std::shared_ptr<Expression> &until
+    ) {
+        return !until || !ExpressionMentions(until, name) || std::none_of(body.begin(), body.begin() + static_cast<std::ptrdiff_t>(index), ContinuesLoop);
+    }
+
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         std::vector<FunctionWork> functions{{&statements, {}}};
         for (size_t i = 0; i < functions.size(); ++i) {
@@ -416,6 +429,7 @@ class DeclarationHoister {
                 m_readSites.clear();
                 m_writeSites.clear();
                 m_declSites.clear();
+                m_declaredBy.clear();
                 m_splitNames.clear();
                 m_nestedFunctions.clear();
                 m_capturedNames.clear();
@@ -508,6 +522,8 @@ class DeclarationHoister {
     std::unordered_map<std::string, std::vector<std::pair<int, size_t>>> m_readSites;
     std::unordered_map<std::string, std::vector<std::pair<int, size_t>>> m_writeSites;
     std::unordered_map<std::string, std::vector<std::pair<int, size_t>>> m_declSites;
+    // the last statement the walk saw declare each name
+    std::unordered_map<std::string, std::shared_ptr<Statement>> m_declaredBy;
     bool m_recordingWrite{};
     std::vector<FunctionWork> m_nestedFunctions;
     std::unordered_set<std::string> m_excludedNames;
@@ -543,7 +559,7 @@ class DeclarationHoister {
         }
     }
 
-    void RecordDecl(const std::string &name, int scopeId, bool nonGlobal = false) {
+    void RecordDecl(const std::shared_ptr<Statement> &statement, const std::string &name, int scopeId, bool nonGlobal = false) {
         if (IsTrackedBinding(name, nonGlobal)) {
             if (m_discovering) {
                 m_declCount.try_emplace(name);
@@ -552,6 +568,7 @@ class DeclarationHoister {
             m_declCount[name]++;
             m_declScope[name] = scopeId;
             m_declSites[name].emplace_back(scopeId, m_currentOrder);
+            m_declaredBy[name] = statement;
         }
     }
 
@@ -784,7 +801,7 @@ class DeclarationHoister {
         case ASTNodeKind::VariableDeclaration: {
             const auto decl = std::static_pointer_cast<VariableDeclarationNode>(s);
             if (auto id = NodeCast<IdentifierExpressionNode>(decl->identifier); id && id->identifier) {
-                RecordDecl(id->identifier->name, scopeId, true);
+                RecordDecl(s, id->identifier->name, scopeId, true);
                 m_recordingWrite = true;
                 RecordTrackedAccess(id->identifier->name, scopeId, true);
                 m_recordingWrite = false;
@@ -822,7 +839,7 @@ class DeclarationHoister {
                         continue;
                     const auto &name = id->identifier->name;
                     if (local) {
-                        RecordDecl(name, scopeId, /*nonGlobal*/ true);
+                        RecordDecl(s, name, scopeId, /*nonGlobal*/ true);
                         RecordTrackedAccess(name, scopeId);
                     } else if (IsTrackedBinding(name)) {
                         m_bareAssigned.insert(name);
@@ -907,8 +924,8 @@ class DeclarationHoister {
             const auto fdn = std::static_pointer_cast<FunctionDeclarationNode>(s);
             // `local function vN()` declares vN in this scope (it is a FunctionDeclarationNode, not a
             // VariableDeclarationNode); record it so we never insert a duplicate decl for it.
-            if (fdn->bIsLocalDeclaration && IsTrackedBinding(fdn->functionName)) {
-                RecordDecl(fdn->functionName, scopeId);
+            if (fdn->bIsLocalDeclaration && IsTrackedBinding(fdn->functionName, true)) {
+                RecordDecl(s, fdn->functionName, scopeId, true);
                 RecordTrackedAccess(fdn->functionName, scopeId);
             }
             if (fdn->lpFunctionBody) {
@@ -1425,6 +1442,8 @@ class DeclarationHoister {
 
             if (DemoteOutermostDeclarations(target, name))
                 m_firstMentions.clear();
+            else if (!HasUnboundBareAssignment(name))
+                continue; // a local nothing writes would hide the misplaced declaration: DemoteDeepDeclarations moves it, or the source check reports it
             auto *body = m_scopes[target].body;
             const bool promoted = promote(*body);
 
@@ -1472,47 +1491,16 @@ class DeclarationHoister {
         return anc >= 0 && s >= anc && s <= m_subtreeEnd[anc];
     }
 
-    struct ScopeDeclarationIndex {
-        std::unordered_map<std::string, size_t> declarations;
-        std::unordered_map<std::string, size_t> mentions;
-        size_t firstUnknown;
-    };
-
-    ScopeDeclarationIndex IndexScopeDeclarations(int scopeId) {
-        const auto &body = *m_scopes[scopeId].body;
-        ScopeDeclarationIndex index{{}, {}, body.size()};
-        size_t lastDeclaration = 0;
-        for (size_t i = 0; i < body.size(); ++i) {
-            const auto &statement = body[i];
-            std::string declaration;
-            if (const auto variable = NodeCast<VariableDeclarationNode>(statement))
-                declaration = DeclName(variable);
-            else if (const auto call = LocalDeclCall(statement)) {
-                bool multi = false;
-                declaration = call->nodeKind == ASTNodeKind::CallExpression
-                                  ? SingleRetName(std::static_pointer_cast<CallExpressionNode>(call)->rets, multi)
-                                  : SingleRetName(std::static_pointer_cast<NameCallExpressionNode>(call)->rets, multi);
-            }
-            const auto count = m_declCount.find(declaration);
-            const auto scope = m_declScope.find(declaration);
-            if (count != m_declCount.end() && count->second == 1 && scope != m_declScope.end() && scope->second == scopeId)
-                if (index.declarations.try_emplace(std::move(declaration), i).second)
-                    lastDeclaration = (std::max)(lastDeclaration, i);
-        }
-        for (size_t i = 0; i < lastDeclaration; ++i) {
-            const auto &statement = body[i];
-            MentionSet collected;
-            const auto cached = m_mentions.find(statement);
-            if (cached == m_mentions.end())
-                collected = CollectCached(statement);
-            const auto &mentions = cached == m_mentions.end() ? collected : cached->second;
-            if (mentions.everything)
-                index.firstUnknown = (std::min)(index.firstUnknown, i);
-            for (const auto &name : mentions.names)
-                if (index.declarations.contains(name))
-                    index.mentions.try_emplace(name, i);
-        }
-        return index;
+    // whether the walk met a use of a name declared once before it met the declaration
+    bool UsedBeforeDeclared(const std::string &name) const {
+        const auto accesses = m_accessSites.find(name);
+        const auto declarations = m_declSites.find(name);
+        if (accesses == m_accessSites.end() || declarations == m_declSites.end())
+            return false;
+        const size_t declared = declarations->second.front().second;
+        return std::ranges::any_of(accesses->second, [&](const auto &access) {
+            return access.second < declared && !IsWithinScopedBinding(name, access.first);
+        });
     }
 
     // M3: a name with exactly one `local name = expr` declaration whose scope does NOT dominate all of
@@ -1521,7 +1509,6 @@ class DeclarationHoister {
     // assignment. Conservative gates keep this off deliberate shadowing and the interim-name-mismatch
     // case: single decl only; multiple declarations can represent intentional shadowing.
     void DemoteDeepDeclarations() {
-        std::unordered_map<int, ScopeDeclarationIndex> indexes;
         enum class SiteKind : uint8_t { Variable, Function, Call };
         using Sites = std::unordered_map<std::string, std::vector<std::pair<int, SiteKind>>>;
         // each statement declares at most one name, so a block is indexed once instead of rescanned per name
@@ -1562,12 +1549,16 @@ class DeclarationHoister {
             // a register name also read outside the loop carries the last iteration's value out
             if (m_capturedNames.contains(name) && m_scopes[declScope].isLoopBody && !HasOuterDeclaration(name, declScope) &&
                 !HasOuterWrite(name, declScope) &&
-                (!IsSyntheticName(name) || std::ranges::none_of(m_readSites[name], [&](const auto &read) { return !IsAncestorOrSelf(declScope, read.first); })))
+                (!IsSyntheticName(name) || std::ranges::all_of(m_readSites[name], [&](const auto &read) {
+                     return IsAncestorOrSelf(declScope, read.first) || IsWithinScopedBinding(name, read.first);
+                 })))
                 continue;
 
-            int lca = *accIt->second.begin();
-            for (int s : accIt->second)
-                lca = LCA(lca, s);
+            // what a loop variable or parameter of the same name binds is no access of the local
+            int lca = declScope;
+            for (const int scope : accIt->second)
+                if (!IsWithinScopedBinding(name, scope))
+                    lca = LCA(lca, scope);
             if (lca < 0)
                 continue;
 
@@ -1577,16 +1568,8 @@ class DeclarationHoister {
             const int target = lca;
             if (!IsAncestorOrSelf(target, declScope))
                 continue; // decl not inside the LCA subtree -> unusual shape, skip
-            if (target == declScope) {
-                auto index = indexes.find(declScope);
-                if (index == indexes.end())
-                    index = indexes.emplace(declScope, IndexScopeDeclarations(declScope)).first;
-                const auto declaration = index->second.declarations.find(name);
-                const auto mention = index->second.mentions.find(name);
-                if (declaration != index->second.declarations.end() && index->second.firstUnknown >= declaration->second &&
-                    (mention == index->second.mentions.end() || mention->second >= declaration->second))
-                    continue;
-            }
+            if (target == declScope && !UsedBeforeDeclared(name))
+                continue;
             auto *declBody = m_scopes[declScope].body;
             // Find the declaration in its owning block.
             int declIdx = -1;
@@ -1606,17 +1589,9 @@ class DeclarationHoister {
             if (declIdx < 0)
                 continue;
 
-            if (target == declScope) {
-                // same block: only demote if a use actually precedes the decl statement
-                bool usePrecedes = false;
-                for (int i = 0; i < declIdx; ++i)
-                    if (StatementMentions((*declBody)[i], name)) {
-                        usePrecedes = true;
-                        break;
-                    }
-                if (!usePrecedes)
-                    continue;
-            }
+            // a declaration put in since the walk already stands above every use
+            if (target == declScope && (*declBody)[declIdx] != m_declaredBy[name])
+                continue;
 
             // rewrite: `local name = expr` becomes `name = expr`; declare `local name` at target front
             if (functionDecl)
@@ -1639,7 +1614,6 @@ class DeclarationHoister {
                 DemoteNestedLocalFunctions(*m_scopes[target].body, name);
                 sitesByBody.erase(m_scopes[target].body);
             }
-            indexes.clear();
         }
     }
 
@@ -1719,6 +1693,8 @@ class DeclarationHoister {
             return;
         }
         ForEachStatementExpression(s, [&](const std::shared_ptr<Expression> &e) { CollectExprMentions(e, out); });
+        if (const auto expression = AsExpression(s))
+            CollectExprMentions(expression, out);
         ForEachChildBlock(s, [&](const std::vector<std::shared_ptr<Statement>> &body) {
             for (const auto &c : body)
                 CollectStatementMentions(c, out);
@@ -2105,6 +2081,8 @@ class DeclarationHoister {
             CollectFunctionMentions(std::static_pointer_cast<FunctionDeclarationNode>(e), out);
             return;
         case ASTNodeKind::VarArgExpression:
+        case ASTNodeKind::NoExpression:
+        case ASTNodeKind::Comment:
             return;
         default:
             out.everything = true;
@@ -2222,6 +2200,7 @@ class DeclarationHoister {
                               ? std::static_pointer_cast<FunctionDeclarationNode>(asn->right)
                               : nullptr;
                 fn && fn->bAnonymousInline && decl && !decl->value && lhs && lhs->identifier && lhs->identifier->name == name) {
+                fn->bCapturesSelf = fn->bCapturesSelf || ExpressionMentions(fn, name);
                 fn->functionName = name;
                 fn->bAnonymousInline = false;
                 fn->bIsLocalDeclaration = true;

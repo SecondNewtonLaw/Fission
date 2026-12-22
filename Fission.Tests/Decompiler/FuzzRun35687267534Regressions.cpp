@@ -80,6 +80,6 @@ return count)LUA";
     REQUIRE(result.resultCode == DecompileResult::Success);
     INFO("CFG bytes: " << result.cfgGraph.size());
     CHECK(result.cfgGraph.find("<B>WHY</B>") != std::string::npos);
-    CHECK(result.cfgGraph.find("back-edge reaches B1 through inner-loop exit B3") != std::string::npos);
+    CHECK(result.cfgGraph.find("jumps back here for the loop around") != std::string::npos);
     CHECK(result.cfgGraph.find("preserve inner latch B2") != std::string::npos);
 }

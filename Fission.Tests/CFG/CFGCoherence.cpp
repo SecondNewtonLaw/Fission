@@ -2,6 +2,7 @@
 
 #include "../Decompiler/IntegrationTestSupport.hpp"
 #include "ASTLifter.hpp"
+#include "Analysis/ProgramEquivalence.hpp"
 #include "BytecodeLifter.hpp"
 #include "ControlFlowAnalyzer.hpp"
 #include "Deserializer.hpp"
@@ -873,6 +874,14 @@ TEST_CASE("CFG: a jump to a FORNLOOP without back edge leaves the loop", "[CFG][
     integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2});
 }
 
+static void CheckDecompiles(Luau::BytecodeBuilder &builder) {
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode());
+    INFO(result.decompilationOutput);
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2});
+}
+
 TEST_CASE("CFG: a FORNLOOP on a shifted register window repeats on its own registers", "[CFG][Regression][Integration]") {
     EnableLuauFFlagsOnce();
     Luau::BytecodeBuilder builder;
@@ -890,10 +899,7 @@ TEST_CASE("CFG: a FORNLOOP on a shifted register window repeats on its own regis
     builder.endFunction(5, 0);
     builder.setMainFunction(main);
     builder.finalize();
-    Decompiler decompiler;
-    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode());
-    REQUIRE(result.resultCode == DecompileResult::Success);
-    integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2});
+    CheckDecompiles(builder);
 }
 
 TEST_CASE("CFG: reachable fallthrough is rejected through decompiler API", "[CFG][Safety][Integration]") {
@@ -914,4 +920,311 @@ TEST_CASE("CFG: reachable fallthrough is rejected through decompiler API", "[CFG
     // Malformed control flow is a property of the input, so the boundary reports a rejected input
     // rather than an internal decompiler failure.
     CHECK(result.resultCode == DecompileResult::FailedToDeserialize);
+}
+
+TEST_CASE("Operands match on the bits their type gives a meaning", "[CFG]") {
+    // identical functions folded differently between runs: a bool operand was compared with the stale bytes beside it
+    const auto operand = [](int stale, LiftedOperandType type) {
+        LiftedOperand made{};
+        std::memset(&made.value, stale, sizeof(made.value));
+        made.type = type;
+        return made;
+    };
+    auto clean = operand(0x00, LiftedOperandType::ImmediateBool), dirty = operand(0xCD, LiftedOperandType::ImmediateBool);
+    clean.value.imm.b = dirty.value.imm.b = true;
+    CHECK(clean.Matches(dirty));
+    CHECK(clean.Payload() == dirty.Payload());
+    dirty.value.imm.b = false;
+    CHECK_FALSE(clean.Matches(dirty));
+
+    CHECK(operand(0x00, LiftedOperandType::ImmediateNil).Matches(operand(0xCD, LiftedOperandType::ImmediateNil)));
+
+    auto first = operand(0x00, LiftedOperandType::Register), second = operand(0xCD, LiftedOperandType::Register);
+    first.value.reg = second.value.reg = 7;
+    CHECK(first.Matches(second));
+    CHECK_FALSE(first.Matches(operand(0x07, LiftedOperandType::ImmediateInteger)));
+}
+
+static std::pair<DeserializedBytecode, std::unique_ptr<LiftedFunction>> LiftOnly(const std::string &source) {
+    EnableLuauFFlagsOnce();
+    Deserializer deserializer{};
+    std::pair<DeserializedBytecode, std::unique_ptr<LiftedFunction>> program{*deserializer.Deserialize(Luau::compile(source, {1, 0})), nullptr};
+    Fission::InstructionDecoder decoder{};
+    BytecodeLifter lifter{&decoder};
+    program.second = std::make_unique<LiftedFunction>(lifter.LiftDeserializedBytecode(program.first));
+    return program;
+}
+
+static Fission::ProgramComparison::Program ProgramOf(const LiftedFunction &lifted) {
+    return {lifted.instructions, lifted.upvalueCloses, lifted.lpDeserialized->constants};
+}
+
+TEST_CASE("Two programs run alike only when neither can loop alone", "[CFG][Equivalence]") {
+    const auto looping = LiftOnly("local f = ... while f do local x = not f end print(f)");
+    const auto plain = LiftOnly("local f = ... print(f)");
+    const auto stored = LiftOnly("local f = ... if f then local x = not f end print(f)");
+    CHECK_FALSE(Fission::ProgramComparison{ProgramOf(*looping.second), ProgramOf(*plain.second)}.RunsAlikeKnowingConstants(0, 0));
+    CHECK_FALSE(Fission::ProgramComparison{ProgramOf(*plain.second), ProgramOf(*looping.second)}.RunsAlikeKnowingConstants(0, 0));
+    CHECK(Fission::ProgramComparison{ProgramOf(*looping.second), ProgramOf(*looping.second)}.RunsAlikeKnowingConstants(0, 0));
+    CHECK(Fission::ProgramComparison{ProgramOf(*stored.second), ProgramOf(*plain.second)}.RunsAlikeKnowingConstants(0, 0));
+}
+
+TEST_CASE("A way past the end of a captured local's scope is not the way through it", "[CFG][Equivalence]") {
+    const auto program = LiftOnly("if ... then local x = 1 keep(function() x += 1 return x end) end print(1)");
+    const auto &closes = program.second->upvalueCloses;
+    REQUIRE_FALSE(closes.empty());
+    const int32_t close = closes.front().first;
+    const Fission::ProgramComparison comparison{ProgramOf(*program.second), ProgramOf(*program.second)};
+    CHECK(Fission::ProgramComparison{comparison}.RunsAlike(close, close));
+    CHECK_FALSE(Fission::ProgramComparison{comparison}.RunsAlike(close, close + 1));
+}
+
+TEST_CASE("What an equality test shows holds on the edge it is taken", "[CFG][Equivalence]") {
+    const auto alike = [](const std::string &first, const std::string &second) {
+        const auto a = LiftOnly(first), b = LiftOnly(second);
+        return Fission::ProgramComparison{ProgramOf(*a.second), ProgramOf(*b.second)}.RunsAlikeKnowingConstants(0, 0);
+    };
+    CHECK(alike("local x = ... if x == 3 then local y = x keep(y) end", "local x = ... if x == 3 then local y = 3 keep(y) end"));
+    CHECK_FALSE(alike("local x = ... if x ~= 3 then local y = x keep(y) end", "local x = ... if x ~= 3 then local y = 3 keep(y) end"));
+    // 0 == -0, and 1 / x tells them apart
+    CHECK_FALSE(alike("local x = ... if x == 0 then local y = x keep(y) end", "local x = ... if x == 0 then local y = 0 keep(y) end"));
+}
+
+TEST_CASE("CFG: a loop whose latch goes on at a copy of its body is one loop", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_LOADN, 0, 0);
+    builder.emitAD(LOP_LOADN, 1, 5);
+    builder.emitAD(LOP_LOADN, 2, 1);
+    builder.emitAD(LOP_LOADN, 3, 1);
+    builder.emitAD(LOP_FORNPREP, 1, 5);
+    builder.emitABC(LOP_ADD, 0, 0, 3);
+    builder.emitAD(LOP_FORNLOOP, 1, 1);
+    builder.emitAD(LOP_JUMP, 0, 2);
+    builder.emitABC(LOP_ADD, 0, 0, 3);
+    builder.emitAD(LOP_FORNLOOP, 1, -2);
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(4, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    CheckDecompiles(builder);
+}
+
+TEST_CASE("CFG: two loop entries ahead of one body make one loop", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, true);
+    builder.emitABC(LOP_PREPVARARGS, 0, 0, 0);
+    builder.emitABC(LOP_GETVARARGS, 4, 2, 0);
+    builder.emitAD(LOP_LOADN, 0, 0);
+    builder.emitAD(LOP_LOADN, 1, 5);
+    builder.emitAD(LOP_LOADN, 2, 1);
+    builder.emitAD(LOP_LOADN, 3, 1);
+    builder.emitAD(LOP_JUMPIF, 4, 2);
+    builder.emitAD(LOP_FORNPREP, 1, 5);
+    builder.emitAD(LOP_JUMP, 0, 2);
+    builder.emitAD(LOP_LOADN, 0, 100);
+    builder.emitAD(LOP_FORNPREP, 1, 2);
+    builder.emitABC(LOP_ADD, 0, 0, 3);
+    builder.emitAD(LOP_FORNLOOP, 1, -2);
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(5, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    CheckDecompiles(builder);
+}
+
+// a function of one parameter in register 0, called with nil, 0 and 8; the main chunk returns what each call gave
+static void CheckParameterized(Luau::BytecodeBuilder &builder, uint32_t function) {
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_NEWCLOSURE, 0, builder.addChildFunction(function));
+    builder.emitABC(LOP_MOVE, 1, 0, 0);
+    builder.emitABC(LOP_LOADNIL, 2, 0, 0);
+    builder.emitABC(LOP_CALL, 1, 2, 2);
+    builder.emitABC(LOP_MOVE, 2, 0, 0);
+    builder.emitAD(LOP_LOADN, 3, 0);
+    builder.emitABC(LOP_CALL, 2, 2, 2);
+    builder.emitABC(LOP_MOVE, 3, 0, 0);
+    builder.emitAD(LOP_LOADN, 4, 8);
+    builder.emitABC(LOP_CALL, 3, 2, 2);
+    builder.emitABC(LOP_RETURN, 1, 4, 0);
+    builder.endFunction(5, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    CheckDecompiles(builder);
+}
+
+TEST_CASE("CFG: a for whose body moves its counter or limit runs the passes it ran", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_LOADN, 0, 0);
+    builder.emitAD(LOP_LOADN, 1, 10);
+    builder.emitAD(LOP_LOADN, 2, 1);
+    builder.emitAD(LOP_LOADN, 3, 1);
+    builder.emitAD(LOP_FORNPREP, 1, 6);
+    builder.emitABC(LOP_ADD, 0, 0, 3);
+    builder.emitAD(LOP_LOADN, 4, 5);
+    builder.emitAD(LOP_JUMPIFLT, 3, 2);
+    builder.emitAux(4);
+    SECTION("The counter") { builder.emitABC(LOP_ADD, 3, 3, 2); }
+    SECTION("The limit") { builder.emitABC(LOP_SUB, 1, 1, 2); }
+    builder.emitAD(LOP_FORNLOOP, 1, -6);
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(5, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    CheckDecompiles(builder);
+}
+
+TEST_CASE("CFG: a loop started in the one arm that stays keeps counting in its own variable", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto child = builder.beginFunction(1, false);
+    builder.emitAD(LOP_LOADN, 1, 0);
+    builder.emitAD(LOP_JUMPIF, 0, 1);
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+    builder.emitABC(LOP_MOVE, 2, 0, 0);
+    builder.emitAD(LOP_LOADN, 3, 1);
+    builder.emitAD(LOP_LOADN, 4, 1);
+    builder.emitAD(LOP_FORNPREP, 2, 7);
+    builder.emitABC(LOP_ADD, 1, 1, 4);
+    builder.emitAD(LOP_LOADN, 5, 5);
+    builder.emitAD(LOP_JUMPIFLT, 4, 2);
+    builder.emitAux(5);
+    builder.emitABC(LOP_ADD, 4, 4, 3);
+    builder.emitAD(LOP_FORNLOOP, 2, -6);
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+    builder.emitAD(LOP_LOADN, 1, -1);
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+    builder.endFunction(6, 0);
+    CheckParameterized(builder, child);
+}
+
+TEST_CASE("CFG: a loop with two copies of its end is one loop", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_LOADN, 0, 0);
+    builder.emitAD(LOP_LOADN, 1, 9);
+    builder.emitAD(LOP_LOADN, 2, 1);
+    builder.emitAD(LOP_LOADN, 3, 1);
+    builder.emitAD(LOP_FORNPREP, 1, 8);
+    builder.emitAD(LOP_LOADN, 4, 5);
+    builder.emitAD(LOP_JUMPIFLT, 3, 4);
+    builder.emitAux(4);
+    builder.emitABC(LOP_ADD, 0, 0, 3);
+    builder.emitAD(LOP_FORNLOOP, 1, -5);
+    builder.emitAD(LOP_JUMP, 0, 2);
+    builder.emitABC(LOP_MUL, 0, 3, 4);
+    builder.emitAD(LOP_FORNLOOP, 1, -8);
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(5, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    CheckDecompiles(builder);
+}
+
+TEST_CASE("CFG: a counter tested against itself does not hide its loop", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_LOADN, 0, 0);
+    builder.emitAD(LOP_LOADN, 1, 4);
+    builder.emitAD(LOP_LOADN, 2, 1);
+    builder.emitAD(LOP_LOADN, 3, 1);
+    builder.emitAD(LOP_FORNPREP, 1, 5);
+    builder.emitABC(LOP_ADD, 0, 0, 3);
+    builder.emitAD(LOP_JUMPIFEQ, 3, 2);
+    builder.emitAux(3);
+    builder.emitABC(LOP_ADD, 3, 0, 0);
+    builder.emitAD(LOP_FORNLOOP, 1, -5);
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(4, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    CheckDecompiles(builder);
+}
+
+TEST_CASE("CFG: arms that end in one shared read of an open list each read their own", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto child = builder.beginFunction(0, true);
+    builder.emitABC(LOP_PREPVARARGS, 0, 0, 0);
+    builder.emitABC(LOP_GETVARARGS, 0, 2, 0);
+    builder.emitAD(LOP_JUMPIF, 0, 3);
+    builder.emitAD(LOP_LOADN, 1, 3);
+    builder.emitABC(LOP_GETVARARGS, 2, 0, 0);
+    builder.emitAD(LOP_JUMP, 0, 2);
+    builder.emitAD(LOP_LOADN, 1, 7);
+    builder.emitABC(LOP_GETVARARGS, 2, 0, 0);
+    builder.emitABC(LOP_RETURN, 1, 0, 0);
+    builder.endFunction(3, 0);
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_NEWCLOSURE, 0, builder.addChildFunction(child));
+    builder.emitABC(LOP_MOVE, 1, 0, 0);
+    builder.emitAD(LOP_LOADN, 2, 1);
+    builder.emitAD(LOP_LOADN, 3, 2);
+    builder.emitABC(LOP_CALL, 1, 3, 4);
+    builder.emitABC(LOP_MOVE, 4, 0, 0);
+    builder.emitABC(LOP_LOADNIL, 5, 0, 0);
+    builder.emitAD(LOP_LOADN, 6, 9);
+    builder.emitABC(LOP_CALL, 4, 3, 4);
+    builder.emitABC(LOP_RETURN, 1, 7, 0);
+    builder.endFunction(7, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    CheckDecompiles(builder);
+}
+
+TEST_CASE("CFG: what follows an inner loop may be laid out ahead of it", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_LOADN, 0, 0);
+    builder.emitAD(LOP_LOADN, 1, 0);
+    builder.emitAD(LOP_LOADN, 4, 1);
+    builder.emitAD(LOP_LOADN, 5, 4);
+    builder.emitAD(LOP_JUMPIFNOTLT, 1, 12); // 4: the outer test
+    builder.emitAux(5);
+    builder.emitABC(LOP_ADD, 1, 1, 4);
+    builder.emitAD(LOP_LOADN, 2, 0);
+    builder.emitAD(LOP_JUMP, 0, 2);
+    builder.emitABC(LOP_ADD, 0, 0, 1); // 9: after the inner loop
+    builder.emitAD(LOP_JUMPBACK, 0, -7);
+    builder.emitAD(LOP_JUMPIFNOTLT, 2, -3); // 11: the inner test
+    builder.emitAux(1);
+    builder.emitABC(LOP_ADD, 2, 2, 4);
+    builder.emitAD(LOP_JUMPIFEQ, 2, -6);
+    builder.emitAux(5);
+    builder.emitAD(LOP_JUMPBACK, 0, -6);
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(6, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    CheckDecompiles(builder);
+}
+
+TEST_CASE("CFG: a loop table tells nested loops from loops side by side", "[CFG]") {
+    const auto snippet = CompileAndAnalyze(R"LUA(
+local a, b = ...
+while a do
+    for i = 1, 3 do
+        repeat a = f(i) until a
+        while b do b = f(i) end
+    end
+    for k in b do f(k) end
+end
+repeat a = f(a) until a
+)LUA");
+    const auto &table = snippet->analyzed.loopTable;
+    REQUIRE(table.loops.size() == 6);
+    for (uint32_t loop = 0; loop < table.loops.size(); ++loop)
+        for (uint32_t block = 0; block < table.innermost.size(); ++block) {
+            bool inside = false;
+            for (std::optional<uint32_t> at = table.LoopOf(block); at && *at != Fission::LoopTable::kNone; at = table.loops[*at].parent)
+                inside = inside || *at == loop;
+            CHECK(table.Contains(loop, block) == inside);
+        }
 }

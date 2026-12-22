@@ -34,6 +34,8 @@ class ScopeBlockFlattener {
             if (const auto identifier = NodeCast<IdentifierExpressionNode>(declaration->identifier); identifier && identifier->identifier)
                 return identifier->identifier->name;
         }
+        if (const auto declaration = NodeCast<ClassDeclarationNode>(statement); declaration && declaration->bLocal)
+            return declaration->className;
         return {};
     }
 

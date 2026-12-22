@@ -387,6 +387,9 @@ add_library(Fission.Decompiler STATIC
         Fission.Decompiler/include/Rewriters/AttributeRenamer.hpp
         Fission.Decompiler/include/Rewriters/ClassMethodRewriter.hpp
         Fission.Decompiler/include/Rewriters/GetterRenamer.hpp
+        Fission.Decompiler/include/Rewriters/ExitFlagFolder.hpp
+        Fission.Decompiler/include/Rewriters/GuardedArmOpener.hpp
+        Fission.Decompiler/include/Rewriters/StateMachineReducer.hpp
         Fission.Decompiler/include/Rewriters/IfChainSimplifier.hpp
         Fission.Decompiler/include/Rewriters/PatternRenamer.hpp
         Fission.Decompiler/include/Rewriters/PropertyRenamer.hpp
@@ -555,6 +558,8 @@ if (BUILD_TESTING)
             Fission.Tests/Decompiler/IREquivalence.cpp
             Fission.Tests/Decompiler/ClassDeclarations.cpp
             Fission.Tests/Decompiler/CheckPendingRegressions.cpp
+            Fission.Tests/Decompiler/BehaviourCorpus.cpp
+            Fission.Tests/Decompiler/StateMachines.cpp
             Fission.Tests/Decompiler/ScopeCaptureRegressions.cpp
             Fission.Tests/Decompiler/RosettaIntegrationRegressions.cpp
             Fission.Tests/Decompiler/MethodReceiverInliningRegressions.cpp

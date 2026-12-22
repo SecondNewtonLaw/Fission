@@ -7,6 +7,7 @@
 #include <set>
 
 #include "AbstractSyntaxTree/ASTNode.hpp"
+#include "Analysis/LoopInfo.hpp"
 #include "BytecodeLifter.hpp"
 #include "Deserializer.hpp"
 #include "FissionDebugNotes.hpp"
@@ -585,7 +586,13 @@ struct AnalyzedFunction {
     }
 
     // Parent-provided LCT_UPVAL names survive PopulateNames.
-    void SetUpvalueNameOverride(int32_t index, const std::string &name) { upvalueNameOverrides[index] = name; }
+    // a method that captures the receiver of the class around it names its own something else
+    void SetUpvalueNameOverride(int32_t index, const std::string &name) {
+        upvalueNameOverrides[index] = name;
+        for (auto &[_, receiver] : receiverNameOverrides)
+            if (receiver == name)
+                receiver += nameSuffix;
+    }
     std::string GetUpvalueName(int32_t index) {
         if (const auto name = upvalueNameOverrides.find(index); name != upvalueNameOverrides.end())
             return name->second;
@@ -702,6 +709,8 @@ struct AnalyzedFunction {
     std::unordered_map<std::string, std::string> disambiguatedByOriginal{};
     // built on first query, once SSA construction has settled `users`
     mutable std::optional<boost::unordered_flat_set<SSARef, std::hash<SSARef>>> phiConsumed{};
+    // filled by IdentifyStructures alone, for the block list it leaves behind
+    Fission::LoopTable loopTable{};
 };
 
 inline std::string BlockTypeToString(BlockType type) {
@@ -803,6 +812,8 @@ class ControlFlowAnalyzer {
     bool m_threadingAllowed = false;
     // functions whose threading was undone: a later pass over the same stream sees the undo's output, not the original
     boost::unordered_flat_set<const LiftedFunction *> m_threadingUndone;
+    // functions whose blocks were out of compiler order
+    boost::unordered_flat_set<const LiftedFunction *> m_relaid;
     // the register each function's inserted loop dispatchers keep their state in
     boost::unordered_flat_map<const LiftedFunction *, int32_t> m_entryStates;
     // registers a folded test read: what only fed such tests is junk, never a local the source wrote
@@ -827,6 +838,9 @@ class ControlFlowAnalyzer {
     void OptimiseGraphInternal(std::vector<BasicBlock> &blocks);
 
     void IdentifyStructuresInternal(AnalyzedFunction &func);
+    // Sends conditional jumps back to a loop header, named by the blocks each goes between, over jumps of their own. False when that
+    // is not proven to run the same. Leaves the block list behind the code.
+    bool GiveJumpsBack(AnalyzedFunction &func, const std::vector<std::pair<uint32_t, uint32_t>> &edges);
 
     bool ClearDeadJumpsIntoStraightCode(AnalyzedFunction &func);
     // `c and false and x`: the constant term compiles to a jump past the rest, which stays emitted; restores it as a test
@@ -844,8 +858,12 @@ class ControlFlowAnalyzer {
         m_dispatchStates.clear();
         m_idleFolds.clear();
         m_threadingUndone.clear();
+        m_relaid.clear();
+        m_entryStates.clear();
+        m_foldedTests.clear();
         m_threadingAllowed = false;
         m_flattened = false;
+        m_deferInlineSelects = m_deferredInlineSelect = false;
     }
 
     // the program carries a flattened state machine: junk around it is the obfuscator's, not the source's

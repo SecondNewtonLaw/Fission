@@ -5,21 +5,71 @@
 // Restructures the loops a threaded state machine leaves, whose layout no source fixed. `if A then elseif C then S end; T`
 // with both S and T leaving is `if A or not C then T end; S`; a body ending `if c then continue end; break` is
 // `if not c then break end`; a `while true` or `repeat` that counts `i += 1` from 0 until an integral bound of at least one
-// is a numeric `for`, whose bound is what the counter holds once it ends.
+// is a numeric `for`, whose bound is what the counter holds once it ends; so is a loop whose body ends in a counter's step.
 
 #pragma once
+#include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Clone.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
+#include "AbstractSyntaxTree/Traversal.hpp"
+#include "FissionAllocator.hpp"
+#include "Rewriters/Conditions.hpp"
 #include "Rewriters/LibraryIdiomFolder.hpp"
-#include "Rewriters/ScopeAwareRenamer.hpp"
+#include "SafetyGuard.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 
 class CounterLoopFolder : private LibraryIdiomFolder {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        m_mathFree = !Shadows(statements, "math");
-        Walk(statements);
+        ForEachBlock(statements, [](Statements &block) {
+            for (const auto &statement : block)
+                if (const auto *loop = EndlessLoop(statement)) {
+                    Untangle(loop->body->body);
+                    TrimTail(loop->body->body);
+                }
+        });
+        SplitCounters(statements);
+        while (FoldCounted(statements))
+            ;
     }
 
   private:
     using Statements = std::vector<std::shared_ptr<Statement>>;
+    using Expr = std::shared_ptr<Expression>;
+
+    // `for counter = first, bound, step do body end` in place of a loop counting from the declaration
+    struct Counted {
+        std::shared_ptr<Statement> loop;
+        // the declaration, and the steps ahead of the loop
+        Statements dropped;
+        Expr counter, first, bound, step;
+        // the body has the step first, or else last, and may end in the exit
+        size_t head = 0, tail = 0;
+        // what reads the counter once the loop ended, and what it holds then
+        std::vector<const ASTNode *> reads;
+        Expr final;
+    };
+
+    const Fission::ScopeMap *m_map = nullptr;
+    boost::unordered_flat_map<const ASTNode *, Expr> m_replaced;
+    std::vector<Expr> m_kept;
+
+    static const WhileStatementNode *EndlessLoop(const std::shared_ptr<Statement> &statement) {
+        const auto *loop = NodeAs<WhileStatementNode>(statement);
+        const auto always = loop && loop->body ? AsLiteral<BooleanLiteralNode>(loop->condition) : nullptr;
+        return always && always->value ? loop : nullptr;
+    }
 
     static bool Exits(const Statements &body) {
         return !body.empty() && (NodeCast<ReturnStatementNode>(body.back()) || NodeCast<BreakStatementNode>(body.back()) ||
@@ -30,12 +80,6 @@ class CounterLoopFolder : private LibraryIdiomFolder {
         return branch && branch->condition && branch->thenBranch && (!branch->elseBranch || branch->elseBranch->body.empty());
     }
 
-    static std::shared_ptr<Expression> Negate(const std::shared_ptr<Expression> &condition) {
-        if (const auto unary = NodeCast<UnaryExpressionNode>(condition); unary && unary->op == "not ")
-            return unary->operand;
-        return Fission::MakeShared<UnaryExpressionNode>("not ", condition);
-    }
-
     static std::shared_ptr<IfStatementNode> Guard(std::shared_ptr<Expression> condition, Statements body) {
         auto guard = Fission::MakeShared<IfStatementNode>();
         guard->condition = std::move(condition);
@@ -44,18 +88,23 @@ class CounterLoopFolder : private LibraryIdiomFolder {
         return guard;
     }
 
+    // whether `statements` hold a jump of the given kind out of a pass of the loop whose body they are
+    static bool Jumps(const Statements &statements, const ASTNodeKind kind) {
+        return std::ranges::any_of(statements, [&](const auto &statement) {
+            if (!statement)
+                return false;
+            if (statement->nodeKind == kind)
+                return true;
+            const auto *branch = NodeAs<IfStatementNode>(statement);
+            const auto *block = NodeAs<BlockStatementNode>(statement);
+            return (block && Jumps(block->body, kind)) || (branch && ((branch->thenBranch && Jumps(branch->thenBranch->body, kind)) ||
+                                                                      (branch->elseBranch && Jumps(branch->elseBranch->body, kind))));
+        });
+    }
+
     // a `break` or `continue` of the loop whose body `statements` is
     static bool LeavesLoop(const Statements &statements) {
-        for (const auto &statement : statements) {
-            if (NodeCast<BreakStatementNode>(statement) || NodeCast<ContinueStatementNode>(statement))
-                return true;
-            if (const auto branch = NodeCast<IfStatementNode>(statement)) {
-                if ((branch->thenBranch && LeavesLoop(branch->thenBranch->body)) || (branch->elseBranch && LeavesLoop(branch->elseBranch->body)))
-                    return true;
-            } else if (const auto block = NodeCast<BlockStatementNode>(statement); block && LeavesLoop(block->body))
-                return true;
-        }
-        return false;
+        return Jumps(statements, ASTNodeKind::BreakStatement) || Jumps(statements, ASTNodeKind::ContinueStatement);
     }
 
     static void Untangle(Statements &body) {
@@ -70,7 +119,7 @@ class CounterLoopFolder : private LibraryIdiomFolder {
                 continue;
             auto leaving = inner->thenBranch->body;
             body.erase(body.begin() + static_cast<std::ptrdiff_t>(index), body.end());
-            body.push_back(Guard(Fission::MakeShared<BinaryExpressionNode>("or", branch->condition, Negate(inner->condition)), std::move(tail)));
+            body.push_back(Guard(Fission::MakeShared<BinaryExpressionNode>("or", branch->condition, Fission::Conditions::Inverted(inner->condition)), std::move(tail)));
             body.insert(body.end(), leaving.begin(), leaving.end());
             return;
         }
@@ -83,70 +132,188 @@ class CounterLoopFolder : private LibraryIdiomFolder {
         if (!Bare(skip) || skip->thenBranch->body.size() != 1 || !NodeCast<ContinueStatementNode>(skip->thenBranch->body.front()))
             return;
         body.pop_back();
-        body.back() = Guard(Negate(skip->condition), {Fission::MakeShared<BreakStatementNode>()});
+        body.back() = Guard(Fission::Conditions::Inverted(skip->condition), {Fission::MakeShared<BreakStatementNode>()});
     }
 
-    // the local `statement` adds one to
-    static const std::string *Increment(const std::shared_ptr<Statement> &statement) {
-        auto compound = NodeCast<CompoundBinaryExpressionNode>(statement);
-        if (const auto wrapped = NodeCast<ExpressionStatementNode>(statement))
-            compound = NodeCast<CompoundBinaryExpressionNode>(wrapped->expression);
-        const auto step = compound && compound->op == "+" ? Literal(compound->right) : std::nullopt;
-        return step == 1 ? NameOf(compound->left) : nullptr;
+    // `left += by`, where a subtraction adds the negated number
+    struct Step {
+        Expr left;
+        double by = 0;
+    };
+
+    static Step StepOf(const std::shared_ptr<Statement> &statement) {
+        const auto *wrapped = NodeAs<ExpressionStatementNode>(statement);
+        const auto compound = wrapped ? NodeCast<CompoundBinaryExpressionNode>(wrapped->expression) : NodeCast<CompoundBinaryExpressionNode>(statement);
+        const auto by = compound && (compound->op == "+" || compound->op == "-") ? Literal(compound->right) : std::nullopt;
+        return by ? Step{compound->left, compound->op == "+" ? *by : -*by} : Step{};
     }
 
-    // the bound of `counter >= bound` or `bound <= counter`, or of its negation when `negated`
-    static std::shared_ptr<Expression> Reached(std::shared_ptr<Expression> condition, const std::string &counter, bool negated) {
+    // the variable `statement` adds one to
+    static Expr Increment(const std::shared_ptr<Statement> &statement) {
+        auto step = StepOf(statement);
+        return step.by == 1 ? step.left : nullptr;
+    }
+
+    // an integer every count of which up to it is exact
+    static bool IsCount(const double number) { return number == std::floor(number) && std::abs(number) < 2147483648.0; }
+
+    static Expr Number(const double value) { return Fission::MakeShared<NumberLiteralNode>(value); }
+
+    // `counter <= bound`, however it is written; `strict` when it is `<`, and with `>` for these when `down`
+    struct Limit {
+        Expr bound;
+        bool strict = false;
+    };
+
+    // of `condition`, or of its opposite when `ends`
+    [[nodiscard]] Limit LimitOf(const Expr &condition, const uint32_t counter, const bool down, const bool ends) const {
+        const auto operand = Fission::Conditions::NotOperand(condition);
+        const bool negated = (operand != nullptr) != ends;
+        const auto test = NodeCast<BinaryExpressionNode>(operand ? operand : condition);
+        if (!test || (test->op != "<" && test->op != "<=" && test->op != ">" && test->op != ">="))
+            return {};
+        const bool onLeft = m_map->Of(test->left) == counter;
+        if (!onLeft && m_map->Of(test->right) != counter)
+            return {};
+        const bool below = (test->op.front() == '<') == (onLeft != negated);
+        if (below == down)
+            return {};
+        return {onLeft ? test->right : test->left, (test->op.size() == 1) != negated};
+    }
+
+    // the step a `while` or `repeat` ends each pass with
+    static Step LastStep(const std::shared_ptr<Statement> &statement) {
+        const auto *loop = NodeAs<WhileStatementNode>(statement);
+        const auto *repeat = NodeAs<RepeatStatementNode>(statement);
+        const auto body = loop ? loop->body : repeat ? repeat->body : nullptr;
+        return body && !body->body.empty() ? StepOf(body->body.back()) : Step{};
+    }
+
+    // Each number a block gives a counter it declares starts a variable of its own: nothing past there reads the old value.
+    void SplitCounters(Statements &statements) {
+        const Fission::ScopeMap map{statements};
+        ForEachBlock(statements, [&](Statements &block) {
+            boost::unordered_flat_set<uint32_t> counters;
+            for (const auto &statement : block)
+                if (const uint32_t counter = map.Of(LastStep(statement).left); counter != Fission::ScopeMap::kNone && map.IsPrivate(counter) &&
+                                                                               !map.Bindings()[counter].exported)
+                    counters.insert(counter);
+            if (counters.empty())
+                return;
+            boost::unordered_flat_set<const Statement *> own;
+            for (const auto &statement : block)
+                own.insert(statement.get());
+            for (auto &statement : block) {
+                const auto *store = NodeAs<AssignmentStatementNode>(statement);
+                if (!store || !store->extraLeft.empty() || !store->extraRight.empty() || !Literal(store->right))
+                    continue;
+                if (const uint32_t counter = map.Of(store->left); counters.contains(counter) && own.contains(map.Bindings()[counter].declaration))
+                    statement = Fission::MakeShared<VariableDeclarationNode>(store->left, store->right);
+            }
+        });
+    }
+
+    // `local i = a; while i <= n do S; i += k end`, with no `continue` in S past the step and `i` read by no closure; or a
+    // `repeat` whose first pass passes the test too
+    [[nodiscard]] std::optional<Counted> SteppedLoop(const Statements &statements, const size_t at) const {
+        const auto step = LastStep(statements[at]);
+        const uint32_t counter = m_map->Of(step.left);
+        const auto span = m_map->SpanOf(statements[at].get()), last = m_map->SpanOf(statements.back().get());
+        if (counter == Fission::ScopeMap::kNone || step.by == 0 || !IsCount(step.by) || !m_map->IsPrivate(counter) || !span || !last)
+            return std::nullopt;
+        const auto *repeat = NodeAs<RepeatStatementNode>(statements[at]);
+        const auto *loop = NodeAs<WhileStatementNode>(statements[at]);
+        const Statements &body = repeat ? repeat->body->body : loop->body->body;
+        if (Jumps(body, ASTNodeKind::ContinueStatement))
+            return std::nullopt;
+        const auto limit = LimitOf(repeat ? repeat->condition : loop->condition, counter, step.by < 0, repeat != nullptr);
+        const auto fixed = Literal(limit.bound);
+        if (!limit.bound || (fixed ? !IsCount(*fixed) : limit.strict || !SteadyBound(statements, at, limit.bound, *span)))
+            return std::nullopt;
+
+        const auto &variable = m_map->Bindings()[counter];
+        const auto ahead = statements.begin() + static_cast<std::ptrdiff_t>(at);
+        const auto declared =
+            std::find_if(statements.begin(), ahead, [&](const auto &candidate) { return candidate && candidate.get() == variable.declaration; });
+        const auto declaration = declared == ahead ? nullptr : NodeCast<VariableDeclarationNode>(*declared);
+        auto first = declaration ? Literal(declaration->value) : std::nullopt;
+        if (!first || declaration->bConst || declaration->bExported || !declaration->extraIdentifiers.empty() || !declaration->extraValues.empty())
+            return std::nullopt;
+        Counted counted;
+        counted.loop = statements[at];
+        counted.dropped = {*declared};
+        counted.counter = declaration->identifier;
+        for (auto between = declared + 1; between != ahead; ++between) {
+            const auto place = m_map->SpanOf(between->get());
+            if (const auto earlier = StepOf(*between); m_map->Of(earlier.left) == counter) {
+                *first += earlier.by;
+                counted.dropped.push_back(*between);
+            } else if (*between && (!place || m_map->NamedIn(counter, *place)))
+                return std::nullopt;
+        }
+        if (!IsCount(*first) || variable.writes != counted.dropped.size())
+            return std::nullopt;
+
+        bool readable = true;
+        m_map->ForEachIn(counter, {span->end, variable.end}, [&](const Fission::ScopeMap::Occurrence &read) {
+            readable = readable && fixed && read.at < last->end && read.use == Fission::ScopeMap::Use::Value;
+            counted.reads.push_back(read.node);
+        });
+        if (!readable || (!counted.reads.empty() && Jumps(body, ASTNodeKind::BreakStatement)))
+            return std::nullopt;
+        counted.first = Number(*first);
+        counted.step = Number(step.by);
+        counted.bound = limit.bound;
+        if (fixed) {
+            const double end = limit.strict ? *fixed - (step.by < 0 ? -1 : 1) : *fixed;
+            const double passes = std::max(0.0, std::floor((end - *first) / step.by) + 1);
+            if (repeat && passes == 0)
+                return std::nullopt;
+            counted.bound = limit.strict ? Number(end) : limit.bound;
+            counted.final = Number(*first + passes * step.by);
+        } else if (repeat && (step.by < 0 || *first > 1))
+            return std::nullopt;
+        counted.tail = 1;
+        return counted;
+    }
+
+    // the bound of `counter >= bound` or `bound <= counter`
+    [[nodiscard]] Expr Reached(Expr condition, const uint32_t counter) const {
+        bool negated = false;
         if (const auto unary = NodeCast<UnaryExpressionNode>(condition); unary && unary->op == "not ") {
             condition = unary->operand;
-            negated = !negated;
+            negated = true;
         }
         const auto test = NodeCast<BinaryExpressionNode>(condition);
         if (!test)
             return nullptr;
-        if ((negated ? test->op == "<" : test->op == ">=") && Named(test->left, counter))
+        if (test->op == (negated ? "<" : ">=") && m_map->Of(test->left) == counter)
             return test->right;
-        if ((negated ? test->op == ">" : test->op == "<=") && Named(test->right, counter))
+        if (test->op == (negated ? ">" : "<=") && m_map->Of(test->right) == counter)
             return test->left;
         return nullptr;
     }
 
     // the bound of `if counter >= bound then break end`
-    static std::shared_ptr<Expression> Bound(const std::shared_ptr<Statement> &statement, const std::string &counter) {
+    [[nodiscard]] Expr Bound(const std::shared_ptr<Statement> &statement, const uint32_t counter) const {
         const auto exit = NodeCast<IfStatementNode>(statement);
         if (!Bare(exit) || exit->thenBranch->body.size() != 1 || !NodeCast<BreakStatementNode>(exit->thenBranch->body.front()))
             return nullptr;
-        return Reached(exit->condition, counter, false);
+        return Reached(exit->condition, counter);
     }
 
-    // every read of `name` in `statements` becomes `value`
-    static void Substitute(const Statements &statements, const std::string &name, const std::shared_ptr<Expression> &value) {
-        // the traversal hands out each operand slot of a node it owns as const
-        const std::function<void(const std::shared_ptr<Expression> &)> visit = [&](const std::shared_ptr<Expression> &slot) {
-            if (Named(slot, name)) {
-                const_cast<std::shared_ptr<Expression> &>(slot) = CloneExpression(value);
-                return;
-            }
-            ForEachSubExpression(slot, visit);
-        };
-        for (const auto &statement : statements) {
-            ForEachStatementExpression(statement, visit);
-            ForEachChildBlock(statement, [&](const Statements &nested) { Substitute(nested, name, value); });
-        }
-    }
-
-    bool MathCall(const std::shared_ptr<Expression> &expression, const char *function, size_t arguments) const {
+    static bool MathCall(const Expr &expression, const char *function, size_t arguments) {
         const auto call = NodeCast<CallExpressionNode>(expression);
         const auto member = call ? NodeCast<MemberExpressionNode>(call->callee) : nullptr;
         const auto key = member ? AsLiteral<StringLiteralNode>(member->key) : nullptr;
-        return m_mathFree && key && key->value == function && IsGlobal(member->table, "math") && call->arguments.size() == arguments;
+        return key && key->value == function && IsGlobal(member->table, "math") && call->arguments.size() == arguments;
     }
 
     // `expression` is an integer of at least one or +inf, never NaN
-    bool Integral(const std::shared_ptr<Expression> &expression, const Path &path) const {
+    [[nodiscard]] bool Integral(const Expr &expression, const Path &path) const {
         if (const auto range = RangeOf(expression, path); range && range->integer && range->lo >= 1)
             return true;
-        if (!MathCall(expression, "max", 2))
+        if (!m_map->LibraryIsFixed("math") || !MathCall(expression, "max", 2))
             return false;
         const auto &arguments = NodeCast<CallExpressionNode>(expression)->arguments;
         const auto least = Literal(arguments.front());
@@ -155,95 +322,139 @@ class CounterLoopFolder : private LibraryIdiomFolder {
                (MathCall(rest, "floor", 1) || MathCall(rest, "ceil", 1) || Integral(rest, path));
     }
 
-    // `local i = 0` ahead of a loop whose body opens `i += 1` and ends once `i >= n`, with `middle` the rest of the body and nothing
-    // else leaving it: `for i = 1, n do middle end`, after which `i` reads `n`
-    void Count(Statements &statements, const size_t at, const std::string &counter, const std::shared_ptr<Expression> &bound, const Statements &middle) {
-        const auto *limit = bound ? NameOf(bound) : nullptr;
-        const auto fixed = bound ? Literal(bound) : std::nullopt;
-        if (!(limit && *limit != counter) && !(fixed && *fixed >= 1 && *fixed == std::floor(*fixed) && *fixed < 2147483648.0))
-            return;
-        size_t declared = at;
-        std::shared_ptr<VariableDeclarationNode> declaration;
-        while (declared-- > 0) {
-            declaration = NodeCast<VariableDeclarationNode>(statements[declared]);
-            if (declaration && Named(declaration->identifier, counter))
-                break;
-            if (statements[declared] && (DeclarationHoister::Mentions(statements[declared], counter) || Declares(statements[declared], counter)))
-                return;
-            declaration = nullptr;
-        }
-        if (!declaration || !declaration->extraIdentifiers.empty() || Literal(declaration->value) != 0)
-            return;
-
-        if (LeavesLoop(middle) || AnyStatement(middle, [&](const std::shared_ptr<Statement> &statement) {
-                return Stores(statement, counter, false) || ClosureMentions(statement, counter) || Declares(statement, counter) ||
-                       (limit && Declares(statement, *limit));
-            }))
-            return;
-        if (limit) {
-            Path here = m_path;
-            here.emplace_back(&statements, at);
-            const auto binding = Resolve(*limit, here);
-            if (!binding || binding->loop || !binding->value || !Steady(*limit, binding->path) || !Integral(binding->value, binding->path))
-                return;
-        }
-        size_t end = at + 1;
-        while (end < statements.size() && !(statements[end] && Declares(statements[end], counter)))
-            ++end;
-        const Statements after(statements.begin() + static_cast<std::ptrdiff_t>(at) + 1, statements.begin() + static_cast<std::ptrdiff_t>(end));
-        if (AnyStatement(after, [&](const std::shared_ptr<Statement> &statement) {
-                return Stores(statement, counter, false) || ClosureMentions(statement, counter) || (limit ? Declares(statement, *limit) : Declares(statement, counter));
-            }))
-            return;
-
-        auto range = Fission::MakeShared<BlockStatementNode>();
-        range->body = middle;
-        statements[at] = Fission::MakeShared<ForNumericNode>(declaration->identifier, Fission::MakeShared<NumberLiteralNode>(1.0), Fission::MakeShared<NumberLiteralNode>(1.0), bound, range);
-        if (limit)
-            for (const auto &statement : after)
-                ScopeAwareRenamer::RenameInStatement(statement, counter, *limit);
-        else
-            Substitute(after, counter, bound);
-        statements.erase(statements.begin() + static_cast<std::ptrdiff_t>(declared));
+    // whether the loop at `at` may read `bound`, a local, once ahead of itself instead of on each pass
+    [[nodiscard]] bool SteadyBound(const Statements &statements, const size_t at, const Expr &bound, const Fission::ScopeMap::Span &loop) const {
+        const uint32_t limit = m_map->Of(bound);
+        if (limit == Fission::ScopeMap::kNone || !m_map->IsConstant(limit) || !m_map->MeansTheSameAt(bound, loop.begin))
+            return false;
+        const auto &variable = m_map->Bindings()[limit];
+        Path here = m_path;
+        here.emplace_back(&statements, at);
+        const auto found = Resolve(variable.name, here);
+        return found && !found->loop && found->value && (*found->path.back().first)[found->path.back().second].get() == variable.declaration &&
+               Integral(found->value, found->path);
     }
 
-    void Enter(const std::shared_ptr<Expression> &expression) {
-        if (const auto closure = NodeCast<FunctionDeclarationNode>(expression); closure && closure->lpFunctionBody) {
+    // `local i = 0` ahead of a loop whose body opens `i += 1` and ends once `i >= n`, with nothing else leaving it, and `i` read by
+    // no closure: `for i = 1, n do ... end`, after which `i` reads `n`
+    [[nodiscard]] std::optional<Counted> CountedLoop(const Statements &statements, const size_t at) const {
+        const auto &statement = statements[at];
+        const auto *repeat = NodeAs<RepeatStatementNode>(statement);
+        const auto *endless = EndlessLoop(statement);
+        const auto body = repeat ? repeat->body : endless ? endless->body : nullptr;
+        if (!body || body->body.size() < (repeat ? 1u : 2u))
+            return std::nullopt;
+        const uint32_t counter = m_map->Of(Increment(body->body.front()));
+        const auto loop = m_map->SpanOf(statement.get());
+        if (counter == Fission::ScopeMap::kNone || !loop)
+            return std::nullopt;
+        const auto &variable = m_map->Bindings()[counter];
+        const auto bound = repeat ? Reached(repeat->condition, counter) : Bound(body->body.back(), counter);
+        if (!bound || !m_map->IsPrivate(counter) || variable.writes != 1 || LeavesLoop({body->body.begin() + 1, body->body.end() - (repeat ? 0 : 1)}))
+            return std::nullopt;
+
+        const auto ahead = statements.begin() + static_cast<std::ptrdiff_t>(at);
+        const auto declared =
+            std::find_if(statements.begin(), ahead, [&](const auto &candidate) { return candidate && candidate.get() == variable.declaration; });
+        const auto declaration = declared == ahead ? nullptr : NodeCast<VariableDeclarationNode>(*declared);
+        const auto start = declaration ? m_map->SpanOf(declaration.get()) : std::nullopt;
+        if (!start || declaration->bConst || declaration->bExported || !declaration->extraIdentifiers.empty() || !declaration->extraValues.empty() ||
+            Literal(declaration->value) != 0 || m_map->NamedIn(counter, {start->end, loop->begin}))
+            return std::nullopt;
+
+        const auto fixed = Literal(bound);
+        if (!(fixed && *fixed >= 1 && *fixed == std::floor(*fixed) && *fixed < 2147483648.0) && !SteadyBound(statements, at, bound, *loop))
+            return std::nullopt;
+
+        Counted counted{statement, {*declared}, declaration->identifier, Number(1), bound, Number(1), 1, repeat ? 0u : 1u, {}, bound};
+        const auto last = m_map->SpanOf(statements.back().get());
+        bool readable = last.has_value();
+        // an enclosing `until` reads the counter outside this block
+        m_map->ForEachIn(counter, {loop->end, variable.end}, [&](const Fission::ScopeMap::Occurrence &read) {
+            readable = readable && read.at < last->end && (fixed ? read.use == Fission::ScopeMap::Use::Value : m_map->MeansTheSameAt(bound, read.at));
+            counted.reads.push_back(read.node);
+        });
+        return readable ? std::optional{std::move(counted)} : std::nullopt;
+    }
+
+    // whether any loop was folded; everything is decided before anything changes
+    bool FoldCounted(Statements &statements) {
+        std::vector<Counted> found;
+        {
+            const Fission::ScopeMap map{statements};
+            m_map = &map;
+            CheckLibraries(map);
+            ForEachBlock(statements, [&](Statements &block) {
+                for (size_t at = 0; at < block.size(); ++at)
+                    if (auto counted = CountedLoop(block, at); counted || (counted = SteppedLoop(block, at)))
+                        found.push_back(std::move(*counted));
+            });
+            m_map = nullptr;
+        }
+        if (found.empty())
+            return false;
+        boost::unordered_flat_map<const Statement *, const Counted *> loops;
+        boost::unordered_flat_set<const Statement *> dropped;
+        for (const auto &counted : found) {
+            loops.emplace(counted.loop.get(), &counted);
+            for (const auto &gone : counted.dropped)
+                dropped.insert(gone.get());
+            for (const auto *read : counted.reads)
+                m_replaced.emplace(read, counted.final);
+        }
+        ForEachBlock(statements, [&](Statements &block) {
+            for (auto &statement : block) {
+                const auto fold = loops.find(statement.get());
+                if (fold == loops.end())
+                    continue;
+                const Counted &counted = *fold->second;
+                auto body = Fission::MakeShared<BlockStatementNode>();
+                const auto *repeat = NodeAs<RepeatStatementNode>(statement);
+                const Statements &all = repeat ? repeat->body->body : NodeAs<WhileStatementNode>(statement)->body->body;
+                body->body = {all.begin() + static_cast<std::ptrdiff_t>(counted.head), all.end() - static_cast<std::ptrdiff_t>(counted.tail)};
+                statement = Fission::MakeShared<ForNumericNode>(counted.counter, counted.first, counted.step, counted.bound, body);
+            }
+            std::erase_if(block, [&](const auto &statement) { return dropped.contains(statement.get()); });
+        });
+        m_replaced.clear();
+        m_kept.clear();
+        return true;
+    }
+
+    template <typename Visit> void Enter(const Expr &slot, const Visit &visit) {
+        if (!slot)
+            return;
+        if (const auto replaced = m_replaced.find(slot.get()); replaced != m_replaced.end()) {
+            m_kept.push_back(slot);
+            // the traversal hands out each operand slot of a node it owns as const
+            const_cast<Expr &>(slot) = CloneExpression(replaced->second);
+            return;
+        }
+        if (const auto closure = NodeCast<FunctionDeclarationNode>(slot)) {
+            if (!closure->lpFunctionBody)
+                return;
             auto path = std::exchange(m_path, {});
-            Walk(closure->lpFunctionBody->body);
+            ForEachBlock(closure->lpFunctionBody->body, visit);
             m_path = std::move(path);
             return;
         }
-        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { Enter(child); });
+        ForEachSubExpression(slot, [&](const Expr &child) { Enter(child, visit); });
     }
 
-    void Walk(Statements &statements) {
+    // calls `visit(block)` for each block of the program, inner ones first
+    template <typename Visit> void ForEachBlock(Statements &statements, const Visit &visit) {
         for (size_t index = 0; index < statements.size(); ++index) {
             Fission::CheckDecompileDeadline();
             const auto statement = statements[index];
             if (!statement)
                 continue;
             m_path.emplace_back(&statements, index);
-            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { Enter(slot); });
+            ForEachStatementExpression(statement, [&](const Expr &slot) { Enter(slot, visit); });
             if (const auto standalone = AsExpression(statement))
-                Enter(standalone);
-            ForEachChildBlock(statement, [&](Statements &nested) { Walk(nested); });
+                Enter(standalone, visit);
+            ForEachChildBlock(statement, [&](Statements &nested) { ForEachBlock(nested, visit); });
             m_path.pop_back();
-            if (const auto repeat = NodeCast<RepeatStatementNode>(statement); repeat && repeat->body && !repeat->body->body.empty()) {
-                auto &body = repeat->body->body;
-                if (const auto *counter = Increment(body.front()))
-                    Count(statements, index, *counter, Reached(repeat->condition, *counter, false), Statements(body.begin() + 1, body.end()));
-                continue;
-            }
-            const auto loop = NodeCast<WhileStatementNode>(statement);
-            const auto always = loop ? AsLiteral<BooleanLiteralNode>(loop->condition) : nullptr;
-            if (!always || !always->value || !loop->body)
-                continue;
-            Untangle(loop->body->body);
-            TrimTail(loop->body->body);
-            auto &body = loop->body->body;
-            if (const auto *counter = body.size() >= 2 ? Increment(body.front()) : nullptr)
-                Count(statements, index, *counter, Bound(body.back(), *counter), Statements(body.begin() + 1, body.end() - 1));
         }
+        visit(statements);
     }
 };

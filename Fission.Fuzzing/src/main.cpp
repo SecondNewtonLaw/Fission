@@ -314,6 +314,7 @@ namespace {
             "  --debug <0-2>               Luau debug level\n"
             "  --recover-inline            recover inlined calls\n"
             "  --server-flags              auto-name, vanilla environment, no Fission comments\n"
+            "  --optimize-ir               fold and prune as for obfuscated code\n"
             "  -h, --help                  show this help\n",
             stream
         );
@@ -422,6 +423,8 @@ int main(int argc, char **argv) {
         else if (a == "--server-flags")
             fuzz::decompileFlags = fuzz::decompileFlags | DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment |
                                    DecompilerFlags::OmitFissionComments;
+        else if (a == "--optimize-ir")
+            fuzz::decompileFlags = fuzz::decompileFlags | DecompilerFlags::OptimizeIR;
         else if (a == "--repro-mutate" && i + 2 < argc) {
             mutateFile = argv[++i];
             mutateSeed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));

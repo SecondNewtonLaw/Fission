@@ -987,6 +987,30 @@ TEST_CASE("Integration: block-shuffled chunks lift like the compiler's layout", 
     }
 }
 
+TEST_CASE("Integration: a scrambled block order keeps every loop's own exits and latches", "[Decompiler][HardTier][Loops][Integration]") {
+    // nested loops at O0g0 with their blocks shuffled, some of them stored twice
+    fuzz::EnableLuauFlags();
+    for (const char *fixture : {"relaid_layout_a",
+                                "relaid_layout_b",
+                                "relaid_layout_c",
+                                "relaid_duplicates_a",
+                                "relaid_duplicates_b",
+                                "relaid_duplicates_c",
+                                "relaid_nested_a",
+                                "relaid_nested_b"}) {
+        INFO(fixture);
+        std::ifstream input(std::string(FISSION_SOURCE_DIR) + "/Fission.Tests/Fixtures/" + fixture + ".luauc", std::ios::binary);
+        REQUIRE(input);
+        const std::string bytecode{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        REQUIRE_FALSE(bytecode.empty());
+
+        Decompiler decompiler;
+        const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OmitFissionComments);
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        integration_test::CheckOutput(bytecode, result.decompilationOutput, Luau::CompileOptions{0, 0}, "math.randomseed(0)");
+    }
+}
+
 TEST_CASE("Integration: junk around loops and branches lifts like the plain program", "[Decompiler][HardTier][Loops][Integration][Rosetta]") {
     // control_flow at O2g1+x4 (opaque predicates, glue jumps shared across chains, latches into shuffled bodies),
     // control_flow at O1g0+x2 (a NOP between FORNPREP and the body the latch resumes past) and iterators at

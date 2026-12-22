@@ -10,31 +10,33 @@
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "AbstractSyntaxTree/Clone.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
+#include "FissionAllocator.hpp"
 #include "FloatingPointClassify.hpp"
+#include "Rewriters/Conditions.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
+#include "Rewriters/ScopedRewriter.hpp"
 #include "SafetyGuard.hpp"
-#include "SourceGenerator/Generator.hpp"
 
-#include <cmath>
 #include <algorithm>
+#include <cmath>
 #include <functional>
-#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+#include <boost/unordered/unordered_flat_set.hpp>
 
 class LibraryIdiomFolder {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
-        const auto shadowed = Shadowed(statements, {"math", "table"});
-        m_mathFree = (shadowed & 1) == 0;
-        m_tableFree = (shadowed & 2) == 0;
+        CheckLibraries(Fission::ScopeMap{statements});
         WalkBlock(statements);
     }
 
@@ -68,72 +70,18 @@ class LibraryIdiomFolder {
         return literal->value;
     }
 
-    static bool Shadows(const std::vector<std::shared_ptr<Statement>> &statements, const std::string &global) { return Shadowed(statements, {global}) != 0; }
-
-    // bit i set when a local somewhere is named `globals[i]`
-    static uint32_t Shadowed(const std::vector<std::shared_ptr<Statement>> &statements, std::initializer_list<std::string_view> globals) {
-        ShadowScan scan{std::span(globals.begin(), globals.size())};
-        scan.Block(statements);
-        return scan.found;
+    // Notes which globals are still what Luau put there, with no local anywhere taking the name.
+    void CheckLibraries(const Fission::ScopeMap &map) {
+        const auto free = [&](const char *name) {
+            return map.GlobalIsFixed(name) && std::ranges::none_of(map.Bindings(), [&](const auto &variable) { return variable.name == name; });
+        };
+        m_math = free("math") && map.LibraryIsFixed("math");
+        m_table = free("table") && map.LibraryIsFixed("table");
+        m_string = free("string") && map.LibraryIsFixed("string");
+        m_ipairs = free("ipairs");
+        m_select = free("select");
     }
 
-  private:
-    struct ShadowScan {
-        std::span<const std::string_view> globals;
-        uint32_t found = 0;
-
-        bool Done() const { return found == (uint32_t{1} << globals.size()) - 1; }
-
-        void Name(const std::string *named) {
-            if (!named)
-                return;
-            for (size_t i = 0; i < globals.size(); ++i)
-                if (*named == globals[i])
-                    found |= uint32_t{1} << i;
-        }
-
-        void Expression(const std::shared_ptr<::Expression> &node) {
-            if (Done() || !node)
-                return;
-            if (const auto *named = NameOf(node)) {
-                Name(named);
-                return;
-            }
-            if (node->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-                const auto *closure = static_cast<FunctionDeclarationNode *>(node.get());
-                for (const auto &[_, argument] : closure->argumentsNames)
-                    if (argument)
-                        Name(NameOf(argument->argumentName));
-                if (closure->lpFunctionBody)
-                    Block(closure->lpFunctionBody->body);
-                return;
-            }
-            ForEachSubExpression(node, [&](const std::shared_ptr<::Expression> &child) { Expression(child); });
-        }
-
-        void Block(const std::vector<std::shared_ptr<Statement>> &body) {
-            for (const auto &statement : body) {
-                if (Done() || !statement)
-                    return;
-                if (const auto *declaration = NodeAs<VariableDeclarationNode>(statement)) {
-                    Expression(declaration->identifier);
-                    for (const auto &extra : declaration->extraIdentifiers)
-                        Expression(extra);
-                }
-                if (const auto *generic = NodeAs<ForGeneralNode>(statement))
-                    for (const auto &variable : generic->loopVariables)
-                        Expression(variable);
-                if (const auto *numeric = NodeAs<ForNumericNode>(statement))
-                    Expression(numeric->loopVariable);
-                ForEachStatementExpression(statement, [&](const std::shared_ptr<::Expression> &expression) { Expression(expression); });
-                if (const auto standalone = AsExpression(statement))
-                    Expression(standalone);
-                ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { Block(nested); });
-            }
-        }
-    };
-
-  protected:
     // every statement of the function, closures aside; true when `visit` asks to stop
     static bool AnyStatement(const std::vector<std::shared_ptr<Statement>> &body, const std::function<bool(const std::shared_ptr<Statement> &)> &visit) {
         for (const auto &statement : body) {
@@ -172,32 +120,36 @@ class LibraryIdiomFolder {
     static bool Stores(const std::shared_ptr<Statement> &statement, const std::string &name, const bool field) {
         bool found = false;
         const auto target = [&](const std::shared_ptr<Expression> &left) {
-            if (const auto *named = NameOf(left))
-                found = found || (!field && *named == name);
-            const auto index = NodeCast<IndexExpressionNode>(left);
-            const auto member = NodeCast<MemberExpressionNode>(left);
-            const auto *base = index ? NameOf(index->left) : member ? NameOf(member->table) : nullptr;
-            found = found || (field && base && *base == name);
+            if (!field) {
+                found = found || Named(left, name);
+                return;
+            }
+            const auto *index = NodeAs<IndexExpressionNode>(left);
+            const auto *member = NodeAs<MemberExpressionNode>(left);
+            found = found || (index && Named(index->left, name)) || (member && Named(member->table, name));
         };
-        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
+        const auto results = [&](const auto &call) {
+            if (!call.bIsLocalDeclaration)
+                std::ranges::for_each(call.rets, target);
+        };
+        const auto *wrapped = NodeAs<ExpressionStatementNode>(statement);
+        const std::shared_ptr<Statement> bare = wrapped ? std::shared_ptr<Statement>(wrapped->expression) : statement;
+        if (const auto *assignment = NodeAs<AssignmentStatementNode>(bare)) {
             target(assignment->left);
-            for (const auto &extra : assignment->extraLeft)
-                target(extra);
-        } else if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(statement))
+            std::ranges::for_each(assignment->extraLeft, target);
+        } else if (const auto *compound = NodeAs<CompoundBinaryExpressionNode>(bare))
             target(compound->left);
-        else if (const auto wrapped = NodeCast<ExpressionStatementNode>(statement); wrapped && NodeCast<CompoundBinaryExpressionNode>(wrapped->expression))
-            target(NodeCast<CompoundBinaryExpressionNode>(wrapped->expression)->left);
-        if (const auto wrapped = NodeCast<ExpressionStatementNode>(statement)) {
-            const auto call = NodeCast<CallExpressionNode>(wrapped->expression);
-            if (call && call->bIsLocalDeclaration)
-                for (const auto &result : call->rets)
-                    found = found || (!field && NameOf(result) && *NameOf(result) == name);
-        }
-        if (const auto generic = NodeCast<ForGeneralNode>(statement))
-            for (const auto &variable : generic->loopVariables)
-                found = found || (!field && NameOf(variable) && *NameOf(variable) == name);
-        if (const auto numeric = NodeCast<ForNumericNode>(statement))
-            found = found || (!field && NameOf(numeric->loopVariable) && *NameOf(numeric->loopVariable) == name);
+        else if (const auto *call = NodeAs<CallExpressionNode>(bare))
+            results(*call);
+        else if (const auto *method = NodeAs<NameCallExpressionNode>(bare))
+            results(*method);
+        else if (const auto *function = NodeAs<FunctionDeclarationNode>(bare); function && !function->bIsLocalDeclaration && !function->bExported) {
+            const auto base = function->functionName.substr(0, function->functionName.find_first_of(".:"));
+            found = base == name && (base.size() != function->functionName.size()) == field;
+        } else if (const auto *generic = NodeAs<ForGeneralNode>(bare); generic && !field)
+            std::ranges::for_each(generic->loopVariables, target);
+        else if (const auto *numeric = NodeAs<ForNumericNode>(bare); numeric && !field)
+            target(numeric->loopVariable);
         return found;
     }
 
@@ -207,28 +159,10 @@ class LibraryIdiomFolder {
 
     // the value `statement` binds a new local `name` to, null when unknown; nothing when it binds no such local
     static std::optional<std::shared_ptr<Expression>> Declares(const std::shared_ptr<Statement> &statement, const std::string &name) {
-        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
-            if (Named(declaration->identifier, name))
-                return declaration->value;
-            if (std::ranges::any_of(declaration->extraIdentifiers, [&](const auto &extra) { return Named(extra, name); }))
-                return std::shared_ptr<Expression>{};
+        if (!Fission::DeclaresName(statement, name))
             return std::nullopt;
-        }
-        const auto wrapped = NodeCast<ExpressionStatementNode>(statement);
-        if (const auto call = wrapped ? NodeCast<CallExpressionNode>(wrapped->expression) : nullptr; call && call->bIsLocalDeclaration) {
-            for (const auto &result : call->rets) {
-                if (!Named(result, name))
-                    continue;
-                if (call->rets.size() != 1)
-                    return std::shared_ptr<Expression>{};
-                auto value = Fission::MakeShared<CallExpressionNode>(*call);
-                value->rets.clear();
-                return std::shared_ptr<Expression>{value};
-            }
-        }
-        if (const auto function = NodeCast<FunctionDeclarationNode>(AsExpression(statement)); function && function->bIsLocalDeclaration && function->functionName == name)
-            return std::shared_ptr<Expression>{};
-        return std::nullopt;
+        const auto store = Fission::AsVariableStore(statement);
+        return store ? store->value : std::shared_ptr<Expression>{};
     }
 
     struct Binding {
@@ -282,7 +216,7 @@ class LibraryIdiomFolder {
     bool NumericTable(const std::string &name, const Path &path) const {
         const auto binding = Resolve(name, path);
         const auto table = binding && !binding->loop ? AsLiteral<TableLiteralNode>(binding->value) : nullptr;
-        if (!table || !Steady(name, binding->path) ||
+        if (!m_ipairs || !table || !Steady(name, binding->path) ||
             !std::ranges::all_of(table->expressions, [&](const auto &entry) { return Number(entry, binding->path); }))
             return false;
         bool ok = true;
@@ -314,8 +248,8 @@ class LibraryIdiomFolder {
         return ok;
     }
 
-    static bool SelectCount(const std::shared_ptr<Expression> &expression) {
-        const auto call = NodeCast<CallExpressionNode>(expression);
+    bool SelectCount(const std::shared_ptr<Expression> &expression) const {
+        const auto call = m_select ? NodeCast<CallExpressionNode>(expression) : nullptr;
         const auto key = call && call->arguments.size() == 2 ? AsLiteral<StringLiteralNode>(call->arguments.front()) : nullptr;
         return key && key->value == "#" && IsGlobal(call->callee, "select") && NodeCast<VarArgExpression>(call->arguments.back());
     }
@@ -356,16 +290,8 @@ class LibraryIdiomFolder {
         return plain && Number(expression);
     }
 
-    bool Same(const std::shared_ptr<Expression> &a, const std::shared_ptr<Expression> &b) const {
-        if (!a || !b)
-            return false;
-        const auto render = [](const std::shared_ptr<Expression> &expression) {
-            SourceGenerator generator;
-            generator.bOmitInformationalComments = true;
-            expression->Accept(&generator);
-            return generator.buffer.str();
-        };
-        return a->nodeKind == b->nodeKind && render(a) == render(b);
+    static bool Same(const std::shared_ptr<Expression> &a, const std::shared_ptr<Expression> &b) {
+        return a && b && a->nodeKind == b->nodeKind && Fission::Conditions::Rendered(a) == Fission::Conditions::Rendered(b);
     }
 
     static std::optional<Comparison> Compare(const std::shared_ptr<Expression> &condition) {
@@ -389,13 +315,15 @@ class LibraryIdiomFolder {
         if (!assignment || !assignment->extraLeft.empty() || !NameOf(assignment->left) || *NameOf(assignment->left) != name ||
             DeclarationHoister::ExpressionMentions(assignment->right, name))
             return nullptr;
-        // `c and K or e` with K never false or nil picks like `if c then K else e`
-        if (const auto alternative = NodeCast<BinaryExpressionNode>(assignment->right);
-            alternative && alternative->nodeKind == ASTNodeKind::BinaryExpression && alternative->op == "or")
-            if (const auto both = NodeCast<BinaryExpressionNode>(alternative->left);
-                both && both->nodeKind == ASTNodeKind::BinaryExpression && both->op == "and" && AsLiteral<NumberLiteralNode>(both->right))
-                return Fission::MakeShared<IfExpressionNode>(both->left, both->right, alternative->right);
-        return assignment->right;
+        return AsPick(assignment->right);
+    }
+
+    // `c and K or e` with K never false or nil picks like `if c then K else e`
+    static std::shared_ptr<Expression> AsPick(const std::shared_ptr<Expression> &value) {
+        if (const auto alternative = Fission::Conditions::AsLogical(value, "or"))
+            if (const auto both = Fission::Conditions::AsLogical(alternative->left, "and"); both && AsLiteral<NumberLiteralNode>(both->right))
+                return Fission::MakeShared<IfExpressionNode>(both->left, both->right, AsPick(alternative->right));
+        return value;
     }
 
     static std::shared_ptr<Expression> PickOf(const IfStatementNode &branch, const std::string &name) {
@@ -557,7 +485,7 @@ class LibraryIdiomFolder {
             return std::ranges::contains(comparison, binary->op);
         }
         if (const auto call = NodeCast<CallExpressionNode>(expression)) {
-            const auto member = NodeCast<MemberExpressionNode>(call->callee);
+            const auto member = m_string ? NodeCast<MemberExpressionNode>(call->callee) : nullptr;
             return member && IsGlobal(member->table, "string") && member->key && AsLiteral<StringLiteralNode>(member->key) &&
                    AsLiteral<StringLiteralNode>(member->key)->value == "char";
         }
@@ -808,7 +736,7 @@ class LibraryIdiomFolder {
     // `local function f(from) for i = from, #t do if t[i] == v then return i end end return d end` over a sequence t, with every
     // call passing an index of at least one, is `return table.find(t, v, from) or d`
     void FoldSearch(FunctionDeclarationNode &function, const std::string &name) {
-        if (!m_tableFree || !function.lpFunctionBody || function.bIsVarArg)
+        if (!m_table || !function.lpFunctionBody || function.bIsVarArg)
             return;
         auto &body = function.lpFunctionBody->body;
         std::vector<std::shared_ptr<Statement>> code, comments;
@@ -928,13 +856,23 @@ class LibraryIdiomFolder {
 
     void FoldAt(std::vector<std::shared_ptr<Statement>> &statements, const size_t index) {
         const auto declaration = NodeCast<VariableDeclarationNode>(statements[index]);
-        if (!declaration || declaration->value || !declaration->extraIdentifiers.empty() || declaration->bExported || index + 1 >= statements.size())
+        if (!declaration || !declaration->extraIdentifiers.empty() || declaration->bExported)
+            return;
+        if (declaration->value) {
+            m_here = m_path;
+            m_here.emplace_back(&statements, index);
+            if (const auto pick = m_math ? NodeCast<IfExpressionNode>(AsPick(declaration->value)) : nullptr)
+                if (const auto folded = Fold(*pick))
+                    declaration->value = folded;
+            return;
+        }
+        if (index + 1 >= statements.size())
             return;
         const auto *name = NameOf(declaration->identifier);
         const auto branch = NodeCast<IfStatementNode>(statements[index + 1]);
         if (!name || !branch)
             return;
-        const auto pick = m_mathFree ? NodeCast<IfExpressionNode>(PickOf(*branch, *name)) : nullptr;
+        const auto pick = m_math ? NodeCast<IfExpressionNode>(PickOf(*branch, *name)) : nullptr;
         if (!pick)
             return;
         m_here = m_path;
@@ -956,8 +894,8 @@ class LibraryIdiomFolder {
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { WalkExpression(child); });
     }
 
-    // a loop whose variable holds a number on every pass: a numeric loop, or `ipairs` over a table of numbers, with the
-    // variable never written in the body
+    // a loop whose variables hold numbers on every pass: a numeric loop, or `ipairs` over a table of numbers, with none
+    // written in the body
     bool NumericLoop(const std::shared_ptr<Statement> &statement, const Path &path) const {
         const auto unwritten = [&](const std::shared_ptr<Expression> &variable, const std::shared_ptr<BlockStatementNode> &body) {
             const auto *name = NameOf(variable);
@@ -970,7 +908,7 @@ class LibraryIdiomFolder {
         const auto generic = NodeCast<ForGeneralNode>(statement);
         const auto call = generic && generic->loopVariables.size() == 2 && !generic->state && !generic->index ? NodeCast<CallExpressionNode>(generic->generator) : nullptr;
         if (!call || !IsGlobal(call->callee, "ipairs") || call->arguments.size() != 1 || !NameOf(call->arguments.front()) ||
-            !unwritten(generic->loopVariables.back(), generic->body))
+            !std::ranges::all_of(generic->loopVariables, [&](const auto &variable) { return unwritten(variable, generic->body); }))
             return false;
         return NumericTable(*NameOf(call->arguments.front()), path);
     }
@@ -997,7 +935,7 @@ class LibraryIdiomFolder {
     }
 
     Path m_path, m_here;
-    bool m_mathFree = true, m_tableFree = true;
+    bool m_math = true, m_table = true, m_string = true, m_ipairs = true, m_select = true;
     // lengths taken as given while a closure's result is bounded, and the bound assumed for a local function's results
     std::unordered_map<std::string, Range> m_lengths;
     std::optional<std::pair<std::string, Range>> m_assumed;

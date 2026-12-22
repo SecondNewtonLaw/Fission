@@ -564,10 +564,12 @@ TEST_CASE("CFA: a peeled outer loop body re-enters through its condition", "[Dec
     builder.setMainFunction(main);
     builder.finalize();
     Decompiler decompiler;
-    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), DecompilerFlags::OmitFissionComments | DecompilerFlags::AutoNameVariables);
+    DecompilerSettings settings{DecompilerFlags::OmitFissionComments | DecompilerFlags::AutoNameVariables};
+    settings.deepDeadArms = true;
+    const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), settings);
     REQUIRE(result.resultCode == DecompileResult::Success);
     INFO(result.decompilationOutput);
-    CHECK(result.decompilationOutput.find("while true") == std::string::npos);
+    CHECK(std::regex_search(result.decompilationOutput, std::regex(R"(while \w+ < 2 do)")));
     integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "", "print(__integration_subject())");
 }
 TEST_CASE("AST: an inline condition chain through split setup blocks keeps its else arm", "[Decompiler][AST][Regression]") {

@@ -132,7 +132,7 @@ return check)LUA");
 TEST_CASE("A held call result stays a local in the if and fuses into the return", "[Decompiler][LocalFusion]") {
     const int previousDebugLevel = fuzz::debugLevel;
     fuzz::debugLevel = 1;
-    const auto result = fuzz::FullDecompile(R"LUA(local function get() return true end
+    const auto result = fuzz::FullDecompile(R"LUA(local function get(...) return ... end
 local function f()
     local c = get()
     if c then

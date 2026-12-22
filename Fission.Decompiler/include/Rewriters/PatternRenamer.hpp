@@ -6,6 +6,7 @@
 
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
@@ -15,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -53,28 +55,38 @@ class PatternRenamer {
     }
 
     // a `table.sort` comparator's two parameters are `a` and `b`
-    static void NameComparators(const Statements &root) {
-        for (const auto &statement : root)
-            VisitStatement(statement);
+    static void NameComparators(Statements &root) {
+        if (Comparators(root).empty())
+            return;
+        auto map = ScopeAwareRenamer::Resolve(root);
+        for (const auto *comparator : Comparators(root))
+            NameComparator(map, *comparator);
     }
 
     // Roblox handlers: parameters as the engine API names what is passed, a generated function connected to one event `on<Event>`
-    static void NameEventHandlers(const Statements &root) {
-        std::vector<std::string> order;
+    static void NameEventHandlers(Statements &root) {
+        auto map = ScopeAwareRenamer::Resolve(root);
+        // a handler's variable, or the name itself where nothing declares it
+        const auto handlerOf = [&](const ASTNode *node, const std::string &name) {
+            const uint32_t binding = map.Of(node);
+            return binding == Fission::ScopeMap::kNone ? name : std::to_string(binding);
+        };
+        std::vector<std::pair<std::string, uint32_t>> order;
         std::unordered_map<std::string, std::optional<Connection>> connected; // nullopt once two connections disagree
         std::unordered_map<std::string, std::vector<FunctionDeclarationNode *>> declared;
         std::unordered_set<std::string> used;
         const auto connect = [&](const std::shared_ptr<Expression> &argument, const Connection &connection) {
             if (const auto handler = NodeCast<FunctionDeclarationNode>(argument)) {
-                NameParameters(*handler, connection.parameters);
+                NameParameters(map, *handler, connection.parameters);
                 return;
             }
             const auto id = NodeCast<IdentifierExpressionNode>(argument);
             if (!id || !id->identifier)
                 return;
-            const auto [entry, fresh] = connected.try_emplace(id->identifier->name, connection);
+            const std::string named = handlerOf(id.get(), id->identifier->name);
+            const auto [entry, fresh] = connected.try_emplace(named, connection);
             if (fresh)
-                order.push_back(id->identifier->name);
+                order.emplace_back(named, map.Of(id.get()));
             else if (entry->second && (entry->second->handler != connection.handler || entry->second->parameters != connection.parameters))
                 entry->second.reset();
         };
@@ -98,8 +110,10 @@ class PatternRenamer {
             if (!node)
                 return;
             if (const auto function = NodeCast<FunctionDeclarationNode>(node)) {
-                declared[function->functionName].push_back(function.get());
-                used.insert(function->functionName.substr(0, function->functionName.find_first_of(".:")));
+                const size_t separator = function->functionName.find_first_of(".:");
+                if (separator == std::string::npos)
+                    declared[handlerOf(function.get(), function->functionName)].push_back(function.get());
+                used.insert(function->functionName.substr(0, separator));
                 if (function->lpFunctionBody)
                     for (const auto &inner : function->lpFunctionBody->body)
                         statement(inner);
@@ -107,12 +121,12 @@ class PatternRenamer {
             if (const auto declaration = NodeCast<VariableDeclarationNode>(node))
                 if (const auto id = NodeCast<IdentifierExpressionNode>(declaration->identifier); id && id->identifier)
                     if (const auto function = NodeCast<FunctionDeclarationNode>(declaration->value))
-                        declared[id->identifier->name].push_back(function.get());
+                        declared[handlerOf(id.get(), id->identifier->name)].push_back(function.get());
             if (const auto assignment = NodeCast<AssignmentStatementNode>(node))
                 if (const auto member = NodeCast<MemberExpressionNode>(assignment->left); member && Key(member->key) == "OnServerInvoke")
                     if (const auto callback = NodeCast<FunctionDeclarationNode>(assignment->right)) {
                         static const std::vector<std::string_view> kInvoker = {"player"};
-                        NameParameters(*callback, &kInvoker);
+                        NameParameters(map, *callback, &kInvoker);
                     }
             ForEachStatementExpression(node, expression);
             ForEachChildBlock(node, [&](const Statements &body) {
@@ -124,34 +138,40 @@ class PatternRenamer {
             statement(node);
         for (const auto &node : root)
             ScopeAwareRenamer::CollectIdentifierNames(node, used);
-        for (const auto &name : order) {
-            const auto &connection = connected.at(name);
-            const auto found = declared.find(name);
+        for (const auto &[handler, binding] : order) {
+            const auto &connection = connected.at(handler);
+            const auto found = declared.find(handler);
             if (!connection || found == declared.end() || found->second.size() != 1)
                 continue;
-            NameParameters(*found->second.front(), connection->parameters);
-            if (!name.starts_with("anon_") || connection->handler.empty() || used.contains(connection->handler))
+            NameParameters(map, *found->second.front(), connection->parameters);
+            if (binding == Fission::ScopeMap::kNone || !map.Bindings()[binding].name.starts_with("anon_") || connection->handler.empty() ||
+                used.contains(connection->handler))
                 continue;
-            for (const auto &node : root)
-                ScopeAwareRenamer::RenameInStatement(node, name, connection->handler);
-            used.insert(connection->handler);
+            if (map.Rename(binding, connection->handler))
+                used.insert(connection->handler);
         }
     }
 
     // names cross the calls of a function declared once, both ways, until neither way names anything new: a parameter takes the
     // name every call passing a named value passes it, and a local or parameter only ever passed on takes the parameter's name
     static void PropagateCallNames(Statements &root) {
+        auto map = ScopeAwareRenamer::Resolve(root);
         const CallIndex calls = IndexCalls(root);
         std::unordered_set<std::string> proposed;
         for (int round = 0; round < kCallNameRounds; ++round) {
             CallUses uses = CollectCallUses(root, calls);
-            const bool named = NameParametersFromCalls(uses);
+            const bool named = NameParametersFromCalls(map, uses);
             const auto candidates = PassedOnCandidates(uses.bodies, proposed);
-            if (!candidates.empty())
-                ScopeAwareRenamer::Run(root, [&candidates](const Statements &scope) {
-                    const auto found = candidates.find(&scope);
-                    return found == candidates.end() ? Candidates{} : found->second;
-                }, true);
+            if (!candidates.empty()) {
+                const ScopeAwareRenamer::Pass pass{
+                    [&candidates](const Statements &scope) {
+                        const auto found = candidates.find(&scope);
+                        return found == candidates.end() ? Candidates{} : found->second;
+                    },
+                    true
+                };
+                ScopeAwareRenamer::Run(root, map, std::span{&pass, 1});
+            }
             if (!named && candidates.empty())
                 break;
         }
@@ -531,7 +551,7 @@ class PatternRenamer {
 
     // forward: a parameter every call passing it a named value passes the same name takes that name; a function read as a
     // value has callers this cannot see
-    static bool NameParametersFromCalls(const CallUses &uses) {
+    static bool NameParametersFromCalls(Fission::ScopeMap &map, const CallUses &uses) {
         bool named = false;
         for (auto *function : uses.called) {
             const std::string &name = function->functionName;
@@ -541,7 +561,7 @@ class PatternRenamer {
             std::vector<std::string_view> views;
             for (const auto &slot : uses.passed.at(function))
                 views.emplace_back(slot ? std::string_view{*slot} : std::string_view{});
-            named |= NameParameters(*function, &views, true);
+            named |= NameParameters(map, *function, &views, true);
         }
         return named;
     }
@@ -888,89 +908,73 @@ class PatternRenamer {
         return name;
     }
 
-    // renames each positional parameter to the name at its position, unless the body already mentions that name
+    // renames each positional parameter to the name at its position, unless the function already mentions that name
     // `method`: names line up with a `T:f` declaration's parameters after `self`
-    static bool NameParameters(FunctionDeclarationNode &function, const std::vector<std::string_view> *names, bool method = false) {
-        if (!names || !function.lpFunctionBody || (!method && function.functionName.find(':') != std::string::npos))
+    static bool NameParameters(
+        Fission::ScopeMap &map, FunctionDeclarationNode &function, const std::vector<std::string_view> *names, bool method = false
+    ) {
+        const auto id = map.FunctionOf(&function);
+        if (!names || !id || !function.lpFunctionBody || (!method && function.functionName.find(':') != std::string::npos))
             return false;
-        std::vector<std::pair<int32_t, std::shared_ptr<FunctionArgumentExpression>>> parameters(function.argumentsNames.begin(), function.argumentsNames.end());
-        std::ranges::sort(parameters, {}, &std::pair<int32_t, std::shared_ptr<FunctionArgumentExpression>>::first);
-        const auto positional = [&](size_t at) {
-            const auto id = parameters[at].second ? NodeCast<IdentifierExpressionNode>(parameters[at].second->argumentName) : nullptr;
-            return id && id->identifier && IsArgName(id->identifier->name) ? id : nullptr;
-        };
-        bool pending = false;
-        for (size_t at = 0; at < names->size() && at < parameters.size() && !pending; ++at)
-            pending = !(*names)[at].empty() && positional(at);
-        if (!pending)
-            return false;
-        std::unordered_set<std::string> used;
-        ScopeAwareRenamer::CollectIdentifierNames(function.lpFunctionBody, used);
-        for (const auto &[_, parameter] : parameters)
-            if (const auto id = parameter ? NodeCast<IdentifierExpressionNode>(parameter->argumentName) : nullptr; id && id->identifier)
-                used.insert(id->identifier->name);
+        const auto parameters = ParametersOf(function);
+        const Fission::ScopeMap::Span whole{map.Functions()[*id].begin, map.Functions()[*id].end};
         bool named = false;
         for (size_t at = 0; at < names->size() && at < parameters.size(); ++at) {
-            const auto id = positional(at);
-            if (!id)
+            const std::string to{(*names)[at]};
+            const uint32_t parameter = map.Of(parameters[at]);
+            if (to.empty() || parameter == Fission::ScopeMap::kNone || !IsArgName(map.Bindings()[parameter].name) || map.Spells(to, whole))
                 continue;
-            const std::string from = id->identifier->name, to{(*names)[at]};
-            if (to.empty() || !used.insert(to).second)
-                continue;
-            ScopeAwareRenamer::RenameInStatement(function.lpFunctionBody, from, to);
-            ScopeAwareRenamer::RenameInExpression(parameters[at].second->argumentName, from, to);
-            named = true;
+            named |= map.Rename(parameter, to);
         }
         return named;
     }
 
-    static void NameComparator(const CallExpressionNode &call) {
-        if (!IsMember(call.callee, "table", "sort") || call.arguments.size() != 2)
+    // by position; null where the lifter left none
+    static std::vector<std::shared_ptr<Expression>> ParametersOf(const FunctionDeclarationNode &function) {
+        std::vector<std::pair<int32_t, std::shared_ptr<Expression>>> found;
+        for (const auto &[at, argument] : function.argumentsNames)
+            found.emplace_back(at, argument ? argument->argumentName : nullptr);
+        std::ranges::sort(found, {}, [](const auto &entry) { return entry.first; });
+        std::vector<std::shared_ptr<Expression>> parameters;
+        for (auto &entry : found)
+            parameters.push_back(std::move(entry.second));
+        return parameters;
+    }
+
+    static void NameComparator(Fission::ScopeMap &map, const FunctionDeclarationNode &comparator) {
+        const auto id = map.FunctionOf(&comparator);
+        const auto parameters = ParametersOf(comparator);
+        if (!id || parameters.size() != 2)
             return;
-        const auto function = NodeCast<FunctionDeclarationNode>(call.arguments[1]);
-        if (!function || !function->lpFunctionBody || function->argumentsNames.size() != 2)
-            return;
-        std::vector<std::pair<int32_t, std::shared_ptr<FunctionArgumentExpression>>> parameters(function->argumentsNames.begin(), function->argumentsNames.end());
-        std::ranges::sort(parameters, {}, &std::pair<int32_t, std::shared_ptr<FunctionArgumentExpression>>::first);
-        std::vector<std::string> from;
-        for (const auto &[_, parameter] : parameters) {
-            const auto id = parameter ? NodeCast<IdentifierExpressionNode>(parameter->argumentName) : nullptr;
-            if (!id || !id->identifier || !IsArgName(id->identifier->name))
-                return;
-            from.push_back(id->identifier->name);
-        }
-        std::unordered_set<std::string> used;
-        ScopeAwareRenamer::CollectIdentifierNames(function->lpFunctionBody, used);
-        if (used.contains("a") || used.contains("b"))
-            return;
+        const Fission::ScopeMap::Span whole{map.Functions()[*id].begin, map.Functions()[*id].end};
         constexpr const char *kSides[] = {"a", "b"};
         for (size_t side = 0; side < 2; ++side) {
-            ScopeAwareRenamer::RenameInStatement(function->lpFunctionBody, from[side], kSides[side]);
-            ScopeAwareRenamer::RenameInExpression(parameters[side].second->argumentName, from[side], kSides[side]);
+            const uint32_t parameter = map.Of(parameters[side]);
+            if (parameter == Fission::ScopeMap::kNone || !IsArgName(map.Bindings()[parameter].name) || map.Spells(kSides[side], whole) ||
+                !map.CanRename(parameter, kSides[side]))
+                return;
         }
+        for (size_t side = 0; side < 2; ++side)
+            map.Rename(map.Of(parameters[side]), kSides[side]);
     }
 
-    static void VisitExpression(const std::shared_ptr<Expression> &expression) {
-        if (!expression)
-            return;
-        if (const auto call = NodeCast<CallExpressionNode>(expression))
-            NameComparator(*call);
-        if (const auto function = NodeCast<FunctionDeclarationNode>(expression); function && function->lpFunctionBody)
-            for (const auto &statement : function->lpFunctionBody->body)
-                VisitStatement(statement);
-        ForEachSubExpression(expression, [](const std::shared_ptr<Expression> &child) { VisitExpression(child); });
-    }
-
-    static void VisitStatement(const std::shared_ptr<Statement> &statement) {
-        if (!statement)
-            return;
-        if (const auto function = NodeCast<FunctionDeclarationNode>(statement); function && function->lpFunctionBody)
-            for (const auto &inner : function->lpFunctionBody->body)
-                VisitStatement(inner);
-        ForEachStatementExpression(statement, [](const std::shared_ptr<Expression> &expression) { VisitExpression(expression); });
-        ForEachChildBlock(statement, [](const Statements &body) {
-            for (const auto &inner : body)
-                VisitStatement(inner);
-        });
+    // the function literals given to `table.sort`
+    static std::vector<const FunctionDeclarationNode *> Comparators(const Statements &root) {
+        std::vector<const FunctionDeclarationNode *> found;
+        // std::function: Linux clang 18 crashes in codegen on capturing deducing-this lambdas
+        std::function<void(const std::shared_ptr<Statement> &)> statement;
+        std::function<void(const std::shared_ptr<Expression> &)> expression = [&](const std::shared_ptr<Expression> &node) {
+            if (const auto *call = NodeAs<CallExpressionNode>(node); call && IsMember(call->callee, "table", "sort") && call->arguments.size() == 2)
+                if (const auto *function = NodeAs<FunctionDeclarationNode>(call->arguments[1]))
+                    found.push_back(function);
+            if (const auto *function = NodeAs<FunctionDeclarationNode>(node); function && function->lpFunctionBody)
+                for (const auto &inner : function->lpFunctionBody->body)
+                    statement(inner);
+            ForEachSubExpression(node, expression);
+        };
+        statement = [&](const std::shared_ptr<Statement> &node) { ScopeAwareRenamer::ForEachPart(node, statement, expression); };
+        for (const auto &node : root)
+            statement(node);
+        return found;
     }
 };
