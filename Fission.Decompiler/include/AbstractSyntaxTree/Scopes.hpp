@@ -335,16 +335,26 @@ class ScopeMap {
             RespellAt(index, old, name, renamed);
         }
         const auto beginOf = [&](uint32_t id) { return m_bindings[id].begin; };
+        // those of one name right inside the binding; what is inside of such a one has that one or another inside it around it
+        const auto handOver = [&](const std::vector<uint32_t> &declared, auto at, uint32_t outer, uint32_t to) {
+            while (at != declared.end() && beginOf(*at) < variable.end) {
+                auto &inner = m_bindings[*at];
+                if (inner.outer != outer) {
+                    ++at;
+                    continue;
+                }
+                inner.outer = to;
+                at = std::ranges::lower_bound(std::next(at), declared.end(), inner.end, {}, beginOf);
+            }
+        };
         auto &before = m_declared[from];
-        for (auto at = before.erase(std::ranges::lower_bound(before, variable.begin, {}, beginOf)); at != before.end() && beginOf(*at) < variable.end; ++at)
-            if (m_bindings[*at].outer == binding)
-                m_bindings[*at].outer = variable.outer;
+        handOver(
+            before, before.cbegin() + (before.erase(std::ranges::lower_bound(before, variable.begin, {}, beginOf)) - before.begin()), binding, variable.outer
+        );
         variable.outer = ResolveAt(name, variable.begin);
         auto &after = m_declared[to];
-        for (auto at = std::next(after.insert(std::ranges::lower_bound(after, variable.begin, {}, beginOf), binding));
-             at != after.end() && beginOf(*at) < variable.end; ++at)
-            if (m_bindings[*at].outer == variable.outer)
-                m_bindings[*at].outer = binding;
+        const auto placed = after.insert(std::ranges::lower_bound(after, variable.begin, {}, beginOf), binding) - after.begin();
+        handOver(after, after.cbegin() + placed + 1, variable.outer, binding);
         return true;
     }
 

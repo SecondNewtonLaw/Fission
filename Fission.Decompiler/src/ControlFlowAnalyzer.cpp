@@ -3061,9 +3061,12 @@ static const LiftedFunction *ClosureProto(const LiftedFunction &parent, const Li
     const long k = closure.operands.size() > 1 ? closure.operands[1].value.imm.k : -1;
     if (closure.operation != LiftedOperation::NEWCLOSURE || !deserialized || k < 0 || static_cast<size_t>(k) >= deserialized->subfunctions.size())
         return nullptr;
+    // the lifted ones stand in the same order, with some left out
     const auto *proto = deserialized->subfunctions[k];
-    const auto found = std::ranges::find(parent.subfunctions, proto, &LiftedFunction::lpDeserialized);
-    return found == parent.subfunctions.end() ? nullptr : &*found;
+    for (size_t at = (std::min)(static_cast<size_t>(k) + 1, parent.subfunctions.size()); at-- > 0;)
+        if (parent.subfunctions[at].lpDeserialized == proto)
+            return &parent.subfunctions[at];
+    return nullptr;
 }
 
 // whether `function`, or a closure it hands that upvalue on to, can store to its upvalue `index`

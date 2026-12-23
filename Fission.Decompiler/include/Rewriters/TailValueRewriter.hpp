@@ -79,9 +79,16 @@ class TailValueRewriter : public ScopedRewriter {
             return false;
 
         const auto &value = found->value;
+        // the block's own last statements can stay where they are
+        const auto rest = walk.ending->statements;
+        const size_t restAt = !rest.empty() && &rest.back() == &statements.back() ? static_cast<size_t>(rest.data() - statements.data()) : 0;
+        const bool inPlace = restAt > at && std::ranges::find_if(rest, Leaves) == std::prev(rest.end());
         std::vector<std::shared_ptr<Statement>> ending;
-        for (auto rest = *walk.ending; ending.empty() || !Leaves(ending.back());)
-            ending.push_back(*Next(rest));
+        if (inPlace)
+            ending.assign(rest.begin(), rest.begin() + static_cast<std::ptrdiff_t>((std::min)(rest.size(), size_t{3})));
+        else
+            for (auto way = *walk.ending; ending.empty() || !Leaves(ending.back());)
+                ending.push_back(*Next(way));
         const bool reads = DeclarationHoister::ExpressionMentions(value, name);
         const auto *closing = NodeAs<ReturnStatementNode>(ending.front());
         const auto *returned = closing && closing->returnValues.size() == 1 ? LocalName(closing->returnValues.front()) : nullptr;
@@ -111,16 +118,22 @@ class TailValueRewriter : public ScopedRewriter {
         }
         if (hoisted && reads)
             return false;
-        const auto kept = statements[at];
-        statements.erase(first, statements.end());
-        if (hoisted) {
+        auto kept = statements[at];
+        if (hoisted)
             bare->value = value;
-        } else if (declaration) {
+        else if (declaration)
             std::static_pointer_cast<VariableDeclarationNode>(kept)->value = value;
-            statements.push_back(kept);
-        } else {
-            statements.push_back(MakeShared<AssignmentStatementNode>(walk.variable, value));
+        else
+            kept = MakeShared<AssignmentStatementNode>(walk.variable, value);
+        const size_t from = hoisted ? at : at + 1;
+        if (inPlace) {
+            statements[at] = std::move(kept);
+            statements.erase(statements.begin() + static_cast<std::ptrdiff_t>(from), statements.begin() + static_cast<std::ptrdiff_t>(restAt));
+            return true;
         }
+        statements.resize(at);
+        if (!hoisted)
+            statements.push_back(std::move(kept));
         statements.insert(statements.end(), ending.begin(), ending.end());
         return true;
     }
