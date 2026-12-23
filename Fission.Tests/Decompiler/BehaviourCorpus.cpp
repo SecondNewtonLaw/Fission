@@ -828,3 +828,114 @@ TEST_CASE("A chosen value is given where its local is declared or set", "[Decomp
     INFO(ahead);
     CHECK(std::regex_search(ahead, std::regex(R"(local (\w+)\n\s*\1 = \w+ and \w+\.v or 1\n)")));
 }
+
+TEST_CASE("A register an outer local left goes to a loop's own local", "[Decompiler][Naming][Loops]") {
+    const int optimization = GENERATE(1, 2);
+    const std::string counted = Output(
+        "return function(list, t, run)\nlocal n = 0\nfor _, v in list do\nn += 1\nend\nif n <= 0 then\nrun(0)\nreturn\nend\n"
+        "for _, v in list do\nlocal key = tostring(v)\nif t[key] then\nrun(t[key], key)\nend\nend\nend\n",
+        optimization, 0
+    );
+    INFO(counted);
+    CHECK(std::regex_search(counted, std::regex(R"(const \w+ = tostring\(v\))")));
+
+    const std::string guarded = Output(
+        "return function(run, t)\nlocal first = run(1)\nrun(first, first)\nwhile run() do\nif t.big then\nlocal second = run(2)\nrun(second, second)\n"
+        "else\nlocal third = run(3)\nrun(third, third, 1)\nend\nend\nend\n",
+        optimization, 0
+    );
+    INFO(guarded);
+    CHECK(std::regex_search(guarded, std::regex(R"(const \w+ = \w+\(1\))")));
+    CHECK(std::regex_search(guarded, std::regex(R"(const \w+ = \w+\(2\))")));
+    CHECK(std::regex_search(guarded, std::regex(R"(const \w+ = \w+\(3\))")));
+
+    // read after the loop, or by its next pass, the variable is the outer one
+    const std::string kept = Output(
+        "return function(list, f, use)\nlocal last = f(0)\nuse(last)\nfor _, v in list do\nlast = f(v)\nuse(last)\nend\nuse(last, 1)\n"
+        "local sum = f(1)\nuse(sum)\nfor _, v in list do\nsum = f(v, sum)\nuse(sum)\nend\nend\n",
+        optimization, 0
+    );
+    INFO(kept);
+    CHECK(std::regex_search(kept, std::regex(R"(\n\s*(\w+) = \w+\(v\)\n)")));
+    CHECK(std::regex_search(kept, std::regex(R"(\n\s*(\w+) = \w+\(v, \1\)\n)")));
+}
+
+TEST_CASE("Ordinary code keeps the loops and tests its author wrote", "[Decompiler][Loops]") {
+    const int optimization = GENERATE(0, 1);
+    const std::string counted = Output("return function(use)\nlocal seen = 0\nfor i = 1, 3 do\nseen += i\nend\nuse(seen)\nend\n", optimization, 0);
+    INFO(counted);
+    CHECK(counted.contains("for i = 1, 3 do"));
+
+    const std::string endless = Output(
+        "return function(pull, use)\nwhile true do\nlocal event = pull()\nuse(event)\nif event == \"a\" or event == \"b\" then\nreturn\nend\nend\nend\n",
+        optimization, 1
+    );
+    INFO(endless);
+    CHECK(endless.contains("while true do"));
+    CHECK_FALSE(endless.contains("until"));
+
+    const std::string stored = Output("return function(v, t)\nif v.hidden then\nt.Visible = false\nelse\nt.Visible = true\nend\nreturn t\nend\n", optimization, 1);
+    INFO(stored);
+    CHECK(std::regex_search(stored, std::regex(R"(if \w+\.hidden then\s+\w+\.Visible = false\s+else\s+\w+\.Visible = true\s+end)")));
+
+    const std::string negated = Output("return function(v, t)\nt.Visible = not v.hidden\nreturn t\nend\n", optimization, 1);
+    INFO(negated);
+    CHECK(negated.contains(".Visible = not "));
+}
+
+TEST_CASE("An if/else ahead of the returned local keeps one return", "[Decompiler][Structure]") {
+    const int debug = GENERATE(0, 1);
+    const std::string calls = Output(
+        "return function(c, f, g)\nlocal r\nif c then\nf()\nr = f(1)\nelse\nr = g()\nend\nreturn r\nend\n", 1, debug
+    );
+    INFO(calls);
+    CHECK(std::regex_search(calls, std::regex(R"(\n\s*else\n)")));
+    CHECK(std::regex_search(calls, std::regex(R"(end\s+return \w+\s+end)")));
+
+    const std::string fields = Output(
+        "return function(t, k)\nlocal r\nif t[k] then\nr = t[k].x\nt.hits += 1\nelse\nr = t.y\nt.misses += 1\nend\nreturn r\nend\n", 1, debug
+    );
+    INFO(fields);
+    CHECK(std::regex_search(fields, std::regex(R"(\n\s*else\n)")));
+
+    // a value made in each arm was returned there
+    const std::string written = Output("return function(c, f)\nif c then\nf()\nreturn f(1)\nend\nf(2)\nreturn f(3)\nend\n", 1, debug);
+    INFO(written);
+    CHECK_FALSE(std::regex_search(written, std::regex(R"(\n\s*else\n)")));
+}
+
+TEST_CASE("Unrolled copies whose locals come from one call fold as they ran", "[Decompiler][Loops][Semantics]") {
+    fuzz::EnableLuauFlags();
+    const std::string pair = "local function pair(x)\nreturn x % 7, x * 3 + 1\nend\n";
+    const std::string trailing = GENERATE("", "local c, d = pair(s)\nprint(d, c)\nc, d = pair(d)\nprint(c, d)\n", "local a = s\nprint(a, a)\nlocal b = a + 1\nprint(b, b)\n");
+    const std::string source = pair + "local s = 5\nfor i = 1, 3 do\nlocal a, b = pair(i)\ns += a * b\nend\nprint(s, s)\n" + trailing;
+    const std::string output = Output(source, 2, 1);
+    INFO(output);
+    CHECK(output.contains("for i = 1, 3 do"));
+    const auto prelude = Luau::compile("");
+    const Luau::CompileOptions options{1, 0};
+    CHECK(fuzz::RunLuauTrace(Luau::compile(output, options), prelude).trace == fuzz::RunLuauTrace(Luau::compile(source, options), prelude).trace);
+}
+
+TEST_CASE("Calls written one after another stay so when their bodies were inlined", "[Decompiler][Loops][Inlining]") {
+    const std::string helper = "local function step(x)\nlog(x)\nend\n";
+    const std::string repeated = Output(helper + "setup(5)\nstep(1)\nstep(2)\nstep(3)\nsetup(6)\n", 2, 1);
+    INFO(repeated);
+    CHECK_FALSE(repeated.contains("for "));
+    CHECK(repeated.contains("step(3)"));
+
+    const std::string mixed = Output(helper + "setup(5)\nfor i = 1, 3 do\nstep(i)\nsetup(i)\nend\nstep(1)\nsetup(1)\nstep(2)\nsetup(2)\n", 2, 1);
+    INFO(mixed);
+    CHECK(std::regex_search(mixed, std::regex(R"(for i = 1, 3 do\n\s*step\(i\)\n\s*setup\(i\)\n\s*end\s+step\(1\)\s+setup\(1\)\s+step\(2\)\s+setup\(2\))")));
+}
+
+TEST_CASE("Optimized code gets no scope block for a register used again", "[Decompiler][Scopes]") {
+    const int debug = GENERATE(0, 1);
+    const std::string output = Output(
+        "return function(list, run)\nlocal last = run(1)\nfor _, v in list do\nlocal ok, why = run(v)\nif not ok then\nreturn why\nend\n"
+        "local fine, note = run(v, 1)\nif not fine then\nreturn note\nend\nrun(tostring(note))\nend\nrun(last)\nend\n",
+        2, debug
+    );
+    INFO(output);
+    CHECK_FALSE(std::regex_search(output, std::regex(R"(\n\s*do\n)")));
+}

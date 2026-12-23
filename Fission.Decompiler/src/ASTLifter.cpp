@@ -1238,6 +1238,7 @@ const ASTLifterFunctionState::OlderValues &ASTLifter::OlderValuesOf(uint8_t reg)
         running.phi = running.phi || span.phi;
         running.referenceCaptured = running.referenceCaptured || m_referenceCapturedValues.contains(ref);
         for (const auto *user : users) {
+            running.read = running.read || user->operation != LiftedOperation::PHI;
             running.captured = running.captured || user->operation == LiftedOperation::CAPTURE;
             running.forPrep = running.forPrep || user->operation == LiftedOperation::FORGPREP || user->operation == LiftedOperation::FORGPREP_NEXT ||
                               user->operation == LiftedOperation::FORGPREP_INEXT || user->operation == LiftedOperation::FORNPREP;
@@ -1392,6 +1393,7 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
     } releaseState{this};
     m_reassignedGlobals.clear();
     m_hadShuffledRegisters = false;
+    m_optimized = Chunk() && Chunk()->Optimized();
     for (const auto &[_, function] : liftedFunctions)
         for (const auto &inst : function->lpLiftedFunction->instructions)
             if (inst.operation == LiftedOperation::SETGLOBAL && inst.operands.size() > 1)
@@ -7945,11 +7947,13 @@ bool ASTLifter::FreedForNewLocal(const SSARef &value, int32_t here) {
     const auto spanned =
         static_cast<size_t>(std::ranges::lower_bound(history.blocks, olderCount, {}, &std::pair<size_t, int32_t>::first) - history.blocks.begin());
     const auto older = std::ranges::subrange(history.blocks.begin(), history.blocks.begin() + static_cast<std::ptrdiff_t>(spanned));
-    // an older value outside this write's loop nest was another local; inside it, one only a merge rejoins past the write
+    // one only a merge rejoins past the write; in another loop nest it was another local once something read it
     if (spanned > 0 && !m_registersShuffled) {
         const int32_t first = older.front().second;
-        if (first < 0 || history.uniformBlocks < spanned || m_loopsOfBlock[first] != nest)
+        if (first < 0)
             return false;
+        if (history.uniformBlocks < spanned || m_loopsOfBlock[first] != nest)
+            return history.prefix[olderCount - 1].read && !mergesAcross();
         return (spanned == 1 && first == here) || !mergesAcross() || std::ranges::all_of(older, [&](const auto &at) { return OnMainLine(at.second, here); });
     }
     return std::ranges::all_of(older, [&](const auto &at) {

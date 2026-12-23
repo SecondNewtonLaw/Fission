@@ -17,7 +17,10 @@ void ASTLifter::StampInlineSources(std::vector<std::shared_ptr<Statement>> &stat
             continue;
         if (statement->originPc >= 0) {
             statement->inlineSource = at(lifted.inlineOrigin, statement->originPc, -1);
-            statement->sourceLine = lifted.lpDeserialized->LineAt(statement->originPc).value_or(statement->sourceLine);
+            // a call rebuilt from an inlined body has no line of its own
+            statement->sourceLine = at(lifted.recoveredCallAt, statement->originPc, -1) >= 0
+                                        ? -1
+                                        : lifted.lpDeserialized->LineAt(statement->originPc).value_or(statement->sourceLine);
         }
         ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { StampInlineSources(body); });
     }

@@ -320,7 +320,7 @@ struct ASTLifterFunctionState {
     struct OlderValues {
         struct Prefix {
             int32_t lastIndex = std::numeric_limits<int32_t>::min();
-            bool phi = false, captured = false, referenceCaptured = false, forPrep = false;
+            bool phi = false, read = false, captured = false, referenceCaptured = false, forPrep = false;
         };
         std::vector<int32_t> versions;
         std::vector<Prefix> prefix;
@@ -818,7 +818,7 @@ class ASTLifter : private ASTLifterFunctionState {
     void ReleaseRetainedState();
     bool HadShuffledRegisters() const { return m_hadShuffledRegisters; }
     // whether the chunk shows it was compiled above level 0
-    bool Optimized() const;
+    bool Optimized() const { return m_optimized; }
 
     struct PinnedRegisterScope {
         ASTLifter *m_lpLifter;
@@ -851,7 +851,7 @@ class ASTLifter : private ASTLifterFunctionState {
     uint32_t m_chunkHash = 0;
     boost::unordered_flat_map<uint32_t, uint32_t> m_anonymousUses;
     FissionDebugNotes *m_debugNotes = nullptr;
-    bool m_hadShuffledRegisters = false;
+    bool m_hadShuffledRegisters = false, m_optimized = false;
     bool m_keepUnreadLocals = true;
     bool m_holdsInlinedBodies = false;
     std::shared_ptr<const InlineSourceMap> m_inlineSources;

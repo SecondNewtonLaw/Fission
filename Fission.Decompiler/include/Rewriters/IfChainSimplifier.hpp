@@ -513,6 +513,12 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         stmts.push_back(tail->body.front());
     }
 
+    static bool NamesOneLocal(const std::shared_ptr<Statement> &statement) {
+        const auto *returned = NodeAs<ReturnStatementNode>(statement);
+        return returned && returned->valueRegister >= 0 && returned->returnValues.size() == 1 &&
+               NodeCast<IdentifierExpressionNode>(returned->returnValues.front());
+    }
+
     // Luau copies the return that follows an if chain into each arm, so the chain arrives as guards that return.
     // Where a block continues into `return R`, `if c then A; return R end; rest` is `if c then A else rest end`.
     // A lone `if c then return R end` guard clause is left alone unless an arm with work shows the split.
@@ -521,6 +527,7 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
             return;
         std::shared_ptr<Statement> hoisted = stmts.back();
         std::vector<std::shared_ptr<Statement>> body(stmts.begin(), stmts.end() - 1);
+        bool closes = false;
         if (const auto last = NodeCast<IfStatementNode>(stmts.back())) {
             // an if/else closing the block returns the same value on every path
             if (!last->thenBranch || last->thenBranch->body.empty() || !NodeCast<ReturnStatementNode>(last->thenBranch->body.back()))
@@ -530,6 +537,8 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
             if (!ReturnsOnEveryPath(last, hoistedText))
                 return;
             body = stmts;
+            // the compiler copies `return local` into the arms of the one if/else ahead of it
+            closes = last->thenBranch->body.size() > 1 && NamesOneLocal(hoisted);
         } else if (!NodeCast<ReturnStatementNode>(hoisted)) {
             return;
         }
@@ -544,13 +553,13 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
                        : nullptr;
         };
         // rendering a return renders every closure it holds, so look for a candidate arm first
-        if (std::ranges::none_of(body, [&](const std::shared_ptr<Statement> &stmt) { return workingGuard(stmt) != nullptr; }))
+        if (!closes && std::ranges::none_of(body, [&](const std::shared_ptr<Statement> &stmt) { return workingGuard(stmt) != nullptr; }))
             return;
         const std::string returned = Rendered(hoisted);
-        const auto split = std::ranges::any_of(body, [&](const std::shared_ptr<Statement> &stmt) {
-            const auto guard = workingGuard(stmt);
-            return guard && Rendered(guard->thenBranch->body.back()) == returned;
-        });
+        const auto split = closes || std::ranges::any_of(body, [&](const std::shared_ptr<Statement> &stmt) {
+                               const auto guard = workingGuard(stmt);
+                               return guard && Rendered(guard->thenBranch->body.back()) == returned;
+                           });
         // statements from the first if on may move into an arm, scoping their locals to it; the hoisted return may not read one
         const auto moved =
             std::ranges::find_if(body, [](const std::shared_ptr<Statement> &stmt) { return NodeCast<IfStatementNode>(stmt) != nullptr; });

@@ -8,12 +8,13 @@
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
 #include "FloatingPointClassify.hpp"
+#include "Rewriters/ScopedRewriter.hpp"
 #include "SafetyGuard.hpp"
 #include "SourceGenerator/Generator.hpp"
 
 #include <algorithm>
-#include <boost/unordered/unordered_flat_map.hpp>
 #include <array>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <cmath>
 #include <cstdint>
 #include <format>
@@ -21,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -118,7 +120,17 @@ class LoopReroller {
                 WalkStatement(statement, visit);
             return;
         }
-        ForEachSubExpression(slot, [&](const Expr &child) { WalkExpression(child, visit); });
+        const std::vector<Expr> *results = nullptr;
+        if (const auto *call = NodeAs<CallExpressionNode>(slot); call && call->bIsLocalDeclaration)
+            results = &call->rets;
+        else if (const auto *method = NodeAs<NameCallExpressionNode>(slot); method && method->bIsLocalDeclaration)
+            results = &method->rets;
+        ForEachSubExpression(slot, [&](const Expr &child) {
+            if (results && std::ranges::any_of(*results, [&](const Expr &result) { return &result == &child; }))
+                visit(Mutable(child), true);
+            else
+                WalkExpression(child, visit);
+        });
     }
 
     static void WalkStatement(const Stmt &statement, const Slot &visit) {
@@ -797,6 +809,19 @@ class LoopReroller {
         return std::pair{entries[start + trips - 1].last + 1 - head.first, Stmt(loop)};
     }
 
+    // whether the statements from `from` on declare each name again before they read it
+    static bool Redeclared(const std::vector<Stmt> &body, size_t from, std::unordered_set<std::string> names) {
+        bool read = false;
+        for (; from < body.size() && !names.empty() && !read; ++from) {
+            WalkStatement(body[from], [&](Expr &slot, bool declares) {
+                if (const auto *identifier = IdentifierOf(slot); identifier && !declares && !identifier->bIsGlobal)
+                    read = read || names.contains(identifier->name);
+            });
+            Fission::ForEachDeclaredName(body[from], [&](const std::string &name) { names.erase(name); });
+        }
+        return !read && names.empty();
+    }
+
     // folds `trips` copies of `width` entries starting at `start`; returns the statements consumed
     std::optional<std::pair<size_t, Stmt>> TryReroll(const std::vector<Stmt> &body, const std::vector<Entry> &entries, size_t start, size_t width,
                                                      size_t trips) {
@@ -817,9 +842,15 @@ class LoopReroller {
         for (const auto &group : facts)
             for (const auto *identifier : group.referenced)
                 ++inside[identifier->name];
-        for (const auto &name : declared)
-            if (m_capturedNames.contains(name) || inside[name] != (*m_counts)[name])
+        std::unordered_set<std::string> shared;
+        for (const auto &name : declared) {
+            if (m_capturedNames.contains(name))
                 return std::nullopt;
+            if (inside[name] != (*m_counts)[name])
+                shared.insert(name);
+        }
+        if (!Redeclared(body, entries[start + trips * width - 1].last + 1, std::move(shared)))
+            return std::nullopt;
         const auto shape = Shape(groups.front(), facts.front(), declared);
         for (size_t trip = 1; trip < trips; ++trip)
             if (Shape(groups[trip], facts[trip], declared) != shape)
@@ -912,7 +943,7 @@ class LoopReroller {
 
     // copies of one unrolled body share its lines; hand-written repeats sit on lines of their own
     static bool SameCopy(const Entry &copy, const Entry &original) {
-        return copy.hash == original.hash && original.firstLine >= 0 && copy.firstLine == original.firstLine && copy.lastLine == original.lastLine;
+        return copy.hash == original.hash && copy.firstLine == original.firstLine && copy.lastLine == original.lastLine;
     }
 
     void Reroll(std::vector<Stmt> &body) {
@@ -940,7 +971,12 @@ class LoopReroller {
                 if (trips < 2)
                     continue;
                 // a straight body's statements come in line order; one stepping back is another arm of a branch
-                if (std::ranges::any_of(std::views::iota(start + 1, start + width), [&](size_t at) { return entries[at].firstLine < entries[at - 1].lastLine; }))
+                int32_t line = -1;
+                const bool ordered = std::ranges::all_of(std::span(entries).subspan(start, width), [&](const Entry &entry) {
+                    return (entry.firstLine < 0 || entry.firstLine >= line) && (line = std::max({line, entry.firstLine, entry.lastLine}), true);
+                });
+                // without a line nothing tells the copies from repeats
+                if (!ordered || line < 0)
                     continue;
                 // a run of copies no fit folds is one loop's; folding a tail of it would invent another
                 failed = std::max(failed, start + trips * width - 1);

@@ -3501,11 +3501,6 @@ const Fission::ChunkFacts *ASTLifter::Chunk() const {
     return &*holder->facts;
 }
 
-bool ASTLifter::Optimized() const {
-    const auto *chunk = Chunk();
-    return chunk && chunk->Optimized();
-}
-
 bool ASTLifter::RunsCode(const LiftedInstruction &inst) {
     const auto *chunk = Chunk();
     if (!Fission::RunsUserCode(inst.operation, chunk && chunk->PlainEnvironment()))
