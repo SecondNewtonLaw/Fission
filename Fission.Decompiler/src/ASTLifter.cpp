@@ -4627,15 +4627,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                            m_currentFunction->basicBlocks[pred].ifStatementTrue == static_cast<uint32_t>(exitId);
                                 }
                             ) &&
-                            ((plainExit && std::ranges::any_of(
-                                               exit.predecessors,
-                                               [&](uint32_t pred) {
-                                                   const auto &normal = m_currentFunction->basicBlocks[pred];
-                                                   return pred >= static_cast<uint32_t>(bodyId) && normal.bType == BlockType::LoopLatch &&
-                                                          normal.loopExit == static_cast<uint32_t>(exitId);
-                                               }
-                                           )) ||
-                             bodyNeverFallsOut())) {
+                            bodyNeverFallsOut()) {
                             m_loopExitStack.push_back(static_cast<uint32_t>(exitId));
                             auto body = co_await LiftControlFlow(currentBlockId, static_cast<uint32_t>(exitId), visited);
                             m_loopExitStack.pop_back();
@@ -7739,6 +7731,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(inst.operands[0])));
             target->identifier->bHeldRegister = heldWrite;
             auto val = LiftExpression(inst.operands[1], false);
+            // a value folded into its copy can be a local's
+            target->identifier->bTemporary = !heldWrite && NodeAs<IdentifierExpressionNode>(val) &&
+                                             IsTemporary({static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion});
 
             if (auto valId = NodeCast<IdentifierExpressionNode>(val); valId && valId->identifier) {
                 if (target->identifier->name == valId->identifier->name)
@@ -8095,7 +8090,20 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
                 spans = MergeSpansWrite(current.regIndex, here, current.version);
             return *spans;
         };
-        bool reusedDeadLocal = !constructor && here >= 0 && (!readsOld || shuffledReuse) && FreedForNewLocal(current, here);
+        // a new local that copies a value for nobody, and takes no other, compiles to nothing: the store reassigns the variable that is there
+        const auto readers = m_currentFunction->users.find(current);
+        const bool unread =
+            (inst.operation == LiftedOperation::MOVE || inst.operation == LiftedOperation::LOAD) && !m_registersShuffled &&
+            (readers == m_currentFunction->users.end() ||
+             std::ranges::all_of(
+                 readers->second, [&](const LiftedInstruction *user) { return user->operation == LiftedOperation::PHI && !m_livePhis.contains(user); }
+             )) &&
+            std::ranges::none_of(OlderValuesOf(current.regIndex).versions, [&](const int32_t version) {
+                const auto *later =
+                    version > current.version ? m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, version}) : nullptr;
+                return later && BlockDominates(here, DefinitionBlock(later));
+            });
+        bool reusedDeadLocal = !constructor && !unread && here >= 0 && (!readsOld || shuffledReuse) && FreedForNewLocal(current, here);
         if (startsNewBinding && olderCount > 0) {
             const auto &summary = history.prefix[olderCount - 1];
             // an older value read past this write only stays live here if a path runs from its definition to this write

@@ -1739,14 +1739,17 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
 
     timeRewriter("Short-Circuit Folder", [&] { ShortCircuitFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
     // a value a test chooses leaves the constructor around it written out, and that the value the constructor is part of
-    for (int round = 0; round < 16; ++round) {
-        TableConstructorRebuilder constructors{true};
-        timeRewriter("Nested Constructor Rebuilder", [&] { constructors.Run(liftedAST.statements); });
-        if (!constructors.Changed())
-            break;
-        timeRewriter("Local Fusion", [&] { LocalFusion{shuffledAllocator}.Run(liftedAST.statements); });
-        timeRewriter("Short-Circuit Folder", [&] { ShortCircuitFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
-    }
+    const auto nestConstructors = [&] {
+        for (int round = 0; round < 16; ++round) {
+            TableConstructorRebuilder constructors{true};
+            timeRewriter("Nested Constructor Rebuilder", [&] { constructors.Run(liftedAST.statements); });
+            if (!constructors.Changed())
+                break;
+            timeRewriter("Local Fusion", [&] { LocalFusion{shuffledAllocator}.Run(liftedAST.statements); });
+            timeRewriter("Short-Circuit Folder", [&] { ShortCircuitFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
+        }
+    };
+    nestConstructors();
     // Conditions feed the loop and branch shape decisions below, so normalize them first.
     timeRewriter("Condition Folder", [&] { ConditionFolder{}.Run(liftedAST.statements); });
     timeRewriter("While-True Repeat Rewriter", [&] { WhileTrueRepeatRewriter{}.Run(liftedAST.statements); });
@@ -1858,7 +1861,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     if (deserializedBytecode->lpMainFunction->flags & LPF_USES_EXPORT)
         ExportDeclarationRewriter::Run(liftedAST.statements);
     // a constructor around a value folded since is whole now; a scope block would part it
-    timeRewriter("Nested Constructor Rebuilder 2", [&] { TableConstructorRebuilder{true}.Run(liftedAST.statements); });
+    nestConstructors();
     // Scope blocks run last against final statement lifetimes.
     rewriteStage = "Scoping";
     // optimized code reuses a register without a scope ending

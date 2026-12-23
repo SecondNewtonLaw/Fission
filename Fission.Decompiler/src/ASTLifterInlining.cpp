@@ -34,6 +34,10 @@ static const LiftedOperand &StoredTable(const LiftedInstruction &store) { return
 
 static bool BuildsTable(const LiftedInstruction &inst) { return inst.operation == LiftedOperation::NEWTABLE || inst.operation == LiftedOperation::DUPTABLE; }
 
+static bool SameRegisterValue(const LiftedOperand &a, const LiftedOperand &b) {
+    return a.type == LiftedOperandType::Register && b.type == LiftedOperandType::Register && a.value.reg == b.value.reg && a.ssaVersion == b.ssaVersion;
+}
+
 static bool IsCall(const LiftedInstruction &inst) { return inst.operation == LiftedOperation::CALL || inst.operation == LiftedOperation::CALLFB; }
 
 static bool LooksUpMethod(const LiftedInstruction &inst) {
@@ -472,7 +476,8 @@ bool ASTLifter::OutlivesRead(const SSARef &value) {
            !FreedByStore(*reader, value.regIndex);
 }
 
-// whether `reg` is given up with the call, rebuilt from its inlined body, that `reader` passes it to: a local would hold it on
+// whether `reg` is given up with the call, rebuilt from its inlined body, that `reader` passes it to: a local would hold it on, and
+// would lie below where the result goes
 bool ASTLifter::FreedByRebuiltCall(const LiftedInstruction &reader, int32_t reg) {
     const auto &function = *m_currentFunction->lpLiftedFunction;
     const auto &rebuilt = function.recoveredCallAt;
@@ -483,7 +488,17 @@ bool ASTLifter::FreedByRebuiltCall(const LiftedInstruction &reader, int32_t reg)
         return false;
     while (last + 1 < rebuilt.size() && rebuilt[last + 1] == rebuilt[last])
         ++last;
-    return ReplacedByRebuiltCall(reader, reg) || !HeldPast(reg, &function.instructions[last]);
+    if (ReplacedByRebuiltCall(reader, reg))
+        return true;
+    const auto &call = function.instructions[last];
+    const auto results = m_defsByInstruction.find(&call);
+    int32_t landed = -1;
+    if (results != m_defsByInstruction.end() && !results->second.empty()) {
+        landed = results->second.front().regIndex;
+        if (const auto *copy = SoleUser(results->second.front()); copy && copy->operation == LiftedOperation::MOVE)
+            landed = copy->operands[0].value.reg;
+    }
+    return landed < reg && !HeldPast(reg, &call);
 }
 
 // whether the call, rebuilt from its inlined body, that `reader` passes `reg` to leaves its result there
@@ -526,8 +541,8 @@ bool ASTLifter::FillsFrameOf(const LiftedInstruction &reader, int32_t reg) const
     }
 }
 
-// whether a value and all it merges with are only ever read as such a slot or by a store that gives it up, tests on the way
-// aside: `f(a or b)`. Where the locals are recorded, whether none of them holds it at any of its reads.
+// whether a value and all it merges with are only ever read as such a slot or by a store that gives it up, tests and the fields of a
+// table on the way aside: `f(a or b)`. Where the locals are recorded, whether none of them holds it at any of its reads.
 bool ASTLifter::IsTemporary(const SSARef &value) {
     if (m_frameValuesOf != m_currentFunction) {
         m_frameValues.clear();
@@ -554,10 +569,10 @@ bool ASTLifter::IsTemporary(const SSARef &value) {
         const SSARef at = pending.back();
         pending.pop_back();
         other = SharesCell(at);
-        if (const auto *merge = m_currentFunction->GetDefinition({LiftedOperandType::Register, {at.regIndex}, at.version});
-            merge && merge->operation == LiftedOperation::PHI)
-            for (size_t input = 1; input < merge->operands.size(); ++input)
-                if (const auto &from = merge->operands[input]; from.type == LiftedOperandType::Register)
+        const auto *made = m_currentFunction->GetDefinition({LiftedOperandType::Register, {at.regIndex}, at.version});
+        if (made && made->operation == LiftedOperation::PHI)
+            for (size_t input = 1; input < made->operands.size(); ++input)
+                if (const auto &from = made->operands[input]; from.type == LiftedOperandType::Register)
                     if (const SSARef merged{static_cast<uint8_t>(from.value.reg), from.ssaVersion}; seen.insert(merged).second)
                         pending.push_back(merged);
         const auto readers = m_currentFunction->users.find(at);
@@ -568,6 +583,12 @@ bool ASTLifter::IsTemporary(const SSARef &value) {
                 const SSARef merge{static_cast<uint8_t>(reader->operands[0].value.reg), reader->operands[0].ssaVersion};
                 if (m_livePhis.contains(reader) && seen.insert(merge).second)
                     pending.push_back(merge);
+            } else if (
+                !recorded && made && BuildsTable(*made) && IsTableStore(*reader) && SameRegisterValue(StoredTable(*reader), made->operands[0]) &&
+                (reader->operation == LiftedOperation::SETLIST || !SameRegisterValue(reader->operands[0], made->operands[0]))
+            ) {
+                // a constructor's own field
+                continue;
             } else if (
                 recorded ? !held(*reader)
                          : FillsFrameOf(*reader, value.regIndex) ||
@@ -799,8 +820,10 @@ bool ASTLifter::NamedInBranch(uint8_t reg, uint32_t header) {
     // a step of the test's own expression ends up in it, any other of its block is written ahead of it
     const auto *last = m_currentFunction->basicBlocks[header].lpTail;
     const auto tested = [&](const LiftedInstruction *step) {
-        for (const LiftedInstruction *next; step < last && ShouldInline(step) && !step->operands.empty(); step = next) {
-            next = SoleUser({static_cast<uint8_t>(step->operands[0].value.reg), step->operands[0].ssaVersion});
+        for (const LiftedInstruction *next; step < last && ShouldInline(step); step = next) {
+            // a call's first operand is its callee, not what it gives
+            const auto made = m_defsByInstruction.find(step);
+            next = made != m_defsByInstruction.end() && !made->second.empty() ? SoleUser(made->second.front()) : nullptr;
             if (!next || next <= step)
                 return true;
         }
@@ -1056,10 +1079,6 @@ bool ASTLifter::AssignsCapturedOrphan(const LiftedInstruction &inst) {
                 m_capturedVariables->insert(VariableOf(value));
     }
     return m_capturedVariables->contains(VariableOf({inst.operands[0].value.reg, inst.operands[0].ssaVersion}));
-}
-
-static bool SameRegisterValue(const LiftedOperand &a, const LiftedOperand &b) {
-    return a.type == LiftedOperandType::Register && b.type == LiftedOperandType::Register && a.value.reg == b.value.reg && a.ssaVersion == b.ssaVersion;
 }
 
 // Does `load` read the location `store` writes?
@@ -1596,8 +1615,7 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             user && user->operation != LiftedOperation::PHI &&
             (user->operation != LiftedOperation::MOVE ||
              (deserialized->locvars.empty() &&
-              (rebuiltCopy(user) ? landsResult(user) && !bindsWrittenParameter(user) && !ReplacedByRebuiltCall(*user, ownDef.regIndex)
-                                 : !knownInlined(user)))) &&
+              (rebuiltCopy(user) ? landsResult(user) && !bindsWrittenParameter(user) && !FreedByRebuiltCall(*user, ownDef.regIndex) : !knownInlined(user)))) &&
             !user->operands.empty() && user->operands[0].type == LiftedOperandType::Register && SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write &&
             user->operands[0].value.reg > inst->operands[0].value.reg && !RebuiltResultFeedsLowerCall(inst, false)) {
             ExplainKeep(inst, "its consumer writes above its register", user);

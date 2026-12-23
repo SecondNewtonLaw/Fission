@@ -544,6 +544,95 @@ TEST_CASE("A list does not name a table made after it", "[Decompiler][Tables]") 
     CHECK_FALSE(result.debugNotes.contains("set aside"));
 }
 
+static std::string Output(const std::string &source, int optimization, int debug) {
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(
+        source, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops, {optimization, debug}
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    return result.decompilationOutput;
+}
+
+TEST_CASE("A chosen value is one expression wherever it stands", "[Decompiler][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string value = GENERATE(
+        "c and f(1) or d and \"w\" or f(2)", "c and p.q or d and \"w\" or a:m()", "c and f(1) or p.v and f(2) or d and \"u\" or f(3)",
+        "c == 1 or n > 1 and (d and p.m or {}) or c and f(n) or 5", "d and ((c or n > 2) and (n > 2 and `<{n}>` or \"w\") or f(1))",
+        "not c or c == 1 and (p.z and 5 or p.q) or `{n}`", "f(n) and (#t == 0 or \"x\" .. n) or d and (not c and \"w\" or p.q) or a:m()"
+    );
+    const std::string place = GENERATE("print({ x = @, y = 1 })", "t.x = @", "print(@, 1)", "for i = 1, n do\nt[i] = @\nend", "print({ f({}), @, f(4) })");
+    const auto [optimization, debug] = GENERATE(std::pair{2, 0}, std::pair{1, 1});
+    const std::string source = "return function(n, c, d, t, a, p, f)\n" + std::string(place).replace(place.find('@'), 1, value) + "\nend\n";
+    const auto output = Output(source, optimization, debug);
+    INFO(source << "\n" << output);
+    CHECK_FALSE(std::regex_search(output, std::regex(R"(\b(if|local|const)\b)")));
+}
+
+TEST_CASE("Statements choosing a local's value stay statements", "[Decompiler][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string body = GENERATE(
+        "local y\nif c then\ny = f(1)\nend\nif not y then\nif d then\ny = \"k\"\nelse\ny = f(2)\nend\nend\nprint(y, y)",
+        "local y = f(1)\nif not y then\nif d then\ny = f(3)\nelse\ny = f(2)\nend\nprint(1)\nend\nprint(y, y)"
+    );
+    const auto output = Output("return function(c, d, f)\n" + body + "\nend\n", 2, GENERATE(0, 1));
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(if not \w+ then)")));
+}
+
+TEST_CASE("What a rebuilt call is given stands in it unless a local held it", "[Decompiler][Inlining]") {
+    fuzz::EnableLuauFlags();
+    const auto [code, expected] = GENERATE(table<std::string, std::string>({
+        {"return { at(p, V.new(a, 0, b)), at(p, V.new(a, 1, b)), 1 }", R"(return \{\s*\w+\(p, V\.new\(a, 0, b\)\),\s*\w+\(p, V\.new\(a, 1, b\)\),\s*1,?\s*\})"},
+        {"f(at(p.q, V.new(a, 0, b)), 1)", R"(\nf\(\w+\(p\.q, V\.new\(a, 0, b\)\), 1\))"},
+        {"local x = at(p, g(b))\nreturn { x.y }", R"((const|local) \w+ = \w+\(p, g\(b\)\))"},
+        {"local c = g(p)\nlocal x = at(c, g(b))\nreturn { x.y }", R"((const|local) (\w+) = g\(p\)\s+(const|local) \w+ = \w+\(\2, g\(b\)\))"},
+        {"local c = g(p)\nlocal d = g(b)\nlocal x = at(c, d)\nreturn { x.y }",
+         R"((const|local) (\w+) = g\(p\)\s+(const|local) (\w+) = g\(b\)\s+(const|local) \w+ = \w+\(\2, \4\))"},
+    }));
+    const auto output = Output("local at = function(p, v)\nreturn p.cf:World(v)\nend\n" + code, 2, 0);
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(expected)));
+}
+
+TEST_CASE("A list of calls reads as written whatever its items choose", "[Decompiler][Tables]") {
+    fuzz::EnableLuauFlags();
+    const std::string code = GENERATE(
+        "local d = { u.r({ u.g({ c = q and \"p\" or o and \"e\" or \"s\" }), u.l({ t = k.t or tr(\"x\") }) }), u.l({ c = o and oc or \"v\" }) }\nreturn d",
+        "g(k.b({ v = ed and 1 or w() }))\nf(1, ed and 2 or w())",
+        "local c = {}\ntable.insert(c, k.b({ v = \"p\", t = ed and tr(\"a\") or tr(\"b\") }))\n"
+        "return { k.l({ t = ed and tr(\"c\") or tr(\"d\"), w = 1 }), k.r({ g = 1 }, c) }",
+        "local c = { k.l({}), k.r({ g = 1 }, { k.t({ x = q, e = not q and m() == \"s\", on = function() f(q) end }), k.l({ t = 1 }) }) }\n"
+        "for i, fan in ipairs(fans) do\nlocal n = fan.index or i - 1\ntable.insert(c, h(n, n))\nend\nreturn c"
+    );
+    const auto output = Output(code, 2, GENERATE(0, 1));
+    INFO(output);
+    CHECK_FALSE(std::regex_search(output, std::regex(R"(table\.pack|table\.move|= nil|\bif\b|\] = )")));
+}
+
+TEST_CASE("A counting loop that ends an arm is a counting loop", "[Decompiler][Loops]") {
+    fuzz::EnableLuauFlags();
+    const std::string body = GENERATE(
+        "if t.on then\nfor i = 1, n do\ng(n)\nend\nelse\ns.last = n\nend", "if t.on then\nfor i = n, 1, -1 do\ng(i)\nend\nelseif t.b then\ng(1)\nend",
+        "if t.a then\ng(2)\nelse\nfor i = 1, n do\nif t[i] then\ng(i)\nend\nend\nend"
+    );
+    const auto output = Output("return function(t, n, g)\n" + body + "\nend\n", GENERATE(1, 2), GENERATE(0, 1));
+    INFO(output);
+    CHECK(output.contains("for i = "));
+    CHECK_FALSE(output.contains("repeat"));
+}
+
+TEST_CASE("A store nobody reads goes to the variable that is there", "[Decompiler][Naming]") {
+    fuzz::EnableLuauFlags();
+    const std::string head = "return function(list, by)\nlocal at = 1\nlocal best = g(list[1], by)\n";
+    const int debug = GENERATE(0, 1);
+    const auto once = Output(head + "local d = g(list[2], by)\nif d > best then\nbest = d\nat = 2\nend\nreturn list[at]\nend\n", 2, debug);
+    INFO(once);
+    CHECK_FALSE(std::regex_search(once, std::regex(R"(then\s+(const|local))")));
+    const auto unrolled = Output(head + "for i = 2, 3 do\nlocal d = g(list[i], by)\nif d > best then\nbest = d\nat = i\nend\nend\nreturn list[at]\nend\n", 2, 1);
+    INFO(unrolled);
+    CHECK(unrolled.contains("for i = 2, 3 do"));
+}
+
 TEST_CASE("The value an inlined search ends with needs no flag", "[Decompiler][Inlining]") {
     fuzz::EnableLuauFlags();
     Decompiler decompiler;
@@ -556,4 +645,47 @@ TEST_CASE("The value an inlined search ends with needs no flag", "[Decompiler][I
     INFO(result.decompilationOutput);
     CHECK_FALSE(result.decompilationOutput.contains("__fission"));
     CHECK(std::regex_search(result.decompilationOutput, std::regex(R"(local (\w+)(: boolean)? = true\s+for [^\n]+\s+if [^\n]+\s+\1 = false\s+break\s+end\s+end)")));
+}
+
+TEST_CASE("A search left early inside guards is no loop around them", "[Decompiler][Behaviour][Loops]") {
+    const std::string pairs = R"LUA(local function mark(node, find, out)
+    out[1] = "start"
+    if node ~= nil and node.parent ~= nil then
+        local body = find(node)
+        if body ~= nil and body.parent ~= nil then
+            for _, kid in body.kids do
+                if kid.lit then
+                    out[2] = kid.name
+                    break
+                end
+            end
+        end
+    end
+    out[3] = "end"
+end
+return mark)LUA";
+    const std::string counted = R"LUA(local function hole(list, limitOf, out)
+    if list and list.on then
+        local limit = limitOf(list)
+        if limit and limit > 0 then
+            local at = 0
+            while at < limit do
+                at += 1
+                if list[at] == nil then
+                    out.hole = at
+                    break
+                end
+            end
+        end
+    end
+    out.over = true
+end
+return hole)LUA";
+    for (const std::string &source : {pairs, counted})
+        for (const int optimization : {1, 2})
+            for (const int debug : {0, 1}) {
+                const std::string output = Output(source, optimization, debug);
+                INFO(output);
+                CHECK(output.find("repeat") == std::string::npos);
+            }
 }

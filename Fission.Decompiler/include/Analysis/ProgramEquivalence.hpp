@@ -68,6 +68,9 @@ inline bool SameInstruction(const LiftedInstruction &a, const LiftedInstruction 
     for (size_t index = 0; index < a.operands.size(); ++index) {
         if (jump && index == jump->first)
             continue;
+        // whether a return is written or the end of the function changes nothing that runs
+        if (a.operation == LiftedOperation::RETURN && index == 2)
+            continue;
         // JUMPXEQK negates through its NOT flag
         if (inverted && a.operation == LiftedOperation::JUMPXEQK && index == 3) {
             if (a.operands[3].type != LiftedOperandType::ImmediateBool || b.operands[3].type != LiftedOperandType::ImmediateBool ||

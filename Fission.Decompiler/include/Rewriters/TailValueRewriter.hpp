@@ -138,6 +138,35 @@ class TailValueRewriter : public ScopedRewriter {
         return true;
     }
 
+    // Folds all that gives the proven temporary declared at `at` its value into the declaration: no statement of the source did.
+    bool FoldTemporary(std::vector<std::shared_ptr<Statement>> &statements, const size_t at) {
+        auto *declaration = NodeAs<VariableDeclarationNode>(statements[at]);
+        const auto *name = declaration ? NodeAs<IdentifierExpressionNode>(declaration->identifier) : nullptr;
+        if (!name || !name->identifier || !name->identifier->bTemporary || declaration->bExported || !declaration->extraIdentifiers.empty())
+            return false;
+        size_t end = at + 1;
+        const auto gives = [&](const std::shared_ptr<Statement> &statement) {
+            const auto store = AsVariableStore(statement);
+            return NodeAs<IfStatementNode>(statement) ? DeclarationHoister::Mentions(statement, name->identifier->name)
+                                                      : store && !store->declares && SameVariable(store->target, declaration->identifier);
+        };
+        bool branches = false;
+        for (; end < statements.size() && gives(statements[end]); ++end)
+            branches = branches || NodeAs<IfStatementNode>(statements[end]);
+        if (!branches || end == statements.size())
+            return false;
+        Walk walk;
+        walk.variable = declaration->identifier;
+        walk.results = true;
+        walk.ending = Code{std::span{statements}.subspan(end), nullptr, walk.variable};
+        const auto found = Follow(walk, Code{std::span{statements}.subspan(at + 1), nullptr, walk.variable}, declaration->value, Truth::Unknown, 0);
+        if (!found || !Unshared(found->value, NextVisitStamp()) || DeclarationHoister::ExpressionMentions(found->value, name->identifier->name))
+            return false;
+        declaration->value = found->value;
+        statements.erase(statements.begin() + static_cast<std::ptrdiff_t>(at) + 1, statements.begin() + static_cast<std::ptrdiff_t>(end));
+        return true;
+    }
+
     // Rendered text is only an equality key. Forget it whenever a statement changed.
     void ForgetText() { m_rendered.clear(); }
 
@@ -370,14 +399,24 @@ class TailValueRewriter : public ScopedRewriter {
         return run.front();
     }
 
-    // `if condition then yes else no` as `and` and `or` alone, where the arms share what makes that exact; null elsewhere
+    // `if condition then yes else no` as `and` and `or` alone, where the arms share what makes that exact or one is what the test left; null
+    // elsewhere
     static std::shared_ptr<Expression>
     Merged(const std::shared_ptr<Expression> &condition, const std::shared_ptr<Expression> &yes, const std::shared_ptr<Expression> &no) {
         if (const auto operand = Conditions::NotOperand(condition))
             if (auto merged = Merged(operand, no, yes))
                 return merged;
-        auto merged = Conditions::Simplify(MakeShared<IfExpressionNode>(condition, yes, no));
-        return NodeAs<IfExpressionNode>(merged) ? nullptr : merged;
+        if (auto merged = Conditions::Simplify(MakeShared<IfExpressionNode>(condition, yes, no)); !NodeAs<IfExpressionNode>(merged))
+            return merged;
+        const auto taken = AsLiteral<BooleanLiteralNode>(yes), otherwise = AsLiteral<BooleanLiteralNode>(no);
+        if ((!taken && !otherwise) || !Conditions::IsBoolean(condition))
+            return nullptr;
+        const bool left = taken ? taken->value : !otherwise->value;
+        if (!left && Conditions::NotOperand(condition))
+            return nullptr;
+        return MakeShared<BinaryExpressionNode>(
+            (taken ? taken : otherwise)->value ? "or" : "and", left ? condition : Conditions::Negated(condition), taken ? no : yes
+        );
     }
 
     bool IsTruthy(const std::shared_ptr<Expression> &expression) {
@@ -401,6 +440,13 @@ class TailValueRewriter : public ScopedRewriter {
         }
         if (IsTruthy(yes))
             return MakeShared<BinaryExpressionNode>("or", MakeShared<BinaryExpressionNode>("and", condition, yes), no);
+        // `not c and no or a or b`: another arm can go on to share that `b`
+        if (Conditions::AsLogical(yes, "or") && IsTruthy(no)) {
+            std::vector<std::shared_ptr<Expression>> terms;
+            Conditions::OrTerms(yes, terms);
+            terms.insert(terms.begin(), MakeShared<BinaryExpressionNode>("and", Conditions::Negated(condition), no));
+            return Conditions::OrChain(terms);
+        }
         walk.chooses = true;
         return MakeShared<IfExpressionNode>(condition, yes, no);
     }
@@ -493,12 +539,16 @@ class TailValueRewriter : public ScopedRewriter {
                 return merged ? std::optional{Reached{Chain(terms, merged)}} : std::nullopt;
             }
 
-            if (branch && !held) {
+            // a value whose test is over is out of the way once every arm stores another; a constant is what an arm storing none leaves
+            const auto preset = held && truth == Truth::Unknown ? AsLiteral<BooleanLiteralNode>(held) : nullptr;
+            if (branch && (!held || preset || truth != Truth::Unknown)) {
                 if (DeclarationHoister::ExpressionMentions(branch->condition, *LocalName(code.variable)))
                     return std::nullopt;
-                const auto yes = Follow(walk, arm(branch->thenBranch), nullptr, Truth::Unknown, depth + 1);
-                const auto no = yes ? Follow(walk, arm(branch->elseBranch), nullptr, Truth::Unknown, depth + 1) : std::nullopt;
-                return no ? std::optional{Reached{Choose(walk, branch->condition, yes->value, no->value)}} : std::nullopt;
+                const auto left = preset ? held : nullptr;
+                const auto known = !preset ? Truth::Unknown : preset->value ? Truth::Truthy : Truth::Falsy;
+                const auto yes = Follow(walk, arm(branch->thenBranch), left, known, depth + 1);
+                const auto no = yes ? Follow(walk, arm(branch->elseBranch), left, known, depth + 1) : std::nullopt;
+                return no ? std::optional{Reached{Chain(terms, Choose(walk, branch->condition, yes->value, no->value))}} : std::nullopt;
             }
 
             // the last operand of `a and b`, folded into the `return` itself

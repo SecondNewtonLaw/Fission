@@ -31,8 +31,8 @@ class ShortCircuitFolder : public Fission::TailValueRewriter {
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         ForgetText();
         for (size_t i = 0; i < stmts.size();)
-            if (TryFoldSharedTailIf(stmts[i]) || TryFoldFallback(stmts, i) || FoldTail(stmts, i, TailFold::Results) || TryFoldGuardedValue(stmts, i) ||
-                TryFoldPresetBoolean(stmts, i))
+            if (FoldTemporary(stmts, i) || TryFoldSharedTailIf(stmts[i]) || TryFoldFallback(stmts, i) || FoldTail(stmts, i, TailFold::Results) ||
+                TryFoldGuardedValue(stmts, i) || TryFoldPresetBoolean(stmts, i))
                 ForgetText();
             else
                 ++i;

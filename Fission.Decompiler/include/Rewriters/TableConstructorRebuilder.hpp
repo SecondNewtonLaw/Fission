@@ -428,10 +428,13 @@ class TableConstructorRebuilder : public ASTRewriter {
         for (const auto &temporary : waiting)
             if (temporary.first < end) {
                 left = true;
-                if (!std::exchange(NameAt(stmts[temporary.first])->bTemporary, true))
+                auto &name = *NameAt(stmts[temporary.first]);
+                if (!name.bTemporary || name.bHeldRegister || name.bCopiedMerge)
                     m_named = true;
                 else
                     early.push_back(temporary.first);
+                name.bTemporary = true;
+                name.bHeldRegister = name.bCopiedMerge = false;
             }
         if (!end || left)
             return false;

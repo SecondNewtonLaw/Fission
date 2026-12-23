@@ -129,8 +129,8 @@ class IfExpressionFolder {
     }
 
     // If `ifStmt` is a pure diamond that assigns a single target in every arm (the else arm may be a
-    // nested diamond -> `elseif`), the target and the folded value.
-    static std::optional<Store> AsChoice(const std::shared_ptr<Statement> &statement) {
+    // nested diamond -> `elseif`), the target and the folded value. `nested`: the then arm may be one too
+    static std::optional<Store> AsChoice(const std::shared_ptr<Statement> &statement, const bool nested) {
         const auto *branch = NodeAs<IfStatementNode>(statement);
         if (!branch || !branch->condition || !branch->thenBranch || !branch->elseBranch)
             return std::nullopt;
@@ -150,8 +150,10 @@ class IfExpressionFolder {
             const auto shared = Fission::MakeShared<BinaryExpressionNode>("or", first->value, either->right);
             return Store{first->target, choose(branch->condition, shared, fallback->value)};
         }
-        const auto taken = AsStore(OnlyStmt(branch->thenBranch));
-        const auto chosen = !taken ? std::nullopt : fallback ? fallback : AsChoice(otherwise);
+        const auto first = OnlyStmt(branch->thenBranch);
+        const auto stored = AsStore(first);
+        const auto taken = stored || !nested ? stored : AsChoice(first, true);
+        const auto chosen = !taken ? std::nullopt : fallback ? fallback : AsChoice(otherwise, nested);
         if (!chosen || !Fission::Conditions::SameOperand(taken->target, chosen->target))
             return std::nullopt;
         if (const auto operand = Fission::Conditions::NotOperand(branch->condition); operand && !NodeAs<IfExpressionNode>(chosen->value))
@@ -299,15 +301,15 @@ class IfExpressionFolder {
             auto ifStmt = NodeCast<IfStatementNode>(stmts[i]);
             if (!ifStmt)
                 continue;
-            const auto choice = AsChoice(ifStmt);
+            // Merge with an immediately-preceding bare `local <name>` -> `local <name> = <ifexpr>`.
+            const auto decl = i > 0 ? NodeCast<VariableDeclarationNode>(stmts[i - 1]) : nullptr;
+            const bool empty = decl && !decl->value && !decl->bExported && decl->extraIdentifiers.empty();
+            // a source `local` ahead of its arms loads nil; without that load they are one expression, however deep they nest
+            const auto choice = AsChoice(ifStmt, empty && decl->declRegister < 0);
             if (!choice)
                 continue;
             const auto value = Fission::Conditions::Simplify(choice->value);
-
-            // Merge with an immediately-preceding bare `local <name>` -> `local <name> = <ifexpr>`.
-            const auto decl = i > 0 ? NodeCast<VariableDeclarationNode>(stmts[i - 1]) : nullptr;
-            const bool bare = decl && !decl->value && !decl->bExported && decl->extraIdentifiers.empty() &&
-                              Fission::Conditions::SameOperand(decl->identifier, choice->target);
+            const bool bare = empty && Fission::Conditions::SameOperand(decl->identifier, choice->target);
             const auto *name = bare ? NodeAs<IdentifierExpressionNode>(decl->identifier) : nullptr;
             const bool held = name && name->identifier->bHeldRegister && AssignsArms(ifStmt);
             if (name && !held) {

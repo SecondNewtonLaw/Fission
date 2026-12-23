@@ -34,6 +34,31 @@ print(kind({ a = 1 }))
 print(kind({}))
 print(kind({ [0] = 1 }))
 print(every({ 1, 2, 3 }, 5), every({ 1, 9, 3 }, 5), every({}, 1))
+--@ chains-in-every-place
+local seen = {}
+local function f(v)
+    seen[#seen + 1] = tostring(v)
+    return if v == 1 then nil elseif v == 2 then false else v
+end
+local a = { m = function(_, v) seen[#seen + 1] = "m" return v end }
+local function chain(c, d, n)
+    local x = c and f(n) or d and "word" or f(3)
+    local y = { v = c and f(n) or d and f(2) or n > 1 and "big" or a:m(n), w = 1 }
+    print(c and (f(n) and "yes" or 5) or f(4), n)
+    y.z = c == 1 or n > 1 and (d and f(n) or {}) or d and f(3) or 5
+    y.u = d and ((c or n > 2) and (n > 2 and `<{n}>` or "w") or f(1))
+    local list = { c and (d and (n > 1 and a:m(6) or "e") or f(n)), (f(7)) }
+    print(x, y.v, type(y.z) == "table" or y.z, y.u, list[1], list[2])
+    return not c or d and (n > 1 and 5 or f(8)) or `{n}`
+end
+for _, c in { 1, false } do
+    for _, d in { true, false } do
+        for n = 1, 3 do
+            print(chain(c, d, n), table.concat(seen, " "))
+            table.clear(seen)
+        end
+    end
+end
 --@ checks-against-constants
 local function expect(actual, expected, what)
     if actual ~= expected then
@@ -54,6 +79,33 @@ expect(step(), false, "fifth")
 expect(step(), nil, "sixth")
 expect(at, 6, "count")
 expect(source[1], source[2], "items")
+--@ helper-arguments-in-place
+local log = {}
+local function note(v)
+    log[#log + 1] = v
+    return v
+end
+local base = setmetatable({}, {
+    __index = function(_, k)
+        note("." .. k)
+        return { at = function(_, v) return k .. ":" .. tostring(v) end }
+    end,
+})
+local place = function(from, v)
+    return from.frame:at(v)
+end
+local function all(b)
+    local kept = note(b)
+    local first = { place(base, note(1)), place(base, note(b or 2)), 3 }
+    local one = place(base, note(4))
+    print(place(base, math.max(note(5), 1)), kept)
+    local own = note(6)
+    local held = place(base, note(own))
+    print(first[1], first[2], one, own, held)
+end
+all(7)
+all(nil)
+print(table.concat(log, " ", 1, 4), #log)
 --@ helper-text-in-lists-of-functions
 local calls = {}
 local function outer(get, list)
@@ -206,6 +258,59 @@ for _, p in { { Corner = 1, Stroke = 2, Mode = "m", Pad = 3, y = 1, c = 4 }, { M
     print(list[1](), list[3]())
 end
 print(table.concat(seen, ","))
+--@ lists-of-calls-with-choices
+local kit = {}
+for _, name in { "row", "icon", "label", "toggle", "button" } do
+    kit[name] = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do
+            local v = select(i, ...)
+            if type(v) == "table" then
+                local keys = {}
+                for k, x in v do
+                    keys[#keys + 1] = tostring(k) .. "=" .. (if type(x) == "function" then "fn" else tostring(x))
+                end
+                table.sort(keys)
+                v = table.concat(keys, ",")
+            end
+            parts[i] = tostring(v)
+        end
+        return name .. "(" .. table.concat(parts, ";") .. ")"
+    end
+end
+local function tr(id, extra)
+    return "tr:" .. id .. (extra and extra.n or "")
+end
+local function build(on, late, title, fans)
+    local head = {
+        kit.row({ gap = 8 }, {
+            kit.icon({ name = on and "play" or "check", color = on and "a" or late and "b" or "c", size = 18 }),
+            kit.label({ text = title or tr("untitled"), size = 16 }),
+        }),
+        kit.label({ text = "* " .. tr("due"), color = late and "red" or "grey" }),
+    }
+    table.insert(head, kit.button({ kind = "p", text = late and tr("save") or tr("add") }))
+    local body = {
+        kit.label({ text = late and tr("edit") or tr("new"), w = 1 }),
+        kit.row({ gap = 1 }, {
+            kit.toggle({ on = on, enabled = not late and tr("x") == "tr:x", change = function() return on end }),
+            kit.label({ text = 1 }),
+        }),
+    }
+    if on then
+        print(#body, body[1])
+    else
+        for i, fan in ipairs(fans or {}) do
+            local n = fan.index or i - 1
+            table.insert(body, kit.label({ text = tr("fan", { n = tostring(n + 1) }), n = n }))
+        end
+    end
+    print(table.concat(head, "|"))
+    print(table.concat(body, "|"))
+end
+build(true, false, nil, nil)
+build(false, true, "t", { { index = 4 }, {} })
+build(false, false, nil, { {} })
 --@ lists-of-tables-with-functions
 local calls = {}
 local ui = setmetatable({}, {
