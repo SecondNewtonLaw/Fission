@@ -4508,7 +4508,9 @@ static std::optional<Recovery> RecoverRegion(
             size_t exit = a + 1;
             while (exit < m && (calleeBody[exit]->operation == LiftedOperation::LOAD || calleeBody[exit]->operation == LiftedOperation::MOVE))
                 ++exit;
-            if (NegatedTest(calleeOperation) != bodyOperation || exit >= m || calleeBody[exit]->operation != LiftedOperation::RETURN ||
+            const bool constant = bodyOperation == LiftedOperation::JUMPXEQK && InlinesAs(calleeOperation, bodyOperation) && body[b]->operands.size() > 3 &&
+                                  body[b]->operands[3].value.imm.b != (calleeOperation == LiftedOperation::JUMPIFNOTEQ);
+            if ((!constant && NegatedTest(calleeOperation) != bodyOperation) || exit >= m || calleeBody[exit]->operation != LiftedOperation::RETURN ||
                 JumpTarget(*body[b]) != hi + 1)
                 return false;
             const auto target = JumpTarget(*calleeBody[a]);
@@ -4517,7 +4519,7 @@ static std::optional<Recovery> RecoverRegion(
         if (!(InlinesAs(calleeOperation, bodyOperation) || guardReturn()) || AlignedOperands(*calleeBody[a]) != AlignedOperands(*body[b]))
             return false;
         if (calleeOperation != bodyOperation && bodyOperation == LiftedOperation::JUMPXEQK &&
-            (body[b]->operands.size() < 4 || body[b]->operands[3].value.imm.b != (calleeOperation == LiftedOperation::JUMPIFNOTEQ)))
+            (body[b]->operands.size() < 4 || body[b]->operands[3].value.imm.b != (calleeOperation == LiftedOperation::JUMPIFNOTEQ)) && !guardReturn())
             return false;
         // `% 9973` inlined stays `% 9973`, as an operand or loaded for it; the caller's own `% 256` after the body is not the callee's op
         for (size_t index = 0; index < calleeBody[a]->operands.size(); ++index)
@@ -5610,11 +5612,16 @@ struct AlignmentSite {
 
 // the operations an inlined body can open with: its first operations can fold away under constant arguments, so any of its first three
 static void ForEachOpening(const RecoveryState::Candidate &candidate, const std::function<void(LiftedOperation)> &visit) {
-    for (const auto *instruction : candidate.body | std::views::take(3))
-        for (const auto operation : {instruction->operation, LiftedOperation::MOVE, LiftedOperation::GETTABLEN, LiftedOperation::GETTABLEKS,
-                                     LiftedOperation::SETTABLEN, LiftedOperation::SETTABLEKS})
+    for (const auto *instruction : candidate.body | std::views::take(3)) {
+        for (const auto operation :
+             {instruction->operation, LiftedOperation::MOVE, LiftedOperation::GETTABLEN, LiftedOperation::GETTABLEKS, LiftedOperation::SETTABLEN,
+              LiftedOperation::SETTABLEKS, LiftedOperation::JUMPXEQK, LiftedOperation::DUPCLOSURE})
             if (InlinesAs(instruction->operation, operation))
                 visit(operation);
+        // `if c then return end` inlined jumps out of the body on `c`
+        if (const auto negated = NegatedTest(BaseOperation(instruction->operation)))
+            visit(*negated);
+    }
 }
 
 // Without line info no instruction names its callee: a body is found by aligning each dead callee in scope against the code at

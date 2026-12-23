@@ -413,3 +413,74 @@ TEST_CASE("Results of a call in registers a loop freed are new locals", "[Decomp
     INFO(result.decompilationOutput);
     CHECK(std::regex_search(result.decompilationOutput, std::regex(R"(\n(local|const) \w+[^\n]*, \w+[^\n]* = pair\(s\))")));
 }
+
+TEST_CASE("Loops left early and lists of chosen values read back as written", "[Decompiler][Behaviour]") {
+    fuzz::EnableLuauFlags();
+    const auto optimization = GENERATE(1, 2);
+    const std::string code = GENERATE(
+        "local function kind(t)\n    local ok = true\n    local n = 0\n    for k in pairs(t) do\n        n += 1\n"
+        "        if type(k) ~= \"number\" or k < 1 then\n            ok = false\n            break\n        end\n    end\n"
+        "    if ok then\n        return \"list\", n\n    end\n    return \"map\"\nend\nreturn kind\n",
+        "return function(t, limit)\n    local fine = true\n    for i, v in t do\n        if v == nil then\n"
+        "            fine = false\n            break\n        end\n        if limit < v then\n            see(i)\n"
+        "            fine = false\n            break\n        end\n    end\n    if fine then\n        see(t)\n    else\n"
+        "        see(limit)\n    end\nend\n",
+        "return function(t, key)\n    local at\n    local found = false\n    for i, v in t do\n        if v == key then\n"
+        "            at = i\n            found = true\n            break\n        end\n    end\n    if not found then\n"
+        "        at = -1\n    end\n    see(at)\nend\n",
+        "return function(t, stop)\n    for i, v in t do\n        see(i)\n        if v == stop and i > 1 then\n"
+        "            see(v)\n            note(i, v)\n            break\n        end\n    end\n    see(t)\nend\n",
+        "return function(t, ready)\n    while ready() do\n        if t.a or t.b then\n            see(t)\n            break\n"
+        "        end\n    end\n    see(ready)\nend\n",
+        "return function(t)\n    for i = 1, #t do\n        if t[i] == nil or t[i].x then\n            continue\n        end\n"
+        "        see(t[i])\n        break\n    end\n    see(t)\nend\n",
+        "return function(p, wrap, make)\n    const list = {\n        wrap(p.a, 1),\n"
+        "        p.Stroke and make(\"s\")({ Mode = p.Mode, Color = wrap(p.Stroke, p.Time) }),\n        wrap(p.b, 2),\n    }\n"
+        "    return list, make(\"f\", list)\nend\n",
+        "return function(player, tr)\n    const rows = {\n"
+        "        ui.button({ glyph = \"prev\", enabled = player.prev ~= false }),\n        ui.button({\n"
+        "            glyph = player.on and \"pause\" or \"play\",\n"
+        "            tip = player.on and tr(\"pause\") or tr(\"play\"),\n            onClick = function()\n"
+        "                send(\"toggle\")\n            end,\n        }),\n        ui.button({ glyph = \"next\" }),\n    }\n"
+        "    return ui.row({ gap = 4 }, rows)\nend\n",
+        "return function(f, g)\n    const list = { f(), (g()) }\n    const rest = table.pack(f(1))\n"
+        "    table.move(rest, 1, rest.n, 3, list)\n    return list\nend\n",
+        "const M = { on = nil }\nfunction M.start()\n    M.on = true\nend\nreturn M\n"
+    );
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(
+        code, DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops, {optimization, 2}
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    CHECK(std::regex_replace(result.decompilationOutput, std::regex("\\n+"), "\n") == code);
+}
+
+TEST_CASE("Without line info a helper given constants is still a call", "[Decompiler][Inlining]") {
+    fuzz::EnableLuauFlags();
+    const auto [body, calls] = GENERATE(table<std::string, std::string>({
+        {"if a ~= b then\nerror(`{w}: wanted {b}, not {a}`, 2)\nend", "check(f(1), \"a\", \"x\")\ncheck(f(2), 11, \"y\")\ncheck(f(3), nil, \"z\")\n"},
+        {"if a == b then\nreturn\nend\nfail(w, a)", "check(f(1), true, \"x\")\ncheck(f(2), \"b\", g)\ncheck(f(3), g, \"z\")\n"},
+    }));
+    const std::string code = "local function check(a, b, w)\n" + body + "\nend\n" + calls + "done()\n";
+    INFO(code);
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(code, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline, {2, 0});
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    const std::regex call(R"(\n(anon_\w+)\(f\(\d\), )");
+    CHECK(std::distance(std::sregex_iterator(result.decompilationOutput.begin(), result.decompilationOutput.end(), call), {}) == 3);
+}
+
+TEST_CASE("The value an inlined search ends with needs no flag", "[Decompiler][Inlining]") {
+    fuzz::EnableLuauFlags();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(
+        "local function free(ids)\nfor _, id in ids do\nif busy[id] then\nreturn false\nend\nend\nreturn true\nend\nfor _, v in items do\nif free(v) then\n"
+        "use(v)\nend\nnote(v)\nend\n",
+        DecompilerFlags::OmitFissionComments, {2, 0}
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK_FALSE(result.decompilationOutput.contains("__fission"));
+    CHECK(std::regex_search(result.decompilationOutput, std::regex(R"(local (\w+)(: boolean)? = true\s+for [^\n]+\s+if [^\n]+\s+\1 = false\s+break\s+end\s+end)")));
+}

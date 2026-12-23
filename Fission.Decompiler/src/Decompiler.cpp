@@ -466,6 +466,18 @@ static std::string FormatDecompilerOptions(DecompilerFlags flags) {
     return result;
 }
 
+static bool LeavesClosureUnread(const AnalyzedFunction &function) {
+    return std::ranges::any_of(
+               function.lpLiftedFunction->instructions,
+               [&](const LiftedInstruction &instruction) {
+                   return (instruction.operation == LiftedOperation::NEWCLOSURE || instruction.operation == LiftedOperation::DUPCLOSURE) &&
+                          !function.IsConsumedByPhi(instruction.operands[0]) &&
+                          function.UseCount({static_cast<uint8_t>(instruction.operands[0].value.reg), instruction.operands[0].ssaVersion}) == 0;
+               }
+           ) ||
+           std::ranges::any_of(function.innerFunctions, LeavesClosureUnread);
+}
+
 static void AddDecompilerOptionsToHeader(ASTFunction &ast, DecompilerFlags flags) {
     if (ast.statements.empty())
         return;
@@ -1620,6 +1632,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     m_debugNotes.Add(FissionDebugStage::Pipeline, "SSA recorded {} root definitions", controlFlowAnalyzedFunction.definitionMap.size());
 
     const auto irOptimizationStart = std::chrono::steady_clock::now();
+    astLifter.SetHoldsInlinedBodies(LeavesClosureUnread(controlFlowAnalyzedFunction));
     // Recover inlined call sites before any folding: the recovery matches the expanded body against the
     // line table, which constant propagation is free to rewrite.
     // A call recovered inside another inlined body joins that body's region, which the next round recovers.
@@ -1796,6 +1809,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     runRewriterExtensions(Fission::RewriterPhase::AfterNaming);
     // Fold branch assignments before scope blocks separate declarations from their diamonds.
     rewriteStage = "Value Folding";
+    timeRewriter("Early Exit Flag Folder", [&] { EarlyExitFlagFolder{}.Run(liftedAST.statements); });
     timeRewriter("If-Expression Folder", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
     // Value diamonds only become plain assignments after the if-expression fold, so the and-chain
     // terminal shape is complete here; dead-local elimination below then drops the emptied bindings.
@@ -1843,6 +1857,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // scope blocks split them apart.
     if (deserializedBytecode->lpMainFunction->flags & LPF_USES_EXPORT)
         ExportDeclarationRewriter::Run(liftedAST.statements);
+    // a constructor around a value folded since is whole now; a scope block would part it
+    timeRewriter("Nested Constructor Rebuilder 2", [&] { TableConstructorRebuilder{true}.Run(liftedAST.statements); });
     // Scope blocks run last against final statement lifetimes.
     rewriteStage = "Scoping";
     // optimized code reuses a register without a scope ending

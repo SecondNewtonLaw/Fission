@@ -28,10 +28,12 @@
 
 class TableConstructorRebuilder : public ASTRewriter {
   public:
-    // `temporaries`: only tables no local of the source need hold, those stored in a variable already there or read once when whole
+    // `temporaries`: besides what surely was a constructor, only tables no local of the source need hold, those stored in a variable
+    // already there or read once when whole
     explicit TableConstructorRebuilder(bool temporaries = false) : m_temporaries(temporaries) {}
 
-    [[nodiscard]] bool Changed() const { return !m_removed.empty(); }
+    // whether a table took something in, or a name turned out to be no local of the source
+    [[nodiscard]] bool Changed() const { return !m_removed.empty() || m_named; }
 
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         m_root = &statements;
@@ -39,6 +41,7 @@ class TableConstructorRebuilder : public ASTRewriter {
         m_map.reset();
         m_removed.clear();
         m_absorbed.clear();
+        m_named = false;
         ASTRewriter::Run(statements);
     }
 
@@ -47,11 +50,13 @@ class TableConstructorRebuilder : public ASTRewriter {
         // a table comes before those it holds, so the inner ones are whole by its turn; `used`: the first statement below that is no temporary
         for (size_t index = stmts.size(), used = index; index-- > 0;) {
             const auto [name, literal] = CreationAt(stmts[index]);
-            if (const uint32_t table = literal ? Map().Of(name) : ScopeMap::kNone;
-                table != ScopeMap::kNone && index + 1 < stmts.size() && (!m_temporaries || PassedOn(stmts, index, table))) {
+            if (const uint32_t table = literal ? Map().Of(name) : ScopeMap::kNone; table != ScopeMap::kNone && index + 1 < stmts.size()) {
                 const size_t before = stmts.size();
-                const bool joined = used < before && (KeyOf(stmts[used], table) || TailAt(stmts, used, table)) && Join(stmts, index, table, *literal);
-                if (!joined && literal->expressions.empty())
+                size_t first = used;
+                while (first < std::min(before, used + kLeadLimit) && !KeyOf(stmts[first], table) && !TailAt(stmts, first, table))
+                    ++first;
+                const bool joined = first < std::min(before, used + kLeadLimit) && Join(stmts, index, table, *literal);
+                if (!joined && literal->expressions.empty() && (!m_temporaries || PassedOn(stmts, index, table)))
                     Rebuild(stmts, index, table, literal->newTableHashSize);
                 if (stmts.size() != before)
                     for (used = index + 1; used < stmts.size() && TemporaryAt(stmts[used]); ++used) {
@@ -66,10 +71,15 @@ class TableConstructorRebuilder : public ASTRewriter {
     using ScopeMap = Fission::ScopeMap;
     using Type = Fission::EffectModel::Type;
 
+    // how many statements among a constructor's may be none of it
+    static constexpr size_t kLeadLimit = 64;
+
     // a local given one value and read once
     struct Temporary {
         std::shared_ptr<Expression> value;
         const ScopeMap::Occurrence *read = nullptr;
+        // its statement in the block
+        size_t at = 0;
     };
     // one entry of a constructor that was written out: an item of its list, the list's open end, or a field
     struct Entry {
@@ -81,7 +91,7 @@ class TableConstructorRebuilder : public ASTRewriter {
         std::vector<Temporary> temporaries;
     };
 
-    bool m_temporaries = false;
+    bool m_temporaries = false, m_named = false;
     const std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
     // The program before the first change. Values only move into the constructor just above them, so every name left means what it did.
     std::optional<ScopeMap> m_map;
@@ -154,6 +164,15 @@ class TableConstructorRebuilder : public ASTRewriter {
                    : nullptr;
     }
 
+    // the name a statement TemporaryAt() takes declares
+    static Identifier *NameAt(const std::shared_ptr<Statement> &statement) {
+        const auto *declaration = NodeAs<VariableDeclarationNode>(statement);
+        const auto expression = declaration ? nullptr : static_cast<ExpressionStatementNode *>(statement.get())->expression;
+        const auto *call = NodeAs<CallExpressionNode>(expression);
+        const auto &name = declaration ? declaration->identifier : call ? call->rets.front() : NodeAs<NameCallExpressionNode>(expression)->rets.front();
+        return NodeAs<IdentifierExpressionNode>(name)->identifier.get();
+    }
+
     std::optional<Temporary> TemporaryAt(const std::shared_ptr<Statement> &statement, uint32_t table = ScopeMap::kNone) {
         std::shared_ptr<Expression> name, value;
         if (const auto *declaration = NodeAs<VariableDeclarationNode>(statement)) {
@@ -188,7 +207,7 @@ class TableConstructorRebuilder : public ASTRewriter {
                 return std::nullopt;
             read = &occurrence;
         }
-        return read && read->access == ScopeMap::Access::Read ? std::optional{Temporary{value, read}} : std::nullopt;
+        return read && read->access == ScopeMap::Access::Read ? std::optional{Temporary{value, read, 0}} : std::nullopt;
     }
 
     static std::shared_ptr<Expression> MakeEntry(const std::shared_ptr<Expression> &key, const std::shared_ptr<Expression> &value) {
@@ -312,8 +331,23 @@ class TableConstructorRebuilder : public ASTRewriter {
 
     // Only a constructor ends in SETLIST, and only one names fields in a template, so all from a table's creation to its last SETLIST or
     // template field is one constructor, its entries worked out in their order: list items wait in registers until the next field, which
-    // is stored at once. Puts the entries written out below back.
+    // is stored at once. Puts the entries written out below back. What stands among them and is no part of the table, a value two entries
+    // share or the code of a call written out, goes ahead of it.
     bool Join(std::vector<std::shared_ptr<Statement>> &stmts, size_t index, uint32_t table, const TableLiteralNode &literal) {
+        // values worked out before the place they are read at could be
+        std::vector<size_t> early;
+        for (int round = 0; round < 4; ++round) {
+            const size_t known = early.size();
+            if (Join(stmts, index, table, literal, early))
+                return true;
+            if (early.size() == known)
+                break;
+        }
+        return false;
+    }
+
+    // Adds to `early` the temporaries that keep it from being whole.
+    bool Join(std::vector<std::shared_ptr<Statement>> &stmts, size_t index, uint32_t table, const TableLiteralNode &literal, std::vector<size_t> &early) {
         const auto positional = [](const std::shared_ptr<Expression> &entry) { return !Fission::IsKeyedEntry(entry); };
         const auto held = static_cast<size_t>(std::ranges::count_if(literal.expressions, positional));
         if (!literal.expressions.empty() && positional(literal.expressions.back()) && Fission::IsMultiValue(literal.expressions.back()))
@@ -323,6 +357,28 @@ class TableConstructorRebuilder : public ASTRewriter {
         std::vector<std::pair<size_t, Temporary>> waiting;
         size_t items = held, end = 0, kept = 0;
         auto unfilled = literal.unfilled;
+        const auto &model = ModelOf(table);
+        std::vector<size_t> ahead;
+        size_t placed = 0;
+        std::vector<Fission::Effects> passed;
+        size_t steps = size_t{1} << 12;
+        const auto goesAhead = [&](size_t at) {
+            if (ahead.size() == kLeadLimit || !literal.expressions.empty() || Uses(stmts[at], table) ||
+                (!NodeAs<VariableDeclarationNode>(stmts[at]) && !NodeAs<ExpressionStatementNode>(stmts[at])))
+                return false;
+            const auto moved = model.OfStatement(stmts[at]);
+            for (; placed < entries.size(); ++placed) {
+                if (const auto key = KeyOf(stmts[entries[placed].at], table))
+                    passed.push_back(model.OfExpression(key));
+                if (const auto *store = NodeAs<AssignmentStatementNode>(stmts[entries[placed].at]))
+                    passed.push_back(model.OfExpression(store->right));
+                for (const auto &temporary : entries[placed].temporaries)
+                    passed.push_back(model.OfExpression(temporary.value));
+            }
+            steps -= std::min(steps, passed.size() + waiting.size());
+            return steps > 0 && std::ranges::all_of(passed, [&](const auto &effect) { return Fission::MaySwap(effect, moved); }) &&
+                   std::ranges::all_of(waiting, [&](const auto &temporary) { return Fission::MaySwap(model.OfExpression(temporary.second.value), moved); });
+        };
         std::shared_ptr<CallExpressionNode> tail;
         const auto enter = [&](size_t at, bool item) {
             Entry entry{at, at, items, item, {}};
@@ -343,7 +399,12 @@ class TableConstructorRebuilder : public ASTRewriter {
                 enter(at, true);
                 end = at + 2;
                 kept = entries.size();
-            } else if (const auto temporary = TemporaryAt(stmts[at], table)) {
+            } else if (std::ranges::contains(early, at)) {
+                if (!goesAhead(at))
+                    return false;
+                ahead.push_back(at);
+            } else if (auto temporary = TemporaryAt(stmts[at], table)) {
+                temporary->at = at;
                 waiting.emplace_back(at, *temporary);
             } else if (const auto key = FieldAt(stmts[at], table)) {
                 const bool item = static_cast<AssignmentStatementNode *>(stmts[at].get())->bListItem;
@@ -356,11 +417,23 @@ class TableConstructorRebuilder : public ASTRewriter {
                     end = at + 1;
                     kept = entries.size();
                 }
+            } else if (goesAhead(at)) {
+                ahead.push_back(at);
             } else {
                 break;
             }
         }
-        if (!end || std::ranges::any_of(waiting, [&](const auto &temporary) { return temporary.first < end; }))
+        // no local of the source is declared inside a constructor, so what is left goes into what reads it
+        bool left = false;
+        for (const auto &temporary : waiting)
+            if (temporary.first < end) {
+                left = true;
+                if (!std::exchange(NameAt(stmts[temporary.first])->bTemporary, true))
+                    m_named = true;
+                else
+                    early.push_back(temporary.first);
+            }
+        if (!end || left)
             return false;
         entries.resize(kept);
 
@@ -375,7 +448,7 @@ class TableConstructorRebuilder : public ASTRewriter {
                 next = entry.from;
             }
 
-        const auto &model = ModelOf(table);
+        std::erase_if(ahead, [&](size_t at) { return at >= end; });
         const auto places = [&](size_t at) -> std::vector<std::shared_ptr<Expression> *> {
             if (auto *declaration = NodeAs<VariableDeclarationNode>(stmts[at]))
                 return {&NodeAs<CallExpressionNode>(declaration->value)->arguments.front()};
@@ -400,7 +473,7 @@ class TableConstructorRebuilder : public ASTRewriter {
             const auto reader = NodeAs<VariableDeclarationNode>(stmts[entry.at])
                                     ? std::shared_ptr<Statement>(Fission::MakeShared<ExpressionStatementNode>(*places(entry.at).front()))
                                     : stmts[entry.at];
-            for (const auto &[value, read] : entry.temporaries) {
+            for (const auto &[value, read, at] : entry.temporaries) {
                 Fission::ReadPlace place;
                 const auto expressions = places(entry.at);
                 if (read->at <= last || std::ranges::none_of(expressions, [&](auto *expression) { return Fission::FindRead(*expression, read->node, place); }))
@@ -408,17 +481,21 @@ class TableConstructorRebuilder : public ASTRewriter {
                 last = read->at;
                 const auto moved = model.OfExpression(value);
                 const auto arrival = model.Before(reader, place.slot->get(), model.IsRegisterLocal(value));
-                if (!arrival || (arrival->conditional && !moved.Unnoticed()) || !Fission::MaySwap(moved, arrival->before))
+                if (!arrival || (arrival->conditional && !moved.Unnoticed()) || !Fission::MaySwap(moved, arrival->before)) {
+                    early.push_back(at);
                     return false;
+                }
                 moves.emplace_back(place.slot, place.last ? Fission::AdjustedToOne(value) : value);
             }
             // the rest of it now runs ahead of what stood between
-            const size_t crossed = entry.from + entry.temporaries.size();
+            size_t crossed = entry.from;
+            for (size_t own = entry.temporaries.size(); own > 0; ++crossed)
+                own -= !std::ranges::contains(ahead, crossed);
             if (crossed >= entry.at)
                 continue;
             const auto rest = model.OfExpression(*places(entry.at).back());
             for (size_t at = crossed; at < entry.at; ++at)
-                if (!stores[at - index] && (fuel-- == 0 || !Fission::MaySwap(rest, effectOf(at))))
+                if (!stores[at - index] && !std::ranges::contains(ahead, at) && (fuel-- == 0 || !Fission::MaySwap(rest, effectOf(at))))
                     return false;
         }
 
@@ -452,8 +529,22 @@ class TableConstructorRebuilder : public ASTRewriter {
         }
         if (!tail && positional(built->expressions.back()))
             built->expressions.back() = Fission::AdjustedToOne(built->expressions.back());
-        Absorb(stmts, index, end, built);
+        std::vector<std::shared_ptr<Statement>> leading;
+        for (const size_t at : ahead | std::views::reverse) {
+            leading.insert(leading.begin(), stmts[at]);
+            stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(at));
+        }
+        Absorb(stmts, index, end - ahead.size(), built);
+        stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(index), leading.begin(), leading.end());
         return true;
+    }
+
+    bool Uses(const std::shared_ptr<Statement> &statement, uint32_t table) {
+        const auto span = Map().SpanOf(statement.get());
+        return !span || std::ranges::any_of(Map().Bindings()[table].occurrences, [&](uint32_t use) {
+            const uint32_t at = Map().Occurrences()[use].at;
+            return at >= span->begin && at < span->end;
+        });
     }
 
     // whether the key can name none of the first `items` positions, which a constructor fills last

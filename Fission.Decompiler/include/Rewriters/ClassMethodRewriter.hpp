@@ -270,7 +270,12 @@ class ClassMethodRewriter : public ASTRewriter {
                 continue;
             // the declaration spells the table by name alone
             const auto here = m_map->SpanOf(asn.get());
-            if (!here || m_map->ResolveAt(tblId->identifier->name, here->begin) != m_map->Of(tblId.get()))
+            const uint32_t table = m_map->Of(tblId.get());
+            if (!here || m_map->ResolveAt(tblId->identifier->name, here->begin) != table)
+                continue;
+            // the template names the field, so the constructor held the function
+            const auto literal = table != Fission::ScopeMap::kNone ? AsLiteral<TableLiteralNode>(m_map->Bindings()[table].value) : nullptr;
+            if (literal && literal->unfilled.contains(keyStr->value))
                 continue;
 
             const auto source = named ? std::nullopt : findSource(i);

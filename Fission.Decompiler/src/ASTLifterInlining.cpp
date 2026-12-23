@@ -142,13 +142,8 @@ void ASTLifter::ConsumeInlinedDefs(const LiftedOperand &operand) {
 }
 
 void ASTLifter::ConsumeInlinedInputs(const LiftedInstruction &def) {
-    const bool call = def.operation == LiftedOperation::CALL || def.operation == LiftedOperation::CALLFB;
-    for (size_t i = call ? 0 : 1; i < def.operands.size(); ++i)
-        if (SSABuilder::GetRegisterAccess(def, i) == AccessType::Read || SSABuilder::GetRegisterAccess(def, i) == AccessType::ReadWrite)
-            ConsumeInlinedDefs(def.operands[i]);
-    if (call)
-        for (const auto &argument : CallArguments(def))
-            ConsumeInlinedDefs(argument);
+    for (const auto &input : ValueInputs(def))
+        ConsumeInlinedDefs(input);
 }
 
 bool ASTLifter::IsDiamondBoolLoad(const LiftedOperand &operand) const {
@@ -170,6 +165,22 @@ std::vector<LiftedOperand> ASTLifter::CallArguments(const LiftedInstruction &cal
     if (versions == m_currentFunction->implicitUses.end() || call.operands.empty())
         return {};
     return RegisterRun(call.operands[0].value.reg + 1, versions->second);
+}
+
+std::vector<LiftedOperand> ASTLifter::ValueInputs(const LiftedInstruction &def) const {
+    const bool call = def.operation == LiftedOperation::CALL || def.operation == LiftedOperation::CALLFB;
+    if (def.operation == LiftedOperation::CONCAT && def.operands.size() > 2)
+        if (const auto versions = m_currentFunction->implicitUses.find(&def); versions != m_currentFunction->implicitUses.end())
+            if (auto run = RegisterRun(def.operands[1].value.reg, versions->second);
+                static_cast<int>(run.size()) == def.operands[2].value.reg - def.operands[1].value.reg + 1)
+                return run;
+    std::vector<LiftedOperand> inputs = call ? CallArguments(def) : std::vector<LiftedOperand>{};
+    for (size_t index = call ? 0 : 1; index < def.operands.size(); ++index)
+        if (const auto access = SSABuilder::GetRegisterAccess(def, index);
+            def.operands[index].type == LiftedOperandType::Register &&
+            (def.operation == LiftedOperation::PHI || access == AccessType::Read || access == AccessType::ReadWrite))
+            inputs.push_back(def.operands[index]);
+    return inputs;
 }
 
 const LiftedInstruction *ASTLifter::SoleUser(const SSARef &ref) const {

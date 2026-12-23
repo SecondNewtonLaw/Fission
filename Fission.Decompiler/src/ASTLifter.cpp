@@ -5464,7 +5464,10 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             ifStmt->condition = InvertCondition(ifStmt->condition);
                             ifStmt->thenBranch = CreateBlock({});
                             ifStmt->elseBranch = CreateBlock(arm);
-                            ifStmt->bEmptyThen = true;
+                            // a body inlined jumps the same way for its `if c then return end`
+                            const auto &origins = m_currentFunction->lpLiftedFunction->inlineOrigin;
+                            const auto at = static_cast<size_t>(block.lpTail->instructionIndex);
+                            ifStmt->bEmptyThen = !m_holdsInlinedBodies && (at >= origins.size() || origins[at] < 0);
                         } else if (arm.size() == 1 && NodeCast<IfStatementNode>(arm.front()) &&
                             std::ranges::any_of(m_currentFunction->basicBlocks[falseIdx].predecessors, [&](uint32_t test) {
                                 const auto &last = m_currentFunction->basicBlocks[test];
@@ -5670,10 +5673,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         for (int suffix = 2; IsNameTaken(name); ++suffix)
                             name = std::format("__fission_early_for_{}_{}", currentBlockId, suffix);
                         earlyForExit = std::make_pair(natural, name);
+                        const auto flag = Fission::MakeShared<Identifier>(name);
+                        flag->bTemporary = true;
                         nodes.push_back(
                             Fission::MakeShared<VariableDeclarationNode>(
-                                Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name)),
-                                Fission::MakeShared<BooleanLiteralNode>(false)
+                                Fission::MakeShared<IdentifierExpressionNode>(flag), Fission::MakeShared<BooleanLiteralNode>(false)
                             )
                         );
                         for (const auto &phi : m_currentFunction->basicBlocks[joinExit].phiNodes) {

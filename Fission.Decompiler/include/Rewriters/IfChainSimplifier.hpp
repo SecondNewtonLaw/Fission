@@ -95,6 +95,7 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
                 guard->thenBranch->body.front() = stmts.back();
                 stmts.pop_back();
             }
+        WrapLeavingEnd(stmts, m_tailScopeExpr);
         if (const auto tail = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back()))
             NestContinueGuards(tail);
         HoistCopiedLoopTail(stmts);
@@ -225,6 +226,43 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
                     read = read || std::ranges::any_of(after, [&](const auto &later) { return DeclarationHoister::Mentions(later, name); });
                 });
         return !read;
+    }
+
+    static const BinaryExpressionNode *Joins(const std::shared_ptr<Expression> &condition) {
+        if (const auto *negation = NodeAs<UnaryExpressionNode>(condition); negation && negation->op == "not ")
+            return Joins(negation->operand);
+        const auto *joined = NodeAs<BinaryExpressionNode>(condition);
+        return joined && (joined->op == "and" || joined->op == "or") ? joined : nullptr;
+    }
+
+    // how many terms of the condition, or of its opposite, take a `not`
+    static size_t Denials(const std::shared_ptr<Expression> &condition, bool opposite) {
+        if (const auto *negation = NodeAs<UnaryExpressionNode>(condition); negation && negation->op == "not ")
+            return Denials(negation->operand, !opposite);
+        const auto *binary = NodeAs<BinaryExpressionNode>(condition);
+        if (binary && (binary->op == "and" || binary->op == "or"))
+            return Denials(binary->left, opposite) + Denials(binary->right, opposite);
+        return opposite && !(binary && (binary->op == "==" || binary->op == "~="));
+    }
+
+    // `if c then continue end; A; break` closing a loop body is `if not c then A; break end`
+    static void WrapLeavingEnd(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tail) {
+        if (stmts.empty() || (!NodeCast<BreakStatementNode>(stmts.back()) && !NodeCast<ReturnStatementNode>(stmts.back())))
+            return;
+        for (size_t i = stmts.size() - 1; i-- > 0;) {
+            const auto guard = NodeCast<IfStatementNode>(stmts[i]);
+            if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 ||
+                !NodeCast<ContinueStatementNode>(guard->thenBranch->body.front()))
+                continue;
+            // terms that only read well as the guard's
+            if ((Joins(guard->condition) && Denials(guard->condition, true) > Denials(guard->condition, false)) ||
+                DeclaresTailRead(std::span(stmts).subspan(i + 1), tail))
+                return;
+            guard->condition = Fission::Conditions::Inverted(guard->condition);
+            guard->thenBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
+            stmts.resize(i + 1);
+            return;
+        }
     }
 
     // Luau threads an arm's closing `if c then A end` straight to the loop latch, the same jump as a

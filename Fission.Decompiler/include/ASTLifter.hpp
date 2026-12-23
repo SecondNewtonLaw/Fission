@@ -813,6 +813,8 @@ class ASTLifter : private ASTLifterFunctionState {
     void SetInlineSources(std::shared_ptr<const InlineSourceMap> sources);
     // off once the graph was rewritten: a store whose reader was folded away is no source `local`
     void SetKeepUnreadLocals(bool keep) { m_keepUnreadLocals = keep; }
+    // some function of the program is called by no code left in it, so its body stands where its calls were
+    void SetHoldsInlinedBodies(bool holds) { m_holdsInlinedBodies = holds; }
     void ReleaseRetainedState();
     bool HadShuffledRegisters() const { return m_hadShuffledRegisters; }
     // whether the chunk shows it was compiled above level 0
@@ -851,6 +853,7 @@ class ASTLifter : private ASTLifterFunctionState {
     FissionDebugNotes *m_debugNotes = nullptr;
     bool m_hadShuffledRegisters = false;
     bool m_keepUnreadLocals = true;
+    bool m_holdsInlinedBodies = false;
     std::shared_ptr<const InlineSourceMap> m_inlineSources;
     // GETIMPORT resolves at load time, so an import of a global the program reassigns reads a prologue local
     std::unordered_set<std::string> m_reassignedGlobals;
@@ -1046,6 +1049,8 @@ class ASTLifter : private ASTLifterFunctionState {
     // Registers a SETLIST stores and a call passes, at the versions read.
     std::vector<LiftedOperand> SetListElements(const LiftedInstruction &setList) const;
     std::vector<LiftedOperand> CallArguments(const LiftedInstruction &call) const;
+    // Every register the value of `def` is worked out from, those its encoding only implies too.
+    std::vector<LiftedOperand> ValueInputs(const LiftedInstruction &def) const;
     // The user of `ref` when every recorded use is the same instruction.
     const LiftedInstruction *SoleUser(const SSARef &ref) const;
     // whether a write of `current` at `here` assigns an existing variable: a predeclared register, a value a read merge joins,

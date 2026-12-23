@@ -1322,11 +1322,7 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
             return false;
         if (def->operation == LiftedOperation::NEWCLOSURE || def->operation == LiftedOperation::DUPCLOSURE)
             return def->instructionIndex > inst.instructionIndex;
-        const size_t firstOperand = (def->operation == LiftedOperation::CALL || def->operation == LiftedOperation::CALLFB) ? 0 : 1;
-        for (size_t i = firstOperand; i < def->operands.size(); ++i)
-            if (dependsOnClosure(def->operands[i]))
-                return true;
-        return false;
+        return std::ranges::any_of(ValueInputs(*def), dependsOnClosure);
     };
 
     std::unordered_set<SSARef, std::hash<SSARef>> diamondVisited;
@@ -1338,10 +1334,7 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
             return false;
         if (IsDiamondBoolLoad(op))
             return true;
-        for (size_t oi = 1; oi < def->operands.size(); ++oi)
-            if (dependsOnMaterializedDiamond(def->operands[oi]))
-                return true;
-        return false;
+        return std::ranges::any_of(ValueInputs(*def), dependsOnMaterializedDiamond);
     };
 
     // a value reading the table under construction (`t[3] = t[1] + t[2]`) cannot move into its literal;
@@ -1379,16 +1372,7 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
             }
         }
         if (def)
-            for (size_t oi = 1; oi < def->operands.size(); ++oi)
-                if (readsTableReg(def->operands[oi])) {
-                    result = true;
-                    break;
-                }
-        // a call reads its callee and arguments as implicit uses
-        if (!result && def && (def->operation == LiftedOperation::CALL || def->operation == LiftedOperation::CALLFB) &&
-            m_currentFunction->implicitUses.contains(def))
-            result = readsTableReg(def->operands[0]) ||
-                     std::ranges::any_of(CallArguments(*def), [&](const LiftedOperand &argument) { return readsTableReg(argument); });
+            result = result || std::ranges::any_of(ValueInputs(*def), readsTableReg);
         readsTableMemo[key] = result;
         return result;
     };
@@ -1493,13 +1477,8 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
         foldableMemo.emplace(key, false); // seed false so a self-referential cycle terminates conservatively
         if (IsDiamondBoolLoad(valOp))
             return false;
-        bool ok = ShouldInline(def);
-        if (ok)
-            for (size_t oi = 1; oi < def->operands.size(); ++oi)
-                if (def->operands[oi].type == LiftedOperandType::Register && !valueFoldable(def->operands[oi]) && !earlierLocal(def->operands[oi])) {
-                    ok = false;
-                    break;
-                }
+        const bool ok = ShouldInline(def) &&
+                        std::ranges::all_of(ValueInputs(*def), [&](const LiftedOperand &input) { return valueFoldable(input) || earlierLocal(input); });
         foldableMemo[key] = ok;
         return ok;
     };
@@ -1517,15 +1496,7 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
         laterMemo.emplace(key, false);
         bool res;
         if (ShouldInline(def)) {
-            res = false;
-            for (size_t oi = 1; oi < def->operands.size(); ++oi)
-                if (def->operands[oi].type == LiftedOperandType::Register && readsLaterName(def->operands[oi])) {
-                    res = true;
-                    break;
-                }
-            if (!res && (def->operation == LiftedOperation::CALL || def->operation == LiftedOperation::CALLFB))
-                res = readsLaterName(def->operands[0]) ||
-                      std::ranges::any_of(CallArguments(*def), [&](const LiftedOperand &argument) { return readsLaterName(argument); });
+            res = std::ranges::any_of(ValueInputs(*def), readsLaterName);
             if (!res && (def->operation == LiftedOperation::NEWTABLE || def->operation == LiftedOperation::DUPTABLE))
                 if (const auto users = m_currentFunction->users.find(key); users != m_currentFunction->users.end())
                     for (const auto *store : users->second) {
@@ -1565,15 +1536,8 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
         const bool singleUse = ucIt == m_currentFunction->useCounts.end() || ucIt->second <= 1;
         const bool inlineTable = (def->operation == LiftedOperation::NEWTABLE || def->operation == LiftedOperation::DUPTABLE) && ShouldInline(def);
         const bool canForce = def->operation != LiftedOperation::PHI || !m_definedRegisters.contains(reg);
-        if (inlineTable || (singleUse && (canForce || ShouldInline(def)))) {
-            for (size_t oi = 1; oi < def->operands.size(); ++oi)
-                if (def->operands[oi].type == LiftedOperandType::Register && readsLaterName(def->operands[oi]))
-                    return true;
-            const bool call = def->operation == LiftedOperation::CALL || def->operation == LiftedOperation::CALLFB;
-            return call && !def->operands.empty() &&
-                   (readsLaterName(def->operands[0]) ||
-                    std::ranges::any_of(CallArguments(*def), [&](const LiftedOperand &argument) { return readsLaterName(argument); }));
-        }
+        if (inlineTable || (singleUse && (canForce || ShouldInline(def))))
+            return std::ranges::any_of(ValueInputs(*def), readsLaterName);
         return isLaterName(def);
     };
 

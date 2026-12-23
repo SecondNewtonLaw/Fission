@@ -16,13 +16,14 @@
 #include <bitset>
 #include <boost/container/flat_map.hpp>
 #include <boost/container/small_vector.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <cmath>
 #include <deque>
-#include <boost/unordered/unordered_flat_set.hpp>
 #include <functional>
-#include <numeric>
 #include <libassert/assert.hpp>
+#include <numeric>
 #include <ranges>
+#include <set>
 #include <span>
 
 using Fission::JumpTargetOf;
@@ -6772,23 +6773,41 @@ static bool ThreadConstantFlagTests(AnalyzedFunction &func, bool *held) {
             loops->push_back(std::move(body));
         }
     };
-    // a loop that sets a flag on one way out and tests it right after: jumping over the test leaves the loop to two places
+    // a flag set on some ways out of a loop and tested behind it: jumping over the test leaves the loop to two places
     const auto splitsExit = [&](uint32_t predId, const BasicBlock &test, uint8_t reg, bool value) {
         if (!loops)
             findLoops();
-        const auto leaves = [&](uint32_t id, const std::vector<bool> &body) {
-            for (int hops = 0; hops < 16 && id < blocks.size(); ++hops) {
-                if (body[id])
-                    return true;
-                if (blocks[id].predecessors.size() != 1)
-                    return false;
-                id = blocks[id].predecessors.front();
+        // the edges out of the loop that lead to `id` ahead of the test
+        const auto exitsTo = [&](uint32_t id, const std::vector<bool> &body) {
+            std::set<std::pair<uint32_t, uint32_t>> exits;
+            if (body[id])
+                exits.emplace(id, test.dwBlockId);
+            std::vector<uint32_t> pending{id}, seen{id, test.dwBlockId};
+            while (!body[id] && !pending.empty() && seen.size() < 64) {
+                const uint32_t at = pending.back();
+                pending.pop_back();
+                for (const uint32_t from : blocks[at].predecessors) {
+                    if (from >= blocks.size())
+                        continue;
+                    if (body[from]) {
+                        exits.emplace(from, at);
+                    } else if (!std::ranges::contains(seen, from)) {
+                        seen.push_back(from);
+                        pending.push_back(from);
+                    }
+                }
             }
-            return false;
+            return exits;
         };
         return std::ranges::any_of(*loops, [&](const std::vector<bool> &body) {
-            return !body[test.dwBlockId] && leaves(predId, body) && std::ranges::any_of(test.predecessors, [&](uint32_t other) {
-                return other != predId && leaves(other, body) && valueAtPred(other, reg) != value;
+            if (body[test.dwBlockId])
+                return false;
+            const auto exits = exitsTo(predId, body);
+            return !exits.empty() && std::ranges::any_of(test.predecessors, [&](uint32_t other) {
+                if (other == predId || other >= blocks.size() || valueAtPred(other, reg) == value)
+                    return false;
+                const auto others = exitsTo(other, body);
+                return !others.empty() && others != exits;
             });
         });
     };
