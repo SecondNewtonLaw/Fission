@@ -242,6 +242,7 @@ TEST_CASE("Locals still used are declared ahead of the block that takes the fini
         node->bIsLocalDeclaration = !node->rets.empty();
         return Fission::MakeShared<ExpressionStatementNode>(node);
     };
+    // each local is read once the next one is there, so no block can end between two
     std::vector<std::shared_ptr<Statement>> statements;
     for (int at = 0; at < 300; ++at) {
         const auto local = std::format("v{}", at);
@@ -249,8 +250,10 @@ TEST_CASE("Locals still used are declared ahead of the block that takes the fini
             statements.push_back(call("tostring", {Fission::MakeShared<NumberLiteralNode>(at)}, {name(local)}));
         else
             statements.push_back(Fission::MakeShared<VariableDeclarationNode>(name(local), Fission::MakeShared<NumberLiteralNode>(at)));
-        statements.push_back(call("print", {name(local)}));
+        if (at > 0)
+            statements.push_back(call("print", {name(std::format("v{}", at - 1))}));
     }
+    statements.push_back(call("print", {name("v299")}));
     for (int at = 0; at < 300; at += 5)
         statements.push_back(call("print", {name(std::format("v{}", at))}));
 
@@ -270,6 +273,46 @@ TEST_CASE("Locals still used are declared ahead of the block that takes the fini
         printed(at);
     CHECK(fuzz::RunLuauTrace(compiled, Luau::compile("")).trace == expected);
     CHECK(std::ranges::count_if(statements, [](const auto &statement) { return NodeAs<BlockStatementNode>(statement) != nullptr; }) == 1);
+}
+
+TEST_CASE("Scopes that need nothing moved are closed before any local is declared ahead", "[Decompiler][Scopes]") {
+    using Expr = std::shared_ptr<Expression>;
+    const auto name = [](const std::string &text) -> Expr { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(text)); };
+    const auto print = [&](const std::string &local) {
+        return Fission::MakeShared<ExpressionStatementNode>(
+            Fission::MakeShared<CallExpressionNode>(name("print"), std::vector<Expr>{name(local)}, std::vector<Expr>{}, false, false)
+        );
+    };
+    std::vector<std::shared_ptr<Statement>> statements;
+    std::string expected;
+    // every fourth local is done with right away, the rest are read at the end
+    for (int at = 0; at < 240; ++at) {
+        const auto local = std::format("v{}", at);
+        statements.push_back(Fission::MakeShared<VariableDeclarationNode>(name(local), Fission::MakeShared<NumberLiteralNode>(at)));
+        if (at % 4 == 0) {
+            statements.push_back(print(local));
+            expected += std::format("{}\n", at);
+        }
+    }
+    for (int at = 0; at < 240; ++at)
+        if (at % 4 != 0) {
+            statements.push_back(print(std::format("v{}", at)));
+            expected += std::format("{}\n", at);
+        }
+
+    const Fission::ScopeMap names{statements};
+    LocalLimiter{names}.Run(statements);
+    RootNode root{statements};
+    const auto output = SourceGenerator{}.GenerateSource(&root);
+    INFO(output);
+    const auto compiled = Luau::compile(output);
+    REQUIRE(compiled.front() != 0);
+    CHECK(fuzz::RunLuauTrace(compiled, Luau::compile("")).trace == expected);
+    CHECK(output.contains("\ndo\n"));
+    CHECK(std::ranges::none_of(statements, [](const auto &statement) {
+        const auto *declaration = NodeAs<VariableDeclarationNode>(statement);
+        return declaration && !declaration->value;
+    }));
 }
 
 // Each jump to a loop's jump back goes back itself, as tools that write bytecode have it.

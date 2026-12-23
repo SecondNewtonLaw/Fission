@@ -194,11 +194,11 @@ class LocalLimiter {
 
         // the stretches put in blocks, one inside another or apart, and for each statement whether a block that ended took its locals along
         std::vector<std::pair<size_t, size_t>> blocks;
-        std::vector<bool> gone(count);
+        std::vector<bool> gone;
         // declared ahead of the block that starts at the statement given, and set where it stood
-        std::vector<size_t> ahead(count, count);
+        std::vector<size_t> ahead;
         std::vector<size_t> scope(count);
-        size_t open = above;
+        size_t open = 0;
         const auto standing = [&](size_t at) { return gone[at] || ahead[at] < count ? 0 : Opened(body[at]); };
         // puts a block from `first`, which no other holds, to `last`
         const auto close = [&](size_t first, size_t last) {
@@ -217,29 +217,42 @@ class LocalLimiter {
                 }
             }
         };
-        for (size_t at = 0; at < count; ++at) {
-            open += Opened(body[at]);
-            while (open + Within(body[at]) > kLimit) {
-                std::vector<size_t> held(at + 1);
-                for (size_t before = 0; before < at; ++before)
-                    held[before + 1] = held[before] + standing(before);
-                size_t best = 0, freed = 0;
-                for (size_t last = 0; last < at; ++last)
-                    if (from[last] <= last && held[last + 1] - held[from[last]] > freed) {
-                        freed = held[last + 1] - held[from[last]];
-                        best = last;
+        const auto fit = [&](const bool declaresAhead) {
+            blocks.clear();
+            gone.assign(count, false);
+            ahead.assign(count, count);
+            open = above;
+            for (size_t at = 0; at < count; ++at) {
+                open += Opened(body[at]);
+                while (open + Within(body[at]) > kLimit) {
+                    std::vector<size_t> held(at + 1);
+                    for (size_t before = 0; before < at; ++before)
+                        held[before + 1] = held[before] + standing(before);
+                    size_t best = 0, freed = 0;
+                    for (size_t last = 0; last < at; ++last)
+                        if (from[last] <= last && held[last + 1] - held[from[last]] > freed) {
+                            freed = held[last + 1] - held[from[last]];
+                            best = last;
+                        }
+                    const auto [among, gain] = declaresAhead ? StartAmongLive(body, at, gone, ahead, lastUse, scope) : std::pair<size_t, size_t>{};
+                    if (!freed && !gain) {
+                        if (!declaresAhead)
+                            return false;
+                        break;
                     }
-                const auto [among, gain] = StartAmongLive(body, at, gone, ahead, lastUse, scope);
-                if (!freed && !gain)
-                    break;
-                const bool apart = freed * 2 >= gain;
-                size_t first = apart ? from[best] : among;
-                while (!standing(first))
-                    ++first;
-                close(first, apart ? best : at - 1);
+                    const bool apart = freed * 2 >= gain;
+                    size_t first = apart ? from[best] : among;
+                    while (!standing(first))
+                        ++first;
+                    close(first, apart ? best : at - 1);
+                }
+                scope[at] = open;
             }
-            scope[at] = open;
-        }
+            return true;
+        };
+        // blocks around locals nothing below names leave every declaration where it is
+        if (!fit(false))
+            fit(true);
 
         for (size_t at = 0; at < count; ++at)
             if (body[at] && body[at]->nodeKind != ASTNodeKind::FunctionDeclarationNode) {
