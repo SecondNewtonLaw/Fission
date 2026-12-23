@@ -6,6 +6,8 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -17,6 +19,13 @@ class ReverseFieldRenamer {
         std::vector<std::pair<std::string, std::string>> candidates;
         for (const auto &s : scope)
             CollectCandidate(s, candidates);
+        // stored in fields of different names, a local is none of them
+        std::unordered_map<std::string, const std::string *> leaves;
+        std::unordered_set<std::string> several;
+        for (const auto &[name, leaf] : candidates)
+            if (const auto [known, fresh] = leaves.try_emplace(name, &leaf); !fresh && *known->second != leaf)
+                several.insert(name);
+        std::erase_if(candidates, [&](const auto &candidate) { return several.contains(candidate.first); });
         return candidates;
     }
 
@@ -60,8 +69,13 @@ class ReverseFieldRenamer {
     static void CollectCandidate(const std::shared_ptr<Statement> &stmt, std::vector<std::pair<std::string, std::string>> &candidates) {
         ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expression) { CollectTableFields(expression, candidates); });
         auto asn = NodeCast<AssignmentStatementNode>(stmt);
-        if (!asn)
+        if (!asn) {
+            ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+                for (const auto &inner : body)
+                    CollectCandidate(inner, candidates);
+            });
             return;
+        }
         auto rhs = NodeCast<IdentifierExpressionNode>(asn->right);
         if (!rhs || !rhs->identifier || !ScopeAwareRenamer::IsAutoName(rhs->identifier->name))
             return;

@@ -21,9 +21,9 @@ class AttributeRenamer {
         // claims `damage` ahead of `:SetAttribute("Damage", v)` (which writes a computed value into
         // it). Collect the two kinds apart, then drop any set-value claim whose leaf a get already
         // owns; otherwise the two would collide on the same name and the engine would refuse both.
-        std::vector<std::pair<std::string, std::string>> getCandidates, setCandidates;
+        std::vector<std::pair<std::string, std::string>> getCandidates = ScopeAwareRenamer::FromValues(scope, GetAttributeLeaf), setCandidates;
         for (const auto &s : scope)
-            CollectCandidate(s, getCandidates, setCandidates);
+            CollectSet(s, setCandidates);
 
         std::unordered_set<std::string> getLeaves;
         for (const auto &[var, leaf] : getCandidates)
@@ -44,74 +44,6 @@ class AttributeRenamer {
         return "";
     }
 
-    // English word for a single decimal digit, so a name that folds to a leading digit (illegal as an
-    // identifier start) can be salvaged: `3DOffset` -> `threeDOffset`. nullptr for a non-digit.
-    static const char *DigitWord(char c) {
-        switch (c) {
-        case '0':
-            return "zero";
-        case '1':
-            return "one";
-        case '2':
-            return "two";
-        case '3':
-            return "three";
-        case '4':
-            return "four";
-        case '5':
-            return "five";
-        case '6':
-            return "six";
-        case '7':
-            return "seven";
-        case '8':
-            return "eight";
-        case '9':
-            return "nine";
-        default:
-            return nullptr;
-        }
-    }
-
-    // Fold a possibly-multi-word attribute name into a camelCase identifier. Words are whitespace
-    // separated: the first keeps its internal casing but is lower-first-cased (`AccuracyDeviation` ->
-    // `accuracyDeviation`); each later word becomes Upper-first + lower-rest so acronyms read as words
-    // (`Max HP` -> `maxHp`, `Super Long Name` -> `superLongName`). A single word is lower-first. A
-    // leading digit is spelled out so the result is a legal identifier start (`3D Offset` -> `threeDOffset`).
-    static std::string CamelCase(const std::string &s) {
-        std::vector<std::string> words;
-        std::string cur;
-        for (char c : s) {
-            if (std::isspace(static_cast<unsigned char>(c))) {
-                if (!cur.empty()) {
-                    words.push_back(cur);
-                    cur.clear();
-                }
-            } else
-                cur.push_back(c);
-        }
-        if (!cur.empty())
-            words.push_back(cur);
-        if (words.empty())
-            return "";
-
-        std::string out = ScopeAwareRenamer::LowerFirst(words[0]);
-        for (size_t i = 1; i < words.size(); ++i) {
-            std::string w = words[i];
-            for (char &c : w)
-                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            w[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(w[0])));
-            out += w;
-        }
-        // Spell out a leading digit (an identifier cannot start with one); interior digits are legal and
-        // left as-is. The following character keeps its case, so `3DOffset` -> `threeDOffset` still reads
-        // at the D word boundary.
-        if (!out.empty())
-            if (const char *word = DigitWord(out[0]))
-                out = std::string(word) + out.substr(1);
-        return out;
-    }
-
     // A string-literal argument (`"Damage"`, `"Max HP"`) folded to the local name to use (`damage`,
     // `maxHp`), or "" if it is not a string literal or the folded form is not a legal bare identifier
     // (e.g. leading digit, or punctuation the space-fold does not remove).
@@ -119,7 +51,7 @@ class AttributeRenamer {
         auto s = AsLiteral<StringLiteralNode>(arg);
         if (!s)
             return "";
-        const std::string leaf = CamelCase(s->value);
+        const std::string leaf = ScopeAwareRenamer::CamelCase(s->value);
         return ScopeAwareRenamer::IsBareIdentifier(leaf) ? leaf : "";
     }
 
@@ -138,43 +70,22 @@ class AttributeRenamer {
         return "";
     }
 
-    static void CollectCandidate(
-        const std::shared_ptr<Statement> &stmt, std::vector<std::pair<std::string, std::string>> &getCandidates,
-        std::vector<std::pair<std::string, std::string>> &setCandidates
-    ) {
+    // `obj:SetAttribute("X", v)`
+    static void CollectSet(const std::shared_ptr<Statement> &stmt, std::vector<std::pair<std::string, std::string>> &candidates) {
         if (!stmt)
             return;
-        // `local v = obj:GetAttribute("X")` as an ExpressionStatement (namecall carrying its own return),
-        // and `obj:SetAttribute("X", v)` as a bare method-call statement.
-        if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
-            auto nc = NodeCast<NameCallExpressionNode>(es->expression);
-            if (!nc)
+        if (const auto es = NodeCast<ExpressionStatementNode>(stmt)) {
+            const auto call = NodeCast<NameCallExpressionNode>(es->expression);
+            if (!call || NameCallMethod(call) != "SetAttribute" || call->arguments.size() < 2)
                 return;
-            const std::string method = NameCallMethod(nc);
-            if (method == "GetAttribute" && nc->bIsLocalDeclaration && nc->rets.size() == 1) {
-                if (const std::string leaf = GetAttributeLeaf(nc); !leaf.empty())
-                    if (const std::string ret = IdentifierName(nc->rets[0]); !ret.empty())
-                        getCandidates.emplace_back(ret, leaf);
-            } else if (method == "SetAttribute" && nc->arguments.size() >= 2) {
-                if (const std::string leaf = AttrLeaf(nc->arguments[0]); !leaf.empty())
-                    if (const std::string val = IdentifierName(nc->arguments[1]); !val.empty())
-                        setCandidates.emplace_back(val, leaf);
-            }
+            const std::string leaf = AttrLeaf(call->arguments[0]), value = IdentifierName(call->arguments[1]);
+            if (!leaf.empty() && !value.empty())
+                candidates.emplace_back(value, leaf);
             return;
         }
-        // `local v = obj:GetAttribute("X")` as a VariableDeclaration.
-        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
-            if (const std::string leaf = GetAttributeLeaf(decl->value); !leaf.empty())
-                if (const std::string name = IdentifierName(decl->identifier); !name.empty())
-                    getCandidates.emplace_back(name, leaf);
-            return;
-        }
-        // split form: `v = obj:GetAttribute("X")`.
-        if (auto asn = NodeCast<AssignmentStatementNode>(stmt)) {
-            if (const std::string leaf = GetAttributeLeaf(asn->right); !leaf.empty())
-                if (const std::string name = IdentifierName(asn->left); !name.empty())
-                    getCandidates.emplace_back(name, leaf);
-            return;
-        }
+        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+            for (const auto &inner : body)
+                CollectSet(inner, candidates);
+        });
     }
 };

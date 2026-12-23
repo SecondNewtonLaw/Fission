@@ -689,3 +689,57 @@ return hole)LUA";
                 CHECK(output.find("repeat") == std::string::npos);
             }
 }
+
+TEST_CASE("A local is named after its value wherever the value is given", "[Decompiler][Naming]") {
+    const std::string source = R"LUA(local TweenService = game:GetService("TweenService")
+return function(model, info, kits)
+    if model ~= nil then
+        local a = model:FindFirstChild("Left Arm") or model:FindFirstChild("Torso")
+        local b = model.Leader or model:Ask()
+        local c = model and model.Humanoid
+        local d = kits.Swords.Blade:Clone()
+        local e = Instance.new("Highlight")
+        local f = TweenService:Create(d, info, { Size = 1 })
+        local g = kits.makeButton():setName("Submit"):setOrder(3)
+        local h = kits.createTimer(model, 4)
+        local i = Color3.fromRGB(1, 2, 3)
+        e.FillColor = i
+        e.OutlineColor = kits.mix(i)
+        while b.ready do
+            local j = kits.findTarget(b, c)
+            j.hits = j.hits + 1
+            b.last = j.hits
+        end
+        f:Play(b, c, d, a) f:Wait(b, c, d, a) g:show(h) g:hide(h) h:stop(e) e:stop(h)
+    end
+end)LUA";
+    const int debug = GENERATE(0, 1);
+    const std::string output = Output(source, 1, debug);
+    INFO(output);
+    for (const char *line : {"leader = ", "humanoid = ", "blade = ", "highlight = ", "tween = ", "submit = ", "timer = ", "fillColor = ", "target = "})
+        CHECK(output.contains(line));
+}
+
+TEST_CASE("Values of several names name no local", "[Decompiler][Naming]") {
+    const std::string source = R"LUA(return function(state, other)
+    local a
+    if state.big then
+        a = state.Boss
+    else
+        a = state.Minion
+    end
+    a:hit(a.power) a:hit(a.power)
+    local b = state.shown or other.forced
+    print(b) print(b)
+    local c
+    if b then
+        c = other:GetWinner()
+    else
+        c = other:GetLoser()
+    end
+    c:hit(c.power) c:hit(c.power)
+end)LUA";
+    const std::string output = Output(source, 1, 1);
+    INFO(output);
+    CHECK_FALSE(std::regex_search(output, std::regex(R"(^\s*((local|const) )?(boss|minion|shown|forced|winner|loser)\b)", std::regex::multiline)));
+}

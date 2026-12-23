@@ -118,6 +118,81 @@ class ScopeAwareRenamer {
         }
     }
 
+    // Calls `visit(name, value, declares)` for each generated name a body gives one value, its nested blocks included.
+    template <typename Visit> static void ForEachValue(const Statements &scope, Visit &&visit) {
+        const auto give = [&](const std::shared_ptr<Expression> &target, const std::shared_ptr<Expression> &value, bool declares) {
+            if (const auto id = NodeCast<IdentifierExpressionNode>(target); id && id->identifier && value && IsGeneratedName(id->identifier->name))
+                visit(id->identifier->name, value, declares);
+        };
+        for (const auto &statement : scope) {
+            if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
+                give(declaration->identifier, declaration->value, true);
+            } else if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
+                if (assignment->extraLeft.empty())
+                    give(assignment->left, assignment->right, false);
+            } else if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
+                if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1)
+                    give(call->rets[0], call, true);
+                else if (
+                    const auto method = NodeCast<NameCallExpressionNode>(expression->expression);
+                    method && method->bIsLocalDeclaration && method->rets.size() == 1
+                )
+                    give(method->rets[0], method, true);
+            } else if (statement) {
+                ForEachChildBlock(statement, [&](const Statements &body) { ForEachValue(body, visit); });
+            }
+        }
+    }
+
+    // What a variable given `value` holds unless that is missing: `value or fallback`, `owner and owner.field`.
+    static std::shared_ptr<Expression> Held(std::shared_ptr<Expression> value) {
+        while (const auto binary = NodeCast<BinaryExpressionNode>(value)) {
+            if (binary->op == "or") {
+                // of two fields neither is the other's fallback
+                const std::string one = PathOf(binary->left), other = PathOf(binary->right);
+                if (!one.empty() && other.find('.') != std::string::npos && one.substr(one.rfind('.') + 1) != other.substr(other.rfind('.') + 1))
+                    break;
+                value = binary->left;
+                continue;
+            }
+            const std::string owner = PathOf(binary->left);
+            const bool guards = NodeCast<CallExpressionNode>(binary->right) || NodeCast<NameCallExpressionNode>(binary->right) ||
+                                (!owner.empty() && PathOf(Held(binary->right)).starts_with(owner + "."));
+            if (binary->op != "and" || !guards)
+                break;
+            value = binary->right;
+        }
+        return value;
+    }
+
+    // Names each local after its value as `nameOf(value)` has it, "" being no name. A declaration's own value decides, otherwise those
+    // with a name must agree; with `sole` a value without a name, unless nil, rules the local out.
+    template <typename NameOf> static Candidates FromValues(const Statements &scope, NameOf &&nameOf, bool sole = false) {
+        struct Named {
+            std::string leaf;
+            bool declared = false;
+        };
+        std::unordered_map<std::string, Named> byName;
+        std::vector<std::string> order;
+        ForEachValue(scope, [&](const std::string &name, const std::shared_ptr<Expression> &value, bool declares) {
+            if (AsLiteral<NilLiteralNode>(value))
+                return;
+            std::string leaf = nameOf(Held(value));
+            if (leaf.empty() && !sole)
+                return;
+            const auto [entry, fresh] = byName.try_emplace(name, Named{leaf, declares && !sole});
+            if (fresh)
+                order.push_back(name);
+            else if (!entry->second.declared && entry->second.leaf != leaf)
+                entry->second.leaf.clear();
+        });
+        Candidates candidates;
+        for (const auto &name : order)
+            if (const std::string &leaf = byName.at(name).leaf; !leaf.empty())
+                candidates.emplace_back(name, leaf);
+        return candidates;
+    }
+
     static void PruneStaleRenameComments(Statements &root) {
         const Fission::ScopeMap map{root};
         std::vector<boost::unordered_flat_set<std::string>> declared(map.Functions().size());
@@ -196,6 +271,13 @@ class ScopeAwareRenamer {
         return std::ranges::all_of(name.begin() + 1, name.end(), [](char c) { return c == '_' || std::isdigit(static_cast<unsigned char>(c)); });
     }
 
+    // any name made of registers, a split or unread variable's included
+    static bool IsGeneratedName(const std::string &name) {
+        constexpr std::string_view kUnread = "unused";
+        return IsCapturedPlaceholder(name) || IsRegisterName(name) ||
+               (name.starts_with(kUnread) && name.size() > kUnread.size() && std::isdigit(static_cast<unsigned char>(name[kUnread.size()])));
+    }
+
     // the lifter's automatic names: `v12`, `v7_2`, a captured placeholder
     static bool IsAutoName(const std::string &name) {
         if (IsCapturedPlaceholder(name))
@@ -263,6 +345,74 @@ class ScopeAwareRenamer {
         const size_t lowered = upper > 1 && upper < out.size() && std::islower(static_cast<unsigned char>(out[upper])) ? upper - 1 : std::max<size_t>(upper, 1);
         for (size_t i = 0; i < lowered; ++i)
             out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(out[i])));
+        return out;
+    }
+
+    // English word for a single decimal digit, so a name that folds to a leading digit (illegal as an
+    // identifier start) can be salvaged: `3DOffset` -> `threeDOffset`. nullptr for a non-digit.
+    static const char *DigitWord(char c) {
+        switch (c) {
+        case '0':
+            return "zero";
+        case '1':
+            return "one";
+        case '2':
+            return "two";
+        case '3':
+            return "three";
+        case '4':
+            return "four";
+        case '5':
+            return "five";
+        case '6':
+            return "six";
+        case '7':
+            return "seven";
+        case '8':
+            return "eight";
+        case '9':
+            return "nine";
+        default:
+            return nullptr;
+        }
+    }
+
+    // Fold a possibly-multi-word name into a camelCase identifier. Words are whitespace
+    // separated: the first keeps its internal casing but is lower-first-cased (`AccuracyDeviation` ->
+    // `accuracyDeviation`); each later word becomes Upper-first + lower-rest so acronyms read as words
+    // (`Max HP` -> `maxHp`, `Super Long Name` -> `superLongName`). A single word is lower-first. A
+    // leading digit is spelled out so the result is a legal identifier start (`3D Offset` -> `threeDOffset`).
+    static std::string CamelCase(const std::string &s) {
+        std::vector<std::string> words;
+        std::string cur;
+        for (char c : s) {
+            if (std::isspace(static_cast<unsigned char>(c))) {
+                if (!cur.empty()) {
+                    words.push_back(cur);
+                    cur.clear();
+                }
+            } else
+                cur.push_back(c);
+        }
+        if (!cur.empty())
+            words.push_back(cur);
+        if (words.empty())
+            return "";
+
+        std::string out = LowerFirst(words[0]);
+        for (size_t i = 1; i < words.size(); ++i) {
+            std::string w = words[i];
+            for (char &c : w)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            w[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(w[0])));
+            out += w;
+        }
+        // Spell out a leading digit (an identifier cannot start with one); interior digits are legal and
+        // left as-is. The following character keeps its case, so `3DOffset` -> `threeDOffset` still reads
+        // at the D word boundary.
+        if (!out.empty())
+            if (const char *word = DigitWord(out[0]))
+                out = std::string(word) + out.substr(1);
         return out;
     }
 
@@ -335,6 +485,20 @@ class ScopeAwareRenamer {
 
   private:
     static constexpr int kNumberedNames = 64;
+
+    // `a.b.c` for a read of fields off a name; "" for anything else
+    static std::string PathOf(const std::shared_ptr<Expression> &value) {
+        if (const auto id = NodeCast<IdentifierExpressionNode>(value))
+            return id->identifier ? id->identifier->name : "";
+        std::shared_ptr<Expression> owner, key;
+        if (const auto member = NodeCast<MemberExpressionNode>(value))
+            owner = member->table, key = member->key;
+        else if (const auto index = NodeCast<IndexExpressionNode>(value))
+            owner = index->left, key = index->right;
+        const auto literal = AsLiteral<StringLiteralNode>(key);
+        const std::string path = literal ? PathOf(owner) : "";
+        return path.empty() ? "" : path + "." + literal->value;
+    }
 
     // The functions mentioning each name. A name is free for a variable unless its function, one around that, or a closure that
     // could see the variable mentions it.

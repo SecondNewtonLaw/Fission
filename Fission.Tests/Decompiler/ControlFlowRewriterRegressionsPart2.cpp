@@ -40,13 +40,33 @@ TEST_CASE("Regress: path require is renamed to its module leaf", "[Decompiler][R
         print(mod)
         return mod
     )",
-        1, 2, ""
+        1, 1, ""
     );
 
     INFO("decompile:\n" << out);
     // The auto-named local becomes `local Widget = require(...)`.
     CHECK(ContainsRegex(out, std::regex(R"(const\s+Widget\s*=\s*require\()")));
     CHECK(Recompiles(out));
+}
+
+TEST_CASE("A local's own name is kept whatever its value is called", "[Decompiler][Naming][Regression]") {
+    const auto out = DecompileOrFail(
+        R"(
+        local function f(obj)
+            local title = obj:GetFullName() or "none"
+            local who = obj:GetHumanoid()
+            local fields = obj.attributes
+            local shots = obj:GetAttribute("Pellets")
+            print(title, who, shots)
+            return title, who, shots, fields.Damage
+        end
+        return f
+    )",
+        1, 2, kAccessorDriver
+    );
+    INFO("decompile:\n" << out);
+    for (const char *name : {"const title = ", "const who = ", "const fields = ", "const shots = "})
+        CHECK(out.find(name) != std::string::npos);
 }
 
 // A string-variant require has no path to mine, so the binding is left untouched.
@@ -58,7 +78,7 @@ TEST_CASE("Regress: string require is not renamed", "[Decompiler][Require][Regre
         print(mod)
         return mod
     )",
-        1, 2, ""
+        1, 1, ""
     );
 
     INFO("decompile:\n" << out);
@@ -78,7 +98,7 @@ TEST_CASE("Regress: duplicate require leaf is not renamed", "[Decompiler][Requir
         print(a, b)
         return a, b
     )",
-        1, 2, ""
+        1, 1, ""
     );
 
     INFO("decompile:\n" << out);
@@ -101,7 +121,7 @@ TEST_CASE("Regress: require leaf colliding with a Luau global is not renamed", "
         print(a, b)
         return a, b
     )",
-        1, 2, ""
+        1, 1, ""
     );
 
     INFO("decompile:\n" << out);
@@ -128,7 +148,7 @@ TEST_CASE("Regress: getter-bound local is renamed to its property", "[Decompiler
         end
         return f
     )",
-        1, 2, kAccessorDriver
+        1, 1, kAccessorDriver
     );
 
     INFO("decompile:\n" << out);
@@ -150,7 +170,7 @@ TEST_CASE("Regress: getter property colliding with a global is not renamed", "[D
         end
         return f
     )",
-        1, 2, kAccessorDriver
+        1, 1, kAccessorDriver
     );
 
     INFO("decompile:\n" << out);
@@ -174,7 +194,7 @@ TEST_CASE("Regress: GetAttribute-bound local is renamed to the attribute", "[Dec
         end
         return f
     )",
-        1, 2, kAccessorDriver
+        1, 1, kAccessorDriver
     );
 
     INFO("decompile:\n" << out);
@@ -195,7 +215,7 @@ TEST_CASE("Regress: SetAttribute value local is renamed to the attribute", "[Dec
         end
         return f
     )",
-        1, 2, kAccessorDriver
+        1, 1, kAccessorDriver
     );
 
     INFO("decompile:\n" << out);
@@ -220,7 +240,7 @@ TEST_CASE("Regress: GetAttribute claims the name over a same-attribute SetAttrib
         end
         return f
     )",
-        1, 2, kAccessorDriver
+        1, 1, kAccessorDriver
     );
 
     INFO("decompile:\n" << out);
@@ -243,7 +263,7 @@ TEST_CASE("Regress: multi-word attribute name is camelCased", "[Decompiler][Attr
         end
         return f
     )",
-        1, 2, kAccessorDriver
+        1, 1, kAccessorDriver
     );
 
     INFO("decompile:\n" << out);
@@ -266,7 +286,7 @@ TEST_CASE("Regress: leading-digit attribute name spells the digit out", "[Decomp
         end
         return f
     )",
-        1, 2, kAccessorDriver
+        1, 1, kAccessorDriver
     );
 
     INFO("decompile:\n" << out);
@@ -288,7 +308,7 @@ TEST_CASE("Regress: attribute name that stays illegal after folding is not renam
         end
         return f
     )",
-        1, 2, kAccessorDriver
+        1, 1, kAccessorDriver
     );
 
     INFO("decompile:\n" << out);
@@ -345,7 +365,7 @@ TEST_CASE("Regress: property reads are renamed end-to-end", "[Decompiler][Proper
         end
         return clean
     )",
-        1, 2, R"DRIVER(local f=__integration_subject(); local c,h=f({Character={Humanoid="humanoid"}}); print(c.Humanoid,h))DRIVER"
+        1, 1, R"DRIVER(local f=__integration_subject(); local c,h=f({Character={Humanoid="humanoid"}}); print(c.Humanoid,h))DRIVER"
     );
 
     INFO("decompile:\n" << out);

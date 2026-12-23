@@ -1,4 +1,4 @@
-// Names an Instance-constructor result after the `v.Name = "..."` assignment that follows it.
+// Names a value after the name it is given: `v.Name = "..."`, `:setName("...")`.
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
@@ -17,6 +17,8 @@ class NameFieldRenamer {
         std::vector<std::pair<std::string, std::string>> candidates;
         for (const auto &statement : scope)
             CollectCandidates(statement, candidates);
+        const auto named = ScopeAwareRenamer::FromValues(scope, SetName);
+        candidates.insert(candidates.end(), named.begin(), named.end());
         return candidates;
     }
 
@@ -31,6 +33,17 @@ class NameFieldRenamer {
         if (!name.empty())
             name[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(name[0])));
         return name;
+    }
+
+    // `Make():setName("Item"):other()`
+    static std::string SetName(const std::shared_ptr<Expression> &value) {
+        for (auto call = NodeCast<NameCallExpressionNode>(value); call; call = NodeCast<NameCallExpressionNode>(call->calledOn)) {
+            const auto method = NodeCast<IdentifierExpressionNode>(call->callWhat);
+            const auto name = call->arguments.size() == 1 ? AsLiteral<StringLiteralNode>(call->arguments[0]) : nullptr;
+            if (name && method && method->identifier && (method->identifier->name == "setName" || method->identifier->name == "SetName"))
+                return ScopeAwareRenamer::IsBareIdentifier(name->value) ? LowerFirst(name->value) : "";
+        }
+        return "";
     }
 
     static void CollectCandidates(const std::shared_ptr<Statement> &statement, std::vector<std::pair<std::string, std::string>> &candidates) {

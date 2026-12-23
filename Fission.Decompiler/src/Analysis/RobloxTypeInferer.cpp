@@ -570,7 +570,7 @@ static void NameFromLookups(Fission::ScopeMap &map, const std::unordered_map<uin
     for (const auto &occurrence : map.Occurrences())
         if (occurrence.binding == Fission::ScopeMap::kNone)
             taken.insert(map.NameOf(occurrence));
-    int32_t numbered = 0;
+    std::unordered_map<std::string, int> numbered;
     for (uint32_t id = 0; id < map.Bindings().size(); ++id) {
         const auto &binding = map.Bindings()[id];
         if (binding.kind != Fission::ScopeMap::BindingKind::Local)
@@ -578,8 +578,9 @@ static void NameFromLookups(Fission::ScopeMap &map, const std::unordered_map<uin
         // one already called that was named where its scope was checked; a shadow is the shadow renamer's to split
         if (const auto lookup = lookups.find(id); lookup != lookups.end() && lookup->second != binding.name && !binding.uncertain && !binding.exported) {
             std::string name = lookup->second;
-            while (taken.contains(name) || !map.CanRename(id, name))
-                name = std::format("v{}_{}", ++numbered, lookup->second);
+            const char *const separator = std::isdigit(static_cast<unsigned char>(name.back())) ? "_" : "";
+            for (int &number = numbered.try_emplace(name, 1).first->second; taken.contains(name) || !map.CanRename(id, name);)
+                name = std::format("{}{}{}", lookup->second, separator, ++number);
             map.Rename(id, name);
         }
         taken.insert(binding.name);

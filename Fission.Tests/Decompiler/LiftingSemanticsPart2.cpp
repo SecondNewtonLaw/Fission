@@ -85,7 +85,7 @@ TEST_CASE("Lift: AutoNameVariables derives names from Roblox lookup calls", "[De
     CHECK(Contains(out, "return RunService, map, basePart"));
 }
 
-TEST_CASE("Lift: AutoNameVariables prefixes Roblox names on collision", "[Decompiler][AutoName][RobloxTypes]") {
+TEST_CASE("Lift: AutoNameVariables numbers Roblox names on collision", "[Decompiler][AutoName][RobloxTypes]") {
     const auto out = DecompileOrFail(
         R"(
         local child = workspace:FindFirstChild("Map")
@@ -98,11 +98,11 @@ TEST_CASE("Lift: AutoNameVariables prefixes Roblox names on collision", "[Decomp
 
     INFO("decompile:\n" << out);
     CHECK(Contains(out, "const map = workspace:FindFirstChild(\"Map\")"));
-    CHECK(std::regex_search(out, std::regex(R"(const\s+v[0-9]+_map\s*=\s*workspace:FindFirstChild\("Map"\))")));
+    CHECK(Contains(out, "const map2 = workspace:FindFirstChild(\"Map\")"));
     CHECK(!Contains(out, "local Map = workspace:FindFirstChild(\"Map\")\nlocal Map = workspace:FindFirstChild(\"Map\")"));
 }
 
-TEST_CASE("Lift: AutoNameVariables keeps references to prefixed scoped locals", "[Decompiler][AutoName][RobloxTypes]") {
+TEST_CASE("Lift: AutoNameVariables keeps references to numbered scoped locals", "[Decompiler][AutoName][RobloxTypes]") {
     const auto out = DecompileOrFail(
         R"(
         do
@@ -123,8 +123,8 @@ TEST_CASE("Lift: AutoNameVariables keeps references to prefixed scoped locals", 
 
     INFO("decompile:\n" << out);
     CHECK(Contains(out, "humanoidRootPart.Transparency = 0"));
-    const std::regex prefixed(R"(const\s+(v[0-9]+_humanoidRootPart)\s*=\s*workspace:WaitForChild\("HumanoidRootPart"\))");
-    auto match = std::sregex_iterator(out.begin(), out.end(), prefixed);
+    const std::regex numbered(R"(const\s+(humanoidRootPart[0-9]+)\s*=\s*workspace:WaitForChild\("HumanoidRootPart"\))");
+    auto match = std::sregex_iterator(out.begin(), out.end(), numbered);
     REQUIRE(match != std::sregex_iterator{});
     const auto second = (*match++)[1].str();
     REQUIRE(match != std::sregex_iterator{});

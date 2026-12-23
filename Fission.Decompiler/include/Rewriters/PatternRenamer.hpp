@@ -8,6 +8,8 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "AbstractSyntaxTree/Scopes.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
+#include "Rewriters/ChildLookupRenamer.hpp"
+#include "Rewriters/PropertyRenamer.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
 #include <algorithm>
@@ -38,11 +40,7 @@ class PatternRenamer {
         Sources sources;
         for (const auto &statement : scope)
             CountSources(statement, sources);
-        Candidates candidates;
-        for (const auto &name : sources.order)
-            if (const auto &source = sources.byName.at(name); source.count == 1 && source.value)
-                if (std::string named = FromValue(source.value); !named.empty())
-                    candidates.emplace_back(name, std::move(named));
+        Candidates candidates = ScopeAwareRenamer::FromValues(scope, FromValue, /*sole=*/true);
         if (chunk)
             ModuleTable(scope, sources, candidates);
         for (const auto &statement : scope)
@@ -704,6 +702,14 @@ class PatternRenamer {
                NodeCast<IdentifierExpressionNode>(call.arguments[1]);
     }
 
+    // a copy of a field or child is called what that is, a copy of a local after the local
+    static std::string CopyName(const std::shared_ptr<Expression> &original) {
+        if (const auto id = NodeCast<IdentifierExpressionNode>(original))
+            return id->identifier && !IsAutoName(id->identifier->name) && !IsArgName(id->identifier->name) ? id->identifier->name + "Clone" : "";
+        const std::string child = ChildLookupRenamer::ChildName(original);
+        return child.empty() ? PropertyRenamer::Leaf(original) : child;
+    }
+
     static std::string FromValue(const std::shared_ptr<Expression> &value) {
         // `get`/`Get` with one literal key names the result after the key
         const auto lookupLiteral = [](const std::vector<std::shared_ptr<Expression>> &arguments) -> std::string {
@@ -728,6 +734,13 @@ class PatternRenamer {
                 return "";
             if (name->identifier->name == "get" || name->identifier->name == "Get")
                 return lookupLiteral(method->arguments);
+            if (name->identifier->name == "Clone" && method->arguments.empty())
+                return CopyName(method->calledOn);
+            if (name->identifier->name == "Create")
+                if (const auto service = NodeCast<IdentifierExpressionNode>(method->calledOn);
+                    (service && service->identifier && service->identifier->name == "TweenService") ||
+                    ChildLookupRenamer::ChildName(method->calledOn) == "TweenService")
+                    return "tween";
             const auto signal = NodeCast<MemberExpressionNode>(method->calledOn);
             if (name->identifier->name == "Connect" || name->identifier->name == "Once" || name->identifier->name == "ConnectParallel")
                 return "connection";
@@ -743,11 +756,8 @@ class PatternRenamer {
         }
         if (const auto member = NodeCast<MemberExpressionNode>(value); member && Key(member->key) == "Magnitude" && IsDifference(member->table))
             return "distance";
-        // an element read out of a named collection, with or without an `or` fallback
-        std::shared_ptr<Expression> element = value;
-        if (const auto binary = NodeCast<BinaryExpressionNode>(value); binary && binary->op == "or")
-            element = binary->left;
-        if (const auto index = NodeCast<IndexExpressionNode>(element); index && !AsLiteral<StringLiteralNode>(index->right))
+        // an element read out of a named collection
+        if (const auto index = NodeCast<IndexExpressionNode>(value); index && !AsLiteral<StringLiteralNode>(index->right))
             return ElementName(index->left);
         return "";
     }

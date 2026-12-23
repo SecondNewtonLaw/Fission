@@ -1780,8 +1780,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         if (robloxProgram) {
             passes.push_back({ChildLookupRenamer::Detect});
             passes.push_back({RequireRenamer::Detect});
-            passes.push_back({GetterRenamer::Detect});
             passes.push_back({AttributeRenamer::Detect, true});
+            passes.push_back({GetterRenamer::Detect});
             passes.push_back({PropertyRenamer::Detect});
             passes.push_back({NameFieldRenamer::Detect});
         } else if (!ProgramUsesEnvironmentSensitiveCalls(*deserializedBytecode)) {
@@ -1799,6 +1799,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         // local better than its value's kind.
         passes.push_back({ReverseFieldRenamer::Detect});
         passes.push_back({GlobalAssignmentRenamer::Detect});
+        passes.push_back({ConstructorResultRenamer::DetectPlainValues});
         PatternRenamer::NameComparators(liftedAST.statements);
         if (robloxProgram)
             PatternRenamer::NameEventHandlers(liftedAST.statements);
