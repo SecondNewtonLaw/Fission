@@ -28,15 +28,21 @@ class IfExpressionFolder {
         return ret && ret->returnValues.empty();
     }
 
+    static bool EndsInWrittenReturn(const std::shared_ptr<BlockStatementNode> &arm) {
+        return EndsInBareReturn(arm) && !std::static_pointer_cast<ReturnStatementNode>(arm->body.back())->reachesEnd.value_or(true);
+    }
+
     // Luau copies the function's closing `return` into the arms of its last if; falling off the end says the same.
-    static void DropTailReturns(std::vector<std::shared_ptr<Statement>> &body) {
+    // `link`: the body prints as an `elseif`
+    static void DropTailReturns(std::vector<std::shared_ptr<Statement>> &body, const bool link = false) {
         const auto branch = body.empty() ? nullptr : NodeCast<IfStatementNode>(body.back());
         if (!branch)
             return;
         if (branch->elseBranch && branch->elseBranch->body.size() == 1 && EndsInBareReturn(branch->elseBranch))
             branch->elseBranch.reset();
         // the return arm laid out first is a guard: `if c then return end; X` (negating it jumps over X instead)
-        if (branch->elseBranch && branch->thenBranch && branch->thenBranch->body.size() == 1 && EndsInBareReturn(branch->thenBranch)) {
+        if (branch->elseBranch && branch->thenBranch &&
+            ((branch->thenBranch->body.size() == 1 && EndsInBareReturn(branch->thenBranch)) || (!link && EndsInWrittenReturn(branch->thenBranch)))) {
             auto rest = std::move(branch->elseBranch->body);
             branch->elseBranch.reset();
             body.insert(body.end(), rest.begin(), rest.end());
@@ -52,7 +58,7 @@ class IfExpressionFolder {
                 continue;
             if (arm->body.size() > 1 && EndsInBareReturn(arm))
                 arm->body.pop_back();
-            DropTailReturns(arm->body);
+            DropTailReturns(arm->body, arm == branch->elseBranch && arm->body.size() == 1);
             MergeTailGuards(arm->body);
         }
     }
@@ -62,7 +68,8 @@ class IfExpressionFolder {
         while (body.size() >= 2) {
             const auto chain = NodeCast<IfStatementNode>(body.back());
             const auto guard = NodeCast<IfStatementNode>(body[body.size() - 2]);
-            if (!chain || !guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() < 2 || !EndsInBareReturn(guard->thenBranch))
+            if (!chain || !guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() < 2 || !EndsInBareReturn(guard->thenBranch) ||
+                EndsInWrittenReturn(guard->thenBranch))
                 return;
             guard->thenBranch->body.pop_back();
             guard->elseBranch = Fission::MakeShared<BlockStatementNode>();

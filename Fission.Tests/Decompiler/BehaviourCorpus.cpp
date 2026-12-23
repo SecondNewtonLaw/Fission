@@ -385,7 +385,15 @@ TEST_CASE("Code beside an inlined body or a call reads back as written", "[Decom
         "local function shade(name: string, r: number, g: number, b: number)\n    if theme then\n        const x, y, z = theme.pick(name)\n"
         "        if x then\n            note(x, y, z)\n            return x, y, z\n        end\n        note(name)\n    end\n    return r, g, b\n"
         "end\nuse(shade(\"muted\", 0.5, 0.25, 0.75))\nlocal r\nlocal g\nlocal b\nif good then\n    r, g, b = shade(\"ok\", 1, 2, 3)\n"
-        "elseif bad then\n    r, g, b = shade(\"bad\", 3, 2, 1)\nend\nuse(r, g, b)\n"
+        "elseif bad then\n    r, g, b = shade(\"bad\", 3, 2, 1)\nend\nuse(r, g, b)\n",
+        "local function total(list: any, count: number)\n    local sum = 0\n    for i = 1, count do\n        sum += list[i] or 0\n    end\n"
+        "    return sum\nend\nlocal function mean(list: any, count: number)\n    return total(list, count) / count\nend\n"
+        "use(total(a, 3), mean(b, 2))\nuse(mean(a, 4))\n",
+        "local function show(name, text)\n    note(name, text)\nend\nlocal function pass(name, value)\n    if value > 2 then\n        show(name .. \"!\", value)\n"
+        "    else\n        show(name, value)\n    end\nend\npass(\"a\", x)\npass(\"b\", y)\n",
+        "return function(v)\n    if v == 0 then\n        see(\"zero\")\n        return\n    end\n    if v < 0 then\n        see(\"below\")\n"
+        "    elseif v < 5 then\n        see(\"few\")\n    else\n        see(\"many\")\n    end\nend\n",
+        "return function(given, make)\n    const made = given or make(function()\n        return given\n    end)\n    see(made)\n    return made\nend\n"
     );
     Decompiler decompiler;
     const auto result =

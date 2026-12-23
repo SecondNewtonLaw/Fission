@@ -7,8 +7,6 @@
 
 #include "AbstractSyntaxTree/Traversal.hpp"
 
-#include <cstring>
-
 void ASTLifter::StampInlineSources(std::vector<std::shared_ptr<Statement>> &statements) {
     const auto &lifted = *m_currentFunction->lpLiftedFunction;
     const auto at = [](const std::vector<int32_t> &table, int32_t pc, int32_t fallback) {
@@ -19,15 +17,7 @@ void ASTLifter::StampInlineSources(std::vector<std::shared_ptr<Statement>> &stat
             continue;
         if (statement->originPc >= 0) {
             statement->inlineSource = at(lifted.inlineOrigin, statement->originPc, -1);
-            const auto *function = lifted.lpDeserialized;
-            if (const auto pc = static_cast<size_t>(statement->originPc); function && !function->lineinfo.empty() && pc < function->abslineinfoOffset) {
-                const size_t offset = function->abslineinfoOffset + (pc >> function->linegaplog2) * sizeof(int);
-                if (offset + sizeof(int) <= function->lineinfo.size() && pc < function->lineinfo.size()) {
-                    int base = 0;
-                    std::memcpy(&base, function->lineinfo.data() + offset, sizeof(int));
-                    statement->sourceLine = base + function->lineinfo[pc];
-                }
-            }
+            statement->sourceLine = lifted.lpDeserialized->LineAt(statement->originPc).value_or(statement->sourceLine);
         }
         ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { StampInlineSources(body); });
     }

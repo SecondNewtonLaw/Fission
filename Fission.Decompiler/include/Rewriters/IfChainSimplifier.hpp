@@ -28,6 +28,8 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         ForgetRendered();
+        if (IsFunctionBody(stmts))
+            RunToEnd(stmts);
         HoistSharedReturn(stmts);
         Simplify(stmts, IsChainLink(stmts));
         if (IsFunctionBody(stmts))
@@ -519,6 +521,43 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         FoldIntoReturn(body, returned);
         body.push_back(hoisted);
         stmts = std::move(body);
+    }
+
+    // whether some path through the list runs on to the end of the function, and all others leave
+    static bool ReachesEnd(const std::vector<std::shared_ptr<Statement>> &body) {
+        if (body.empty())
+            return false;
+        if (const auto *returned = NodeAs<ReturnStatementNode>(body.back()))
+            return returned->reachesEnd.value_or(false);
+        const auto *branch = NodeAs<IfStatementNode>(body.back());
+        if (!branch || !branch->thenBranch || !branch->elseBranch)
+            return false;
+        const auto &then = branch->thenBranch->body, &otherwise = branch->elseBranch->body;
+        return (ReachesEnd(then) && (ReachesEnd(otherwise) || AlwaysExits(otherwise))) || (ReachesEnd(otherwise) && AlwaysExits(then));
+    }
+
+    // `if c then ...; <end> end; rest` closing a function is `if c then ... else rest end`
+    void RunToEnd(std::vector<std::shared_ptr<Statement>> &stmts) {
+        if (stmts.size() > 1 && NodeAs<ReturnStatementNode>(stmts.back()) && ReachesEnd(stmts))
+            stmts.pop_back();
+        for (size_t i = 0; i < stmts.size(); ++i) {
+            const auto branch = NodeCast<IfStatementNode>(stmts[i]);
+            if (!branch || !branch->thenBranch)
+                continue;
+            if (i + 1 != stmts.size()) {
+                const auto &arm = branch->thenBranch->body;
+                if (branch->elseBranch || !ReachesEnd(arm) || (arm.size() == 1 && NodeAs<ReturnStatementNode>(arm.front())))
+                    continue;
+                branch->elseBranch = Fission::MakeShared<BlockStatementNode>();
+                branch->elseBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
+                stmts.resize(i + 1);
+            }
+            for (const auto &arm : {branch->thenBranch, branch->elseBranch})
+                if (arm) {
+                    RunToEnd(arm->body);
+                    Simplify(arm->body, arm == branch->elseBranch && arm->body.size() == 1);
+                }
+        }
     }
 
     bool ReturnsOnEveryPath(const std::shared_ptr<IfStatementNode> &branch, const std::string &returned) {

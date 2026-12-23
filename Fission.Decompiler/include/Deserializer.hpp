@@ -9,6 +9,7 @@
 #include "lua.h"
 #include <array>
 #include <cctype>
+#include <cstring>
 #include <libassert/assert.hpp>
 #include <memory>
 #include <optional>
@@ -157,6 +158,18 @@ struct DeserializedFunction {
     std::vector<LuauLocalVar> locvars{};
     std::vector<std::string> upvalueNames;
     std::shared_ptr<const LuauUserdataTypeNames> userdataTypeNames;
+
+    // the source line of an instruction, where line info was kept
+    std::optional<int32_t> LineAt(int32_t pc) const {
+        if (pc < 0 || static_cast<size_t>(pc) >= abslineinfoOffset)
+            return std::nullopt;
+        const size_t offset = abslineinfoOffset + (static_cast<size_t>(pc) >> linegaplog2) * sizeof(int);
+        if (offset + sizeof(int) > lineinfo.size())
+            return std::nullopt;
+        int base = 0;
+        std::memcpy(&base, lineinfo.data() + offset, sizeof(int));
+        return base + lineinfo[static_cast<size_t>(pc)];
+    }
 };
 
 struct DeserializedBytecode {

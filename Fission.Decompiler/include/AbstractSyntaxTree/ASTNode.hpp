@@ -708,6 +708,8 @@ class ReturnStatementNode : public Statement {
     std::vector<std::shared_ptr<Expression>> returnValues;
     // the register a single fixed return value leaves from; -1 otherwise
     int32_t valueRegister = -1;
+    // whether the arm it closes ran on to the end of the function, no `return` being written there; none where nothing tells
+    std::optional<bool> reachesEnd;
     ReturnStatementNode(std::vector<std::shared_ptr<Expression>> values) : returnValues(std::move(values)) { this->nodeKind = ASTNodeKind::ReturnExpression; }
 
     void Accept(Visitor *visitor) override { visitor->Visit(this); }

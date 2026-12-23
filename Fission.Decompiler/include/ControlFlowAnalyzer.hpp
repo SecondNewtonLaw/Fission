@@ -705,6 +705,8 @@ struct AnalyzedFunction {
     // (instruction index, register): the initializer of a local the bytecode type info annotates
     std::map<std::pair<int32_t, int32_t>, std::string> typedLocalInitializers{};
     std::unordered_map<std::string, std::string> prefixedLocalRenames{};
+    // locals renamed after the debug name of the upvalue that captures them
+    std::set<std::string> namesFromUpvalues{};
     bool globalCollisionsComputed{false}; // globalAutoNameCollisions is built once (immutable per function)
     std::unordered_map<std::string, std::string> disambiguatedByOriginal{};
     // built on first query, once SSA construction has settled `users`

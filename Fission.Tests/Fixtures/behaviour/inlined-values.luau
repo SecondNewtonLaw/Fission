@@ -1230,6 +1230,105 @@ for _, deferred in { false, true } do
     print(#sc.queue, sc.held.one, sc.held.two, sc.look.last)
     up(sc, look.touch(3), deferred)
 end
+--@ helpers-with-loops
+local function total(list, count)
+	local sum = 0
+	for i = 1, count do
+		sum += list[i] or 0
+	end
+	return sum
+end
+local function mean(list, count)
+	return total(list, count) / count
+end
+local function finish(name, value)
+	print(name, value)
+end
+local function report(name, value)
+	if value > 2 then
+		finish(name .. "!", value)
+	else
+		finish(name, value)
+	end
+end
+local function both(list)
+	report("first", total(list, 3))
+	report("mean", mean(list, 2))
+	report("all", mean(list, 4))
+end
+both({ 1, 2, 3, 4 })
+both({ 0, 0, 1, 1 })
+local function grade(v)
+	if v > 8 then
+		return "high"
+	elseif v > 4 then
+		return "middle"
+	else
+		return "low"
+	end
+end
+local function visit(v, seen)
+	if v == 0 then
+		seen("zero")
+		return
+	end
+	if v < 0 then
+		seen("below")
+	elseif v < 5 then
+		seen("few")
+	else
+		seen("many")
+	end
+end
+for v = -1, 9, 2 do
+	print(grade(v))
+	visit(v - 1, print)
+end
+local function fallback(given, make)
+	local made = given or make(function()
+		return "made"
+	end)
+	return made()
+end
+print(fallback(nil, function(f)
+	return f
+end), fallback(function()
+	return "given"
+end, error))
+--@ length-after-inserts
+local M = {}
+function M:Pair(states, cb)
+	if self.count == 2 then
+		local open = {}
+		for key, done in pairs(states) do
+			if not done then
+				table.insert(open, key)
+			end
+		end
+		if #open == 2 then
+			cb("two")
+		end
+	else
+		cb("other")
+	end
+end
+M.Pair({ count = 2 }, { a = false, b = false }, print)
+M.Pair({ count = 2 }, { a = false, b = true }, print)
+M.Pair({ count = 1 }, { a = false, b = false }, print)
+--@ length-after-listed-inserts
+local function pick(states, cb)
+	local open = {}
+	for _, done in states do
+		if done then
+			table.insert(open, done)
+		end
+	end
+	if #open > 0 then
+		cb("some")
+	end
+end
+pick({ 1, 2 }, print)
+pick({}, print)
 --@ results-kept-in-captured-locals
 local function each(offsets, translate, record)
     local marks = {}
@@ -1322,6 +1421,121 @@ for pass = 1, 3 do
             end
         end,
     }
+end
+--@ table-filled-in-branch
+local M = {}
+function M:Pair(states, cb)
+	if self.count == 2 then
+		local open = {}
+		for key, done in pairs(states) do
+			if not done then
+				table.insert(open, key)
+			end
+		end
+		if #open == 2 then
+			cb("two")
+		end
+	else
+		cb("other")
+	end
+end
+function M:Append(states, cb)
+	if self.count == 2 then
+		local open = {}
+		for _, done in ipairs(states) do
+			if not done then
+				open[#open + 1] = done
+			end
+		end
+		if #open == 2 then
+			cb("two")
+		elseif #open == 0 then
+			cb("none")
+		end
+	else
+		cb("other")
+	end
+end
+function M:Raw(states, cb)
+	local open = {}
+	if self.count == 2 then
+		for i, done in states do
+			if done then
+				continue
+			end
+			rawset(open, #open + 1, i)
+		end
+	end
+	if #open ~= 2 then
+		cb("not two")
+		return
+	end
+	cb("two")
+end
+function M:Through(states, cb)
+	local open = {}
+	local function add(key)
+		table.insert(open, key)
+	end
+	for key, done in pairs(states) do
+		if not done then
+			add(key)
+		end
+	end
+	if #open == 2 then
+		cb("two")
+	end
+	open = {}
+	if #open == 0 then
+		cb("empty")
+	end
+end
+function M:Fields(states, cb)
+	local seen = { open = {}, closed = {} }
+	for key, done in pairs(states) do
+		local list = if done then seen.closed else seen.open
+		table.insert(list, key)
+	end
+	if #seen.open == 2 then
+		cb("two")
+	elseif #seen.closed > 0 then
+		cb("closed")
+	else
+		cb("few")
+	end
+end
+function M:Count(states, cb)
+	if self.count == 2 then
+		local open = 0
+		local last
+		for key, done in pairs(states) do
+			if not done then
+				open += 1
+				last = key
+			end
+		end
+		if open == 2 then
+			cb("two")
+		elseif last then
+			cb("last " .. tostring(open))
+		end
+	else
+		cb("other")
+	end
+end
+local log = {}
+local function cb(text)
+	log[#log + 1] = text
+end
+for _, name in { "Pair", "Append", "Raw", "Through", "Fields", "Count" } do
+	for count = 1, 2 do
+		for _, states in { {}, { false }, { false, false }, { false, true }, { true, false, false }, { true, true }, { false, false, false } } do
+			M[name]({ count = count }, states, cb)
+			log[#log + 1] = "|"
+		end
+	end
+	print(name, table.concat(log, " "))
+	table.clear(log)
 end
 --@ typed-ranges-scaled
 local function word(b)

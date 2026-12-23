@@ -3635,6 +3635,12 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             );
         }
 
+        for (const auto &name : analyzedFunction.namesFromUpvalues)
+            ast.statements.insert(
+                ast.statements.begin(),
+                Fission::MakeShared<CommentNode>(std::format("Fission: INFO: Name '{}' propagated from upvalue names.", name), true, true)
+            );
+
         for (const auto &renamed : analyzedFunction.disambiguatedNames)
             ast.statements.insert(
                 ast.statements.begin(),
@@ -7081,6 +7087,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             }
 
             statements.push_back(Fission::MakeShared<ReturnStatementNode>(rets));
+            if (inst.operands.size() > 2)
+                std::static_pointer_cast<ReturnStatementNode>(statements.back())->reachesEnd = inst.operands[2].value.imm.b;
             if (rets.size() == 1 && inst.operands.size() > 1 && inst.operands[1].value.imm.n == 2)
                 std::static_pointer_cast<ReturnStatementNode>(statements.back())->valueRegister = inst.operands[0].value.reg;
             break;
@@ -7264,9 +7272,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 m_currentFunction->ssaOverrides.Set(SSARef{static_cast<uint8_t>(srcOp.value.reg), srcOp.ssaVersion}, act.upName);
                 if (srcOp.value.reg < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams && IsValidLuauIdent(act.upName))
                     m_currentFunction->SetGlobalName(srcOp.value.reg, act.upName);
-                statements.push_back(
-                    Fission::MakeShared<CommentNode>(std::format("Fission: INFO: Name '{}' propagated from upvalue names.", act.upName), true, true)
-                );
+                m_currentFunction->namesFromUpvalues.insert(act.upName);
             }
 
             if (m_sharedClosures[inst.operands[1].value.imm.k].count <= 1 && isUnobservedInlineCopy(inst, duplicatedFunction)) {
@@ -7555,9 +7561,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 m_currentFunction->ssaOverrides.Set(SSARef{static_cast<uint8_t>(srcOp.value.reg), srcOp.ssaVersion}, act.upName);
                 if (srcOp.value.reg < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams && IsValidLuauIdent(act.upName))
                     m_currentFunction->SetGlobalName(srcOp.value.reg, act.upName);
-                statements.push_back(
-                    Fission::MakeShared<CommentNode>(std::format("Fission: INFO: Name '{}' propagated from upvalue names.", act.upName), true, true)
-                );
+                m_currentFunction->namesFromUpvalues.insert(act.upName);
             }
 
             if (isUnobservedInlineCopy(inst, proto)) {

@@ -847,6 +847,12 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
             instr.operands[1].type = LiftedOperandType::ImmediateInteger;
             instr.operands[1].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
+            // a jump to the function's end becomes a copy of its return, on the line of what runs before it; a written one has its own
+            if (const auto line = function->LineAt(static_cast<int32_t>(currentIndex)); line && instr.operands[1].value.imm.n == 1) {
+                instr.operands.resize(3);
+                instr.operands[2].type = LiftedOperandType::ImmediateBool;
+                instr.operands[2].value.imm.b = line == function->LineAt(static_cast<int32_t>(currentIndex) - 1);
+            }
             break;
         }
         case LOP_JUMPX:

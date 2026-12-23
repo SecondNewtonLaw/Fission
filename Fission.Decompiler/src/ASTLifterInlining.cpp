@@ -51,17 +51,6 @@ static const LiftedInstruction *NextInstruction(const std::vector<LiftedInstruct
     return nullptr;
 }
 
-static std::optional<int32_t> SourceLine(const DeserializedFunction *function, int32_t pc) {
-    if (!function || function->lineinfo.empty() || pc < 0 || static_cast<size_t>(pc) >= function->abslineinfoOffset)
-        return std::nullopt;
-    const size_t offset = function->abslineinfoOffset + (static_cast<size_t>(pc) >> function->linegaplog2) * sizeof(int);
-    if (offset + sizeof(int) > function->lineinfo.size())
-        return std::nullopt;
-    int base = 0;
-    std::memcpy(&base, function->lineinfo.data() + offset, sizeof(int));
-    return base + function->lineinfo[pc];
-}
-
 static bool IsArithmetic(LiftedOperation op) {
     switch (op) {
     case LiftedOperation::ADD:
@@ -444,12 +433,12 @@ bool ASTLifter::MayBeInlined(const LiftedInstruction *instruction) {
         int32_t highest = -1;
         for (size_t pc = 0; pc < m_prefixMaxLine.size(); ++pc) {
             m_prefixMaxLine[pc] = highest;
-            highest = (std::max)(highest, SourceLine(deserialized, static_cast<int32_t>(pc)).value_or(-1));
+            highest = (std::max)(highest, deserialized->LineAt(static_cast<int32_t>(pc)).value_or(-1));
         }
     }
     // the origin map names the function a line belongs to; an unrolled loop's arms step back in lines without leaving their own
     const auto &origins = m_currentFunction->lpLiftedFunction->inlineOrigin;
-    const auto line = SourceLine(deserialized, instruction->instructionIndex);
+    const auto line = deserialized->LineAt(instruction->instructionIndex);
     const auto pc = static_cast<size_t>(instruction->instructionIndex);
     if (line && pc < origins.size())
         return origins[pc] >= 0;
@@ -1523,7 +1512,7 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     const auto inlinedCode = [&](const LiftedInstruction *instruction) { return MayBeInlined(instruction); };
     // without line info nothing marks inlined code, so the register witnesses below still hold
     const auto knownInlined = [&](const LiftedInstruction *instruction) {
-        return SourceLine(deserialized, instruction->instructionIndex) && inlinedCode(instruction);
+        return deserialized->LineAt(instruction->instructionIndex) && inlinedCode(instruction);
     };
 
     // a call's first operand reads the callee; the value it leaves there is a later version
@@ -1762,7 +1751,7 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             user->operands[0].value.reg == inst->operands[0].value.reg && user->operands[1].type == LiftedOperandType::Register &&
             user->operands[1].value.reg == inst->operands[0].value.reg && user->operands[1].ssaVersion == inst->operands[0].ssaVersion) {
             const auto *function = m_currentFunction->lpLiftedFunction->lpDeserialized;
-            const auto defLine = SourceLine(function, inst->instructionIndex), useLine = SourceLine(function, user->instructionIndex);
+            const auto defLine = function->LineAt(inst->instructionIndex), useLine = function->LineAt(user->instructionIndex);
             if (defLine && useLine && *useLine > *defLine)
                 return true;
         }
@@ -1772,7 +1761,7 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion}))
             if (const auto *previous = m_currentFunction->GetDefinition(inst->operands[1]); previous && !ShouldInline(previous)) {
                 const auto *function = m_currentFunction->lpLiftedFunction->lpDeserialized;
-                const auto defLine = SourceLine(function, inst->instructionIndex), useLine = SourceLine(function, user->instructionIndex);
+                const auto defLine = function->LineAt(inst->instructionIndex), useLine = function->LineAt(user->instructionIndex);
                 if (defLine && useLine && *useLine > *defLine)
                     return true;
             }
@@ -1802,14 +1791,19 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             const int32_t block = BlockOf(user);
             const auto &blocks = m_currentFunction->basicBlocks;
             if (block >= 0 && blocks[block].lpTail == user && blocks[block].successors.size() == 2 && BlockOf(inst) == block) {
+                const auto &rebuilt = m_currentFunction->lpLiftedFunction->recoveredCallAt;
                 const auto lowestWrite = [&](uint32_t successor) {
                     int32_t lowest = 256;
                     if (successor >= blocks.size() || !blocks[successor].lpHead || blocks[successor].predecessors.size() != 1)
                         return lowest;
-                    for (const auto *at = blocks[successor].lpHead; at && at <= blocks[successor].lpTail; ++at)
+                    for (const auto *at = blocks[successor].lpHead; at && at <= blocks[successor].lpTail; ++at) {
+                        // a rebuilt call stands above the frame, wherever the body it replaces stood
+                        if (static_cast<size_t>(at->instructionIndex) < rebuilt.size() && rebuilt[at->instructionIndex] >= 0)
+                            return 256;
                         if (!at->operands.empty() && at->operands[0].type == LiftedOperandType::Register &&
                             SSABuilder::GetRegisterAccess(*at, 0) == AccessType::Write)
                             lowest = (std::min)(lowest, static_cast<int32_t>(at->operands[0].value.reg));
+                    }
                     return lowest;
                 };
                 const int32_t reg = inst->operands[0].value.reg;
@@ -2163,7 +2157,7 @@ bool ASTLifter::InlinesCall(const LiftedInstruction *inst) {
                                  user->operands[1].ssaVersion == usedRef.version;
         if (constantOperand || logicalLeft) {
             const auto *function = m_currentFunction->lpLiftedFunction->lpDeserialized;
-            const auto defLine = SourceLine(function, inst->instructionIndex), useLine = SourceLine(function, user->instructionIndex);
+            const auto defLine = function->LineAt(inst->instructionIndex), useLine = function->LineAt(user->instructionIndex);
             if (!defLine || !useLine || *defLine == *useLine)
                 return !InliningReordersEffect(inst, user);
         }
@@ -2797,15 +2791,15 @@ bool ASTLifter::UnrolledStore(const LiftedInstruction *store, const LiftedInstru
     auto [entry, inserted] = m_unrolledStoreLines.try_emplace(table);
     if (inserted) {
         const auto users = m_currentFunction->users.find(SSARef{static_cast<uint8_t>(table->operands[0].value.reg), table->operands[0].ssaVersion});
-        const auto tableLine = SourceLine(function, table->instructionIndex);
+        const auto tableLine = function->LineAt(table->instructionIndex);
         boost::unordered_flat_set<int32_t> seen;
         if (users != m_currentFunction->users.end() && tableLine)
             for (const auto *user : users->second)
                 if (user->operation == LiftedOperation::SETTABLEN)
-                    if (const auto line = SourceLine(function, user->instructionIndex); line && *line > *tableLine + 1 && !seen.insert(*line).second)
+                    if (const auto line = function->LineAt(user->instructionIndex); line && *line > *tableLine + 1 && !seen.insert(*line).second)
                         entry->second.insert(*line);
     }
-    const auto line = SourceLine(function, store->instructionIndex);
+    const auto line = function->LineAt(store->instructionIndex);
     return line && entry->second.contains(*line);
 }
 
