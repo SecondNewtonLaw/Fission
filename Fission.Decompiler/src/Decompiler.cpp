@@ -928,6 +928,8 @@ static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> 
             AddHint(unary->operand, names, &TypeFact::tested, uses);
         else if (unary->op == "-")
             AddArithmeticFact(unary->operand, nullptr, unary->op, names, uses);
+    } else if (const auto *choice = NodeAs<IfExpressionNode>(expr)) {
+        AddHint(choice->condition, names, &TypeFact::tested, uses);
     } else if (auto index = NodeCast<IndexExpressionNode>(expr)) {
         AddIdentifierUseFact(index->left, names, "table", uses);
     } else if (auto member = NodeCast<MemberExpressionNode>(expr)) {

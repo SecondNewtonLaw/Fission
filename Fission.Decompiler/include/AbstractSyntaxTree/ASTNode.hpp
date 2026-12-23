@@ -708,6 +708,8 @@ class ReturnStatementNode : public Statement {
     std::vector<std::shared_ptr<Expression>> returnValues;
     // the register a single fixed return value leaves from; -1 otherwise
     int32_t valueRegister = -1;
+    // the value is a local copied into a temporary first, as only the arm of a choice is: `return x` leaves from x's own register
+    bool copiesLocal = false;
     // whether the arm it closes ran on to the end of the function, no `return` being written there; none where nothing tells
     std::optional<bool> reachesEnd;
     ReturnStatementNode(std::vector<std::shared_ptr<Expression>> values) : returnValues(std::move(values)) { this->nodeKind = ASTNodeKind::ReturnExpression; }

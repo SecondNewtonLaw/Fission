@@ -1,4 +1,5 @@
-// Rewrites value-shaped if-expressions whose then arm is a truthy constant into `C and A or B`.
+// Writes a choice whose first value is a truthy constant as `C and A or B` or as an if-expression, which compile alike: the form the
+// program's other choices prove its author uses.
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
@@ -16,11 +17,22 @@ class IfExpressionToLogical : public ASTRewriter {
     // `logical` also rewrites value arms into `C and A or B`; the boolean folds are exact and always run.
     void Run(std::vector<std::shared_ptr<Statement>> &statements, const bool logical = true) {
         m_logical = logical;
+        if (logical) {
+            m_counting = true;
+            ASTRewriter::Run(statements);
+            m_counting = false;
+            m_asIf = m_ifs > m_logicals || (m_ifs == m_logicals && m_iteratesDirectly && !m_callsPairs);
+        }
         ASTRewriter::Run(statements);
     }
 
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        if (m_counting) {
+            for (const auto &statement : stmts)
+                Count(statement);
+            return;
+        }
         for (size_t at = 0; at < stmts.size(); ++at) {
             auto &statement = stmts[at];
             const bool branched = statement && statement->nodeKind == ASTNodeKind::IfStatement;
@@ -32,13 +44,92 @@ class IfExpressionToLogical : public ASTRewriter {
                 --at;
             }
             ForEachStatementExpression(stmts[at], [&](const std::shared_ptr<Expression> &expression) {
-                Transform(const_cast<std::shared_ptr<Expression> &>(expression), m_logical);
+                Transform(const_cast<std::shared_ptr<Expression> &>(expression), m_logical, m_asIf);
+                if (m_asIf)
+                    WriteAsIf(const_cast<std::shared_ptr<Expression> &>(expression), DecidesBranch(stmts[at]));
             });
         }
     }
 
   private:
-    bool m_logical = true;
+    bool m_logical = true, m_counting = false, m_asIf = false;
+    // choices only an if-expression, or only `and`/`or`, compiles to
+    size_t m_ifs = 0, m_logicals = 0;
+    bool m_iteratesDirectly = false, m_callsPairs = false;
+
+    void Count(const std::shared_ptr<Statement> &statement) {
+        if (const auto *loop = NodeAs<ForGeneralNode>(statement)) {
+            const auto *call = NodeAs<CallExpressionNode>(loop->generator);
+            const auto *callee = call ? NodeAs<IdentifierExpressionNode>(call->callee) : nullptr;
+            const bool pairs = callee && callee->identifier && (callee->identifier->name == "pairs" || callee->identifier->name == "ipairs");
+            (pairs ? m_callsPairs : m_iteratesDirectly) |= pairs || !call;
+        }
+        ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { Count(expression, DecidesBranch(statement)); });
+    }
+
+    static bool DecidesBranch(const std::shared_ptr<Statement> &statement) {
+        return statement && (statement->nodeKind == ASTNodeKind::IfStatement || statement->nodeKind == ASTNodeKind::WhileStatement ||
+                             statement->nodeKind == ASTNodeKind::RepeatStatement);
+    }
+
+    // `a and 1 or b and 2 or c` as `if a then 1 elseif b then 2 else c`, wherever it is a value
+    static void WriteAsIf(std::shared_ptr<Expression> &slot, const bool tests) {
+        // the operands of the `or` chain, last one first
+        std::vector<std::shared_ptr<Expression> *> terms;
+        auto *first = &slot;
+        while (const auto either = Fission::Conditions::AsLogical(*first, "or")) {
+            terms.push_back(&either->right);
+            first = &either->left;
+        }
+        if (terms.empty()) {
+            const auto *conditional = NodeAs<IfExpressionNode>(slot);
+            const bool joins = conditional || Fission::Conditions::AsLogical(slot, "and");
+            ForEachSubExpression(slot, [&](const std::shared_ptr<Expression> &child) {
+                WriteAsIf(const_cast<std::shared_ptr<Expression> &>(child), (conditional && &child == &conditional->condition) || (tests && joins));
+            });
+            return;
+        }
+        terms.push_back(first);
+        for (auto *term : terms)
+            WriteAsIf(*term, tests);
+        if (tests)
+            return;
+        auto value = *terms.front();
+        size_t at = 1;
+        for (; at < terms.size(); ++at) {
+            const auto both = Fission::Conditions::AsLogical(*terms[at], "and");
+            const auto kind = both ? FoldedConstant(both->right) : ConstantKind::None;
+            if (kind != ConstantKind::Number && kind != ConstantKind::String)
+                break;
+            value = Fission::MakeShared<IfExpressionNode>(both->left, both->right, value);
+        }
+        if (at == 1)
+            return;
+        if (at == terms.size()) {
+            slot = value;
+            return;
+        }
+        auto chain = *terms.back();
+        for (size_t next = terms.size() - 1; next > at; --next)
+            chain = Fission::MakeShared<BinaryExpressionNode>("or", chain, *terms[next - 1]);
+        slot = Fission::MakeShared<BinaryExpressionNode>("or", chain, value);
+    }
+
+    // `tests`: the expression only decides a branch, where `and`/`or` choose nothing
+    void Count(const std::shared_ptr<Expression> &expression, const bool tests) {
+        if (const auto *conditional = NodeAs<IfExpressionNode>(expression)) {
+            m_ifs += !IsTruthyConstant(conditional->thenExpr) && !AsLiteral<BooleanLiteralNode>(conditional->thenExpr);
+            Count(conditional->condition, true);
+            Count(conditional->thenExpr, tests);
+            Count(conditional->elseExpr, tests);
+            return;
+        }
+        if (const auto either = Fission::Conditions::AsLogical(expression, "or"); either && !tests)
+            if (const auto both = Fission::Conditions::AsLogical(either->left, "and"))
+                m_logicals += !IsTruthyConstant(both->right) && !Fission::Conditions::IsBoolean(both->right);
+        const bool joins = Fission::Conditions::AsLogical(expression, "or") || Fission::Conditions::AsLogical(expression, "and");
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { Count(child, tests && joins); });
+    }
 
     // `if c then x = false else x = true end` is the compiler's shape for `x = not c`: the test runs before the store either way
     static void FoldBooleanBranch(std::shared_ptr<Statement> &statement) {
@@ -52,7 +143,7 @@ class IfExpressionToLogical : public ASTRewriter {
         if (!yes || !no || yes->value == no->value || !Fission::Conditions::SameOperand(first->left, second->left))
             return;
         std::shared_ptr<Expression> value = Fission::MakeShared<IfExpressionNode>(branch->condition, first->right, second->right);
-        Transform(value, false);
+        Transform(value, false, false);
         if (!NodeCast<IfExpressionNode>(value))
             statement = Fission::MakeShared<AssignmentStatementNode>(first->left, value);
     }
@@ -76,8 +167,7 @@ class IfExpressionToLogical : public ASTRewriter {
         return name && name->identifier && assignment->right && assignment->extraLeft.empty() && assignment->extraRight.empty() ? assignment : nullptr;
     }
 
-    static bool ExtractAssignmentValue(const std::shared_ptr<Statement> &statement, std::shared_ptr<Expression> &target,
-                                       std::shared_ptr<Expression> &value) {
+    bool ExtractAssignmentValue(const std::shared_ptr<Statement> &statement, std::shared_ptr<Expression> &target, std::shared_ptr<Expression> &value) const {
         if (!statement)
             return false;
         if (const auto block = NodeCast<BlockStatementNode>(statement))
@@ -96,13 +186,11 @@ class IfExpressionToLogical : public ASTRewriter {
         if (!Fission::Conditions::SameOperand(thenTarget, elseTarget) || !IsTruthyConstant(thenValue))
             return false;
         target = thenTarget;
-        value = Fission::MakeShared<BinaryExpressionNode>(
-            "or", Fission::MakeShared<BinaryExpressionNode>("and", branch->condition, thenValue), elseValue
-        );
+        value = Fission::MakeShared<IfExpressionNode>(branch->condition, thenValue, elseValue);
         return true;
     }
 
-    static void FoldAssignmentBranch(std::shared_ptr<Statement> &statement) {
+    void FoldAssignmentBranch(std::shared_ptr<Statement> &statement) const {
         if (!NodeCast<IfStatementNode>(statement))
             return;
         std::shared_ptr<Expression> target, value;
@@ -130,10 +218,13 @@ class IfExpressionToLogical : public ASTRewriter {
         return false;
     }
 
-    static void Transform(std::shared_ptr<Expression> &slot, const bool logical) {
+    // `asIf`: a choice between constants stays an if-expression
+    static void Transform(std::shared_ptr<Expression> &slot, const bool logical, const bool asIf) {
         if (!slot)
             return;
-        ForEachSubExpression(slot, [&](const std::shared_ptr<Expression> &child) { Transform(const_cast<std::shared_ptr<Expression> &>(child), logical); });
+        ForEachSubExpression(slot, [&](const std::shared_ptr<Expression> &child) {
+            Transform(const_cast<std::shared_ptr<Expression> &>(child), logical, asIf);
+        });
 
         auto conditional = NodeCast<IfExpressionNode>(slot);
         if (!conditional) {
@@ -164,6 +255,8 @@ class IfExpressionToLogical : public ASTRewriter {
             );
             return;
         }
+        if (asIf)
+            return;
 
         std::vector<std::pair<std::shared_ptr<Expression>, std::shared_ptr<Expression>>> arms;
         auto cursor = conditional;

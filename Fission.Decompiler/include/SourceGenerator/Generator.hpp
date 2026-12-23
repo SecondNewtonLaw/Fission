@@ -948,7 +948,7 @@ class SourceGenerator : public Visitor {
             const bool rightAssoc = IsRightAssociative(cur->op);
             const bool wrap = prec < m_minPrecedence;
             int leftMin = rightAssoc ? prec + 1 : prec;
-            int rightMin = rightAssoc ? prec : prec + 1;
+            int rightMin = cur->op == "=" ? 0 : rightAssoc ? prec : prec + 1;
             bool optional = false;
             if (IsAssociative(cur->op)) {
                 if (auto rb = NodeCast<BinaryExpressionNode>(cur->right); rb && rb->op == cur->op) {

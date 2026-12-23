@@ -2131,9 +2131,11 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             const auto boolean = AsLiteral<BooleanLiteralNode>(value);
             return boolean && boolean->value == expected;
         };
+        bool laidOutFirst = yesArm < noArm;
         if (const auto negated = NodeCast<UnaryExpressionNode>(condition); negated && negated->op == "not " && IsComparison(negated->operand)) {
             condition = negated->operand;
             std::swap(yes, no);
+            laidOutFirst = !laidOutFirst;
         }
         const bool boolean = YieldsBoolean(condition);
         if (boolean && literal(*yes, true) && literal(*no, false))
@@ -2151,9 +2153,11 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             return Expr(Fission::MakeShared<BinaryExpressionNode>("or", Fission::MakeShared<BinaryExpressionNode>("and", condition, first), *no));
         if (const auto first = endsIn(*no, *yes, "and"))
             return Expr(Fission::MakeShared<BinaryExpressionNode>("and", Fission::MakeShared<BinaryExpressionNode>("or", condition, first), *yes));
-        if (const auto negated = NodeCast<UnaryExpressionNode>(condition); negated && negated->op == "not ")
-            return Expr(Fission::MakeShared<IfExpressionNode>(negated->operand, *no, *yes));
-        return Expr(Fission::MakeShared<IfExpressionNode>(condition, *yes, *no));
+        // the arm laid out first is the one written after `then`
+        return Expr(
+            laidOutFirst ? Fission::MakeShared<IfExpressionNode>(condition, *yes, *no)
+                         : Fission::MakeShared<IfExpressionNode>(InvertCondition(condition), *no, *yes)
+        );
     };
     valueOf = [&](const ValueTerm &term, uint32_t x, uint32_t join, bool build) -> std::optional<Expr> {
         if (x == join || !term.region.contains(x))

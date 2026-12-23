@@ -1018,3 +1018,77 @@ TEST_CASE("A lookup ahead of a call with a chosen argument stays whole", "[Decom
     INFO(kept);
     CHECK(std::regex_search(kept, std::regex(R"(const names = \w+\.names\n)")));
 }
+
+TEST_CASE("A choice between constants takes the form the program uses elsewhere", "[Decompiler][Naming][Expressions]") {
+    const int debug = GENERATE(0, 1);
+    // `c and "x" or "y"` and `if c then "x" else "y"` are one bytecode; a middle value that may be falsy tells them apart
+    const std::string ifs = Output(
+        "return function(c, a, b, use)\nuse(if c then a.x else b.x, if c then 1 else 0)\nuse(if a.k == 1 then \"p\" elseif a.k == 2 then \"q\" else b.q)\n"
+        "use(b.v or (if c then 3 else 4))\nif c and 1 or b.w then use(a) end\nend\n",
+        1, debug
+    );
+    INFO(ifs);
+    CHECK(std::regex_search(ifs, std::regex(R"(if \w+ then \w+\.x else \w+\.x, if \w+ then 1 else 0\))")));
+    CHECK(std::regex_search(ifs, std::regex(R"(\(if \w+\.k == 1 then "p" elseif \w+\.k == 2 then "q" else \w+\.q\))")));
+    CHECK(std::regex_search(ifs, std::regex(R"(\w+\.v or \(if \w+ then 3 else 4\)\))")));
+
+    const std::string logicals = Output(
+        "return function(c, a, b, use)\nuse(c and a.x or b.x, c and 1 or 0)\nuse(a.k == 1 and \"p\" or a.k == 2 and \"q\" or b.q)\nend\n", 1, debug
+    );
+    INFO(logicals);
+    CHECK(std::regex_search(logicals, std::regex(R"(\w+ and 1 or 0\))")));
+    CHECK(std::regex_search(logicals, std::regex(R"(\w+\.k == 1 and "p" or \w+\.k == 2 and "q" or \w+\.q\))")));
+    CHECK_FALSE(std::regex_search(logicals, std::regex(R"(\bif\b)")));
+
+    // no choice of either kind: how the program walks its tables tells its age
+    const std::string direct = Output("return function(t, use)\nfor k, v in t do\nuse(k, if v == 1 then \"one\" else \"more\")\nend\nend\n", 1, debug);
+    INFO(direct);
+    CHECK(std::regex_search(direct, std::regex(R"(if \w+ == 1 then "one" else "more")")));
+    const std::string pairs = Output("return function(t, use)\nfor k, v in pairs(t) do\nuse(k, v == 1 and \"one\" or \"more\")\nend\nend\n", 1, debug);
+    INFO(pairs);
+    CHECK(std::regex_search(pairs, std::regex(R"(\w+ == 1 and "one" or "more")")));
+}
+
+TEST_CASE("A returned choice and an if statement that returns stay apart", "[Decompiler][ControlFlow]") {
+    // a chosen local is copied before it is returned, whatever the debug level
+    const int debug = GENERATE(0, 1);
+    const std::string copied = Output(
+        "local M = {}\nfunction M.a(c, x, y)\nreturn if c then x else y\nend\nfunction M.b(c, x, y)\nreturn if c == 1 then y.z else x\nend\nreturn M\n", 1, debug
+    );
+    INFO(copied);
+    CHECK(std::regex_search(copied, std::regex(R"(return if \w+ then \w+ else \w+\n)")));
+    CHECK(std::regex_search(copied, std::regex(R"(return if \w+ == 1 then \w+\.z else \w+\n)")));
+
+    const std::string statements = Output(
+        "local M = {}\nfunction M.a(c, x, y)\nif c then\nreturn x\nend\nreturn y\nend\nfunction M.b(c, x, y)\nif c == 1 then return y.z end\nreturn x\nend\n"
+        "function M.c(c)\nif c then\nreturn 1\nelse\nreturn 2\nend\nend\nreturn M\n",
+        1, debug
+    );
+    INFO(statements);
+    CHECK_FALSE(statements.contains("return if"));
+    CHECK_FALSE(statements.contains(" or "));
+
+    // on one line, or on lines leaving no room for `end`, it was one expression
+    const std::string lines = Output(
+        "local M = {}\nfunction M.a(c, x)\nreturn if c then x.a else x.b\nend\nfunction M.b(c, d)\nreturn if c then \"p\" elseif d then \"q\" else \"r\"\nend\n"
+        "function M.c(c, x)\nreturn if c\nthen x.a\nelse x.b\nend\nreturn M\n",
+        1, 1
+    );
+    INFO(lines);
+    CHECK(std::regex_search(lines, std::regex(R"(return if \w+ then "p" elseif \w+ then "q" else "r")")));
+    CHECK_FALSE(std::regex_search(lines, std::regex(R"(\n\s+if\b)")));
+}
+
+TEST_CASE("A choice keeps the order its arms were written in", "[Decompiler][Expressions]") {
+    const int debug = GENERATE(0, 1);
+    const std::string code = Output(
+        "return function(c, a, b, use)\nuse(if not c then a.x else b.x)\nuse(if a.k ~= 1 then a.y else b.y)\nuse(if a.k == 1 then a.z else \"none\")\n"
+        "use({ v = if a.k == b then a.w elseif a.k ~= c then b.w else 3 })\nend\n",
+        1, debug
+    );
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"(if not \w+ then \w+\.x else \w+\.x)")));
+    CHECK(std::regex_search(code, std::regex(R"(if \w+\.k ~= 1 then \w+\.y else \w+\.y)")));
+    CHECK(std::regex_search(code, std::regex(R"(if \w+\.k == 1 then \w+\.z else "none")")));
+    CHECK(std::regex_search(code, std::regex(R"(v = if \w+\.k == \w+ then \w+\.w elseif \w+\.k ~= \w+ then \w+\.w else 3\b)")));
+}

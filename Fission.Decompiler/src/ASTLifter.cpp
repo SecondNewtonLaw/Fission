@@ -7073,6 +7073,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // the call to render parenthesized. IsMultretCall skips single-return fast builtins so
             // `return buffer.readu8(p)` stays bare. Earlier values sit in comma slots that already truncate.
             // a recovered call landing above its result register reaches the return through a copy
+            const bool copiesLocal = rets.size() == 1 && lastRetDef && lastRetDef->operation == LiftedOperation::MOVE && lastRetDef->operands.size() > 1 &&
+                                     lastRetDef->operands[1].type == LiftedOperandType::Register &&
+                                     lastRetDef->operands[1].value.reg < lastRetDef->operands[0].value.reg && NodeAs<IdentifierExpressionNode>(rets.back());
             for (int hops = 0; lastRetDef && lastRetDef->operation == LiftedOperation::MOVE && lastRetDef->operands.size() > 1 &&
                                lastRetDef->operands[1].type == LiftedOperandType::Register && hops < 8;
                  ++hops)
@@ -7087,8 +7090,10 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             statements.push_back(Fission::MakeShared<ReturnStatementNode>(rets));
             if (inst.operands.size() > 2)
                 std::static_pointer_cast<ReturnStatementNode>(statements.back())->reachesEnd = inst.operands[2].value.imm.b;
-            if (rets.size() == 1 && inst.operands.size() > 1 && inst.operands[1].value.imm.n == 2)
+            if (rets.size() == 1 && inst.operands.size() > 1 && inst.operands[1].value.imm.n == 2) {
                 std::static_pointer_cast<ReturnStatementNode>(statements.back())->valueRegister = inst.operands[0].value.reg;
+                std::static_pointer_cast<ReturnStatementNode>(statements.back())->copiesLocal = copiesLocal;
+            }
             break;
         }
         case LiftedOperation::CALL:

@@ -180,32 +180,51 @@ class IfExpressionFolder {
         return arm && arm->body.size() == 1 ? ValueReturn(arm->body.front()) : nullptr;
     }
 
-    // a returned local leaves from its own register whichever form tested it
+    // a returned local leaves from its own register unless it is the arm of a choice
     static std::shared_ptr<ReturnStatementNode> ValueReturn(const std::shared_ptr<Statement> &statement) {
         const auto ret = NodeCast<ReturnStatementNode>(statement);
         const auto local = ret && ret->returnValues.size() == 1 ? NodeCast<IdentifierExpressionNode>(ret->returnValues.front()) : nullptr;
-        if (!ret || ret->returnValues.size() != 1 || ret->valueRegister < 0 || (local && local->identifier && !local->identifier->bIsGlobal))
+        if (!ret || ret->returnValues.size() != 1 || ret->valueRegister < 0 ||
+            (local && local->identifier && !local->identifier->bIsGlobal && !ret->copiesLocal))
             return nullptr;
         return ret;
     }
 
-    // `return if c then a else b` tests in a temporary above the returned register; the statement form tests in that register
+    // Whether no `else` or `end` fits between the lines of two returned values: they are the arms of one expression
+    static bool SharesLines(const IfStatementNode &branch, const ReturnStatementNode &yes, const ReturnStatementNode &no) {
+        if (branch.sourceLine < 0 || yes.sourceLine < branch.sourceLine || no.sourceLine < 0)
+            return false;
+        return no.sourceLine == yes.sourceLine || (no.sourceLine == yes.sourceLine + 1 && yes.sourceLine > branch.sourceLine);
+    }
+
+    // `return if c then a else b` tests in a temporary above the returned register, or copies a local it chooses, or stands on one line;
+    // the statement form does none of these
     static void FoldReturnChoice(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t i = stmts.size(); i-- > 0;) {
             const auto ifStmt = NodeCast<IfStatementNode>(stmts[i]);
             const auto yes = ifStmt ? SingleReturn(ifStmt->thenBranch) : nullptr;
-            if (!yes || ifStmt->conditionTemp <= yes->valueRegister)
+            if (!yes)
                 continue;
             const bool trailing = !ifStmt->elseBranch && i + 2 == stmts.size();
             const auto no = trailing ? ValueReturn(stmts.back()) : SingleReturn(ifStmt->elseBranch);
-            if (!no || no->valueRegister != yes->valueRegister)
+            if (!no || no->valueRegister != yes->valueRegister ||
+                (ifStmt->conditionTemp <= yes->valueRegister && !yes->copiesLocal && !no->copiesLocal && !SharesLines(*ifStmt, *yes, *no)))
                 continue;
             auto folded = Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{
                 Fission::MakeShared<IfExpressionNode>(ifStmt->condition, yes->returnValues.front(), no->returnValues.front())});
             folded->valueRegister = yes->valueRegister;
+            folded->originPc = yes->originPc;
+            folded->sourceLine = yes->sourceLine;
             stmts[i] = folded;
             if (trailing)
                 stmts.pop_back();
+        }
+        // `if c then return a else return <choice> end` reads as a guard ahead of the choice
+        const auto guard = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back());
+        const auto last = guard ? SingleReturn(guard->elseBranch) : nullptr;
+        if (last && SingleReturn(guard->thenBranch) && NodeAs<IfExpressionNode>(last->returnValues.front())) {
+            guard->elseBranch.reset();
+            stmts.push_back(last);
         }
     }
 

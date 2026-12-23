@@ -430,11 +430,15 @@ class TailValueRewriter : public ScopedRewriter {
         return type != EffectModel::Type::Unknown && type != EffectModel::Type::Nil && type != EffectModel::Type::Boolean;
     }
 
+    // `elseFirst`: the compiler laid out `no` first, which makes it the value written after `then`
     std::shared_ptr<Expression>
-    Choose(Walk &walk, std::shared_ptr<Expression> condition, std::shared_ptr<Expression> yes, std::shared_ptr<Expression> no) {
+    Choose(Walk &walk, std::shared_ptr<Expression> condition, std::shared_ptr<Expression> yes, std::shared_ptr<Expression> no, const bool elseFirst) {
         if (auto merged = Merged(condition, yes, no))
             return merged;
-        if (auto operand = Conditions::NotOperand(condition)) {
+        if (elseFirst) {
+            condition = Conditions::Inverted(condition);
+            std::swap(yes, no);
+        } else if (auto operand = Conditions::NotOperand(condition)) {
             condition = std::move(operand);
             std::swap(yes, no);
         }
@@ -548,7 +552,8 @@ class TailValueRewriter : public ScopedRewriter {
                 const auto known = !preset ? Truth::Unknown : preset->value ? Truth::Truthy : Truth::Falsy;
                 const auto yes = Follow(walk, arm(branch->thenBranch), left, known, depth + 1);
                 const auto no = yes ? Follow(walk, arm(branch->elseBranch), left, known, depth + 1) : std::nullopt;
-                return no ? std::optional{Reached{Chain(terms, Choose(walk, branch->condition, yes->value, no->value))}} : std::nullopt;
+                return no ? std::optional{Reached{Chain(terms, Choose(walk, branch->condition, yes->value, no->value, branch->bFallthroughInElse))}}
+                          : std::nullopt;
             }
 
             // the last operand of `a and b`, folded into the `return` itself
