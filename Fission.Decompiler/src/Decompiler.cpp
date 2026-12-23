@@ -34,21 +34,18 @@
 #include "Rewriters/IfChainSimplifier.hpp"
 #include "Rewriters/IfExpressionFolder.hpp"
 #include "Rewriters/IfExpressionToLogical.hpp"
-#include "Rewriters/IfExpressionToStatement.hpp"
 #include "Rewriters/ImpliedTestFolder.hpp"
 #include "Rewriters/InlineRegionMarker.hpp"
 #include "Rewriters/KindRenamer.hpp"
 #include "Rewriters/KnownLoopCleaner.hpp"
 #include "Rewriters/LeadingDeclarationSink.hpp"
 #include "Rewriters/LengthCountRenamer.hpp"
-#include "Rewriters/LibraryIdiomFolder.hpp"
 #include "Rewriters/LocalDeclarationSplitter.hpp"
 #include "Rewriters/LocalFusion.hpp"
 #include "Rewriters/LocalLimiter.hpp"
 #include "Rewriters/LongConditionSplitter.hpp"
 #include "Rewriters/LongIfChainSplitter.hpp"
 #include "Rewriters/LoopReroller.hpp"
-#include "Rewriters/LoopStrideFolder.hpp"
 #include "Rewriters/LoopVariableRenamer.hpp"
 #include "Rewriters/LoopVariableWriteFolder.hpp"
 #include "Rewriters/MultipleAssignmentFolder.hpp"
@@ -1858,7 +1855,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Scope Block Flattener", [&] {
         ScopeBlockFlattener{}.Run(liftedAST.statements, (flags & DecompilerFlags::OmitFissionComments) == static_cast<DecompilerFlags>(0));
     });
-    timeRewriter("If-Expression To Logical", [&] { IfExpressionToLogical{}.Run(liftedAST.statements, allowLoopFolding || (vanillaEnvironment && inlineSources->constantOperands)); });
+    timeRewriter("If-Expression To Logical", [&] { IfExpressionToLogical{}.Run(liftedAST.statements, allowLoopFolding); });
     timeRewriter("Leading Declaration Sink", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
     // Rebuild constructors the lifter split into an empty table plus field stores; consecutive
     // stores into a fresh table preserve evaluation order and enable the compiler's table template.
@@ -1871,25 +1868,17 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // fusing a split binding's reads leaves the hoisted declaration unread
     if (shuffledAllocator)
         timeRewriter("Dead Local Eliminator 3", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
-    if (vanillaEnvironment) {
-        // After declaration sinking, a remaining value-shaped if in assignment position is a real
-        // assignment (not a declaration to merge). Convert it to a balanced if so the depth metric
-        // sees the true block shape; simple local targets recompile identically.
-        timeRewriter("If-Expression To Statement", [&] { IfExpressionToStatement{}.Run(liftedAST.statements); });
-    }
     // A bare prologue local whose uses are dominated by one write in disjoint branches becomes a
     // per-branch declaration, removing the entry LOADNIL without sharing a value across branches.
     timeRewriter("Local Declaration Splitter", [&] { LocalDeclarationSplitter{}.Run(liftedAST.statements); });
     // Scoped mention resolution can leave a bare declaration above the write that initializes it;
     // sink those so the binding sits at its first use instead of shifting register first-use order.
     timeRewriter("Leading Declaration Sink (late)", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
-    timeRewriter("Library Idiom Folder", [&] { LibraryIdiomFolder{}.Run(liftedAST.statements); });
     if (deepArms) {
         timeRewriter("Dead Store Eliminator 2", [&] { DeadStoreEliminator{}.Run(liftedAST.statements); });
         timeRewriter("Known Loop Cleaner 2", [&] { KnownLoopCleaner{true}.Run(liftedAST.statements); });
         timeRewriter("Counter Loop Folder", [&] { CounterLoopFolder{}.Run(liftedAST.statements); });
     }
-    timeRewriter("Loop Stride Folder", [&] { LoopStrideFolder{}.Run(liftedAST.statements); });
     timeRewriter("Loop Variable Write Folder", [&] { LoopVariableWriteFolder{}.Run(liftedAST.statements); });
     if ((flags & DecompilerFlags::RerollLoops) == DecompilerFlags::RerollLoops)
         timeRewriter("Loop Reroller", [&] { LoopReroller{}.Run(liftedAST.statements); });
@@ -1964,9 +1953,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     auto generator = sourceGenerator.GenerateSource(&root);
     if (sourceGenerator.SawVectorConstant()) {
         const std::string constructorRoot = sourceGenerator.vectorConstructor.substr(0, sourceGenerator.vectorConstructor.find('.'));
-        // The alias protects against user code rebinding the constructor table. Under --no-comments the
-        // benchmark host asked for a minimal chunk; when the table is untouched, use it directly so the
-        // output recompiles to the same vector-constant loads as the reference.
+        // The alias protects against user code rebinding the constructor table; output asked for without comments goes without it
+        // where nothing can have.
         const bool minimalChunk = (flags & DecompilerFlags::OmitFissionComments) == DecompilerFlags::OmitFissionComments;
         if (!minimalChunk || LibraryMayChange(names, constructorRoot, vanillaHost)) {
             std::string alias = "__fissionVectorCtor";

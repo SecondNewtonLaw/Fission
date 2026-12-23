@@ -4,7 +4,7 @@
 
 // Restructures the loops a threaded state machine leaves, whose layout no source fixed. `if A then elseif C then S end; T`
 // with both S and T leaving is `if A or not C then T end; S`; a body ending `if c then continue end; break` is
-// `if not c then break end`; a `while true` or `repeat` that counts `i += 1` from 0 until an integral bound of at least one
+// `if not c then break end`; a `while true` or `repeat` that counts `i += 1` from 0 until a constant of at least one
 // is a numeric `for`, whose bound is what the counter holds once it ends; so is a loop whose body ends in a counter's step.
 
 #pragma once
@@ -13,8 +13,8 @@
 #include "AbstractSyntaxTree/Scopes.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
+#include "FloatingPointClassify.hpp"
 #include "Rewriters/Conditions.hpp"
-#include "Rewriters/LibraryIdiomFolder.hpp"
 #include "SafetyGuard.hpp"
 
 #include <algorithm>
@@ -29,7 +29,7 @@
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 
-class CounterLoopFolder : private LibraryIdiomFolder {
+class CounterLoopFolder {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         ForEachBlock(statements, [](Statements &block) {
@@ -157,6 +157,15 @@ class CounterLoopFolder : private LibraryIdiomFolder {
     // an integer every count of which up to it is exact
     static bool IsCount(const double number) { return number == std::floor(number) && std::abs(number) < 2147483648.0; }
 
+    static std::optional<double> Literal(const Expr &expression) {
+        if (const auto negated = NodeCast<UnaryExpressionNode>(expression); negated && negated->op == "-") {
+            const auto value = Literal(negated->operand);
+            return value ? std::optional{-*value} : std::nullopt;
+        }
+        const auto literal = AsLiteral<NumberLiteralNode>(expression);
+        return literal && Fission::IsFiniteDouble(literal->value) ? std::optional{literal->value} : std::nullopt;
+    }
+
     static Expr Number(const double value) { return Fission::MakeShared<NumberLiteralNode>(value); }
 
     // `counter <= bound`, however it is written; `strict` when it is `<`, and with `>` for these when `down`
@@ -213,7 +222,7 @@ class CounterLoopFolder : private LibraryIdiomFolder {
         });
     }
 
-    // `local i = a; while i <= n do S; i += k end`, with no `continue` in S past the step and `i` read by no closure; or a
+    // `local i = a; while i <= 9 do S; i += k end`, with no `continue` in S past the step and `i` read by no closure; or a
     // `repeat` whose first pass passes the test too
     [[nodiscard]] std::optional<Counted> SteppedLoop(const Statements &statements, const size_t at) const {
         const auto step = LastStep(statements[at]);
@@ -228,7 +237,7 @@ class CounterLoopFolder : private LibraryIdiomFolder {
             return std::nullopt;
         const auto limit = LimitOf(repeat ? repeat->condition : loop->condition, counter, step.by < 0, repeat != nullptr);
         const auto fixed = Literal(limit.bound);
-        if (!limit.bound || (fixed ? !IsCount(*fixed) : limit.strict || !SteadyBound(statements, at, limit.bound, *span)))
+        if (!fixed || !IsCount(*fixed))
             return std::nullopt;
 
         const auto &variable = m_map->Bindings()[counter];
@@ -256,23 +265,19 @@ class CounterLoopFolder : private LibraryIdiomFolder {
 
         bool readable = true;
         m_map->ForEachIn(counter, {span->end, variable.end}, [&](const Fission::ScopeMap::Occurrence &read) {
-            readable = readable && fixed && read.at < last->end && read.use == Fission::ScopeMap::Use::Value;
+            readable = readable && read.at < last->end && read.use == Fission::ScopeMap::Use::Value;
             counted.reads.push_back(read.node);
         });
         if (!readable || (!counted.reads.empty() && Jumps(body, ASTNodeKind::BreakStatement)))
             return std::nullopt;
         counted.first = Number(*first);
         counted.step = Number(step.by);
-        counted.bound = limit.bound;
-        if (fixed) {
-            const double end = limit.strict ? *fixed - (step.by < 0 ? -1 : 1) : *fixed;
-            const double passes = std::max(0.0, std::floor((end - *first) / step.by) + 1);
-            if (repeat && passes == 0)
-                return std::nullopt;
-            counted.bound = limit.strict ? Number(end) : limit.bound;
-            counted.final = Number(*first + passes * step.by);
-        } else if (repeat && (step.by < 0 || *first > 1))
+        const double end = limit.strict ? *fixed - (step.by < 0 ? -1 : 1) : *fixed;
+        const double passes = std::max(0.0, std::floor((end - *first) / step.by) + 1);
+        if (repeat && passes == 0)
             return std::nullopt;
+        counted.bound = limit.strict ? Number(end) : limit.bound;
+        counted.final = Number(*first + passes * step.by);
         counted.tail = 1;
         return counted;
     }
@@ -302,41 +307,8 @@ class CounterLoopFolder : private LibraryIdiomFolder {
         return Reached(exit->condition, counter);
     }
 
-    static bool MathCall(const Expr &expression, const char *function, size_t arguments) {
-        const auto call = NodeCast<CallExpressionNode>(expression);
-        const auto member = call ? NodeCast<MemberExpressionNode>(call->callee) : nullptr;
-        const auto key = member ? AsLiteral<StringLiteralNode>(member->key) : nullptr;
-        return key && key->value == function && IsGlobal(member->table, "math") && call->arguments.size() == arguments;
-    }
-
-    // `expression` is an integer of at least one or +inf, never NaN
-    [[nodiscard]] bool Integral(const Expr &expression, const Path &path) const {
-        if (const auto range = RangeOf(expression, path); range && range->integer && range->lo >= 1)
-            return true;
-        if (!m_map->LibraryIsFixed("math") || !MathCall(expression, "max", 2))
-            return false;
-        const auto &arguments = NodeCast<CallExpressionNode>(expression)->arguments;
-        const auto least = Literal(arguments.front());
-        const auto &rest = arguments.back();
-        return least && *least >= 1 && std::floor(*least) == *least &&
-               (MathCall(rest, "floor", 1) || MathCall(rest, "ceil", 1) || Integral(rest, path));
-    }
-
-    // whether the loop at `at` may read `bound`, a local, once ahead of itself instead of on each pass
-    [[nodiscard]] bool SteadyBound(const Statements &statements, const size_t at, const Expr &bound, const Fission::ScopeMap::Span &loop) const {
-        const uint32_t limit = m_map->Of(bound);
-        if (limit == Fission::ScopeMap::kNone || !m_map->IsConstant(limit) || !m_map->MeansTheSameAt(bound, loop.begin))
-            return false;
-        const auto &variable = m_map->Bindings()[limit];
-        Path here = m_path;
-        here.emplace_back(&statements, at);
-        const auto found = Resolve(variable.name, here);
-        return found && !found->loop && found->value && (*found->path.back().first)[found->path.back().second].get() == variable.declaration &&
-               Integral(found->value, found->path);
-    }
-
-    // `local i = 0` ahead of a loop whose body opens `i += 1` and ends once `i >= n`, with nothing else leaving it, and `i` read by
-    // no closure: `for i = 1, n do ... end`, after which `i` reads `n`
+    // `local i = 0` ahead of a loop whose body opens `i += 1` and ends once `i >= 9`, with nothing else leaving it, and `i` read by
+    // no closure: `for i = 1, 9 do ... end`, after which `i` reads `9`
     [[nodiscard]] std::optional<Counted> CountedLoop(const Statements &statements, const size_t at) const {
         const auto &statement = statements[at];
         const auto *repeat = NodeAs<RepeatStatementNode>(statement);
@@ -363,7 +335,7 @@ class CounterLoopFolder : private LibraryIdiomFolder {
             return std::nullopt;
 
         const auto fixed = Literal(bound);
-        if (!(fixed && *fixed >= 1 && *fixed == std::floor(*fixed) && *fixed < 2147483648.0) && !SteadyBound(statements, at, bound, *loop))
+        if (!fixed || *fixed < 1 || *fixed != std::floor(*fixed) || *fixed >= 2147483648.0)
             return std::nullopt;
 
         Counted counted{statement, {*declared}, declaration->identifier, Number(1), bound, Number(1), 1, repeat ? 0u : 1u, {}, bound};
@@ -371,7 +343,7 @@ class CounterLoopFolder : private LibraryIdiomFolder {
         bool readable = last.has_value();
         // an enclosing `until` reads the counter outside this block
         m_map->ForEachIn(counter, {loop->end, variable.end}, [&](const Fission::ScopeMap::Occurrence &read) {
-            readable = readable && read.at < last->end && (fixed ? read.use == Fission::ScopeMap::Use::Value : m_map->MeansTheSameAt(bound, read.at));
+            readable = readable && read.at < last->end && read.use == Fission::ScopeMap::Use::Value;
             counted.reads.push_back(read.node);
         });
         return readable ? std::optional{std::move(counted)} : std::nullopt;
@@ -383,7 +355,6 @@ class CounterLoopFolder : private LibraryIdiomFolder {
         {
             const Fission::ScopeMap map{statements};
             m_map = &map;
-            CheckLibraries(map);
             ForEachBlock(statements, [&](Statements &block) {
                 for (size_t at = 0; at < block.size(); ++at)
                     if (auto counted = CountedLoop(block, at); counted || (counted = SteppedLoop(block, at)))
@@ -433,9 +404,7 @@ class CounterLoopFolder : private LibraryIdiomFolder {
         if (const auto closure = NodeCast<FunctionDeclarationNode>(slot)) {
             if (!closure->lpFunctionBody)
                 return;
-            auto path = std::exchange(m_path, {});
             ForEachBlock(closure->lpFunctionBody->body, visit);
-            m_path = std::move(path);
             return;
         }
         ForEachSubExpression(slot, [&](const Expr &child) { Enter(child, visit); });
@@ -448,12 +417,10 @@ class CounterLoopFolder : private LibraryIdiomFolder {
             const auto statement = statements[index];
             if (!statement)
                 continue;
-            m_path.emplace_back(&statements, index);
             ForEachStatementExpression(statement, [&](const Expr &slot) { Enter(slot, visit); });
             if (const auto standalone = AsExpression(statement))
                 Enter(standalone, visit);
             ForEachChildBlock(statement, [&](Statements &nested) { ForEachBlock(nested, visit); });
-            m_path.pop_back();
         }
         visit(statements);
     }

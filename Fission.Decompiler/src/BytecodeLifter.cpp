@@ -1667,8 +1667,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
     const long maxReg = function->maxstacksize; // arrays are sized maxstacksize+1
     const auto requireReg = [&](long r) {
         // Index maxstacksize is allocated for SSA replay and the VM tolerates reading the stale slot
-        // one past the declared frame (the benchmark models this as a legal-but-corrupted roundtrip),
-        // so only indices beyond it are rejected here.
+        // one past the declared frame, so only indices beyond it are rejected here.
         if (r < 0 || r > maxReg)
             throw Fission::DecompilerError("malformed bytecode: register access outside the function's stack space");
     };
