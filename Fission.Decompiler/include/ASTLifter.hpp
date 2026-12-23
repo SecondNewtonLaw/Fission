@@ -745,6 +745,8 @@ struct ASTLifterFunctionState {
         std::vector<std::shared_ptr<Statement>> trailer{};
         std::shared_ptr<BlockLift> successor{};
         bool loopWrapper = false;
+        // the exit and the innermost of the loops open around it, which its own `break` and `continue` mean
+        uint32_t exit = ~0u, loop = ~0u;
     };
     std::unordered_map<uint32_t, std::shared_ptr<BlockLift>> m_blockLifts;
     // visited blocks a walk meets as a tail it must repeat, with the loop exit that tail runs to
@@ -795,6 +797,10 @@ struct ASTLifterFunctionState {
 std::vector<std::shared_ptr<Statement>> TakeHoistedClosureImpls();
 // Retry mode: share closure bodies instead of emitting one per site.
 void SetForcedClosureLifting(bool enabled);
+// Last retry: a nested function that cannot be lifted becomes one that raises the reason.
+void SetLiftFailuresContained(bool enabled);
+// how many did since the last call
+size_t TakeContainedLiftFailures();
 
 class ASTLifter : private ASTLifterFunctionState {
   public:

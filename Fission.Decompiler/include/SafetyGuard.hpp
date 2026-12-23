@@ -19,6 +19,9 @@ namespace Fission {
     struct DecompilerError : std::runtime_error {
         using std::runtime_error::runtime_error;
     };
+    struct TimeBudgetError : DecompilerError {
+        using DecompilerError::DecompilerError;
+    };
 
     // wall-clock budget for one decompilation. hot loops call CheckDecompileDeadline(); a hostile input
     // (unbounded CFG growth or runaway lifting that balloons RAM) then throws at the boundary instead of
@@ -42,7 +45,7 @@ namespace Fission {
             if ((++s_calls & 255) != 0)
                 return;
             if (s_deadline && std::chrono::steady_clock::now() > *s_deadline) {
-                throw DecompilerError("decompilation exceeded its time budget");
+                throw TimeBudgetError("decompilation exceeded its time budget");
             }
         }
     };

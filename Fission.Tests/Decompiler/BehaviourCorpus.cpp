@@ -5,9 +5,12 @@
 #include "../../Fission.Fuzzing/include/FuzzOracle.hpp"
 #include "../../Fission.Fuzzing/include/SemanticOracle.hpp"
 #include "Decompiler.hpp"
+#include "Deserializer.hpp"
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators_range.hpp>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -58,6 +61,52 @@ TEST_CASE("Behaviour corpus: every program runs as it did", "[Decompiler][Behavi
             const auto expected = fuzz::RunLuauTrace(Luau::compile(source, options), prelude);
             REQUIRE(expected.status != fuzz::SemTrace::Status::LoadFailed);
             REQUIRE(expected.status != fuzz::SemTrace::Status::Timeout);
+            const auto actual = fuzz::RunLuauTrace(Luau::compile(result.decompilationOutput, options), prelude);
+            CHECK(actual.status == expected.status);
+            CHECK(actual.trace == expected.trace);
+        }
+}
+
+// Each jump to a loop's jump back goes back itself, as tools that write bytecode have it.
+static size_t JumpBackDirectly(std::string &bytecode) {
+    Deserializer deserializer;
+    const auto program = deserializer.Deserialize(bytecode);
+    REQUIRE(program.has_value());
+    size_t changed = 0;
+    for (const auto &function : program->functions) {
+        const auto &code = function.instructions;
+        for (size_t at = 0; at < code.size(); at += static_cast<size_t>(code[at].GetOpCodeSize())) {
+            const size_t target = at + 1 + static_cast<size_t>(static_cast<ptrdiff_t>(code[at].GetD()));
+            if (code[at].GetOpCode() != LOP_JUMP || target >= code.size() || code[target].GetOpCode() != LOP_JUMPBACK)
+                continue;
+            const auto back = static_cast<ptrdiff_t>(target) + code[target].GetD() - static_cast<ptrdiff_t>(at);
+            const uint32_t jump = static_cast<uint32_t>(LOP_JUMPBACK) | static_cast<uint32_t>(back) << 16;
+            std::memcpy(bytecode.data() + function.instructionOffset + at * sizeof(jump), &jump, sizeof(jump));
+            ++changed;
+        }
+    }
+    return changed;
+}
+
+TEST_CASE("Behaviour corpus: every program runs as it did with a jump back of its own for each `continue`", "[Decompiler][Behaviour]") {
+    fuzz::EnableLuauFlags();
+    const auto file = GENERATE(from_range(Corpora()));
+    const auto prelude = Luau::compile("");
+    constexpr std::array<std::pair<int, int>, 3> kLevels{{{0, 0}, {1, 0}, {2, 1}}};
+    Decompiler decompiler;
+    for (const auto &[name, source] : Programs(file))
+        for (const auto &[optimization, debug] : kLevels) {
+            const Luau::CompileOptions options{optimization, debug};
+            auto bytecode = Luau::compile(source, options);
+            if (JumpBackDirectly(bytecode) == 0)
+                continue;
+            INFO(file.filename().string() << ": " << name << " at O" << optimization << " g" << debug << "\n" << source);
+            const auto expected = fuzz::RunLuauTrace(bytecode, prelude);
+            REQUIRE(expected.status != fuzz::SemTrace::Status::LoadFailed);
+            REQUIRE(expected.status != fuzz::SemTrace::Status::Timeout);
+            const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline);
+            REQUIRE(result.resultCode == DecompileResult::Success);
+            INFO("decompiled:\n" << result.decompilationOutput);
             const auto actual = fuzz::RunLuauTrace(Luau::compile(result.decompilationOutput, options), prelude);
             CHECK(actual.status == expected.status);
             CHECK(actual.trace == expected.trace);

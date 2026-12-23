@@ -384,9 +384,9 @@ ASTLifter::SharedTailRegion(uint32_t start, uint32_t stop, size_t maxInstruction
         if (instructions > maxInstructions)
             return std::nullopt;
         for (const uint32_t successor : block.successors) {
-            // a loop wholly inside the tail is copied with it; a back-edge out of the region is not
+            // a loop wholly inside the tail is copied with it, as is a `continue` of the open loop; another back-edge out of the region is not
             if (successor <= id) {
-                if (!inRegion.contains(successor))
+                if (!inRegion.contains(successor) && (m_openLoops.empty() || m_currentFunction->loopTable.loops[m_openLoops.back()].header != successor))
                     return std::nullopt;
                 continue;
             }
@@ -630,6 +630,10 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
     const auto continuesLoop = [&](const BasicBlock &from, uint32_t to) {
         return (from.bTerminator == BlockTerminator::Conditional || (loopJumpsExit && from.bType == BlockType::Continue)) && IsInnermostLoopLatch(to);
     };
+    // the same for one that jumps back to the loop's header itself
+    const auto startsNextPass = [&](const BasicBlock &from, uint32_t to) {
+        return loopJumpsExit && from.bType == BlockType::Continue && !m_openLoops.empty() && table.loops[m_openLoops.back()].header == to;
+    };
     const auto sharedReturn = [&](uint32_t id) {
         if (const auto cached = m_cfSharedReturns.find(id); cached != m_cfSharedReturns.end() && cached->second.first == m_cfGraphEpoch)
             return cached->second.second;
@@ -763,7 +767,9 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             summary.endJoins = block.successors.empty() && !inLoop && m < blocks.size() &&
                                (blocks[m].bType == BlockType::Return || mergeReaches(id));
             for (const uint32_t succ : block.successors) {
-                if (succ <= id)
+                if (startsNextPass(block, succ))
+                    summary.leaves = true;
+                else if (succ <= id)
                     summary.lowestBack = (std::min)(summary.lowestBack, succ);
                 else if (succ == m)
                     summary.reached = true;
@@ -806,6 +812,10 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
                 return finish(false);
             for (const uint32_t succ : block.successors) {
                 // block ids follow instruction order, so a backward edge continues a loop (bridges and latches alike)
+                if (startsNextPass(block, succ)) {
+                    leftRegion = true;
+                    continue;
+                }
                 if (succ <= cur) {
                     if (succ < x)
                         return failWithWitness(cur); // the enclosing loop's next iteration is reached without passing M
@@ -1169,7 +1179,12 @@ uint32_t ASTLifter::JoinOfArms(uint32_t testId, uint32_t trueIdx, uint32_t false
                    ) &&
                    !reaches(arm, join);
         };
-        if (join != InvalidBlockId && !IsInnermostLoopLatch(join) && (stopBlockId == InvalidBlockId || join == stopBlockId || reaches(join, stopBlockId)) &&
+        const auto staysBefore = [&] {
+            return stopBlockId == InvalidBlockId || join == stopBlockId || reaches(join, stopBlockId) ||
+                   // no arm gets to the region's end, so none is cut short by a join that leaves too
+                   (!reaches(trueIdx, stopBlockId) && !reaches(falseIdx, stopBlockId));
+        };
+        if (join != InvalidBlockId && !IsInnermostLoopLatch(join) && staysBefore() &&
             // an `elseif` chain's arms jump to their shared return too; its only other join sits inside one arm
             (noJoinYet ? !joinsAtLatch(trueIdx) && !joinsAtLatch(falseIdx) : !isArm(join) && reaches(trueIdx, join) && reaches(falseIdx, join))) {
             merge = join;
@@ -1179,8 +1194,12 @@ uint32_t ASTLifter::JoinOfArms(uint32_t testId, uint32_t trueIdx, uint32_t false
     // a join past the region's end means one arm leaves early; the other one joins at that end
     const bool stopIsArm = stopBlockId != InvalidBlockId && isArm(stopBlockId);
     if (stopBlockId != InvalidBlockId && !stopIsArm && merge != stopBlockId && (merge == InvalidBlockId || reaches(stopBlockId, merge)) &&
-        reaches(trueIdx, stopBlockId) != reaches(falseIdx, stopBlockId))
-        merge = stopBlockId;
+        reaches(trueIdx, stopBlockId) != reaches(falseIdx, stopBlockId)) {
+        const uint32_t leaver = reaches(trueIdx, stopBlockId) ? falseIdx : trueIdx;
+        // the other arm runs into the one that leaves too, and gets to the latch by a `continue`
+        const bool shared = IsInnermostLoopLatch(stopBlockId) && !leavesPass(leaver) && !returnOnly(leaver) && reaches(otherArm(leaver), leaver);
+        merge = shared ? leaver : stopBlockId;
+    }
     const bool fromGraph = merge != InvalidBlockId;
 
     // An arm that is the region's end is empty, so the join is that end, unless it only computes values and falls into the other arm.

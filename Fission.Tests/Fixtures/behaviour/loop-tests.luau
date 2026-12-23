@@ -194,3 +194,199 @@ repeat
     v = function(p) print("v", p) return { n, 2 } end
 until g(6) or #v("x") / box[function() v = nil end] < 0.5 or g(4) or #v("y") / box[function() v = 1 end] >= 5
 print(n, v(1)[1])
+--@ join_leaves
+local function run(items, limit)
+    local index, out = 0, {}
+    while true do
+        index += 1
+        local item = items[index]
+        if item then
+            local kind = item % 7
+            if kind > 0 or index > limit then
+                if kind == 3 then
+                    out[#out + 1] = "skip" .. item
+                    continue
+                end
+                out[#out + 1] = "odd" .. item
+            else
+                out[#out + 1] = "even" .. item
+            end
+            out[#out + 1] = "joined" .. index
+            if item % 5 == 1 then
+                out[#out + 1] = "next" .. item
+                continue
+            end
+            for step = 1, item % 3 do
+                out[#out + 1] = "step" .. step
+            end
+            if item > 20 then
+                return table.concat(out, ","), index
+            end
+            return table.concat(out, ";"), -index
+        end
+        out[#out + 1] = "none"
+        if #out > limit then
+            return table.concat(out, "|"), 0
+        end
+    end
+end
+print(run({3, 10, 6, 1, 11, 25}, 4))
+print(run({3, 14, 17, 31, 8}, 9))
+print(run({}, 3))
+print(run({21, 3}, 1))
+--@ join_leaves2
+local function run(items, more, limit)
+    local index, out = 0, {}
+    while true do
+        index += 1
+        local item = items[index]
+        if item then
+            local kind = item % 7
+            if kind > 0 or index > limit then
+                if kind == 3 then
+                    out[#out + 1] = "skip" .. item
+                    continue
+                end
+                out[#out + 1] = "odd" .. item
+            else
+                out[#out + 1] = "even" .. item
+            end
+            out[#out + 1] = "joined" .. index
+            if item % 5 == 1 then
+                out[#out + 1] = "next" .. item
+                continue
+            end
+            for step = 1, item % 3 do
+                out[#out + 1] = "step" .. step
+            end
+            if item > 20 then
+                return table.concat(out, ","), index
+            end
+            return table.concat(out, ";"), -index
+        end
+        out[#out + 1] = "none"
+        items, index = more, 0
+    end
+end
+print(run({3, 10, 6, 1, 11, 25}, {2}, 4))
+print(run({3, 14, 17, 31, 8}, {4}, 9))
+print(run({}, {3, 1, 7}, 3))
+print(run({21, 3}, {2}, 1))
+--@ join_leaves3
+local function run(items, more, limit)
+    local index, out = 0, {}
+    while true do
+        index += 1
+        local item = items[index]
+        if item then
+            local kind = item % 7
+            if (kind > 0 or index > limit) and kind ~= 5 then
+                if kind == 3 then
+                    out[#out + 1] = "skip" .. item
+                    continue
+                end
+                out[#out + 1] = "odd" .. item
+            else
+                out[#out + 1] = "even" .. item
+            end
+            out[#out + 1] = "joined" .. index
+            if item % 5 == 1 then
+                out[#out + 1] = "next" .. item
+                continue
+            end
+            local step = 0
+            while step < item % 3 do
+                step += 1
+                out[#out + 1] = "step" .. step
+            end
+            if item > 20 then
+                return table.concat(out, ","), index
+            end
+            return table.concat(out, ";"), -index
+        end
+        out[#out + 1] = "none"
+        items, index = more, 0
+    end
+end
+print(run({3, 10, 6, 1, 11, 25}, {2}, 4))
+print(run({3, 14, 17, 31, 8}, {4}, 9))
+print(run({}, {3, 1, 7}, 3))
+print(run({21, 3}, {2}, 1))
+--@ join_leaves4
+local function run(items, more, limit)
+    local index, out = 0, {}
+    while true do
+        index += 1
+        local item = items[index]
+        if item ~= nil and more[item] ~= item then
+            local kind = item % 7
+            if (kind > 0 or index > limit) and kind ~= 5 then
+                if kind == 3 then
+                    out[#out + 1] = "skip" .. item
+                    continue
+                end
+                out[#out + 1] = "odd" .. item
+            else
+                out[#out + 1] = "even" .. item
+            end
+            out[#out + 1] = "joined" .. index
+            if item % 5 == 1 then
+                out[#out + 1] = "next" .. item
+                continue
+            end
+            local step = 0
+            while step < item % 3 do
+                step += 1
+                out[#out + 1] = "step" .. step
+            end
+            if item > 20 then
+                return table.concat(out, ","), index
+            end
+            return table.concat(out, ";"), -index
+        end
+        out[#out + 1] = "none" .. index
+        items, index = more, 0
+    end
+end
+print(run({3, 10, 6, 1, 11, 25}, {2}, 4))
+print(run({3, 14, 17, 31, 8}, {4}, 9))
+print(run({}, {3, 1, 7}, 3))
+print(run({21, 3}, {2}, 1))
+--@ join_leaves5
+local function run(items, more, limit)
+    local index, out = 0, {}
+    while true do
+        while not items[index + 1] do
+            out[#out + 1] = "none" .. index
+            items, index = more, 0
+        end
+        index += 1
+        local item = items[index]
+        local kind = item % 7
+        if kind > 0 or index > limit then
+            if kind == 3 then
+                out[#out + 1] = "skip" .. item
+                continue
+            end
+            out[#out + 1] = "odd" .. item
+        else
+            out[#out + 1] = "even" .. item
+        end
+        out[#out + 1] = "joined" .. index
+        if item % 5 == 1 then
+            out[#out + 1] = "next" .. item
+            continue
+        end
+        for step = 1, item % 3 do
+            out[#out + 1] = "step" .. step
+        end
+        if item > 20 then
+            return table.concat(out, ","), index
+        end
+        return table.concat(out, ";"), -index
+    end
+end
+print(run({3, 10, 6, 1, 11, 25}, {2}, 4))
+print(run({3, 14, 17, 31, 8}, {4}, 9))
+print(run({}, {3, 1, 7}, 3))
+print(run({21, 3}, {2}, 1))

@@ -559,6 +559,7 @@ if (BUILD_TESTING)
             Fission.Tests/Decompiler/ClassDeclarations.cpp
             Fission.Tests/Decompiler/CheckPendingRegressions.cpp
             Fission.Tests/Decompiler/BehaviourCorpus.cpp
+            Fission.Tests/Decompiler/PersistentMapTests.cpp
             Fission.Tests/Decompiler/StateMachines.cpp
             Fission.Tests/Decompiler/ScopeCaptureRegressions.cpp
             Fission.Tests/Decompiler/RosettaIntegrationRegressions.cpp

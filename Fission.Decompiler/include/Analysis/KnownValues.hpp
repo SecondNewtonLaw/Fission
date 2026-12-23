@@ -7,6 +7,7 @@
 #include "AbstractSyntaxTree/Effects.hpp"
 #include "AbstractSyntaxTree/Scopes.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
+#include "Analysis/PersistentMap.hpp"
 #include "FissionAllocator.hpp"
 #include "FloatingPointClassify.hpp"
 
@@ -53,8 +54,14 @@ class KnownValues {
         // several variables held it at once, and one whose value is no longer known still may
         bool shared = false;
     };
-    // what variables of the running function hold, by binding; any other may hold anything
-    using State = std::map<uint32_t, Value>;
+    static constexpr uint8_t kTable = 1, kShared = 2;
+    static uint8_t MarksOf(const Value &value) {
+        const auto *table = std::get_if<std::shared_ptr<const Table>>(&value);
+        return !table ? 0 : (*table)->shared ? kTable | kShared : kTable;
+    }
+    // What variables of the running function hold, by binding; any other may hold anything. Only a table marked as shared is held by
+    // more than one.
+    using State = PersistentMap<Value, &MarksOf>;
 
     std::optional<Map> m_map;
     // whose variables a State is about
@@ -66,24 +73,22 @@ class KnownValues {
         m_map.emplace(root);
         m_changedInClosure.clear();
         m_handedInClosure.clear();
-        for (const auto &occurrence : m_map->Occurrences())
-            if (occurrence.binding != Map::kNone && m_map->Bindings()[occurrence.binding].function != occurrence.function) {
-                if (Changes(occurrence))
-                    m_changedInClosure.insert(occurrence.binding);
-                else if (occurrence.use == Map::Use::Value && m_map->Bindings()[occurrence.binding].escapes)
-                    m_handedInClosure.insert(occurrence.binding);
-            }
+        m_effects.clear();
+        for (const auto &occurrence : m_map->Occurrences()) {
+            const bool changes = Changes(occurrence);
+            if (occurrence.binding == Map::kNone || (!changes && !HandsOut(occurrence)))
+                continue;
+            m_effects.push_back(&occurrence);
+            if (m_map->Bindings()[occurrence.binding].function != occurrence.function)
+                (changes ? m_changedInClosure : m_handedInClosure).insert(occurrence.binding);
+        }
     }
 
-    // keeps what holds in `other` too
-    static void Meet(State &state, const State &other) {
-        boost::unordered_flat_set<uint32_t> apart;
-        for (const auto &[binding, value] : state) {
-            const auto found = other.find(binding);
-            if (found == other.end() || !Same(value, found->second) || ((IsShared(state, binding) || IsShared(other, binding)) && value != found->second))
-                apart.insert(binding);
-        }
-        std::erase_if(state, [&](const auto &entry) { return apart.contains(entry.first); });
+    // keeps what holds in `other` too; whether that is less
+    static bool Meet(State &state, const State &other) {
+        return state.Intersect(other, [](const Value &mine, const Value &theirs) {
+            return Same(mine, theirs) && (((MarksOf(mine) | MarksOf(theirs)) & kShared) == 0 || mine == theirs);
+        });
     }
 
     static bool IsScalar(const Expr &expression) {
@@ -111,7 +116,7 @@ class KnownValues {
     }
 
     static bool Same(const State &left, const State &right) {
-        return std::ranges::equal(left, right, [](const auto &a, const auto &b) { return a.first == b.first && Same(a.second, b.second); });
+        return left.EqualTo(right, [](const Value &a, const Value &b) { return Same(a, b); });
     }
 
     // a number every way of writing it gives back: neither NaN, an infinity nor -0
@@ -301,7 +306,7 @@ class KnownValues {
                 argument == function->argumentsNames.end() || !argument->second ? Map::kNone : m_map->Of(argument->second->argumentName);
             if (parameter == Map::kNone)
                 return std::nullopt;
-            inside.insert_or_assign(parameter, arguments[static_cast<size_t>(index)]);
+            inside.Set(parameter, arguments[static_cast<size_t>(index)]);
         }
         for (const auto &statement : std::span(body).first(body.size() - 1)) {
             if (IsNoop(statement))
@@ -311,7 +316,7 @@ class KnownValues {
             const auto value = binding != Map::kNone ? Evaluate(local->value, inside) : std::nullopt;
             if (!value)
                 return std::nullopt;
-            inside.insert_or_assign(binding, *value);
+            inside.Set(binding, *value);
         }
         return Evaluate(result->returnValues.front(), inside);
     }
@@ -340,9 +345,8 @@ class KnownValues {
         }
         case ASTNodeKind::IdentifierExpression: {
             const uint32_t binding = m_map->Of(expression);
-            const auto found = state.find(binding);
-            if (found != state.end())
-                return found->second;
+            if (const auto *held = state.Find(binding))
+                return *held;
             if (!m_followsConstants || binding == Map::kNone || !m_map->IsConstant(binding) || !IsScalar(m_map->Bindings()[binding].value))
                 return std::nullopt;
             return Evaluate(m_map->Bindings()[binding].value, state);
@@ -395,47 +399,58 @@ class KnownValues {
 
     static bool Changes(const Map::Occurrence &occurrence) { return occurrence.access != Map::Access::Read || occurrence.use == Map::Use::FieldWrite; }
 
-    static const Table *Held(const State &state, const uint32_t binding) {
-        const auto found = state.find(binding);
-        const auto *table = found == state.end() ? nullptr : std::get_if<std::shared_ptr<const Table>>(&found->second);
+    // a read that lets others get at the table the variable holds
+    [[nodiscard]] bool HandsOut(const Map::Occurrence &occurrence) const {
+        return occurrence.use == Map::Use::Value && occurrence.access == Map::Access::Read && m_map->Bindings()[occurrence.binding].escapes;
+    }
+
+    static const Table *TableOf(const Value *value) {
+        const auto *table = value ? std::get_if<std::shared_ptr<const Table>>(value) : nullptr;
         return table ? table->get() : nullptr;
     }
+
+    static const Table *Held(const State &state, const uint32_t binding) { return TableOf(state.Find(binding)); }
 
     static bool IsShared(const State &state, const uint32_t binding) {
         const auto *table = Held(state, binding);
         return table && table->shared;
     }
 
-    template <typename Drops> static void DropTables(State &state, const Drops &drops) {
-        std::erase_if(state, [&](const auto &entry) {
-            const auto *table = std::get_if<std::shared_ptr<const Table>>(&entry.second);
-            return table && drops(**table);
-        });
+    static void DropShared(State &state) {
+        state.EraseIf(kShared, [](uint32_t, const Value &) { return true; });
+    }
+
+    // drops every variable holding the table `binding` does
+    static void DropTable(const uint32_t binding, State &state) {
+        const auto *table = Held(state, binding);
+        if (table && table->shared)
+            state.EraseIf(kShared, [&](uint32_t, const Value &value) { return TableOf(&value) == table; });
+        else if (table)
+            state.Erase(binding);
     }
 
     // drops what is known of what the occurrence may change: a variable, a table it writes into, or one it hands out whole
     void Forget(const Map::Occurrence &occurrence, State &state) const {
         if (occurrence.binding == Map::kNone)
             return;
-        const auto *held = Held(state, occurrence.binding);
         if (occurrence.use == Map::Use::FieldWrite)
-            DropTables(state, [&](const Table &table) { return &table == held || table.shared; });
-        else if (held && occurrence.use == Map::Use::Value && occurrence.access == Map::Access::Read && m_map->Bindings()[occurrence.binding].escapes)
-            DropTables(state, [&](const Table &table) { return &table == held; });
+            DropShared(state);
         if (Changes(occurrence))
-            state.erase(occurrence.binding);
+            state.Erase(occurrence.binding);
+        else if (HandsOut(occurrence))
+            DropTable(occurrence.binding, state);
     }
 
     // drops what is known of all the variables the piece may change
     void Forget(const Span &span, State &state) const {
-        const auto &all = m_map->Occurrences();
-        for (auto at = std::ranges::lower_bound(all, span.begin, {}, &Map::Occurrence::at); at != all.end() && at->at < span.end && !state.empty(); ++at)
-            Forget(*at, state);
+        const auto place = [](const Map::Occurrence *occurrence) { return occurrence->at; };
+        for (auto at = std::ranges::lower_bound(m_effects, span.begin, {}, place); at != m_effects.end() && (*at)->at < span.end && !state.Empty(); ++at)
+            Forget(**at, state);
     }
 
     // drops the tables working the expression out hands out
     void HandOut(const Expr &expression, State &state) const {
-        if (!expression || state.empty())
+        if (!expression || state.Empty())
             return;
         if (const auto *occurrence = m_map->Find(expression.get()); occurrence && occurrence->access == Map::Access::Read)
             Forget(*occurrence, state);
@@ -453,45 +468,51 @@ class KnownValues {
             const auto &variable = m_map->Bindings()[binding];
             if (!value || variable.function != m_function || variable.uncertain || m_changedInClosure.contains(binding) ||
                 (IsTable(*value) && m_handedInClosure.contains(binding))) {
-                state.erase(binding);
+                state.Erase(binding);
                 return false;
             }
-            state.insert_or_assign(binding, *value);
-            if (const auto *table = Held(state, binding))
-                if (std::ranges::any_of(state, [&](const auto &entry) { return entry.first != binding && Held(state, entry.first) == table; })) {
-                    Table shared = *table;
-                    shared.shared = true;
-                    Replace(state, table, std::make_shared<const Table>(std::move(shared)));
-                }
+            state.Erase(binding);
+            const auto *made = std::get_if<std::shared_ptr<const Table>>(&*value);
+            // nothing else has a table just made
+            if (made && made->use_count() > 1 && state.AnyOf(kTable, [&](uint32_t, const Value &other) { return TableOf(&other) == made->get(); })) {
+                Table shared = **made;
+                shared.shared = true;
+                const auto marked = std::make_shared<const Table>(std::move(shared));
+                Replace(state, made->get(), marked);
+                state.Set(binding, marked);
+                return true;
+            }
+            state.Set(binding, *value);
             return true;
         }
         const uint32_t base = m_map->Of(member ? member->table : index->left);
-        const auto held = state.find(base);
-        if (held == state.end()) {
-            DropTables(state, [](const Table &other) { return other.shared; });
+        const auto *held = state.Find(base);
+        if (!held) {
+            DropShared(state);
             return false;
         }
-        const auto *table = std::get_if<std::shared_ptr<const Table>>(&held->second);
+        const auto *table = TableOf(held);
         const auto name = member ? AsLiteral<StringLiteralNode>(member->key) : nullptr;
         const auto key = member ? (name ? std::optional{Value{name->value}} : std::nullopt) : Evaluate(index->right, state);
-        auto stored = table && key && value ? Stored(**table, *key, *value) : std::nullopt;
+        auto stored = table && key && value ? Stored(*table, *key, *value) : std::nullopt;
         if (!stored) {
             if (table)
-                DropTables(state, [old = table->get()](const Table &other) { return &other == old; });
+                DropTable(base, state);
             else
-                state.erase(held);
+                state.Erase(base);
             return false;
         }
-        Replace(state, table->get(), std::make_shared<const Table>(std::move(*stored)));
+        const auto changed = std::make_shared<const Table>(std::move(*stored));
+        if (table->shared)
+            Replace(state, table, changed);
+        else
+            state.Set(base, changed);
         return true;
     }
 
     // every variable that holds `from` holds `to`
     static void Replace(State &state, const Table *from, const std::shared_ptr<const Table> &to) {
-        const auto keep = to;
-        for (auto &entry : state)
-            if (auto *table = std::get_if<std::shared_ptr<const Table>>(&entry.second); table && table->get() == from)
-                *table = keep;
+        state.Update(kTable, [&](const Value &value) { return TableOf(&value) == from ? std::optional{Value{to}} : std::nullopt; });
     }
 
     // `targets = values`, or a declaration; false unless that is all known
@@ -548,7 +569,7 @@ class KnownValues {
     bool Performed(const Stmt &statement, State &state) const {
         const auto span = m_map->SpanOf(statement.get());
         if (!span) {
-            state.clear();
+            state.Clear();
             return false;
         }
         if (IsNoop(statement))
@@ -574,6 +595,8 @@ class KnownValues {
     }
 
   private:
+    // the occurrences that change a variable or hand out the table it holds, in order
+    std::vector<const Map::Occurrence *> m_effects;
     // variables a closure stores into, or into whose table it does
     boost::unordered_flat_set<uint32_t> m_changedInClosure;
     // variables whose value a closure hands out

@@ -328,7 +328,7 @@ class KnownLoopCleaner : Fission::KnownValues {
     void TransformLoop(const Stmt &statement, State &state, Body &out) {
         const auto span = m_map->SpanOf(statement.get());
         if (!span) {
-            state.clear();
+            state.Clear();
             out.push_back(statement);
             return;
         }
@@ -505,7 +505,7 @@ class KnownLoopCleaner : Fission::KnownValues {
                 if (const auto span = m_map->SpanOf(statement.get()))
                     Forget(*span, state);
                 else
-                    state.clear();
+                    state.Clear();
             };
             Flow flow = Flow::Next;
             if (const auto *block = NodeAs<BlockStatementNode>(statement)) {
@@ -577,21 +577,21 @@ class KnownLoopCleaner : Fission::KnownValues {
         bool dropped = false, computes = false;
         for (const auto *occurrence : changed) {
             if (!LiveAfter(occurrence->binding)) {
-                after.erase(occurrence->binding);
+                after.Erase(occurrence->binding);
                 dropped = true;
                 continue;
             }
-            const auto now = after.find(occurrence->binding);
-            if (now == after.end())
+            const auto *now = after.Find(occurrence->binding);
+            if (!now)
                 return false;
-            if (const auto before = state.find(occurrence->binding); before != state.end() && Same(before->second, now->second))
+            if (const auto *before = state.Find(occurrence->binding); before && Same(*before, *now))
                 continue;
             if (shares(occurrence->binding))
                 return false;
-            const Expr value = IsTable(now->second) ? ConstructorOf(*body, occurrence->binding, now->second) : LiteralOf(now->second);
+            const Expr value = IsTable(*now) ? ConstructorOf(*body, occurrence->binding, *now) : LiteralOf(*now);
             if (!value)
                 return false;
-            computes = computes || (!IsTable(now->second) && !m_map->Bindings()[occurrence->binding].captured);
+            computes = computes || (!IsTable(*now) && !m_map->Bindings()[occurrence->binding].captured);
             const auto &name = static_cast<const IdentifierExpressionNode *>(occurrence->node)->identifier;
             results.push_back(Fission::MakeShared<AssignmentStatementNode>(Fission::MakeShared<IdentifierExpressionNode>(name), value));
         }
@@ -1067,7 +1067,7 @@ class KnownLoopCleaner : Fission::KnownValues {
             if (HasOwnJump(piece, 0, piece.size()))
                 break;
             ended = jump ? *jump == ASTNodeKind::BreakStatement : Leaves(piece);
-            std::erase_if(now, [&](const auto &entry) { return span.Holds(m_map->Bindings()[entry.first].begin); });
+            now.EraseIf(0, [&](const uint32_t binding, const Value &) { return span.Holds(m_map->Bindings()[binding].begin); });
             for (auto &part : piece)
                 part = CloneStatement(part);
             emitted += CountStatements(piece);

@@ -1422,7 +1422,7 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
         result.resultCode = DecompileResult::FailedToDecompile;
         try {
             result = CommonDecompilerEntryImpl(bytecode, decoder, attempt, targetBytecodeId, rewriterOptions);
-            outcome.sound = !attempt.faulty;
+            outcome.sound = TakeContainedLiftFailures() == 0 && !attempt.faulty;
         } catch (const std::exception &error) {
             // A DecompilerError is the safety boundary declining malformed/unsupported input. That is a
             // property of the input, not an internal failure, so hosts can distinguish a clean rejection
@@ -1470,6 +1470,10 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
         Attempt plain{settings, true};
         plain.settings.flags &= ~(DecompilerFlags::OptimizeIR | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops);
         plain.settings.deepDeadArms = false;
+        SetLiftFailuresContained(true);
+        struct Uncontained {
+            ~Uncontained() { SetLiftFailuresContained(false); }
+        } uncontained;
         runAgain(std::move(plain));
     }
     return std::move(outcome.result);

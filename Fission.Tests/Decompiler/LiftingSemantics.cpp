@@ -1,6 +1,8 @@
 // Assert lift semantics with structural matches that tolerate formatting and temporary-name changes.
 
 #include "../../Fission.Fuzzing/include/SemanticOracle.hpp"
+#include "ASTLifter.hpp"
+#include "ControlFlowAnalyzer.hpp"
 #include "Decompiler.hpp"
 #include "Deserializer.hpp"
 #include "LiftingSemanticsTestSupport.hpp"
@@ -11,6 +13,8 @@
 #include "Rewriters/DeclarationHoister.hpp"
 #include "Rewriters/IfChainSimplifier.hpp"
 #include "Rewriters/LoopVariableRenamer.hpp"
+#include "SSABuilder.hpp"
+#include "SafetyGuard.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <cctype>
 #include <cstring>
@@ -669,6 +673,43 @@ TEST_CASE("Lift: OptimizeIR removes constant-false dispatcher loops", "[Decompil
     CHECK_FALSE(Contains(optimized, "dead dispatcher"));
     CHECK_FALSE(Contains(optimized, "while "));
     CheckSameTrace(source, optimized);
+}
+
+TEST_CASE("Lift: with failures contained, a nested function that cannot be lifted raises", "[Decompiler][Lifter]") {
+    EnableLuauFFlagsOnce();
+    std::string bytecode = Luau::compile("local function root(x) return math.sqrt(x) end\nreturn root, 41", {1, 0});
+    Deserializer deserializer{};
+    auto program = deserializer.Deserialize(bytecode);
+    REQUIRE(program);
+    // the FASTCALL runs math.floor and the CALL behind it math.sqrt
+    size_t patched = 0;
+    for (auto &function : program->functions)
+        for (size_t at = 0; at < function.instructions.size(); at += static_cast<size_t>(function.instructions[at].GetOpCodeSize()))
+            if (auto &instruction = function.instructions[at]; instruction.GetOpCode() == LOP_FASTCALL1) {
+                instruction.instruction = (instruction.instruction & ~0xFF00u) | static_cast<uint32_t>(LBF_MATH_FLOOR) << 8;
+                ++patched;
+            }
+    REQUIRE(patched == 1);
+
+    Fission::InstructionDecoder decoder{};
+    BytecodeLifter lifter{&decoder};
+    auto lifted = lifter.LiftDeserializedBytecode(*program);
+    const auto lift = [&] {
+        ControlFlowAnalyzer cfa{};
+        auto analyzed = cfa.DetermineBasicBlocks(&lifted);
+        cfa.OptimizeGraph(analyzed);
+        cfa.PruneUnreachable(analyzed);
+        cfa.IdentifyStructures(analyzed);
+        SSABuilder{}.Build(analyzed);
+        ASTLifter astLifter{};
+        return astLifter.Lift(analyzed).statements.size();
+    };
+    CHECK_THROWS_AS(lift(), Fission::DecompilerError);
+    CHECK(TakeContainedLiftFailures() == 0);
+    SetLiftFailuresContained(true);
+    CHECK_NOTHROW(lift());
+    SetLiftFailuresContained(false);
+    CHECK(TakeContainedLiftFailures() == 1);
 }
 
 TEST_CASE("Lift: loop condition follows branch-to-body polarity", "[Decompiler][ControlFlow][Loop]") {

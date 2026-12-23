@@ -486,9 +486,7 @@ class DeadStoreEliminator : Fission::KnownValues {
             held = state;
             return true;
         }
-        const size_t before = held->size();
-        Meet(*held, state);
-        return changed || held->size() != before;
+        return Meet(*held, state) || changed;
     }
 
     [[nodiscard]] bool IsPlainStore(const Node &node, const uint32_t id) {

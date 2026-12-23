@@ -697,6 +697,8 @@ static thread_local int t_flushDepth = 0;
 // Set only for the retry after a closure-nesting refusal: sharing closure bodies rewrites every
 // emission, so ordinary programs keep the normal path.
 static thread_local bool t_forcedLambdaLift = false;
+static thread_local bool t_containsLiftFailures = false;
+static thread_local size_t t_containedLiftFailures = 0;
 // Register-named captures made authoritative: their declaration is rewritten to a one-element table
 // and every later read becomes a member access, so a hoisted forwarder can share the cell without a
 // shadowing write-back.
@@ -1044,6 +1046,23 @@ static bool BoxCapturedLocalInBlock(std::vector<std::shared_ptr<Statement>> &bod
     return false;
 }
 
+static std::vector<std::shared_ptr<Statement>> LiftChildBody(ASTLifter &child, AnalyzedFunction &function) {
+    try {
+        return child.LiftBody(function).statements;
+    } catch (const Fission::TimeBudgetError &) {
+        throw;
+    } catch (const Fission::DecompilerError &error) {
+        if (!t_containsLiftFailures)
+            throw;
+        ++t_containedLiftFailures;
+        std::vector<std::shared_ptr<Expression>> reason{
+            Fission::MakeShared<StringLiteralNode>(std::format("Fission could not decompile this function: {}", error.what()))
+        };
+        auto callee = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>("error"));
+        return {Fission::MakeShared<CallExpressionNode>(std::move(callee), std::move(reason), std::vector<std::shared_ptr<Expression>>{}, false, false)};
+    }
+}
+
 static void RunPendingChildLift(size_t index) {
     auto &pending = *t_pendingChildLifts;
     pending[index].done = true;
@@ -1059,7 +1078,7 @@ static void RunPendingChildLift(size_t index) {
     } boxNameScope{t_currentBoxNames};
     if (rewrite != t_lambdaBoxRewrite.end() && item.ownsBox)
         t_currentBoxNames = rewrite->second;
-    item.body->body = child.LiftBody(*item.function).statements;
+    item.body->body = LiftChildBody(child, *item.function);
     item.body->bHoldsNoFunction = std::ranges::none_of(item.function->lpLiftedFunction->instructions, [](const LiftedInstruction &instruction) {
         return instruction.operation == LiftedOperation::NEWCLOSURE || instruction.operation == LiftedOperation::DUPCLOSURE;
     });
@@ -1240,6 +1259,10 @@ static thread_local std::vector<std::pair<uint32_t, std::shared_ptr<Statement>>>
 // emission, so ordinary programs keep the normal path.
 
 void SetForcedClosureLifting(bool enabled) { t_forcedLambdaLift = enabled; }
+
+void SetLiftFailuresContained(bool enabled) { t_containsLiftFailures = enabled; }
+
+size_t TakeContainedLiftFailures() { return std::exchange(t_containedLiftFailures, 0); }
 
 void ASTLifter::SeedAnonymousNames(const std::string &bytecode, const std::vector<std::string> &strings) {
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -4208,6 +4231,14 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
             Fission::CheckDecompileDeadline();
         if (currentBlockId == InvalidBlockId || currentBlockId >= m_currentFunction->basicBlocks.size())
             break;
+        // a block that is but a jump back out of the open loop is where it goes
+        if (const auto &jump = m_currentFunction->basicBlocks[currentBlockId];
+            !entering && currentBlockId != stopBlockId && !m_openLoops.empty() && currentBlockId != m_loopExitStack.back() &&
+            !breaksToNaturalExit(currentBlockId) && jump.lpHead && jump.lpHead == jump.lpTail && jump.lpTail->operation == LiftedOperation::JUMP &&
+            jump.successors.size() == 1 && jump.successors.front() < currentBlockId &&
+            m_currentFunction->loopTable.RoleOf(m_openLoops.back(), currentBlockId) != Fission::EdgeRole::Continue &&
+            !m_currentFunction->loopTable.Contains(m_openLoops.back(), jump.successors.front()))
+            currentBlockId = jump.successors.front();
         const size_t iterationStart = nodes.size();
         const auto recordTrailer = [&] {
             if (previousLift)
@@ -4399,6 +4430,15 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 }
                 return unrendered;
             };
+            // the block's statements once more, for this path
+            const auto repeatBlock = [&](const uint32_t id) {
+                boost::unordered_flat_set<uint32_t> repeated;
+                const auto unrendered = reopenRegion({id}, repeated);
+                const auto statements = LiftBlockInstructions(m_currentFunction->basicBlocks[id]);
+                for (const int32_t index : unrendered)
+                    m_emission.Reopen(index);
+                nodes.insert(nodes.end(), statements.begin(), statements.end());
+            };
             if (!entering && visited.contains(currentBlockId)) {
                 // another arm already closed this loop; entering its header runs another iteration of the loop it heads
                 if (const auto lift = m_blockLifts.find(currentBlockId); lift != m_blockLifts.end() && lift->second->loopWrapper && appendLiftedWalk())
@@ -4411,10 +4451,17 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         break;
                     // A visited shared break tail was not cached: lift a fresh copy for this path so
                     // its statements and early-exit marker still run before the break.
-                    auto breakStmts = LiftBlockInstructions(m_currentFunction->basicBlocks[currentBlockId]);
-                    nodes.insert(nodes.end(), breakStmts.begin(), breakStmts.end());
+                    repeatBlock(currentBlockId);
                     markEarlyForExit(m_loopExitStack.back());
                     nodes.push_back(Fission::MakeShared<BreakStatementNode>());
+                    break;
+                }
+                // and so does every path into a shared jump back to the open loop's header
+                if (const auto &shared = m_currentFunction->basicBlocks[currentBlockId];
+                    shared.bType == BlockType::Continue && !m_openLoops.empty() && shared.successors.size() == 1 &&
+                    shared.successors.front() == m_currentFunction->loopTable.loops[m_openLoops.back()].header) {
+                    repeatBlock(currentBlockId);
+                    nodes.push_back(Fission::MakeShared<ContinueStatementNode>());
                     break;
                 }
                 if (const auto repeated = m_repeatedTails.find(currentBlockId); repeated != m_repeatedTails.end()) {
@@ -4538,7 +4585,9 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                                // a tail running into a second latch of the loop ends there, as at the latch itself
                                if (!(canDup || siblingTail))
                                    return std::nullopt;
-                               return SharedTailRegion(currentBlockId, stopBlockId).or_else([&] { return closedTailRegion(); });
+                               return SharedTailRegion(currentBlockId, stopBlockId).or_else([&] { return closedTailRegion(); }).or_else([&] {
+                                   return SharedTailRegion(currentBlockId, stopBlockId, SIZE_MAX, SIZE_MAX, false);
+                               });
                            }()) {
                     if (appendLiftedWalk())
                         break;
@@ -4610,11 +4659,14 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
             const bool &loop;
             size_t from;
             uint32_t block;
+            uint32_t exit, openLoop;
             ~LiftRecord() {
                 auto lift = Fission::MakeShared<BlockLift>(
                     block, next, std::vector<std::shared_ptr<Statement>>(nodes.begin() + static_cast<std::ptrdiff_t>(std::min(from, nodes.size())), nodes.end())
                 );
                 lift->loopWrapper = loop;
+                lift->exit = exit;
+                lift->loop = openLoop;
                 if (previous)
                     previous->successor = lift;
                 previous = lift;
@@ -4623,7 +4675,17 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     cached->second = std::move(lift);
             }
         };
-        const LiftRecord liftRecord{m_blockLifts, previousLift, nodes, nextBlockId, headsLiftedLoop, iterationStart, currentBlockId};
+        const LiftRecord liftRecord{
+            m_blockLifts,
+            previousLift,
+            nodes,
+            nextBlockId,
+            headsLiftedLoop,
+            iterationStart,
+            currentBlockId,
+            m_loopExitStack.empty() ? InvalidBlockId : m_loopExitStack.back(),
+            m_openLoops.empty() ? Fission::LoopTable::kNone : m_openLoops.back()
+        };
 
         const bool branches = block.bTerminator == BlockTerminator::Conditional && block.ifStatementTrue && block.ifStatementFalse;
         // a jump becomes a `break` or `continue` where it lands
@@ -6030,6 +6092,18 @@ std::shared_ptr<BlockStatementNode> ASTLifter::LatchCopy(uint32_t latchId) {
     return copy;
 }
 
+// a `break` or `continue` of the loop around the statements
+static bool HoldsLoopJump(const std::vector<std::shared_ptr<Statement>> &statements) {
+    return std::ranges::any_of(statements, [](const std::shared_ptr<Statement> &statement) {
+        if (!statement || IsLoopStatement(statement))
+            return false;
+        bool jumps = statement->nodeKind == ASTNodeKind::BreakStatement || statement->nodeKind == ASTNodeKind::ContinueStatement;
+        if (!jumps)
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { jumps = jumps || HoldsLoopJump(nested); });
+        return jumps;
+    });
+}
+
 std::optional<std::pair<std::vector<std::shared_ptr<Statement>>, bool>> ASTLifter::CloneLiftedWalk(uint32_t fromBlockId, uint32_t stopBlockId) const {
     const auto found = m_blockLifts.find(fromBlockId);
     if (found == m_blockLifts.end())
@@ -6037,7 +6111,10 @@ std::optional<std::pair<std::vector<std::shared_ptr<Statement>>, bool>> ASTLifte
     const uint32_t exitBlockId = m_loopExitStack.empty() ? InvalidBlockId : m_loopExitStack.back();
     std::vector<std::shared_ptr<Statement>> statements;
     boost::unordered_flat_set<uint32_t> followed{fromBlockId};
+    const uint32_t openLoop = m_openLoops.empty() ? Fission::LoopTable::kNone : m_openLoops.back();
     for (const BlockLift *lift = found->second.get();;) {
+        if ((lift->exit != exitBlockId || lift->loop != openLoop) && (HoldsLoopJump(lift->statements) || HoldsLoopJump(lift->trailer)))
+            return std::nullopt;
         for (const auto &statement : lift->statements)
             statements.push_back(CloneStatement(statement));
         if (lift->next == exitBlockId && exitBlockId != InvalidBlockId)
