@@ -803,3 +803,28 @@ TEST_CASE("A rebuilt call stands in the operator that reads it", "[Decompiler][I
     INFO(kept);
     CHECK(std::regex_search(kept, std::regex(R"(const (\w+) = read\(\w+\)\s+const \w+ = \1 or)")));
 }
+
+TEST_CASE("A chosen value is given where its local is declared or set", "[Decompiler][Conditions][Scopes]") {
+    const int debug = GENERATE(0, 1);
+    const std::string captured = Output(
+        "return function(a, b, run)\nlocal flat = a and a.Flat or false\nlocal style = b and b.Style or run(1)\nrun(function()\nreturn flat, style\nend)\nend\n", 1,
+        debug
+    );
+    INFO(captured);
+    CHECK(captured.contains("const flat = "));
+    CHECK(captured.contains("const style = "));
+
+    const std::string assigned = Output(
+        "return function(a, run)\nlocal x = 5\nfor i = 1, 3 do\nx = a and a.v or 1\nrun(x)\nend\nrun(function()\nx += 1\nend)\nx = a and a.w or run(2)\nrun(x)\nend\n",
+        1, debug
+    );
+    INFO(assigned);
+    CHECK(std::regex_search(assigned, std::regex(R"(\n\s*(\w+) = \w+ and \w+\.v or 1\n[^=]*\n\s*\1 \+= 1\n[^=]*\n\s*\1 = \w+ and \w+\.w or \w+\(2\)\n)")));
+
+    // captured before its value, the local was declared ahead of it
+    const std::string ahead = Output(
+        "return function(a, run)\nlocal x\nx = a and a.v or 1\nrun(function()\nreturn x\nend)\nend\n", 1, debug
+    );
+    INFO(ahead);
+    CHECK(std::regex_search(ahead, std::regex(R"(local (\w+)\n\s*\1 = \w+ and \w+\.v or 1\n)")));
+}

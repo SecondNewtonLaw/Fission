@@ -37,7 +37,7 @@ class LeadingDeclarationSink : public ASTRewriter {
             const auto &effects = EffectsOf(body[i]);
             if (effects.written.contains(name))
                 return false;
-            captured = captured || effects.captured.contains(name);
+            captured = captured || effects.referenced.contains(name);
         }
         return captured;
     }

@@ -186,11 +186,11 @@ class DeclarationHoister {
         NameInterner m_interner;
     };
 
-    // the names WritesName and StatementCapturesNameInClosure answer true for, per statement; Forget a statement before changing it
+    // the names WritesName answers true for and those a closure captured by reference, per statement; Forget a statement before changing it
     class EffectCache {
       public:
         struct Effects {
-            NameSet written, captured;
+            NameSet written, referenced;
         };
 
         const Effects &Of(const std::shared_ptr<Statement> &statement) {
@@ -205,14 +205,18 @@ class DeclarationHoister {
                     effects.written.insert(identifier->identifier->name);
             };
             const auto closure = [&](const FunctionDeclarationNode &function, const bool nested) {
-                if (nested)
-                    effects.captured.insert(function.capturedNames.begin(), function.capturedNames.end());
+                const auto refer = [&](const auto &names) {
+                    for (const auto &name : names)
+                        if (!function.valueCaptures.contains(name))
+                            effects.referenced.insert(name);
+                };
+                refer(function.capturedNames);
                 if (function.lpFunctionBody)
                     for (const auto &child : function.lpFunctionBody->body) {
                         const auto &inner = Of(child);
                         effects.written.insert(inner.written.begin(), inner.written.end());
                         if (nested)
-                            effects.captured.insert(inner.captured.begin(), inner.captured.end());
+                            refer(inner.referenced);
                     }
             };
             if (const auto assignment = NodeCast<AssignmentStatementNode>(statement))
@@ -222,7 +226,6 @@ class DeclarationHoister {
             if (const auto function = NodeCast<FunctionDeclarationNode>(statement)) {
                 if (!function->bIsLocalDeclaration)
                     effects.written.insert(function->functionName);
-                effects.captured.insert(function->capturedNames.begin(), function->capturedNames.end());
                 closure(*function, false);
             }
             if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
@@ -242,7 +245,7 @@ class DeclarationHoister {
                 for (const auto &child : body) {
                     const auto &inner = Of(child);
                     effects.written.insert(inner.written.begin(), inner.written.end());
-                    effects.captured.insert(inner.captured.begin(), inner.captured.end());
+                    effects.referenced.insert(inner.referenced.begin(), inner.referenced.end());
                 }
             });
             return m_effects.insert_or_assign(statement.get(), std::pair{statement, std::move(effects)}).first->second.second;
@@ -254,7 +257,9 @@ class DeclarationHoister {
         boost::unordered_node_map<const Statement *, std::pair<std::shared_ptr<Statement>, Effects>> m_effects;
     };
 
-    // KeepsReferenceCapture for one list queried at rising `from`, where only statements before `from` change between queries
+    // `local x; x = rhs` with x captured by reference afterwards and never written again: as `local x = rhs` the capture would be
+    // by value, so the split form is the source's. For one list queried at rising `from`, where only statements before `from` change
+    // between queries.
     class ReferenceCaptureScan {
       public:
         ReferenceCaptureScan(const std::vector<std::shared_ptr<Statement>> &body, EffectCache &effects) {
@@ -262,7 +267,7 @@ class DeclarationHoister {
                 const auto &of = effects.Of(body[i]);
                 for (const auto &name : of.written)
                     m_writes[name].push_back(i);
-                for (const auto &name : of.captured)
+                for (const auto &name : of.referenced)
                     m_captures[name].push_back(i);
             }
         }
@@ -384,18 +389,6 @@ class DeclarationHoister {
         bool found = false;
         ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { found |= ExpressionWritesName(child, name); });
         return found;
-    }
-
-    // `local x; x = rhs` with x captured afterwards and never written again: as `local x = rhs` the capture would be by
-    // value, so the split form is what the bytecode's reference capture came from.
-    static bool KeepsReferenceCapture(const std::vector<std::shared_ptr<Statement>> &body, size_t from, const std::string &name) {
-        bool captured = false;
-        for (size_t i = from; i < body.size(); ++i) {
-            if (WritesName(body[i], name))
-                return false;
-            captured = captured || StatementCapturesNameInClosure(body[i], name);
-        }
-        return captured;
     }
 
     // whether `name` may be declared at `index` of a repeat's body: no `continue` may jump over a local its `until` reads

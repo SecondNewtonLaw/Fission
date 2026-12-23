@@ -364,7 +364,10 @@ void ASTLifter::HoistPhiLocals(
             }
         if (hoist) {
             auto identifier = Fission::MakeShared<Identifier>(name);
-            if (const auto users = m_currentFunction->users.find(merged); users != m_currentFunction->users.end())
+            // read by one copy down alone, it is the value of `x = a or b` for an `x` already there
+            const auto *sole = SoleUser(merged);
+            const bool assigned = sole && sole->operation == LiftedOperation::MOVE && sole->operands[0].value.reg < merged.regIndex;
+            if (const auto users = m_currentFunction->users.find(merged); users != m_currentFunction->users.end() && !assigned)
                 identifier->bCopiedMerge =
                     std::ranges::any_of(users->second, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::MOVE; });
             identifier->bTemporary = IsTemporary(merged);
