@@ -939,3 +939,31 @@ TEST_CASE("Optimized code gets no scope block for a register used again", "[Deco
     INFO(output);
     CHECK_FALSE(std::regex_search(output, std::regex(R"(\n\s*do\n)")));
 }
+
+TEST_CASE("The value a local is declared with names it before a later one does", "[Decompiler][Naming]") {
+    const std::string declared = Output(
+        "return function(slot, run, k)\nlocal held = slot.Holder\nrun(held, held)\nif k then\nheld = run(k):FindFirstChild(\"Other\")\nend\nrun(held, held)\n"
+        "local mark = run(slot)\nrun(mark, mark)\nif k then\nmark = Instance.new(\"Highlight\")\nend\nrun(mark, mark)\nend\n",
+        1, 1
+    );
+    INFO(declared);
+    CHECK(std::regex_search(declared, std::regex(R"(local holder = \w+\.Holder)")));
+    CHECK_FALSE(declared.contains("local highlight"));
+
+    const std::string arms = Output(
+        "return function(a, b, run)\nlocal found\nif a then\nfound = a:FindFirstChild(\"Door\")\nelse\nrun()\nfound = b:FindFirstChild(\"Door\")\nend\nrun(found, found)\nend\n",
+        1, 1
+    );
+    INFO(arms);
+    CHECK(std::regex_search(arms, std::regex(R"(door = \w+:FindFirstChild\("Door"\))", std::regex::icase)));
+
+    // spelled-out `and` is one value, and a bound to narrow is none
+    const std::string chained = Output(
+        "return function(s, run)\nassert(s:IsReady() and run(2) and s.count == 3, \"no\")\nlocal best = math.huge\nfor _, v in s.list do\nif v < best then\n"
+        "best = v\nend\nend\nrun(best, best)\nend\n",
+        1, 1
+    );
+    INFO(chained);
+    CHECK(std::regex_search(chained, std::regex(R"(assert\(\w+:IsReady\(\) and)")));
+    CHECK_FALSE(chained.contains("huge ="));
+}

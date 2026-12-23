@@ -131,16 +131,39 @@ class ScopeAwareRenamer {
                 if (assignment->extraLeft.empty())
                     give(assignment->left, assignment->right, false);
             } else if (const auto expression = NodeCast<ExpressionStatementNode>(statement)) {
-                if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1)
-                    give(call->rets[0], call, true);
-                else if (
-                    const auto method = NodeCast<NameCallExpressionNode>(expression->expression);
-                    method && method->bIsLocalDeclaration && method->rets.size() == 1
-                )
-                    give(method->rets[0], method, true);
+                if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && call->rets.size() == 1)
+                    give(call->rets[0], call, call->bIsLocalDeclaration);
+                else if (const auto method = NodeCast<NameCallExpressionNode>(expression->expression); method && method->rets.size() == 1)
+                    give(method->rets[0], method, method->bIsLocalDeclaration);
             } else if (statement) {
                 ForEachChildBlock(statement, [&](const Statements &body) { ForEachValue(body, visit); });
             }
+        }
+    }
+
+    // what a statement sets to one value
+    static std::shared_ptr<Expression> Target(const std::shared_ptr<Statement> &statement) {
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement))
+            return assignment->left;
+        const auto held = NodeCast<ExpressionStatementNode>(statement);
+        const auto call = held ? NodeCast<CallExpressionNode>(held->expression) : nullptr;
+        const auto method = held ? NodeCast<NameCallExpressionNode>(held->expression) : nullptr;
+        return call && call->rets.size() == 1 ? call->rets[0] : method && method->rets.size() == 1 ? method->rets[0] : nullptr;
+    }
+
+    // Collects each name a block tests by itself and then sets, as `x = a and b` spelled out does: `x = a; if x then x = b end`.
+    static void CollectChained(const Statements &scope, std::unordered_set<std::string> &names) {
+        for (const auto &statement : scope) {
+            if (const auto branch = NodeCast<IfStatementNode>(statement); branch && branch->thenBranch) {
+                const auto tested = NodeCast<IdentifierExpressionNode>(branch->condition);
+                if (tested && tested->identifier)
+                    for (const auto &inner : branch->thenBranch->body)
+                        if (const auto set = NodeCast<IdentifierExpressionNode>(Target(inner));
+                            set && set->identifier && set->identifier->name == tested->identifier->name)
+                            names.insert(set->identifier->name);
+            }
+            if (statement)
+                ForEachChildBlock(statement, [&](const Statements &body) { CollectChained(body, names); });
         }
     }
 
@@ -165,8 +188,8 @@ class ScopeAwareRenamer {
         return value;
     }
 
-    // Names each local after its value as `nameOf(value)` has it, "" being no name. A declaration's own value decides, otherwise those
-    // with a name must agree; with `sole` a value without a name, unless nil, rules the local out.
+    // Names each local after its value as `nameOf(value)` has it, "" being no name. A declaration's own value decides unless it is a
+    // literal without a name, otherwise those with a name must agree; with `sole` a value without a name, unless nil, rules the local out.
     template <typename NameOf> static Candidates FromValues(const Statements &scope, NameOf &&nameOf, bool sole = false) {
         struct Named {
             std::string leaf;
@@ -174,13 +197,18 @@ class ScopeAwareRenamer {
         };
         std::unordered_map<std::string, Named> byName;
         std::vector<std::string> order;
+        std::unordered_set<std::string> chained;
+        if (sole)
+            CollectChained(scope, chained);
         ForEachValue(scope, [&](const std::string &name, const std::shared_ptr<Expression> &value, bool declares) {
-            if (AsLiteral<NilLiteralNode>(value))
+            // a bound yet to be narrowed says as little as nil
+            const auto negated = NodeCast<UnaryExpressionNode>(value);
+            if (AsLiteral<NilLiteralNode>(value) || PathOf(negated ? negated->operand : value) == "math.huge")
                 return;
             std::string leaf = nameOf(Held(value));
-            if (leaf.empty() && !sole)
+            if (leaf.empty() && !sole && (!declares || value->nodeKind == ASTNodeKind::LiteralValue))
                 return;
-            const auto [entry, fresh] = byName.try_emplace(name, Named{leaf, declares && !sole});
+            const auto [entry, fresh] = byName.try_emplace(name, Named{leaf, declares && (!sole || (!leaf.empty() && !chained.contains(name)))});
             if (fresh)
                 order.push_back(name);
             else if (!entry->second.declared && entry->second.leaf != leaf)
