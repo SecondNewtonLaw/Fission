@@ -786,3 +786,20 @@ end)LUA";
     INFO(output);
     CHECK_FALSE(std::regex_search(output, std::regex(R"(^\s*((local|const) )?(boss|minion|shown|forced|winner|loser)\b)", std::regex::multiline)));
 }
+
+TEST_CASE("A rebuilt call stands in the operator that reads it", "[Decompiler][Inlining]") {
+    fuzz::EnableLuauFlags();
+    const std::string helper = "local function read(v)\nlog.last = v\nreturn v.x\nend\n";
+    const std::string output = Output(
+        helper + "return function(n, d, t)\ng(n)\nt.b = read(d) or n\nt.c = read(n) + 1\nif d then\nt.d = read(t) and d\nend\nreturn read(n) or d\nend\n", 2, 1
+    );
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(\.b = read\(\w+\) or \w+)")));
+    CHECK(std::regex_search(output, std::regex(R"(\.c = read\(\w+\) \+ 1)")));
+    CHECK(std::regex_search(output, std::regex(R"(\.d = read\(\w+\) and \w+)")));
+    CHECK(std::regex_search(output, std::regex(R"(return read\(\w+\) or \w+)")));
+    // read twice, the result was a local
+    const std::string kept = Output(helper + "return function(n, d)\ng(n)\nlocal r = read(d)\nlocal s = r or n\nprint(r, s)\nend\n", 2, 1);
+    INFO(kept);
+    CHECK(std::regex_search(kept, std::regex(R"(const (\w+) = read\(\w+\)\s+const \w+ = \1 or)")));
+}

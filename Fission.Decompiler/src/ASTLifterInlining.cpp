@@ -2187,7 +2187,8 @@ bool ASTLifter::InlinesCall(const LiftedInstruction *inst) {
         if (constantOperand || logicalLeft) {
             const auto *function = m_currentFunction->lpLiftedFunction->lpDeserialized;
             const auto defLine = function->LineAt(inst->instructionIndex), useLine = function->LineAt(user->instructionIndex);
-            if (!defLine || !useLine || *defLine == *useLine)
+            // a rebuilt call has a line of the helper's
+            if (!defLine || !useLine || *defLine == *useLine || RebuiltResultFeedsLowerCall(inst, true))
                 return !InliningReordersEffect(inst, user);
         }
         ExplainKeep(inst, "call consumer is not an inlineable operation", user);
