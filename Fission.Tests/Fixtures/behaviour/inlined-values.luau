@@ -679,3 +679,196 @@ if wrap(4) then
 end
 local t = { wrap(5), 1 }
 print(#t, t[1], t[2])
+--@ defaults-chosen-by-constants
+local colors = { sand = 1, wood = 2 }
+local made = {}
+local function make(class, name, parent)
+    local instance = { class = class }
+    instance.Name = name
+    instance.Parent = parent
+    table.insert(made, instance)
+    return instance
+end
+local function block(parent, name, size, color, class, material, solid)
+    local part = make(class or "Part", name, parent)
+    part.Size = size
+    part.Color = colors[color]
+    part.Material = material or "Stone"
+    part.Solid = solid == true
+    return part
+end
+local function box(parent, name, w, h, color, class, material, solid)
+    return block(parent, name, w * h, color, class, material, solid)
+end
+block("p", "a", 1, "sand")
+block("p", "b", 2, "wood", "Wedge")
+block("p", "c", 3, "wood", nil, "Oak")
+block("p", "d", 4, "none", nil, nil, true)
+box("q", "e", 2, 3, "sand")
+box("q", "f", 2, 4, "wood", "Wedge", "Oak", true)
+for _, class in { "x", false } do
+    block("r", "g", 5, "sand", class)
+    box("r", "h", 5, 1, "wood", nil, class, class)
+end
+for _, part in made do
+    print(part.class, part.Name, part.Parent, part.Size, part.Color, part.Material, part.Solid)
+end
+--@ functions-passed-to-helpers
+local bit_and, bit_or, bit_xor = bit32.band, bit32.bor, bit32.bxor
+local bit_lshift, bit_rshift = bit32.lshift, bit32.rshift
+local function F(x, y, z)
+    return bit_or(bit_and(x, y), bit_and(-x - 1, z))
+end
+local function H(x, y, z) return bit_xor(x, bit_xor(y, z)) end
+local function mix(func, a, b, c, d, x, s, ac)
+    a = bit_and(a + func(b, c, d) + x + ac, 0xffffffff)
+    return bit_or(bit_lshift(bit_and(a, bit_rshift(0xffffffff, s)), s), bit_rshift(a, 32 - s)) + b
+end
+local function go(a, b, c, d, X, C)
+    a = mix(F, a, b, c, d, X[0], 7, C[1])
+    d = mix(F, d, a, b, c, X[1], 12, C[2])
+    c = mix(H, c, d, a, b, X[0], 17, C[1])
+    b = mix(H, b, c, d, a, X[1], 22, C[2])
+    return a, b, c, d
+end
+print(go(1, 2, 3, 4, { [0] = 5, 6 }, { 7, 8 }))
+print(go(0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, { [0] = 0x80, 0 }, { 0xd76aa478, 0xe8c7b756 }))
+local calls = 0
+local function twice(func, a, b)
+    a = a + func(b, a, b) + 5
+    return a * b
+end
+local function plain(x, y, z)
+    calls += 1
+    return x * y + z
+end
+local function run(a, b)
+    a = twice(plain, a, b)
+    return a, twice(plain, b, 2)
+end
+print(run(1, 2), run(3, 4), calls)
+local function bytes(i)
+    local f = function(s) return string.char(bit_and(bit_rshift(i, s), 255)) end
+    return f(0) .. f(8) .. f(16) .. f(24)
+end
+print(bytes(0x64636261), bytes(0x31323334))
+--@ helpers-with-exits-in-tests
+local grid = buffer.fromstring(string.rep("\1", 12) .. "\0\1\0\1")
+local function IsWalkable(Walkable, Width, Height, X, Y)
+    if X < 0 or X >= Width or Y < 0 or Y >= Height then
+        return false
+    end
+    return buffer.readu8(Walkable, Y * Width + X) ~= 0
+end
+local function Jump(Walkable, Width, Height, Nx, Ny)
+    if not IsWalkable(Walkable, Width, Height, Nx, Ny) then
+        return -1
+    end
+    return Nx
+end
+local function Jump2(Walkable, Width, Height, X, Y, Dx, Dy)
+    if Dx ~= 0 and Dy ~= 0 then
+        if not IsWalkable(Walkable, Width, Height, X + Dx, Y) or not IsWalkable(Walkable, Width, Height, X, Y + Dy) then
+            return -1
+        end
+    end
+    return X
+end
+local function Jump3(Walkable, Width, Height, X, Y, Dx, Dy)
+    if (not IsWalkable(Walkable, Width, Height, X - Dx, Y - 1) and IsWalkable(Walkable, Width, Height, X, Y - 1))
+        or (not IsWalkable(Walkable, Width, Height, X - Dx, Y + 1) and IsWalkable(Walkable, Width, Height, X, Y + 1))
+    then
+        return Y * Width + X
+    end
+    return -5
+end
+local function Walk(Walkable, Width, Height, X, Y, Dx, Dy)
+    local steps = 0
+    while true do
+        local Nx, Ny = X + Dx, Y + Dy
+        if not IsWalkable(Walkable, Width, Height, Nx, Ny) then
+            return steps
+        end
+        if Dx ~= 0 and Dy ~= 0 and (not IsWalkable(Walkable, Width, Height, Nx, Y) or not IsWalkable(Walkable, Width, Height, X, Ny)) then
+            return -steps
+        end
+        X, Y = Nx, Ny
+        steps += 1
+    end
+end
+local out = {}
+for y = -1, 4 do
+    for x = -1, 4 do
+        for d = -1, 1 do
+            table.insert(out, Jump(grid, 4, 4, x, y) + Jump2(grid, 4, 4, x, y, d, 1) * 10 + Jump3(grid, 4, 4, x, y, d, 1) * 100)
+            table.insert(out, Walk(grid, 4, 4, x, y, d, 1))
+        end
+    end
+end
+print(table.concat(out, " "))
+--@ locals-in-freed-registers
+local log = {}
+local function g(...)
+    table.insert(log, table.concat({ tostring((...)), select("#", ...) }, "/"))
+end
+local n = 0
+local function f(x)
+    n += 1
+    if x == false then
+        return nil
+    end
+    return n
+end
+local function run(a, c, x, y, z)
+    local one = a.x == 0 and a.y == 5
+    g(one)
+    local two = a.x == 0 and f() or 5
+    g(two)
+    local three = if a.x then f() else 3
+    g(three)
+    local four = f()
+    g(four)
+    local five = a.x or f(four)
+    g(five)
+    local six = (if c then x else y) or z
+    g(six)
+    local seven = if c then f(c) else nil
+    if seven then
+        g(seven)
+    end
+    local eight = (if c then f(false) else y) or z
+    g(eight, eight)
+    local nine
+    if c then
+        nine = f(1)
+    end
+    g(nine, function() return nine end)
+    if nine then
+        g(1)
+    end
+    local kept = 0
+    for i = 1, 3 do
+        local step = if i == 2 then f() else kept
+        kept = step and kept + step or 1
+        g(kept)
+    end
+    return kept
+end
+for _, c in { true, false } do
+    g(run({ x = 0, y = 5 }, c, nil, false, 9))
+    g(run({ x = 0 }, c, 1, 2, 3))
+    g(run({ y = 5 }, c, nil, nil, nil))
+end
+print(table.concat(log, " "))
+local offline = n > 5
+local lib = if offline then { Name = "lib", New = function(x) return { x } end } else nil
+local other = if offline then "o" else nil
+local Name = if lib then lib.Name else Name
+local New = if lib then lib.New else New
+local function build(x)
+    return New(x)[1], Name
+end
+print(build(5))
+if lib and other then
+    print(build(other))
+end

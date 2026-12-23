@@ -4,6 +4,7 @@
 
 #include "ASTLifter.hpp"
 #include "ASTLifterShared.hpp"
+#include "AbstractSyntaxTree/Traversal.hpp"
 #include "Analysis/LoopInfo.hpp"
 #include "FissionAllocator.hpp"
 
@@ -233,6 +234,7 @@ void ASTLifter::HoistPhiLocals(
         return *declared;
     };
 
+    constexpr int32_t afterTest = std::numeric_limits<int32_t>::max();
     for (const auto &phi : mergeBlock.phiNodes) {
         if (phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register)
             continue;
@@ -240,7 +242,8 @@ void ASTLifter::HoistPhiLocals(
         if (m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() && !m_livePhis.contains(&phi))
             continue;
 
-        int32_t reg = phi.operands[0].value.reg;
+        const int32_t reg = phi.operands[0].value.reg;
+        const SSARef merged{static_cast<uint8_t>(reg), phi.operands[0].ssaVersion};
         std::string name = m_currentFunction->GetVarName(reg, phi.operands[0].ssaVersion);
         if (name.empty())
             name = std::format("v{}", reg);
@@ -287,14 +290,33 @@ void ASTLifter::HoistPhiLocals(
                 nameNamesAJoint = true;
                 nameOpenBeforeTest |= headerIndex >= 0 && local.startpc <= headerIndex && headerIndex < local.endpc;
             }
+            // the arms store to a bare `local` declared ahead of the test
+            const auto fillsDeclaration = [&] {
+                const auto held = ReachingVersion({merged.regIndex, std::numeric_limits<int32_t>::max()}, static_cast<int32_t>(headerBlockId));
+                return held && UnreadNilDeclaration(m_currentFunction->GetDefinition({LiftedOperandType::Register, {static_cast<uint8_t>(reg)}, *held}));
+            };
             // without debug locals the slot's earlier values say whether a binding still holds it
             if (untracked)
-                hoist = !mergesPriorValue &&
-                        !OlderLocalEncloses({static_cast<uint8_t>(reg), phi.operands[0].ssaVersion}, static_cast<int32_t>(headerBlockId)) &&
-                        !NamedInBranch(static_cast<uint8_t>(reg), headerBlockId);
+                hoist = !mergesPriorValue && !NamedInBranch(merged.regIndex, headerBlockId) && !fillsDeclaration() &&
+                        (!OlderLocalEncloses(merged, static_cast<int32_t>(headerBlockId)) ||
+                         MergeStartsLocal(merged, static_cast<int32_t>(headerBlockId), afterTest));
             else
                 hoist = nameNamesAJoint && !nameOpenBeforeTest && !mergesPriorValue && !declaredInBlock().contains(name);
         }
+        // a captured local's arms assign it
+        const auto assigns = [&](const auto &self, const std::vector<std::shared_ptr<Statement>> &body) -> bool {
+            return std::ranges::any_of(body, [&](const std::shared_ptr<Statement> &stmt) {
+                if (const auto store = NodeCast<AssignmentStatementNode>(stmt); store && named(store->left))
+                    return true;
+                bool below = false;
+                if (NodeCast<IfStatementNode>(stmt))
+                    ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &inner) { below = below || self(self, inner); });
+                return below;
+            });
+        };
+        if (!hoist && untracked && !definedBeforeBranches.contains(reg) && mergeIdx != static_cast<int32_t>(stopBlockId) &&
+            std::ranges::any_of(branches, [&](const auto *body) { return assigns(assigns, *body); }))
+            hoist = JoinedFrom(merged, static_cast<int32_t>(headerBlockId), afterTest).has_value();
         // a value only some of the routed paths wrote starts here; the tests after the merge decide which of them read it
         const bool starts = !definedBeforeBranches.contains(reg) && mergeIdx != static_cast<int32_t>(stopBlockId) &&
                             mergeBlock.bType != BlockType::LoopHeader && std::ranges::any_of(phi.operands, [](const LiftedOperand &operand) {
@@ -302,11 +324,10 @@ void ASTLifter::HoistPhiLocals(
                             });
         hoist = (hoist || starts) && !mergesPriorValue;
         // A merge value that is tested again by an enclosing short-circuit (`local a = (if c then x else y) or
-        // z`) belongs to that expression's binding, which the enclosing statement declares. Declaring it at
-        // this merge would put the binding inside the inner value's scope, so the outer assignment would read
-        // a freshly shadowed local instead of the value computed here.
+        // z`) belongs to that expression's binding, which the enclosing statement declares unless all it joins
+        // is written from here on. Declaring it at this merge would put the binding inside the inner value's
+        // scope, so the outer assignment would read a freshly shadowed local instead of the value computed here.
         if (hoist && !starts) {
-            const SSARef merged{static_cast<uint8_t>(reg), phi.operands[0].ssaVersion};
             // The tested value can be moved into another register before the test (`or`/`and` on a merged
             // value); follow one move hop so the guard still recognises the short-circuit consumer.
             std::vector<const LiftedInstruction *> pendingUsers;
@@ -318,7 +339,7 @@ void ASTLifter::HoistPhiLocals(
                 const auto *user = pendingUsers[index];
                 if (user->operation == LiftedOperation::JUMPIF || user->operation == LiftedOperation::JUMPIFNOT ||
                     user->operation == LiftedOperation::JUMPXEQK || user->operation == LiftedOperation::CAPTURE) {
-                    hoist = false;
+                    hoist = JoinedFrom(merged, static_cast<int32_t>(headerBlockId), afterTest).has_value();
                     break;
                 }
                 if (user->operation == LiftedOperation::MOVE && !user->operands.empty() && user->operands[0].type == LiftedOperandType::Register) {
@@ -343,7 +364,6 @@ void ASTLifter::HoistPhiLocals(
             }
         if (hoist) {
             auto identifier = Fission::MakeShared<Identifier>(name);
-            const SSARef merged{static_cast<uint8_t>(reg), phi.operands[0].ssaVersion};
             if (const auto users = m_currentFunction->users.find(merged); users != m_currentFunction->users.end())
                 identifier->bCopiedMerge =
                     std::ranges::any_of(users->second, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::MOVE; });

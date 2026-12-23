@@ -6825,14 +6825,19 @@ static bool ThreadConstantFlagTests(AnalyzedFunction &func, bool *held) {
     };
 
     const auto cells = SharedCells(func.lpLiftedFunction->instructions);
-    const auto originOf = [&](const LiftedInstruction *instruction) {
-        const auto &origins = func.lpLiftedFunction->inlineOrigin;
-        const auto pc = static_cast<size_t>(pcOf(instruction));
-        return pc < origins.size() ? origins[pc] : -1;
+    const auto listed = [](const std::vector<int32_t> &list, int32_t pc) { return static_cast<size_t>(pc) < list.size() ? list[static_cast<size_t>(pc)] : -1; };
+    // the caller's test of a call's value carries the inlined body's last line; what follows it is the caller's, or the next body's first line
+    const auto testsResult = [&](int32_t pc, int32_t origin) {
+        const auto &lines = func.lpLiftedFunction->inlineLine;
+        int32_t next = pc + 1;
+        while (next < static_cast<int32_t>(code.size()) && code[next].operation == LiftedOperation::NOP)
+            ++next;
+        return listed(func.lpLiftedFunction->inlineOrigin, next) != origin || listed(lines, next) < listed(lines, pc);
     };
     const auto leavesInlinedBody = [&](uint32_t predId, const LiftedInstruction *branch) {
-        const int32_t origin = held && predId < blocks.size() && blocks[predId].lpTail ? originOf(blocks[predId].lpTail) : -1;
-        return origin >= 0 && origin != originOf(branch);
+        const auto &origins = func.lpLiftedFunction->inlineOrigin;
+        const int32_t origin = held && predId < blocks.size() && blocks[predId].lpTail ? listed(origins, pcOf(blocks[predId].lpTail)) : -1;
+        return origin >= 0 && (origin != listed(origins, pcOf(branch)) || testsResult(pcOf(branch), origin));
     };
     for (const auto &test : blocks) {
         if (!test.lpHead || !test.lpTail || test.bType == BlockType::Dead || test.bTerminator != BlockTerminator::Conditional)

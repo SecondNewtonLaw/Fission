@@ -1163,6 +1163,10 @@ class ASTLifter : private ASTLifterFunctionState {
         bool defined, fresh, fills, held;
     };
     RegisterWrite ClassifyRegisterWrite(const LiftedInstruction &inst);
+    bool OnMainLine(int32_t there, int32_t here);
+    bool FreedForNewLocal(const SSARef &value, int32_t here);
+    std::optional<int32_t> JoinedFrom(const SSARef &value, int32_t here, int32_t from);
+    bool MergeStartsLocal(const SSARef &value, int32_t here, int32_t from);
     void BuildPostDominators();
     // True if a pass of the innermost open loop ends in `blockId`, so going there is a `continue`.
     bool IsInnermostLoopLatch(uint32_t blockId) const;

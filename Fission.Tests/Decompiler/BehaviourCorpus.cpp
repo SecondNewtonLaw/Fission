@@ -359,7 +359,17 @@ TEST_CASE("Code beside an inlined body or a call reads back as written", "[Decom
         "local function plain(id)\n    return not secret(id)\nend\n"
         "local function text(id)\n    return plain(id) and type(id) == \"string\"\nend\nif text(a) and text(b) then\n    use(a, b)\nend\n",
         "local function pick(id)\n    local script\n    if id == 1 then\n        script = f(id)\n        if not script then\n            fail(id)\n"
-        "            return\n        end\n    else\n        script = g(id)\n    end\n    run(script, id)\n    note(id)\nend\nreturn pick\n"
+        "            return\n        end\n    else\n        script = g(id)\n    end\n    run(script, id)\n    note(id)\nend\nreturn pick\n",
+        "local function inside(x, y)\n    if x < 0 or y < x then\n        return false\n    end\n    return at(x) ~= 0\nend\n"
+        "local function step(x, y)\n    if not inside(x + 1, y) or not inside(x, y + 1) then\n        return -1\n    end\n    return x\nend\nreturn step\n",
+        "local function make(class, name)\n    const made = new(class)\n    made.Name = name\n    return made\nend\n"
+        "local function block(name, class)\n    const part = make(class or \"Part\", name)\n    part.Size = 5\n    return part\nend\n"
+        "block(\"a\")\nblock(\"b\", \"Wedge\")\nblock(\"c\", kind)\n",
+        "const bxor = bit32.bxor\nconst rshift = bit32.rshift\nlocal function f(x, y)\n    return bxor(x, y)\nend\n"
+        "local function mix(func, a, b, s)\n    a = a + func(b, a) + 5\n    return rshift(a, 32 - s) * b\nend\n"
+        "local function go(a, b)\n    a = mix(f, a, b, 7)\n    return a\nend\nreturn go\n",
+        "const on = game == nil\nconst lib = if on then require(\"lib\") else nil\nconst create = if on then lib.New else fallback\n"
+        "local function make(x)\n    return create(x)\nend\nmake(lib)\n"
     );
     Decompiler decompiler;
     const auto result =

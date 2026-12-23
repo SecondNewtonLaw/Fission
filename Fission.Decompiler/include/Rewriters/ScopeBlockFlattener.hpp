@@ -170,12 +170,12 @@ class ScopeBlockFlattener {
             return true;
         // O1+ hands a dead local's register to the next single `local`, which the block would push a register up; flattened,
         // the block's names only need to stay unread until a redeclaration rebinds them. Several dead locals hand theirs out
-        // highest first, so only a lone one keeps its order.
+        // highest first, so the next local takes the last one's.
         // statements that open no local of their own leave the freed register for the next one
         size_t next = index + 1;
         while (next < parent.size() && OpensNoLocal(parent[next]))
             ++next;
-        const bool reusedNext = declared.size() == 1 && next < parent.size() && OpensSingleLocal(parent[next]);
+        const bool reusedNext = next < parent.size() && OpensSingleLocal(parent[next]) && (declared.size() == 1 || Redeclares(parent[next], declared.back()));
         std::vector<size_t> rebound(declared.size(), parent.size());
         if (reusedNext) {
             const auto &redeclared = pass.Redeclared(parent);

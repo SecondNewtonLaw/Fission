@@ -7867,6 +7867,134 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
     return statements;
 }
 
+// `here` is on the main line of a value written in `there`: a path that skips it only ever leaves (a guard's return), never rejoins
+bool ASTLifter::OnMainLine(int32_t there, int32_t here) {
+    if (there == here)
+        return true;
+    const auto &blocks = m_currentFunction->basicBlocks;
+    if (blocks.size() > 4096)
+        return false;
+    // a block reached both skipping `here` and after it rejoins the line
+    if (m_rejoinsOf != here) {
+        m_rejoinsOf = here;
+        std::vector<bool> afterHere(blocks.size(), false);
+        std::vector<int32_t> stack{here};
+        afterHere[here] = true;
+        while (!stack.empty()) {
+            const int32_t at = stack.back();
+            stack.pop_back();
+            for (const uint32_t next : blocks[at].successors)
+                if (next < blocks.size() && !afterHere[next]) {
+                    afterHere[next] = true;
+                    stack.push_back(static_cast<int32_t>(next));
+                }
+        }
+        std::vector<uint32_t> start(blocks.size() + 1, 0);
+        for (const auto &block : blocks)
+            for (const uint32_t next : block.successors)
+                if (next < blocks.size())
+                    ++start[next + 1];
+        for (size_t b = 0; b < blocks.size(); ++b)
+            start[b + 1] += start[b];
+        std::vector<int32_t> into(start.back());
+        auto fill = start;
+        for (size_t b = 0; b < blocks.size(); ++b)
+            for (const uint32_t next : blocks[b].successors)
+                if (next < blocks.size())
+                    into[fill[next]++] = static_cast<int32_t>(b);
+        m_rejoins.assign(blocks.size(), false);
+        for (size_t b = 0; b < blocks.size(); ++b)
+            if (afterHere[b] && static_cast<int32_t>(b) != here) {
+                m_rejoins[b] = true;
+                stack.push_back(static_cast<int32_t>(b));
+            }
+        while (!stack.empty()) {
+            const int32_t at = stack.back();
+            stack.pop_back();
+            for (uint32_t k = start[at]; k < start[at + 1]; ++k)
+                if (const int32_t from = into[k]; from != here && !m_rejoins[from]) {
+                    m_rejoins[from] = true;
+                    stack.push_back(from);
+                }
+        }
+    }
+    return !m_rejoins[there];
+}
+
+// O1+ hands a dead, uncaptured local's register to the next single `local` of its block whose
+// statement starts after the last read; a write that post-dominates every older value is that local
+bool ASTLifter::FreedForNewLocal(const SSARef &value, int32_t here) {
+    const auto &history = OlderValuesOf(value.regIndex);
+    const size_t olderCount = static_cast<size_t>(std::ranges::lower_bound(history.versions, value.version) - history.versions.begin());
+    if (olderCount == 0)
+        return true;
+    if (history.prefix[olderCount - 1].captured)
+        return false;
+    std::optional<bool> spans;
+    const auto mergesAcross = [&] {
+        if (!spans)
+            spans = MergeSpansWrite(value.regIndex, here, value.version);
+        return *spans;
+    };
+    const auto &nest = m_loopsOfBlock[here];
+    const auto spanned =
+        static_cast<size_t>(std::ranges::lower_bound(history.blocks, olderCount, {}, &std::pair<size_t, int32_t>::first) - history.blocks.begin());
+    const auto older = std::ranges::subrange(history.blocks.begin(), history.blocks.begin() + static_cast<std::ptrdiff_t>(spanned));
+    // an older value outside this write's loop nest was another local; inside it, one only a merge rejoins past the write
+    if (spanned > 0 && !m_registersShuffled) {
+        const int32_t first = older.front().second;
+        if (first < 0 || history.uniformBlocks < spanned || m_loopsOfBlock[first] != nest)
+            return false;
+        return (spanned == 1 && first == here) || !mergesAcross() || std::ranges::all_of(older, [&](const auto &at) { return OnMainLine(at.second, here); });
+    }
+    return std::ranges::all_of(older, [&](const auto &at) {
+        const int32_t there = at.second;
+        if (there < 0)
+            return false;
+        // a shuffling allocator also hands a register an outer value left dead to a local of a loop body
+        const auto encloses = [&](const uint32_t loop) { return std::ranges::contains(nest, loop); };
+        return (m_loopsOfBlock[there] == nest && (OnMainLine(there, here) || !mergesAcross())) ||
+               (m_registersShuffled && std::ranges::all_of(m_loopsOfBlock[there], encloses) && !mergesAcross());
+    });
+}
+
+// the oldest value merges join `value` with, when all of them are written in block `here` from instruction `from` on or below it, and none
+// is shared by reference
+std::optional<int32_t> ASTLifter::JoinedFrom(const SSARef &value, int32_t here, int32_t from) {
+    boost::unordered_flat_set<int32_t> joined{value.version};
+    std::vector<int32_t> pending{value.version};
+    const auto join = [&](const LiftedOperand &operand) {
+        if (joined.insert(operand.ssaVersion).second)
+            pending.push_back(operand.ssaVersion);
+    };
+    int32_t oldest = value.version;
+    while (!pending.empty()) {
+        const SSARef at{value.regIndex, pending.back()};
+        pending.pop_back();
+        const auto *written = m_currentFunction->GetDefinition({LiftedOperandType::Register, {at.regIndex}, at.version});
+        const int32_t there = written ? DefinitionBlock(written) : -1;
+        if (at.version <= 0 || joined.size() > 256 || m_referenceCapturedValues.contains(at) || !BlockDominates(here, there) ||
+            (there == here && (written->operation == LiftedOperation::PHI || written->instructionIndex < from)))
+            return std::nullopt;
+        oldest = (std::min)(oldest, at.version);
+        if (written->operation == LiftedOperation::PHI)
+            std::ranges::for_each(written->operands | std::views::drop(1), join);
+        if (const auto readers = m_currentFunction->users.find(at); readers != m_currentFunction->users.end())
+            for (const auto *reader : readers->second)
+                if (reader->operation == LiftedOperation::PHI && m_livePhis.contains(reader))
+                    join(reader->operands[0]);
+    }
+    return oldest;
+}
+
+// whether the merged `value` is a local of its own that starts there, in a register a dead local freed
+bool ASTLifter::MergeStartsLocal(const SSARef &value, int32_t here, int32_t from) {
+    if (here < 0 || value.regIndex < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams || m_hoistedRegisters.contains(value.regIndex))
+        return false;
+    const auto oldest = JoinedFrom(value, here, from);
+    return oldest && FreedForNewLocal({value.regIndex, *oldest}, here);
+}
+
 // how a write to a register reads against the register's older values: `defined` while it assigns the local they hold, `fresh`
 // when it declares a new one in a dead local's register, `fills` when it fills a bare `local` declared ahead
 ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstruction &inst) {
@@ -7948,61 +8076,6 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         bool startsNewBinding = constructor || ((m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() || IsTemporary(current)) &&
                                                 ((!readsOld && (current.regIndex >= parameters || shuffledReuse)) || shuffledReuse));
         bool scopeEnded = constructor;
-        // O1+ hands a dead, uncaptured local's register to the next single `local` of its block whose
-        // statement starts after the last read; a write that post-dominates every older value is that local
-        // `here` is on the old value's main line: a path that skips it only ever leaves (a guard's return), never rejoins
-        const auto mainLine = [&](int32_t there) {
-            if (there == here)
-                return true;
-            const auto &blocks = m_currentFunction->basicBlocks;
-            if (blocks.size() > 4096)
-                return false;
-            // a block reached both skipping `here` and after it rejoins the line
-            if (m_rejoinsOf != here) {
-                m_rejoinsOf = here;
-                std::vector<bool> afterHere(blocks.size(), false);
-                std::vector<int32_t> stack{here};
-                afterHere[here] = true;
-                while (!stack.empty()) {
-                    const int32_t at = stack.back();
-                    stack.pop_back();
-                    for (const uint32_t next : blocks[at].successors)
-                        if (next < blocks.size() && !afterHere[next]) {
-                            afterHere[next] = true;
-                            stack.push_back(static_cast<int32_t>(next));
-                        }
-                }
-                std::vector<uint32_t> start(blocks.size() + 1, 0);
-                for (const auto &block : blocks)
-                    for (const uint32_t next : block.successors)
-                        if (next < blocks.size())
-                            ++start[next + 1];
-                for (size_t b = 0; b < blocks.size(); ++b)
-                    start[b + 1] += start[b];
-                std::vector<int32_t> into(start.back());
-                auto fill = start;
-                for (size_t b = 0; b < blocks.size(); ++b)
-                    for (const uint32_t next : blocks[b].successors)
-                        if (next < blocks.size())
-                            into[fill[next]++] = static_cast<int32_t>(b);
-                m_rejoins.assign(blocks.size(), false);
-                for (size_t b = 0; b < blocks.size(); ++b)
-                    if (afterHere[b] && static_cast<int32_t>(b) != here) {
-                        m_rejoins[b] = true;
-                        stack.push_back(static_cast<int32_t>(b));
-                    }
-                while (!stack.empty()) {
-                    const int32_t at = stack.back();
-                    stack.pop_back();
-                    for (uint32_t k = start[at]; k < start[at + 1]; ++k)
-                        if (const int32_t from = into[k]; from != here && !m_rejoins[from]) {
-                            m_rejoins[from] = true;
-                            stack.push_back(from);
-                        }
-                }
-            }
-            return !m_rejoins[there];
-        };
         const auto &history = OlderValuesOf(current.regIndex);
         const size_t olderCount = static_cast<size_t>(std::ranges::lower_bound(history.versions, current.version) - history.versions.begin());
         // a live merge of an older value with one written here or below: the paths that skip this write rejoin it as one variable
@@ -8012,31 +8085,7 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
                 spans = MergeSpansWrite(current.regIndex, here, current.version);
             return *spans;
         };
-        bool reusedDeadLocal = !constructor && here >= 0 && (!readsOld || shuffledReuse);
-        if (reusedDeadLocal && olderCount > 0) {
-            reusedDeadLocal = !history.prefix[olderCount - 1].captured;
-            const auto spanned = static_cast<size_t>(
-                std::ranges::lower_bound(history.blocks, olderCount, {}, &std::pair<size_t, int32_t>::first) - history.blocks.begin()
-            );
-            // an older value outside this write's loop nest was another local; inside it, one only a merge rejoins past the write
-            if (reusedDeadLocal && spanned > 0 && !m_registersShuffled) {
-                const int32_t first = history.blocks.front().second;
-                reusedDeadLocal = first >= 0 && history.uniformBlocks >= spanned && m_loopsOfBlock[first] == m_loopsOfBlock[here];
-                if (reusedDeadLocal && !(spanned == 1 && first == here) && mergesAcross())
-                    for (size_t at = 0; at < spanned && reusedDeadLocal; ++at)
-                        reusedDeadLocal = mainLine(history.blocks[at].second);
-            } else {
-                for (const auto &[first, there] : history.blocks) {
-                    if (first >= olderCount || !reusedDeadLocal)
-                        break;
-                    // a shuffling allocator also hands a register an outer value left dead to a local of a loop body
-                    const auto enclosedBy = [&](const auto &outer, const auto &inner) { return std::ranges::all_of(outer, [&](const auto loop) { return std::ranges::find(inner, loop) != inner.end(); }); };
-                    reusedDeadLocal = there >= 0 &&
-                                      ((m_loopsOfBlock[there] == m_loopsOfBlock[here] && (mainLine(there) || !mergesAcross())) ||
-                                       (m_registersShuffled && enclosedBy(m_loopsOfBlock[there], m_loopsOfBlock[here]) && !mergesAcross()));
-                }
-            }
-        }
+        bool reusedDeadLocal = !constructor && here >= 0 && (!readsOld || shuffledReuse) && FreedForNewLocal(current, here);
         if (startsNewBinding && olderCount > 0) {
             const auto &summary = history.prefix[olderCount - 1];
             // an older value read past this write only stays live here if a path runs from its definition to this write
@@ -8119,9 +8168,11 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
                 startsNewBinding = std::ranges::none_of(users->second, [&](const LiftedInstruction *user) {
                     if (user->operation != LiftedOperation::PHI || !m_livePhis.contains(user))
                         return false;
-                    // a loop the new local enters carries it; any other merge is a branchy expression temp
+                    // a loop the new local enters carries it; any other merge is a branchy expression temp unless all it joins starts here
                     if (!reusedDeadLocal)
                         return true;
+                    if (MergeStartsLocal(current, here, inst.instructionIndex))
+                        return false;
                     const auto merge = Phis().blockOf.find(user);
                     return merge == Phis().blockOf.end() || m_loopsOfBlock[merge->second] == m_loopsOfBlock[here] ||
                            std::ranges::any_of(user->operands.begin() + 1, user->operands.end(), [&](const LiftedOperand &input) {

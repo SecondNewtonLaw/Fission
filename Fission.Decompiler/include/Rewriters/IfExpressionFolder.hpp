@@ -53,6 +53,7 @@ class IfExpressionFolder {
             if (arm->body.size() > 1 && EndsInBareReturn(arm))
                 arm->body.pop_back();
             DropTailReturns(arm->body);
+            MergeTailGuards(arm->body);
         }
     }
 
@@ -269,6 +270,22 @@ class IfExpressionFolder {
         return ifStmt->thenBranch && !ifStmt->thenBranch->body.empty() && NodeCast<AssignmentStatementNode>(ifStmt->thenBranch->body.back());
     }
 
+    // `v = v or b` right after `local v = <choice>` is the next step of the value: `local v = (<choice>) or b`
+    static std::shared_ptr<Expression>
+    TakeSteps(std::shared_ptr<Expression> value, const std::shared_ptr<Expression> &target, std::vector<std::shared_ptr<Statement>> &stmts, size_t next) {
+        while (next < stmts.size()) {
+            const auto step = AsStore(stmts[next]);
+            const auto *logical = step ? NodeAs<BinaryExpressionNode>(step->value) : nullptr;
+            if (!logical || (logical->op != "or" && logical->op != "and") || !Fission::Conditions::SameOperand(step->target, target) ||
+                !Fission::Conditions::SameOperand(logical->left, target) ||
+                DeclarationHoister::ExpressionMentions(logical->right, NodeAs<IdentifierExpressionNode>(target)->identifier->name))
+                break;
+            value = Fission::MakeShared<BinaryExpressionNode>(logical->op, value, logical->right);
+            stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(next));
+        }
+        return value;
+    }
+
     void FoldLevel(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t i = 0; i < stmts.size(); ++i) {
             Fission::CheckDecompileDeadline();
@@ -295,8 +312,8 @@ class IfExpressionFolder {
                            });
                 };
                 if (!DeclarationHoister::ExpressionMentions(value, spelled) || readsHidden()) {
-                    stmts[i - 1] = Fission::MakeShared<VariableDeclarationNode>(decl->identifier, value);
                     stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i));
+                    stmts[i - 1] = Fission::MakeShared<VariableDeclarationNode>(decl->identifier, TakeSteps(value, decl->identifier, stmts, i));
                     --i;
                     continue;
                 }
