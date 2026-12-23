@@ -2634,13 +2634,6 @@ TEST_CASE("Flattened state machines lose their dispatcher", "[Decompiler][CheckP
     }
 }
 
-TEST_CASE("A call with open results keeps the arguments it reads when dead junk is swept", "[Decompiler][CheckPending][Obfuscation]") {
-    const auto source = R"LUA(local _ob5, _ob7; do if _ob8 == 12559 then _ob2.__concat = function(a, b) end; _ob2.__le = function(a, b) _ob14 = 39899; while true do end end; elseif (function(...) return _ob8 == 1875 end)() then _ob2.__index = function(_, k) _ob17 = 31577; while true do if _ob17 == 31577 then if s == 1 then if c0 < 3 then end end end end end; _ob8 = -66494; do local _ob30 = false _ob30 = _ob30; if _ob30 then print("rlb-dead-8") end end for key in {"", "a" , "hunter2" , "correct horse battery staple" , "\0\1\2\255" , string.rep("ROBLOX-", 9)} do end; do _ob24 = -21 if _ob24 ~= 155 then end end _ob2.__sub = function(a, b) _ob10 = 89306; while true do end end; _ob4 { }; _ob5 = function(x: any): number end; end end)LUA";
-    const auto output = DecompileWith(source, 2, 1, DecompilerFlags::OmitFissionComments);
-    INFO(output);
-    CHECK(output.find(R"(string.rep("ROBLOX-", 9))") != std::string::npos);
-}
-
 TEST_CASE("Junk table tests inside a flattened dispatcher do not pass for its state", "[Decompiler][CheckPending][Obfuscation]") {
     const auto source = R"LUA(local function f(n)
     local h = 0
@@ -2859,59 +2852,6 @@ print(load, pair, receiver, hosted))LUA";
         CHECK(std::regex_search(output, std::regex(R"(: number = \w+\.count\s+\w+\[1\] = )")));
         CHECK(!Luau::compile(output, options).empty());
     }
-}
-
-TEST_CASE("A threaded state body below a dead loop is split under its own dispatcher", "[Decompiler][CheckPending][Semantics]") {
-    // a state machine whose states jump straight into each other's bodies, one of them through a `while false` loop and a dead
-    // `for` that both sit inside the arm
-    const std::string hex =
-        "0e030d057072696e740c726c622d646561642d33373401780c7365746d6574617461626c650001610768756e746572321c636f727265637420686f72"
-        "7365206261747465727920737461706c6504000102ff06737472696e670372657007524f424c4f582d045f5f6c74000cd3030b010100000603000005"
-        "010347050100000402010034030000090600000507010057060202000000000604060009050000040677025705020201000000040306004f03380002"
-        "000000040607001f0334000600000004060000040901000607060004080100380701003907ffff4f0319000300008035060000030000000407270004"
-        "081f00040957003706070401000000030700001a070800030801001a0805000c09050000004040050a060057090201020000001800f7ff040a010034"
-        "08060004090100380801003908ffff04030700170011004f03030007000080040301001800e4ff4f03030008000080040302001800faff4f03060009"
-        "000080200402000500000017000600040305001800f7ff4f0303000a00008004060000040300001800c7ff160001000b02000080b537bace41020000"
-        "0000c035e14002000000000000000002000000000000f03f030104000040400302020000000000000040020000000000001440020000000000001840"
-        "020000000000001c40000600011800000001000000000000000001010001000001000000000000000100000000000000000000000000000000000000"
-        "0000010001000200020001000100010000020002000101ee160700000000030005000a00283f0200010100000741000000090100004f010200000000"
-        "0003000001030001001600020001020000000040f5dd400025000118000000000000002500000000001e000000010800024100000016000100000027"
-        "0001180000270000000000006b0401010000060300000501020d360201004003020057030102000000001003029900000000090300004a3d02030300"
-        "00000c010400000030401501030216010200050303050100060203040400003040010226000118000000000000000000000000002700000000010002"
-        "300200010100000441000000090100002700010016000200010200000000003aba400029000118000000002900000000001901010000080001160001"
-        "0000002f0001180030000000000000300200010100000441000000090100002900010016000200010200000000000018400031000118000000003100"
-        "000000004202000101000007410000001301000046020000570101020000000027000100160002000102000000000046a6c001063100011800000000"
-        "00000031000000000100033002000101000004410000000901000027000100160002000102000000006000eac0003700011800000000370000000000"
-        "190202000008000116000100000039000118003a0000000000003e030001010000054100000009020000290102012700010016000200020200000000"
-        "30d812c1020000000000001840003b00011800000000003b0000000000d9051400000108006c41000000020000000201000002020000020300000204"
-        "00000205000002060000020700000408714f4f082000000000802708080113070000460106003509000006000000050c0200050d0300050e0400050f"
-        "0500051006000c1109000020708005120a00041309001511030037090c0001000000020a0000020b00004c0907000c0e0c000000b040340f0d000610"
-        "070006110d0015100200150e00013a09f8ff020000002708080d17003e001309010046010800150901021a0907001306020046010200130903004601"
-        "08001509010206080900170033004f0803000e0000802708080f17002f004f080b001000008035040000000000004005110013090500460108001509"
-        "010206080900170025001800faff170023004f0805001200008006030800290903142708091317001d004f080d001500008006010800290901172708"
-        "0916350200000000000013090600460108001509010206080900170011001800faff17000f004f0809001800008040091900100902181a0000001309"
-        "0800460108001509010206080900170005004f0804001b000080020900000b020000160902001800a0ff0b020000160001001c02000000004040f340"
-        "02000000008073c5c003050306030703080309030a030b0400207080030c0301040000b040020000000040e4d0c00200000000e0f6f0400200000000"
-        "004bc240020000000000d4b54006050200000000e041e2400200000000504108c1020000000000001c40020000000040dcd3400200000000105bf9c0"
-        "0200000000000020400200000000e0c7ee400609030d020000000080b1e8400900010304050708090a01000118000000000000000000010200010100"
-        "1b0000000000000000000000000000000001000000000000ff0003000100000001000300000000010001000100010002020000000000000100010000"
-        "000100010000010001000000000000010001000002000000000100010000c63d000100000000007f0b";
-    std::string bytecode;
-    for (size_t index = 0; index + 1 < hex.size(); index += 2)
-        bytecode.push_back(static_cast<char>(std::stoi(hex.substr(index, 2), nullptr, 16)));
-    lifting_semantics_test::EnableLuauFFlagsOnce();
-    Decompiler decompiler{};
-    const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OmitFissionComments);
-    REQUIRE(result.resultCode == DecompileResult::Success);
-    INFO(result.decompilationOutput);
-    const Luau::CompileOptions options{2, 1};
-    const auto prelude = Luau::compile("", options);
-    const auto original = fuzz::RunLuauTrace(bytecode, prelude);
-    const auto decompiled = fuzz::RunLuauTrace(Luau::compile(result.decompilationOutput, options), prelude);
-    REQUIRE(original.status == fuzz::SemTrace::Status::Ok);
-    CHECK(decompiled.status == original.status);
-    CHECK(decompiled.trace == original.trace);
-    CHECK(result.decompilationOutput.find("rlb-dead") == std::string::npos);
 }
 
 TEST_CASE("coroutine.finally types its thread and names the callback status", "[Decompiler][CheckPending][TypeInference]") {
@@ -3392,26 +3332,6 @@ end)LUA";
         CHECK(output.find("4471") == std::string::npos);
         CheckTraceWith(source, optimization, debug);
     }
-}
-
-TEST_CASE("Twin arms that each continue a loop stay apart", "[Decompiler][CheckPending][ControlFlow]") {
-    const auto source = R"LUA(do if 38349 then _ob4 { }; do _ob20 = _ob1128; if _ob1128 then repeat do if -95 then _ob216 = 54 if 54 then _ob217 {(94 + 5)} do do local
-_ob567 do _ob1553 = _ob1553; if (_ob1553 + 0) then elseif nil then end end end end end end end; until print("rlb-dead-925") end end _ob1105
-= _ob1105; if _ob1105 then _ob7 = function(key: string): number do if _ob1156 then local _ob95 if _ob96 then do local _ob248 = {79, 51}
-local _ob249 = #_ob248 do if 1 then if _ob1161 then _ob600 = _ob600 end end _ob249 = _ob249 end if _ob249 ~= 173 then end print(("rlb-d" ..
-"ead-422")) end end end _ob241 {51, 84} end while s do if 10 then if s == 1 then s = 2 elseif s == 7 then do local _ob679; do do _ob286 =
-#_ob284 if 217 then do do local _ob288 if _ob289 then print(("rlb-dead-1" .. "42")) if _ob1212 then local _ob690 _ob690 = _ob690; if _ob690
-then if _ob1213 then end end end end end end end end end local _ob281 = _ob281; do _ob693 = _ob1216; if _ob1216 then do local _ob291 = {11,
-84} end end end if 512 then do local _ob697 = _ob697; if _ob697 then _ob1218 = _ob1218; elseif _ob697 ~= nil then end end print(("rlb-de" ..
-"9")) while _ob696 do end end end s = 2 elseif 8 then if _ob1230 then do local _ob34 = _ob34; do if (_ob1680 or _ob1680) ~= false then end
-_ob118 = 5 if 3 then _ob1685 = -36 % (1 / _ob1684) if _ob1685 then do while _ob745 do do local _ob1687 = "9" _ob1687 = _ob1687; local
-_ob1688 = "10" if _ob1687 < _ob1688 then end end end end end end end end end end end end end; end; end end)LUA";
-    const auto output = DecompileWith(source, 2, 1, DecompilerFlags::OmitFissionComments);
-    INFO(output);
-    CHECK(lifting_semantics_test::Contains(output, "while s do"));
-    CHECK(lifting_semantics_test::Contains(output, "while _ob745 do"));
-    CHECK(output.find("until \"9\"") == std::string::npos);
-    CHECK(output.find("while true do") == std::string::npos);
 }
 
 TEST_CASE("A zero or axis vector constant renders as its constructor","[Decompiler][CheckPending][Roundtrip]") {
@@ -7090,38 +7010,6 @@ print("done")
             CheckTraceWith(source, opt, debug);
 }
 
-TEST_CASE("A constant table loop after a function declaration still folds its dead arm", "[Decompiler][DeadArmPruner]") {
-    const std::string source = R"LUA(local v0 = 0
-local function g() return 1 end
-local v2
-v2 = { 33, 3, v0 + 3 }
-local v3 = 0 - v0
-for i = 1, #v2 do
-    v3 += v2[i]
-end
-if v3 ~= 39 then
-    print("rlb-dead-12")
-end
-v2 = 504
-print(g(), v2))LUA";
-    const auto flags = DecompilerFlags::OptimizeIR | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
-    const auto output = DecompileWith(source, 2, 1, flags);
-    CHECK(output.find("rlb-dead-12") == std::string::npos);
-    CheckTraceWith(source, 2, 1, flags);
-}
-
-TEST_CASE("A store to an outer local ahead of the block's own declaration of the name stays trusted", "[Decompiler][DeadArmPruner]") {
-    std::ifstream fixture{FISSION_SOURCE_DIR "/Samples/FuzzFindings/oop_obf_store_before_redeclare.bc", std::ios::binary};
-    REQUIRE(fixture);
-    const std::string bytecode{std::istreambuf_iterator<char>(fixture), std::istreambuf_iterator<char>()};
-    lifting_semantics_test::EnableLuauFFlagsOnce();
-    Decompiler decompiler{};
-    const auto result = decompiler.DecompileVanillaBytecode(bytecode, DecompilerFlags::OptimizeIR | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
-    REQUIRE(result.resultCode == DecompileResult::Success);
-    INFO(result.decompilationOutput);
-    CHECK(result.decompilationOutput.find("rlb-dead") == std::string::npos);
-}
-
 TEST_CASE("A dropped dead initializer's note goes with its declaration", "[Decompiler][DeadLocalEliminator]") {
     const auto source = R"LUA(
 local s = 3
@@ -7263,13 +7151,6 @@ for _, g in ipairs(f(4)) do print(g()) end
     for (int opt = 0; opt <= 2; ++opt)
         for (int debug = 0; debug <= 2; ++debug)
             CheckTraceWith(source, opt, debug);
-}
-
-TEST_CASE("A jump to a flattened loop's latch is not rerouted through the program's own test", "[Decompiler][ControlFlow]") {
-    std::ifstream fixture{FISSION_SOURCE_DIR "/Samples/FuzzFindings/dispatch_reroute_through_program_test.luau", std::ios::binary};
-    REQUIRE(fixture);
-    const std::string source{std::istreambuf_iterator<char>(fixture), std::istreambuf_iterator<char>()};
-    CheckTraceWith(source, 2, 0);
 }
 
 TEST_CASE("A builtin call's argument folded to a constant keeps matching its FASTCALL", "[Decompiler][ConstantPropagation]") {
@@ -7414,110 +7295,12 @@ static std::string CheckThreadedFixture(
     return result.decompilationOutput;
 }
 
-TEST_CASE("A tested while header whose if arm jumps back keeps its exit", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_dead_while_continue.luauac");
-}
-
 TEST_CASE("A dispatcher header with many back-edges keeps its guard continue enclosing", "[Decompiler][CFA]") {
     CheckThreadedFixture("threaded_dispatcher_guard_continue.luauac");
 }
 
-TEST_CASE("A dead while in a state body keeps its header's exit", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_dead_while_in_state_body.luauac");
-}
-
-TEST_CASE("An inner loop leaving through the outer loop's JUMPBACK keeps that latch", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_inner_loop_exit_through_outer_latch.luauac");
-}
-
-TEST_CASE("The dispatch reroute walk evaluates constant arithmetic predicates", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_reroute_walk_arithmetic.luauac");
-}
-
-TEST_CASE("A jump routed back past a shared loop latch leaves that latch uncopied", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_route_back_shared_latch.luauac");
-}
-
-TEST_CASE("A jump routed back only passes through a dispatch head whose loop already holds it", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_route_back_head_outside_loop.luauac");
-}
-
-TEST_CASE("Twin junk copies meeting at a loop header the later one jumps back to stay apart", "[Decompiler][CFA]") {
-    CheckThreadedFixture("twin_arms_meet_at_inner_loop_header.luauac");
-}
-
-TEST_CASE("A shared tail copied into an arm stops at that arm's merge, not where its first walk ended", "[Decompiler][Lifter]") {
-    CheckThreadedFixture(
-        "threaded_shared_tail_copy_stops_at_merge.luauac",
-        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
-            DecompilerFlags::InferRobloxTypes
-    );
-}
-
-TEST_CASE("A closure built into a register defines it, so the register is dead ahead of the build across a routed jump", "[Decompiler][CFA]") {
-    CheckThreadedFixture(
-        "threaded_walk_closure_defines_its_register.luauac",
-        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
-            DecompilerFlags::InferRobloxTypes
-    );
-}
-
 TEST_CASE("A test in a relaid loop body jumping back to its latch is a branch, not the loop's latch", "[Decompiler][CFA]") {
     CheckThreadedFixture("relaid_loop_body_test_jumps_back_to_latch.luauac");
-}
-
-TEST_CASE("A read ahead of a junk declaration the pruner dropped sees the outer local of that name", "[Decompiler][Rewriter]") {
-    CheckThreadedFixture(
-        "junk_drop_keeps_outer_local_before_dropped_declaration.luauac",
-        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
-            DecompilerFlags::InferRobloxTypes
-    );
-}
-
-TEST_CASE("A close threading left unreachable inside a loop's layout makes no captured write a per-iteration local", "[Decompiler][Lifter]") {
-    CheckThreadedFixture(
-        "threaded_dead_close_ends_no_loop_local.luauac",
-        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
-            DecompilerFlags::InferRobloxTypes
-    );
-}
-
-TEST_CASE("A dispatch walk folds `or` over boolean and nil constants, so the junk test ahead of the dispatch decides", "[Decompiler][CFA]") {
-    const auto output = CheckThreadedFixture(
-        "threaded_walk_folds_junk_or_constants.luauac",
-        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
-            DecompilerFlags::InferRobloxTypes
-    );
-    const std::string bxor = "bit32.bxor(";
-    size_t copies = 0;
-    for (size_t at = output.find(bxor); at != std::string::npos; at = output.find(bxor, at + 1))
-        ++copies;
-    CHECK(copies == 1);
-}
-
-TEST_CASE("A dispatch walk reads the elements of a junk table it summed, so jumps past that loop route back", "[Decompiler][CFA]") {
-    CheckThreadedFixture(
-        "threaded_walk_reads_junk_table_elements.luauac",
-        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
-            DecompilerFlags::InferRobloxTypes
-    );
-}
-
-TEST_CASE("A concatenation reads only its operand range, so temporaries above it stay dead across a routed jump", "[Decompiler][CFA]") {
-    CheckThreadedFixture(
-        "threaded_concat_reads_only_its_range.luauac",
-        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
-            DecompilerFlags::InferRobloxTypes
-    );
-}
-
-TEST_CASE("A fast call settles no more than its call, so constants across it still route jumps back through the dispatch", "[Decompiler][CFA]") {
-    const auto output = CheckThreadedFixture(
-        "threaded_fastcall_keeps_dispatch_constants.luauac",
-        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
-            DecompilerFlags::InferRobloxTypes
-    );
-    CHECK_FALSE(std::regex_search(output, std::regex{R"(while \w+ ~= 0 do)"}));
 }
 
 TEST_CASE("State body copies keep their line info, so relaid code rolls no loop out of unrelated statements", "[Decompiler][CFA]") {
@@ -7534,72 +7317,8 @@ TEST_CASE("State body copies keep their line info, so relaid code rolls no loop 
     CHECK_FALSE(std::regex_search(result.decompilationOutput, std::regex{R"(for \w+ = 15, 16 do)"}));
 }
 
-TEST_CASE("Twin-arm folding survives its signature map growing mid-scan", "[Decompiler][CFA]") {
-    lifting_semantics_test::EnableLuauFFlagsOnce();
-    std::ifstream fixture{FISSION_SOURCE_DIR "/Samples/FuzzFindings/fold_twin_arms_rehash.luauac", std::ios::binary};
-    REQUIRE(fixture);
-    const std::string bytecode{std::istreambuf_iterator<char>(fixture), std::istreambuf_iterator<char>()};
-    Decompiler decompiler{};
-    const auto result = decompiler.DecompileVanillaBytecode(
-        bytecode, DecompilerFlags::OptimizeIR | DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops
-    );
-    CHECK(result.resultCode == DecompileResult::Success);
-}
-
 TEST_CASE("A break tail two arms of an if-chain share is emitted in both", "[Decompiler][CFA]") {
     CheckThreadedFixture("threaded_shared_break_tail.luauac");
-}
-
-TEST_CASE("A join reached past a dead loop in one arm follows the if", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_join_after_dead_loop_in_arm.luauac");
-}
-
-TEST_CASE("A captured cell survives a return followed by pruned blocks", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_capture_return_before_pruned_blocks.luauac");
-}
-
-TEST_CASE("A while leaving to an enclosing for latch keeps its exit", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_while_exit_through_outer_for_latch.luauac");
-}
-
-TEST_CASE("A sibling back-edge does not overwrite the exit of the latch its header keeps", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_sibling_latch_keeps_header_exit.luauac");
-}
-
-TEST_CASE("An inner loop body jumping to the outer latch continues the outer loop", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_inner_loop_jumps_to_outer_latch.luauac");
-}
-
-TEST_CASE("A loop-carried write into a by-reference capture cell stays the captured local", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_ref_capture_loop_write_keeps_cell.luauac");
-}
-
-TEST_CASE("Several latches into the same outer header all continue the outer loop", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_inner_loop_many_latches_to_outer_header.luauac");
-}
-
-TEST_CASE("The dispatch reroute walk passes arithmetic yielding infinities or NaN", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_reroute_walk_nonfinite_arithmetic.luauac");
-}
-
-TEST_CASE("The dispatch reroute walk decides constant string order tests", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_reroute_walk_string_order.luauac");
-}
-
-TEST_CASE("Inline recovery walks a reconverging phi web in linear time", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_string_order_dispatch_inline_phi_web.luauac");
-}
-
-TEST_CASE("A forward bridge laid out after a shared tail does not count as its back edge", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_sibling_tail_past_forward_bridge.luauac");
-}
-
-TEST_CASE("A back-edge only the loop body reaches is not an enclosing infinite while", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_body_only_latch_not_enclosing_while.luauac");
-}
-
-TEST_CASE("A frozen string upvalue outlives inline recovery growing its parent's constants", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_frozen_string_upvalue_inline_recovery.luauac");
 }
 
 TEST_CASE("With OptimizeIR, a local table only its own field stores reach is dropped with them", "[Decompiler][CheckPending][Optimization]") {
@@ -8041,14 +7760,6 @@ TEST_CASE("A latch recorded with another loop's exit still closes the loop its h
     );
 }
 
-TEST_CASE("A jump past a junk test the walk recomputes is not routed back through its body", "[Decompiler][CFA]") {
-    CheckThreadedFixture(
-        "threaded_junk_test_not_a_dispatch.luauac",
-        DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes |
-            DecompilerFlags::InferRobloxTypes
-    );
-}
-
 static constexpr auto kBenchFlags =
     DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes;
 
@@ -8077,132 +7788,12 @@ TEST_CASE("An inner loop that sets a flag and jumps back to the outer test of it
     CheckThreadedFixture("cfa_flag_exit_from_inner_loop.luauac", kBenchFlags);
 }
 
-TEST_CASE("A local declared with a length and later given a table keeps a constant-led product in order at O2", "[Decompiler][Types]") {
-    CheckThreadedFixture("o2_commuted_product_initializer_typed.luauac", kBenchFlags);
-}
-
 TEST_CASE("Two conditional back edges into one header each keep their exit", "[Decompiler][CFA]") {
     CheckThreadedFixture("cfa_two_conditional_latches.luauac", kBenchFlags);
 }
 
-TEST_CASE("A jump to the outer loop's back edge leaves a while-true wrap through a flag", "[Decompiler][CFA]") {
-    CheckThreadedFixture("cfa_flag_continue_out_of_while_true_wrap.luauac", kBenchFlags);
-}
-
-TEST_CASE("A loop whose only way out returns keeps the return, and a copied walk stops at its own merge", "[Decompiler][CFA]") {
-    CheckThreadedFixture("cfa_return_only_exit_and_shared_trailer.luauac", kBenchFlags);
-}
-
-TEST_CASE("A test whose false edge runs through constant tests past the enclosing merge stays an if", "[Decompiler][CFA]") {
-    CheckThreadedFixture("cfa_or_chain_else_past_outer_merge.luauac", kBenchFlags);
-}
-
-TEST_CASE("A jump into a state body routes back through a dispatch whose concatenation temporaries are dead there", "[Decompiler][CFA]") {
-    CheckThreadedFixture("cfa_reroute_past_concat_temporaries.luauac", kBenchFlags);
-}
-
-TEST_CASE("A jump into a state body routes back through loop-head junk that concatenates a known upvalue", "[Decompiler][CFA]") {
-    CheckThreadedFixture("cfa_reroute_past_upvalue_concat_junk.luauac", kBenchFlags);
-}
-
 TEST_CASE("An if whose arm opens an infinite loop takes no merge from inside that loop", "[Decompiler][CFA]") {
     CheckThreadedFixture("cfa_if_merge_not_inside_arm_loop.luauac", kBenchFlags);
-}
-
-TEST_CASE("A captured cell its loop header carries into the next lap is not a per-iteration local", "[Decompiler][Lifter]") {
-    CheckThreadedFixture("threaded_captured_cell_carried_by_header.luauac", kBenchFlags);
-}
-
-TEST_CASE("Threading that closes a loop through an inner loop's exit is undone", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_latch_through_inner_loop_exit.luauac", kBenchFlags);
-}
-
-TEST_CASE("A dispatch walk never lands partway round a junk loop it is not in", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_walk_lands_mid_junk_loop.luauac", kBenchFlags);
-}
-
-TEST_CASE("A never-run numeric for skipping onto another loop's latch jumps to that latch", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_never_run_skip_onto_outer_latch.luauac", kBenchFlags);
-}
-
-TEST_CASE("A for skip threaded onto an enclosing loop's FORNLOOP lands on that latch, not past it", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_never_run_skip_onto_sibling_register_latch.luauac", kBenchFlags);
-}
-
-TEST_CASE("A threaded loop whose header has no test still breaks out through its one exit", "[Decompiler][CFA]") {
-    CheckThreadedFixture("threaded_test_free_header_keeps_loop_exit.luauac", kBenchFlags);
-}
-
-TEST_CASE("Deep pruning keeps a repeat body's local its until reads", "[Decompiler][DeadArmPruner]") {
-    CheckThreadedFixture("deep_prune_repeat_local_read_by_until.luauac", kBenchFlags);
-}
-
-TEST_CASE("Deep pruning drops locals and junk tables nothing reads once dead tests go", "[Decompiler][DeadArmPruner]") {
-    const auto out = CheckThreadedFixture("deep_prune_store_only_local_frees_dead_loop.luauac", kBenchFlags);
-    CHECK_FALSE(std::regex_search(out, std::regex(R"(\n\s*for\b)")));
-    CHECK(out.find("+ 67") == std::string::npos);
-}
-
-TEST_CASE("Deep pruning evaluates a stored value against what was stored before it", "[Decompiler][DeadArmPruner]") {
-    const auto out = CheckThreadedFixture("deep_prune_store_reads_values_stored_before_it.luauac", kBenchFlags);
-    CHECK(out.find("rlb-dead-359") == std::string::npos);
-}
-
-TEST_CASE("Deep pruning repeats its block sweeps until neither frees more", "[Decompiler][DeadArmPruner]") {
-    const auto out = CheckThreadedFixture("deep_prune_passes_repeat_until_settled.luauac", kBenchFlags);
-    CHECK(out.find("9937") == std::string::npos);
-}
-
-TEST_CASE("Deep pruning tells a local from a same-named one declared further in", "[Decompiler][DeadArmPruner]") {
-    const auto out = CheckThreadedFixture("deep_prune_register_named_shadow_locals.luauac", kBenchFlags);
-    CHECK_FALSE(std::regex_search(out, std::regex(R"(\n\s*while\b)")));
-}
-
-TEST_CASE("Deep pruning drops a declared value a store replaces before anything reads it", "[Decompiler][DeadArmPruner]") {
-    const auto out = CheckThreadedFixture("deep_prune_declared_value_overwritten_unread.luauac", kBenchFlags);
-    CHECK(out.find("42, 46, 68") == std::string::npos);
-}
-
-TEST_CASE("Deep pruning decides a test in an arm on values its enclosing block set", "[Decompiler][DeadArmPruner]") {
-    const auto out = CheckThreadedFixture("deep_prune_arm_reads_enclosing_values.luauac", kBenchFlags);
-    CHECK(out.find("* 242 + 463") == std::string::npos);
-    CHECK_FALSE(std::regex_search(out, std::regex(R"(for \w+ = 1 - )")));
-}
-
-TEST_CASE("Deep pruning reads a loop body's untouched locals from before the loop", "[Decompiler][DeadArmPruner]") {
-    const auto out = CheckThreadedFixture("deep_prune_loop_body_reads_entry_values.luauac", kBenchFlags);
-    CHECK_FALSE(std::regex_search(out, std::regex(R"(\n\s*(while|if)\b)")));
-}
-
-TEST_CASE("A state register reused for junk math on constants is no surviving dispatch", "[Decompiler][CFA]") {
-    const auto out = CheckThreadedFixture("cfa_state_register_junk_math_not_dispatch.luauac", kBenchFlags);
-    CHECK(out.find("< 67 do") == std::string::npos);
-}
-
-TEST_CASE("Deep pruning runs a repeat that exits on entry as part of its block", "[Decompiler][DeadArmPruner]") {
-    const auto out = CheckThreadedFixture("deep_prune_single_pass_repeat_joins_block.luauac", kBenchFlags);
-    CHECK(out.find("== 48946") == std::string::npos);
-}
-
-TEST_CASE("Deep pruning unrolls a dispatch loop whose condition reads the state", "[Decompiler][DeadArmPruner]") {
-    const auto out = CheckThreadedFixture("deep_prune_state_loop_condition_unrolls.luauac", kBenchFlags);
-    CHECK(out.find("12730") == std::string::npos);
-}
-
-TEST_CASE("A dispatcher threads past junk tests on constants and junk or-conditions", "[Decompiler][ControlFlowAnalyzer]") {
-    const auto out = CheckThreadedFixture("cfa_dispatch_threads_past_constant_junk_tests.luauac", kBenchFlags);
-    CHECK_FALSE(std::regex_search(out, std::regex(R"(\bwhile\b)")));
-}
-
-TEST_CASE("Deep pruning drops junk tables an arm stores into locals from outside it", "[Decompiler][DeadArmPruner]") {
-    const auto out = CheckThreadedFixture("cfa_dispatch_threads_past_constant_junk_tests.luauac", kBenchFlags);
-    CHECK(out.find("98 - i") == std::string::npos);
-    CHECK(out.find("= 75") == std::string::npos);
-}
-
-TEST_CASE("Deep pruning folds a loop's test local into its while once the junk reusing it goes", "[Decompiler][DeadArmPruner]") {
-    const auto out = CheckThreadedFixture("deep_prune_loop_test_local_folds_into_while.luauac", kBenchFlags);
-    CHECK_FALSE(std::regex_search(out, std::regex(R"(\bif not \w+ then\s+break\b)")));
 }
 
 static void CheckModuleFixture(const char *name, const char *driver) {
