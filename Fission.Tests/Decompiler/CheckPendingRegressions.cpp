@@ -1241,14 +1241,67 @@ TEST_CASE("Arithmetic on vectors and frames is not typed as a number", "[Decompi
 local part, scale = ...
 local turned = part.CFrame * CFrame.Angles(0, scale, 0)
 local offset = Vector3.new(1, 2, 3) * scale
-local plain = scale * 2
-print(turned, offset, plain)
-print(turned, offset, plain)
+local plain = scale + 2
+local double = scale * 2
+print(turned, offset, plain, double)
+print(turned, offset, plain, double)
 )LUA";
     const auto output = DecompileWith(source, 1, 0, kNamingFlags);
     INFO(output);
     CHECK_FALSE(std::regex_search(output, std::regex(R"(: number = [^\n]*(CFrame|Vector3))")));
-    CHECK(std::regex_search(output, std::regex(R"(: number = \w+ \* 2)")));
+    CHECK(std::regex_search(output, std::regex(R"(: number = \w+ \+ 2)")));
+    CHECK_FALSE(std::regex_search(output, std::regex(R"(: number = \w+ \* 2)")));
+}
+
+TEST_CASE("What callers pass settles a parameter its body leaves open", "[Decompiler][Types]") {
+    const auto output = DecompileWith(
+        R"LUA(
+local function between(a, b)
+    return (a - b) * 0.5
+end
+local function half(n)
+    return n / 2
+end
+local function label(who, tag)
+    if who then
+        print(who.Name, "[" .. tag .. "]")
+    end
+end
+local function toggle(on)
+    if on then
+        print("on")
+    end
+end
+local function named(first)
+    if first then
+        print("first")
+    end
+end
+local spare = ...
+print(between(Vector3.new(1, 2, 3), Vector3.new(4, 5, 6)), half(3), half(#spare))
+label({ Name = "x" }, 3) label(nil, 4)
+toggle(true) toggle(spare == 1)
+named(spare.Name) named(spare.Title)
+print(between, half, label, toggle, named)
+local function paint(tone, stuff, at)
+    print(tone, stuff, at)
+end
+local red = Color3.fromRGB(255, 0, 0)
+for i = 1, 3 do
+    paint(red, Enum.Material.Wood, i)
+end
+print(paint, red)
+)LUA",
+        1, 1, kNamingFlags
+    );
+    INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(function between\(\w+: Vector3, \w+: Vector3\))")));
+    CHECK(std::regex_search(output, std::regex(R"(function half\(\w+: number\))")));
+    CHECK(std::regex_search(output, std::regex(R"(function label\(\w+: table\?, \w+: number\))")));
+    CHECK(std::regex_search(output, std::regex(R"(function toggle\(\w+: boolean\))")));
+    CHECK(std::regex_search(output, std::regex(R"(function paint\(\w+: Color3, \w+: Enum\.Material, \w+: number\))")));
+    // tested only, and given what nothing types
+    CHECK(std::regex_search(output, std::regex(R"(function named\(\w+\))")));
 }
 
 TEST_CASE("A checked or raw read keeps the type of the value it returns", "[Decompiler][Types]") {

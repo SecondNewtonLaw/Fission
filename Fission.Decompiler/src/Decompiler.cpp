@@ -573,10 +573,11 @@ static bool HoldsEngineValue(const std::shared_ptr<Expression> &expr, const Vari
     return key && members.contains(key->value);
 }
 
+// `depth` keeps a long operator chain linear to type
 static std::optional<std::string> InferExpressionType(
-    const std::shared_ptr<Expression> &expr, const VariableTypes *scope = nullptr, const FunctionReturnTypes *returns = nullptr
+    const std::shared_ptr<Expression> &expr, const VariableTypes *scope = nullptr, const FunctionReturnTypes *returns = nullptr, const int depth = 6
 ) {
-    if (!expr)
+    if (!expr || depth < 0)
         return std::nullopt;
     if (const auto call = NodeCast<CallExpressionNode>(expr))
         return CallResultType(*call, returns);
@@ -598,16 +599,26 @@ static std::optional<std::string> InferExpressionType(
     if (auto unary = NodeCast<UnaryExpressionNode>(expr)) {
         if (unary->op == "not ")
             return "boolean";
-        if (unary->op == "-" || unary->op == "#")
+        if (unary->op == "#")
             return "number";
+        if (unary->op == "-")
+            return HoldsEngineValue(unary->operand, scope) ? std::nullopt : InferExpressionType(unary->operand, scope, returns, depth - 1);
     }
     if (auto binary = NodeCast<BinaryExpressionNode>(expr)) {
         if (binary->op == "<" || binary->op == ">" || binary->op == "<=" || binary->op == ">=" || binary->op == "==" || binary->op == "~=")
             return "boolean";
         if (binary->op == "..")
             return "string";
-        if (IsArithmetic(binary->op))
-            return HoldsEngineValue(expr, scope) ? std::nullopt : std::optional<std::string>{"number"};
+        if (binary->op == "%" || binary->op == "^")
+            return "number";
+        if (IsArithmetic(binary->op) && !HoldsEngineValue(expr, scope)) {
+            // a number takes nothing but a number beside it in a sum, and can scale a vector
+            const bool left = InferExpressionType(binary->left, scope, returns, depth - 1) == "number";
+            const bool sum = binary->op == "+" || binary->op == "-";
+            if (sum ? left || InferExpressionType(binary->right, scope, returns, depth - 1) == "number"
+                    : left && InferExpressionType(binary->right, scope, returns, depth - 1) == "number")
+                return "number";
+        }
     }
     if (const auto choice = NodeCast<IfExpressionNode>(expr)) {
         const auto thenType = InferExpressionType(choice->thenExpr, scope, returns);
@@ -627,12 +638,22 @@ struct TypeFact {
     // a value handed to an optional parameter, which a plain use of the same value outranks
     bool passedOptional = false;
     bool plain = false;
+    // tested for being there or true, which any value can be
+    bool tested = false;
+    // in arithmetic a vector could be in as well
+    bool scaled = false;
+    // concatenated, which a number can be as well as a string
+    bool joined = false;
+    // some caller passes a value nothing types
+    bool passedUnknown = false;
     // with type info shipped, only what the language itself requires (a declared parameter type, a loop bound, a call, a nil test) types an untyped value
     bool declaredOnly = false;
 
     void Add(const std::optional<std::string> &type) {
-        if (!type)
+        if (!type) {
+            passedUnknown = true;
             return;
+        }
         if (const auto bar = type->find(" | "); bar != std::string::npos) {
             for (size_t start = 0; start <= type->size();) {
                 const auto end = (std::min)(type->find(" | ", start), type->size());
@@ -670,10 +691,30 @@ struct TypeFact {
     }
 
     // facts that disagree join into a union
+    void TakeHints(const TypeFact &from) {
+        tested = from.tested;
+        scaled = from.scaled;
+        joined = from.joined;
+    }
+
+    // the likeliest type where the uses fit several
+    std::optional<std::string> Guess() const {
+        if (!concrete.empty())
+            return std::nullopt;
+        if (joined)
+            return scaled ? "number" : tested ? "string?" : "string";
+        if (tested == scaled || passedUnknown)
+            return std::nullopt;
+        return tested ? "boolean" : "number";
+    }
+
     std::optional<std::string> Resolve() const {
         if (concrete.empty())
             return std::nullopt;
-        const bool optional = sawNil || (passedOptional && !plain);
+        // what has fields and takes arithmetic is a vector of some kind
+        if (scaled && std::ranges::find(concrete, "table") != concrete.end())
+            return std::nullopt;
+        const bool optional = sawNil || (passedOptional && !plain) || (tested && std::ranges::find(concrete, "boolean") == concrete.end());
         if (concrete.size() == 1)
             return optional ? concrete.front() + "?" : concrete.front();
         std::string type = concrete.front();
@@ -723,12 +764,33 @@ struct BodyUses {
 };
 using UseNames = std::vector<const std::string *>;
 
-static void AddIdentifierUseFact(const std::shared_ptr<Expression> &expr, const UseNames &names, const std::string &type, BodyUses &uses, const bool declared = false) {
+static TypeFact *UsedFact(const std::shared_ptr<Expression> &expr, const UseNames &names, BodyUses &uses) {
     const auto ident = GetSimpleIdentifierName(expr);
-    if (!ident || std::ranges::none_of(names, [&](const std::string *name) { return *name == *ident; }))
+    return !ident || std::ranges::none_of(names, [&](const std::string *name) { return *name == *ident; }) ? nullptr : &uses.facts.at(*ident);
+}
+
+static void
+AddIdentifierUseFact(const std::shared_ptr<Expression> &expr, const UseNames &names, const std::string &type, BodyUses &uses, const bool declared = false) {
+    if (auto *const fact = UsedFact(expr, names, uses); fact && (declared || !fact->declaredOnly))
+        fact->Add(type);
+}
+
+static void AddHint(const std::shared_ptr<Expression> &expr, const UseNames &names, bool TypeFact::*hint, BodyUses &uses) {
+    if (auto *const fact = UsedFact(expr, names, uses); fact && !fact->declaredOnly)
+        fact->*hint = true;
+}
+
+// `other` is the operand beside it, null for a negation
+static void AddArithmeticFact(
+    const std::shared_ptr<Expression> &expr, const std::shared_ptr<Expression> &other, const std::string &op, const UseNames &names, BodyUses &uses
+) {
+    auto *const fact = UsedFact(expr, names, uses);
+    if (!fact || fact->declaredOnly)
         return;
-    if (auto &fact = uses.facts.at(*ident); declared || !fact.declaredOnly)
-        fact.Add(type);
+    if (op == "%" || op == "^" || ((op == "+" || op == "-") && AsLiteral<NumberLiteralNode>(other)))
+        fact->Add("number");
+    else
+        fact->scaled = true;
 }
 
 // The type a standard library function requires of its argument at `index`, when it requires one.
@@ -849,12 +911,12 @@ static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> 
     if (auto binary = NodeCast<BinaryExpressionNode>(expr)) {
         if (IsArithmetic(binary->op)) {
             if (!HoldsEngineValue(expr, nullptr)) {
-                AddIdentifierUseFact(binary->left, names, "number", uses);
-                AddIdentifierUseFact(binary->right, names, "number", uses);
+                AddArithmeticFact(binary->left, binary->right, binary->op, names, uses);
+                AddArithmeticFact(binary->right, binary->left, binary->op, names, uses);
             }
         } else if (binary->op == "..") {
-            AddIdentifierUseFact(binary->left, names, "string", uses);
-            AddIdentifierUseFact(binary->right, names, "string", uses);
+            AddHint(binary->left, names, &TypeFact::joined, uses);
+            AddHint(binary->right, names, &TypeFact::joined, uses);
         } else if (binary->op == "<" || binary->op == ">" || binary->op == "<=" || binary->op == ">=" || binary->op == "==" || binary->op == "~=") {
             // a nil test is the source marking the value optional
             const bool nilTest = (binary->op == "==" || binary->op == "~=") && (AsLiteral<NilLiteralNode>(binary->left) || AsLiteral<NilLiteralNode>(binary->right));
@@ -863,9 +925,9 @@ static void CollectBodyUseFactsFromExpression(const std::shared_ptr<Expression> 
         }
     } else if (auto unary = NodeCast<UnaryExpressionNode>(expr)) {
         if (unary->op == "not ")
-            AddIdentifierUseFact(unary->operand, names, "boolean", uses);
+            AddHint(unary->operand, names, &TypeFact::tested, uses);
         else if (unary->op == "-")
-            AddIdentifierUseFact(unary->operand, names, "number", uses);
+            AddArithmeticFact(unary->operand, nullptr, unary->op, names, uses);
     } else if (auto index = NodeCast<IndexExpressionNode>(expr)) {
         AddIdentifierUseFact(index->left, names, "table", uses);
     } else if (auto member = NodeCast<MemberExpressionNode>(expr)) {
@@ -922,11 +984,11 @@ static void CollectBodyUseFactsFromStatements(
             for (const auto &bound : {loop->startVariable, loop->maxIncreased, loop->increaseBy})
                 AddIdentifierUseFact(bound, names, "number", uses, true);
         if (auto ifStmt = NodeCast<IfStatementNode>(stmt))
-            AddIdentifierUseFact(ifStmt->condition, names, "boolean", uses);
+            AddHint(ifStmt->condition, names, &TypeFact::tested, uses);
         else if (auto whileStmt = NodeCast<WhileStatementNode>(stmt))
-            AddIdentifierUseFact(whileStmt->condition, names, "boolean", uses);
+            AddHint(whileStmt->condition, names, &TypeFact::tested, uses);
         else if (auto repeatStmt = NodeCast<RepeatStatementNode>(stmt))
-            AddIdentifierUseFact(repeatStmt->condition, names, "boolean", uses);
+            AddHint(repeatStmt->condition, names, &TypeFact::tested, uses);
         ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectBodyUseFactsFromExpression(expr, names, uses, functions, methods); });
         if (const auto expr = AsExpression(stmt))
             CollectBodyUseFactsFromExpression(expr, names, uses, functions, methods);
@@ -946,111 +1008,6 @@ static BodyUses InferArgumentTypesFromBody(FunctionDeclarationNode *fn, const st
     if (fn->lpFunctionBody && !names.empty())
         CollectBodyUseFactsFromStatements(fn->lpFunctionBody->body, names, uses, functions, methods);
     return uses;
-}
-
-using ParameterTypes = std::unordered_map<std::string, std::string>;
-
-static void CollectCallFactsFromExpression(
-    const std::shared_ptr<Expression> &expr, const FunctionMap &functions, const FunctionMap &methods, InferenceFacts &facts, const ParameterTypes &scope
-);
-static void CollectCallFactsFromStatements(
-    const std::vector<std::shared_ptr<Statement>> &stmts, const FunctionMap &functions, const FunctionMap &methods, InferenceFacts &facts, const ParameterTypes &scope
-);
-
-// the parameters a function body sees, with the types already given to them
-static ParameterTypes EnterFunction(const FunctionDeclarationNode &fn, const ParameterTypes &outer) {
-    auto scope = outer;
-    for (const auto &[_, argument] : fn.argumentsNames) {
-        const auto name = argument ? GetSimpleIdentifierName(argument->argumentName) : std::nullopt;
-        if (!name)
-            continue;
-        scope.erase(*name);
-        if (const auto type = argument->type ? GetSimpleIdentifierName(*argument->type) : std::nullopt; type && *type != "unknown" && *type != "any")
-            scope.emplace(*name, *type);
-    }
-    return scope;
-}
-
-static void CollectCallFactsFromExpression(
-    const std::shared_ptr<Expression> &expr, const FunctionMap &functions, const FunctionMap &methods, InferenceFacts &facts, const ParameterTypes &scope
-) {
-    if (!expr)
-        return;
-
-    if (expr->nodeKind == ASTNodeKind::CallExpression) {
-        const auto call = std::static_pointer_cast<CallExpressionNode>(expr);
-        auto calleeName = DeclaredCalleeName(call->callee);
-        const auto found = calleeName ? functions.find(*calleeName) : functions.end();
-        if (found != functions.end() && found->second.size() == 1) {
-            auto *fn = found->second.front().get();
-            auto &fnFacts = facts[fn];
-            if (fnFacts.size() < static_cast<size_t>(fn->argumentCount))
-                fnFacts.resize(fn->argumentCount);
-            for (size_t i = 0; i < call->arguments.size() && i < fnFacts.size(); ++i) {
-                const auto name = GetSimpleIdentifierName(call->arguments[i]);
-                const auto typed = name ? scope.find(*name) : scope.end();
-                fnFacts[i].Add(typed != scope.end() ? std::optional{typed->second} : InferExpressionType(call->arguments[i]));
-            }
-        }
-        if (call->arguments.size() >= 2 && ParameterRenamer::IsCoroutineFinally(call->callee))
-            if (const auto callback = NodeCast<FunctionDeclarationNode>(call->arguments[1]);
-                callback && callback->argumentsNames.contains(0) && !callback->argumentsNames.at(0)->type)
-                callback->argumentsNames.at(0)->type = MakeTypeAnnotation("string");
-    }
-    if (expr->nodeKind == ASTNodeKind::MethodCallExpression)
-        if (const auto method = MethodCallee(*std::static_pointer_cast<NameCallExpressionNode>(expr), methods)) {
-            const auto &arguments = std::static_pointer_cast<NameCallExpressionNode>(expr)->arguments;
-            auto &fnFacts = facts[method->first];
-            if (fnFacts.size() < static_cast<size_t>(method->first->argumentCount))
-                fnFacts.resize(method->first->argumentCount);
-            for (size_t i = 0; i < arguments.size() && i + method->second < fnFacts.size(); ++i) {
-                const auto name = GetSimpleIdentifierName(arguments[i]);
-                const auto typed = name ? scope.find(*name) : scope.end();
-                fnFacts[i + method->second].Add(typed != scope.end() ? std::optional{typed->second} : InferExpressionType(arguments[i]));
-            }
-        }
-    if (expr->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-        const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
-        if (fn->lpFunctionBody)
-            CollectCallFactsFromStatements(fn->lpFunctionBody->body, functions, methods, facts, EnterFunction(*fn, scope));
-        else
-            ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectCallFactsFromExpression(child, functions, methods, facts, scope); });
-    } else
-        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectCallFactsFromExpression(child, functions, methods, facts, scope); });
-}
-
-static void CollectCallFactsFromStatements(
-    const std::vector<std::shared_ptr<Statement>> &stmts, const FunctionMap &functions, const FunctionMap &methods, InferenceFacts &facts, const ParameterTypes &scope
-) {
-    for (const auto &stmt : stmts) {
-        if (stmt && stmt->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
-            const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(stmt);
-            CollectCallFactsFromExpression(fn, functions, methods, facts, scope);
-            continue;
-        }
-        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectCallFactsFromExpression(expr, functions, methods, facts, scope); });
-        ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) { CollectCallFactsFromStatements(body, functions, methods, facts, scope); });
-    }
-}
-
-// per name, the last of `stmts` that (outside closures) stores a table constructor into it, and the last that stores anything else
-using LastStores = boost::unordered_flat_map<std::string, std::pair<std::ptrdiff_t, std::ptrdiff_t>>;
-static LastStores LastStoresIn(const std::vector<std::shared_ptr<Statement>> &stmts) {
-    LastStores last;
-    std::ptrdiff_t at = 0;
-    const std::function<void(const std::vector<std::shared_ptr<Statement>> &)> walk = [&](const std::vector<std::shared_ptr<Statement>> &body) {
-        for (const auto &stmt : body) {
-            if (const auto assignment = NodeCast<AssignmentStatementNode>(stmt))
-                if (const auto name = GetSimpleIdentifierName(assignment->left)) {
-                    auto &[table, other] = last.try_emplace(*name, -1, -1).first->second;
-                    (AsLiteral<TableLiteralNode>(assignment->right) ? table : other) = at;
-                }
-            ForEachChildBlock(stmt, walk);
-        }
-    };
-    for (; at < static_cast<std::ptrdiff_t>(stmts.size()); ++at)
-        walk({stmts[static_cast<size_t>(at)]});
-    return last;
 }
 
 // the types of the names in view; a Block puts back what was changed inside it
@@ -1095,6 +1052,124 @@ class TypeScope {
     VariableTypes m_types;
     std::vector<std::pair<std::string, std::optional<std::string>>> m_changes;
 };
+
+static void CollectCallFactsFromExpression(
+    const std::shared_ptr<Expression> &expr, const FunctionMap &functions, const FunctionMap &methods, InferenceFacts &facts, TypeScope &scope
+);
+static void CollectCallFactsFromStatements(
+    const std::vector<std::shared_ptr<Statement>> &stmts, const FunctionMap &functions, const FunctionMap &methods, InferenceFacts &facts, TypeScope &scope
+);
+
+static std::optional<std::string> PassedType(const std::shared_ptr<Expression> &argument, const TypeScope &scope) {
+    if (const auto member = NodeCast<MemberExpressionNode>(argument))
+        if (const auto path = LibraryCallee(member->table); path && path->first == "Enum")
+            return "Enum." + path->second;
+    if (const auto call = NodeCast<CallExpressionNode>(argument))
+        if (const auto callee = LibraryCallee(call->callee))
+            if (auto type = RobloxTypeInferer::LibraryFunctionType(callee->first, callee->second))
+                return type;
+    return InferExpressionType(argument, scope.Types());
+}
+
+static void CollectCallFactsFromExpression(
+    const std::shared_ptr<Expression> &expr, const FunctionMap &functions, const FunctionMap &methods, InferenceFacts &facts, TypeScope &scope
+) {
+    if (!expr)
+        return;
+
+    if (expr->nodeKind == ASTNodeKind::CallExpression) {
+        const auto call = std::static_pointer_cast<CallExpressionNode>(expr);
+        auto calleeName = DeclaredCalleeName(call->callee);
+        const auto found = calleeName ? functions.find(*calleeName) : functions.end();
+        if (found != functions.end() && found->second.size() == 1) {
+            auto *fn = found->second.front().get();
+            auto &fnFacts = facts[fn];
+            if (fnFacts.size() < static_cast<size_t>(fn->argumentCount))
+                fnFacts.resize(fn->argumentCount);
+            for (size_t i = 0; i < call->arguments.size() && i < fnFacts.size(); ++i)
+                fnFacts[i].Add(PassedType(call->arguments[i], scope));
+        }
+        if (call->arguments.size() >= 2 && ParameterRenamer::IsCoroutineFinally(call->callee))
+            if (const auto callback = NodeCast<FunctionDeclarationNode>(call->arguments[1]);
+                callback && callback->argumentsNames.contains(0) && !callback->argumentsNames.at(0)->type)
+                callback->argumentsNames.at(0)->type = MakeTypeAnnotation("string");
+    }
+    if (expr->nodeKind == ASTNodeKind::MethodCallExpression)
+        if (const auto method = MethodCallee(*std::static_pointer_cast<NameCallExpressionNode>(expr), methods)) {
+            const auto &arguments = std::static_pointer_cast<NameCallExpressionNode>(expr)->arguments;
+            auto &fnFacts = facts[method->first];
+            if (fnFacts.size() < static_cast<size_t>(method->first->argumentCount))
+                fnFacts.resize(method->first->argumentCount);
+            for (size_t i = 0; i < arguments.size() && i + method->second < fnFacts.size(); ++i)
+                fnFacts[i + method->second].Add(PassedType(arguments[i], scope));
+        }
+    if (expr->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+        const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
+        if (fn->lpFunctionBody) {
+            const TypeScope::Block block{scope};
+            scope.EnterFunction(*fn);
+            CollectCallFactsFromStatements(fn->lpFunctionBody->body, functions, methods, facts, scope);
+        } else
+            ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectCallFactsFromExpression(child, functions, methods, facts, scope); });
+    } else
+        ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { CollectCallFactsFromExpression(child, functions, methods, facts, scope); });
+}
+
+static void CollectCallFactsFromStatements(
+    const std::vector<std::shared_ptr<Statement>> &stmts, const FunctionMap &functions, const FunctionMap &methods, InferenceFacts &facts, TypeScope &scope
+) {
+    const TypeScope::Block block{scope};
+    for (const auto &stmt : stmts) {
+        if (stmt && stmt->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
+            const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(stmt);
+            CollectCallFactsFromExpression(fn, functions, methods, facts, scope);
+            Fission::ForEachDeclaredName(stmt, [&](const std::string &name) { scope.Set(name, std::nullopt); });
+            continue;
+        }
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expr) { CollectCallFactsFromExpression(expr, functions, methods, facts, scope); });
+        {
+            const TypeScope::Block loop{scope};
+            if (const auto counted = NodeCast<ForNumericNode>(stmt)) {
+                if (const auto name = GetSimpleIdentifierName(counted->loopVariable))
+                    scope.Set(*name, "number");
+            } else if (const auto generic = NodeCast<ForGeneralNode>(stmt)) {
+                for (const auto &variable : generic->loopVariables)
+                    if (const auto name = GetSimpleIdentifierName(variable))
+                        scope.Set(*name, std::nullopt);
+            }
+            ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
+                CollectCallFactsFromStatements(body, functions, methods, facts, scope);
+            });
+        }
+        std::optional<std::string> type;
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(stmt); declaration && declaration->value && declaration->extraIdentifiers.empty())
+            type = PassedType(declaration->value, scope);
+        else if (const auto held = NodeCast<ExpressionStatementNode>(stmt))
+            if (const auto call = NodeCast<CallExpressionNode>(held->expression); call && call->rets.size() == 1)
+                type = PassedType(call, scope);
+        Fission::ForEachDeclaredName(stmt, [&](const std::string &name) { scope.Set(name, type && *type != "nil" ? type : std::nullopt); });
+    }
+}
+
+// per name, the last of `stmts` that (outside closures) stores a table constructor into it, and the last that stores anything else
+using LastStores = boost::unordered_flat_map<std::string, std::pair<std::ptrdiff_t, std::ptrdiff_t>>;
+static LastStores LastStoresIn(const std::vector<std::shared_ptr<Statement>> &stmts) {
+    LastStores last;
+    std::ptrdiff_t at = 0;
+    const std::function<void(const std::vector<std::shared_ptr<Statement>> &)> walk = [&](const std::vector<std::shared_ptr<Statement>> &body) {
+        for (const auto &stmt : body) {
+            if (const auto assignment = NodeCast<AssignmentStatementNode>(stmt))
+                if (const auto name = GetSimpleIdentifierName(assignment->left)) {
+                    auto &[table, other] = last.try_emplace(*name, -1, -1).first->second;
+                    (AsLiteral<TableLiteralNode>(assignment->right) ? table : other) = at;
+                }
+            ForEachChildBlock(stmt, walk);
+        }
+    };
+    for (; at < static_cast<std::ptrdiff_t>(stmts.size()); ++at)
+        walk({stmts[static_cast<size_t>(at)]});
+    return last;
+}
 
 static std::optional<std::string> InferFunctionReturnType(const FunctionDeclarationNode &fn, const FunctionReturnTypes &returns) {
     std::optional<std::string> result;
@@ -1299,6 +1374,8 @@ static void ApplyFunctionArgumentFacts(const std::vector<std::shared_ptr<Stateme
     // a body read again finds what it found before unless a function it consulted has typed a parameter since
     uint64_t typings = 0;
     boost::unordered_flat_map<const FunctionDeclarationNode *, uint64_t> typedAt;
+    // what a body says without settling a type
+    InferenceFacts hints;
     boost::unordered_flat_map<const FunctionDeclarationNode *, std::pair<uint64_t, boost::unordered_flat_set<const FunctionDeclarationNode *>>> readAt;
     for (bool changed = true; changed;) {
         changed = false;
@@ -1325,6 +1402,11 @@ static void ApplyFunctionArgumentFacts(const std::vector<std::shared_ptr<Stateme
                         uses = InferArgumentTypesFromBody(fnPtr.get(), {i}, functions, methods, sourceTyped);
                     const auto name = GetSimpleIdentifierName(fnPtr->argumentsNames.at(i)->argumentName);
                     const auto found = name ? uses.facts.find(*name) : uses.facts.end();
+                    if (found != uses.facts.end()) {
+                        auto &own = hints[fnPtr.get()];
+                        own.resize(std::max(own.size(), static_cast<size_t>(fnPtr->argumentCount)));
+                        own[i].TakeHints(found->second);
+                    }
                     if (const auto type = found == uses.facts.end() ? std::nullopt : found->second.Resolve(); type && *type != "table") {
                         fnPtr->argumentsNames.at(i)->type = MakeTypeAnnotation(*type);
                         typedAt.insert_or_assign(fnPtr.get(), ++typings);
@@ -1340,15 +1422,28 @@ static void ApplyFunctionArgumentFacts(const std::vector<std::shared_ptr<Stateme
     for (bool changed = true; changed;) {
         changed = false;
         InferenceFacts facts;
-        CollectCallFactsFromStatements(statements, functions, methods, facts, {});
-        for (const auto &[fn, argumentFacts] : facts)
+        TypeScope scope;
+        CollectCallFactsFromStatements(statements, functions, methods, facts, scope);
+        for (auto &[fn, argumentFacts] : facts)
             for (int32_t i = 0; i < fn->argumentCount && static_cast<size_t>(i) < argumentFacts.size(); ++i)
-                if (fn->argumentsNames.contains(i) && !fn->argumentsNames.at(i)->type)
-                    if (const auto type = argumentFacts[i].Resolve(); type && *type != "table") {
+                if (fn->argumentsNames.contains(i) && !fn->argumentsNames.at(i)->type) {
+                    auto &fact = argumentFacts[i];
+                    if (const auto own = hints.find(fn); own != hints.end()) {
+                        fact.TakeHints(own->second[i]);
+                        own->second[i].passedUnknown = fact.passedUnknown;
+                        if (!fact.concrete.empty())
+                            own->second[i].concrete = fact.concrete;
+                    }
+                    if (const auto type = fact.Resolve(); type && *type != "table") {
                         fn->argumentsNames.at(i)->type = MakeTypeAnnotation(*type);
                         changed = true;
                     }
+                }
     }
+    for (const auto &[fn, own] : hints)
+        for (int32_t i = 0; i < fn->argumentCount; ++i)
+            if (const auto type = own[i].Guess(); type && fn->argumentsNames.contains(i) && !fn->argumentsNames.at(i)->type)
+                fn->argumentsNames.at(i)->type = MakeTypeAnnotation(*type);
 }
 
 static void InferTypes(ASTFunction &ast, const bool sourceTyped) {
