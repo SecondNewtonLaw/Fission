@@ -1,6 +1,7 @@
 // Removes `do ... end` lifetime blocks whose declared names stay confined to the block.
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Effects.hpp"
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
@@ -64,8 +65,15 @@ class ScopeBlockFlattener {
         return calls.size();
     }
 
+    // the name `local x = f()` opens
+    static std::string SingleResultName(const std::shared_ptr<Statement> &statement) {
+        std::vector<std::string> results;
+        CollectCallDeclarations(statement, results);
+        return results.size() == 1 ? results.front() : std::string{};
+    }
+
     static bool OpensSingleLocal(const std::shared_ptr<Statement> &statement) {
-        if (NodeCast<VariableDeclarationNode>(statement))
+        if (NodeCast<VariableDeclarationNode>(statement) || !SingleResultName(statement).empty())
             return true;
         const auto function = NodeCast<FunctionDeclarationNode>(statement);
         return function && function->bIsLocalDeclaration;
@@ -89,6 +97,8 @@ class ScopeBlockFlattener {
     static bool Redeclares(const std::shared_ptr<Statement> &statement, const std::string &name) {
         if (const auto function = NodeCast<FunctionDeclarationNode>(statement))
             return function->bIsLocalDeclaration && function->functionName == name;
+        if (const auto expression = NodeCast<ExpressionStatementNode>(statement); expression && SingleResultName(statement) == name)
+            return !DeclarationHoister::ExpressionMentions(Fission::WithoutResults(expression->expression), name);
         const auto declaration = NodeCast<VariableDeclarationNode>(statement);
         return declaration && DeclaredName(statement) == name && !(declaration->value && DeclarationHoister::ExpressionMentions(declaration->value, name));
     }
@@ -104,7 +114,9 @@ class ScopeBlockFlattener {
                 for (size_t at = 0; at < statements.size(); ++at)
                     if (const auto &statement = statements[at]) {
                         const auto function = NodeCast<FunctionDeclarationNode>(statement);
-                        const std::string name = function ? function->functionName : DeclaredName(statement);
+                        std::string name = function ? function->functionName : DeclaredName(statement);
+                        if (name.empty())
+                            name = SingleResultName(statement);
                         if (!name.empty() && Redeclares(statement, name))
                             redeclaredAt[name].push_back(at);
                     }

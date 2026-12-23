@@ -30,6 +30,9 @@ static bool YieldsBoolean(const std::shared_ptr<Expression> &value) {
     return IsComparison(value) || (negation && negation->op == "not ");
 }
 
+// an empty `if` tests and goes on either way: a statement, or the last term of a condition with no body
+static bool Decides(const BasicBlock &test) { return test.ifStatementTrue && test.ifStatementFalse && *test.ifStatementTrue != *test.ifStatementFalse; }
+
 std::optional<ASTLifter::BoolMaterialization> ASTLifter::DetectBooleanMaterialization(uint32_t headerId, bool build) {
     const auto &blocks = m_currentFunction->basicBlocks;
     if (headerId >= blocks.size())
@@ -152,6 +155,41 @@ static bool RendersAsDebugLocal(std::string_view name, std::string_view rendered
            std::ranges::all_of(name.substr(rendered.size() + 1), [](char c) { return c >= '0' && c <= '9'; });
 }
 
+// the results of a call statement and whether they are declared there
+static std::pair<std::vector<std::shared_ptr<Expression>> *, bool *> CallResults(const std::shared_ptr<Statement> &statement) {
+    const auto expression = NodeCast<ExpressionStatementNode>(statement);
+    if (const auto call = expression ? NodeCast<CallExpressionNode>(expression->expression) : nullptr)
+        return {&call->rets, &call->bIsLocalDeclaration};
+    if (const auto call = expression ? NodeCast<NameCallExpressionNode>(expression->expression) : nullptr)
+        return {&call->rets, &call->bIsLocalDeclaration};
+    return {nullptr, nullptr};
+}
+
+static bool NamesVariable(const std::shared_ptr<Expression> &expression, const std::string &name) {
+    const auto variable = NodeCast<IdentifierExpressionNode>(expression);
+    return variable && variable->identifier && variable->identifier->name == name;
+}
+
+bool ASTLifter::ResultNamed(const std::shared_ptr<Statement> &statement, const std::string &name) {
+    const auto [results, declares] = CallResults(statement);
+    return results && (*declares || results->size() == 1) && std::ranges::any_of(*results, [&](const auto &result) { return NamesVariable(result, name); });
+}
+
+size_t ASTLifter::AssignResults(std::vector<std::shared_ptr<Statement>> &statements, size_t at, const std::string &name) {
+    if (!ResultNamed(statements[at], name))
+        return 0;
+    const auto [results, declares] = CallResults(statements[at]);
+    *declares = false;
+    std::vector<std::shared_ptr<Statement>> others;
+    for (const auto &result : *results)
+        if (!NamesVariable(result, name))
+            others.push_back(
+                Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(NodeCast<IdentifierExpressionNode>(result)->identifier->name))
+            );
+    statements.insert(statements.begin() + static_cast<std::ptrdiff_t>(at), others.begin(), others.end());
+    return others.size();
+}
+
 void ASTLifter::HoistPhiLocals(
     int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,
     std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches
@@ -215,25 +253,15 @@ void ASTLifter::HoistPhiLocals(
             const auto decl = NodeCast<VariableDeclarationNode>(stmt);
             return decl && named(decl->identifier) ? decl : nullptr;
         };
-        // the declaration marker of a call whose one result is the merged variable
-        const auto callMarker = [&](const std::shared_ptr<Statement> &stmt) -> bool * {
-            const auto statement = NodeCast<ExpressionStatementNode>(stmt);
-            if (!statement)
-                return nullptr;
-            if (const auto call = NodeCast<NameCallExpressionNode>(statement->expression))
-                return call->rets.size() == 1 && named(call->rets.front()) ? &call->bIsLocalDeclaration : nullptr;
-            if (const auto call = NodeCast<CallExpressionNode>(statement->expression))
-                return call->rets.size() == 1 && named(call->rets.front()) ? &call->bIsLocalDeclaration : nullptr;
-            return nullptr;
-        };
         const bool armsDeclare = std::ranges::any_of(branches, [&](const auto *body) {
-            return std::ranges::any_of(*body, [&](const std::shared_ptr<Statement> &stmt) { return declaration(stmt) || callMarker(stmt); });
+            return std::ranges::any_of(*body, [&](const std::shared_ptr<Statement> &stmt) { return declaration(stmt) || ResultNamed(stmt, name); });
         });
 
         // Declare only new branch-local merges. Existing outer bindings and enclosing stop-block phis
         // must keep their owning scope or branch declarations will shadow the value seen after the merge.
         bool hoist = armsDeclare && mergeIdx != static_cast<int32_t>(stopBlockId);
-        const bool untracked = m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty();
+        const bool untracked =
+            m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() || IsTemporary({static_cast<uint8_t>(reg), phi.operands[0].ssaVersion});
         if ((hoist || (untracked && mergeIdx != static_cast<int32_t>(stopBlockId))) && definedBeforeBranches.contains(reg)) {
             // The register slot already holds a value from an enclosing scope, but that alone does not
             // prove the merge targets the same binding: the allocator recycles dead slots, so the
@@ -261,11 +289,13 @@ void ASTLifter::HoistPhiLocals(
                 if (operand.type != LiftedOperandType::Register)
                     continue;
                 if (const auto *definition = m_currentFunction->GetDefinition(operand))
-                    mergesPriorValue = dominatesHeader(BlockOf(definition));
+                    mergesPriorValue = dominatesHeader(DefinitionBlock(definition));
             }
             // without debug locals the slot's earlier values say whether a binding still holds it
             if (untracked)
-                hoist = !mergesPriorValue && !OlderLocalEncloses({static_cast<uint8_t>(reg), phi.operands[0].ssaVersion}, static_cast<int32_t>(headerBlockId));
+                hoist = !mergesPriorValue &&
+                        !OlderLocalEncloses({static_cast<uint8_t>(reg), phi.operands[0].ssaVersion}, static_cast<int32_t>(headerBlockId)) &&
+                        !NamedInBranch(static_cast<uint8_t>(reg), headerBlockId);
             else
                 hoist = nameNamesAJoint && !nameOpenBeforeTest && !mergesPriorValue && !declaredInBlock().contains(name);
         }
@@ -280,7 +310,9 @@ void ASTLifter::HoistPhiLocals(
             std::vector<const LiftedInstruction *> pendingUsers;
             if (const auto users = m_currentFunction->users.find(merged); users != m_currentFunction->users.end())
                 pendingUsers.assign(users->second.begin(), users->second.end());
-            for (size_t index = 0; index < pendingUsers.size() && index < 16 && hoist; ++index) {
+            // a value only tested is the whole operand: `if (c and a or b) == 1`
+            const bool only = pendingUsers.size() == 1 && pendingUsers.front()->operation == LiftedOperation::JUMPXEQK;
+            for (size_t index = 0; index < pendingUsers.size() && index < 16 && hoist && !only; ++index) {
                 const auto *user = pendingUsers[index];
                 if (user->operation == LiftedOperation::JUMPIF || user->operation == LiftedOperation::JUMPIFNOT ||
                     user->operation == LiftedOperation::JUMPXEQK || user->operation == LiftedOperation::CAPTURE) {
@@ -301,18 +333,20 @@ void ASTLifter::HoistPhiLocals(
                     const auto decl = declaration(stmt);
                     return decl && !decl->value;
                 });
-                for (auto &stmt : *body)
-                    if (const auto decl = declaration(stmt))
-                        stmt = Fission::MakeShared<AssignmentStatementNode>(decl->identifier, decl->value);
-                    else if (bool *marker = callMarker(stmt))
-                        *marker = false;
+                for (size_t at = 0; at < body->size(); ++at)
+                    if (const auto decl = declaration((*body)[at]))
+                        (*body)[at] = Fission::MakeShared<AssignmentStatementNode>(decl->identifier, decl->value);
+                    else
+                        at += AssignResults(*body, at, name);
             }
         if (hoist) {
             auto identifier = Fission::MakeShared<Identifier>(name);
-            if (const auto users = m_currentFunction->users.find({static_cast<uint8_t>(reg), phi.operands[0].ssaVersion});
-                users != m_currentFunction->users.end())
+            const SSARef merged{static_cast<uint8_t>(reg), phi.operands[0].ssaVersion};
+            if (const auto users = m_currentFunction->users.find(merged); users != m_currentFunction->users.end())
                 identifier->bCopiedMerge =
                     std::ranges::any_of(users->second, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::MOVE; });
+            identifier->bTemporary = IsTemporary(merged);
+            identifier->bCopiedMerge = identifier->bCopiedMerge || (!identifier->bTemporary && OutlivesRead(merged));
             nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(identifier));
             declaredInBlock().insert(name);
             m_definedRegisters.insert(reg);
@@ -1495,7 +1529,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
     if (headerId >= blocks.size())
         return std::nullopt;
     const auto &head = blocks[headerId];
-    if (!Branches(headerId))
+    if (!Branches(headerId) || !Decides(head))
         return std::nullopt;
 
     // The shared OR target is the head's jump-to-true edge. Every link of the
@@ -1536,7 +1570,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
         if (id >= blocks.size())
             return false;
         const auto &b = blocks[id];
-        if (b.bType != BlockType::IfHeader || !b.lpTail || !b.ifStatementTrue.has_value() || !b.ifStatementFalse.has_value())
+        if (b.bType != BlockType::IfHeader || !b.lpTail || !Decides(b))
             return false;
         if ((b.lpTail->operation != LiftedOperation::JUMPIF && b.lpTail->operation != LiftedOperation::JUMPIFNOT) || b.lpTail->operands.empty() ||
             b.lpTail->operands[0].type != LiftedOperandType::Register)
@@ -1665,8 +1699,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
         if (id >= blocks.size())
             return false;
         const auto &b = blocks[id];
-        if (b.bType != BlockType::IfHeader || !b.ifStatementTrue.has_value() || !b.ifStatementFalse.has_value() ||
-            (!reachesBody(b.ifStatementTrue.value()) && !reachesBody(b.ifStatementFalse.value())))
+        if (b.bType != BlockType::IfHeader || !Decides(b) || (!reachesBody(b.ifStatementTrue.value()) && !reachesBody(b.ifStatementFalse.value())))
             return false;
         const auto *closure = truthyClosure(id);
         for (auto *inst = b.lpHead; inst && inst < b.lpTail; ++inst)
@@ -1819,7 +1852,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
     };
     while (cur < blocks.size() && !guard.contains(cur)) {
         const auto &b = blocks[cur];
-        if (!b.lpTail || !(cur == headerId ? Branches(cur) : b.bType == BlockType::IfHeader && b.bTerminator == BlockTerminator::Conditional) ||
+        if (!b.lpTail || !Decides(b) || !(cur == headerId ? Branches(cur) : b.bType == BlockType::IfHeader && b.bTerminator == BlockTerminator::Conditional) ||
             !b.ifStatementTrue || !b.ifStatementFalse)
             break;
 
@@ -2347,7 +2380,10 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                 }
             }
             // the header's own merges join the code before the `if` (a loop it heads included), not a condition term
-            bool conditionOnly = (id == headerId ? Branches(id) : block.bType == BlockType::IfHeader) && block.ifStatementTrue && block.ifStatementFalse && (block.phiNodes.empty() || (id == headerId && std::ranges::all_of(block.predecessors, [&](uint32_t p) { return p < id || BlockDominates(id, p); })));
+            bool conditionOnly = (id == headerId ? Branches(id) : block.bType == BlockType::IfHeader) && block.ifStatementTrue && block.ifStatementFalse &&
+                                 (id != headerId || Decides(block)) &&
+                                 (block.phiNodes.empty() ||
+                                  (id == headerId && std::ranges::all_of(block.predecessors, [&](uint32_t p) { return p < id || BlockDominates(id, p); })));
             if (conditionOnly && id != headerId)
                 for (auto *inst = block.lpHead; inst < block.lpTail; ++inst)
                     if (inst->operation != LiftedOperation::NOP && !RendersInline(inst))
@@ -2378,6 +2414,11 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         if (result == Walk::Complete) {
             // a test reaching only one exit decides nothing: it opens what follows the condition (an empty `elseif`)
             std::vector<uint32_t> found;
+            for (const auto id : headers)
+                if (!Decides(blocks[id]))
+                    found.push_back(id);
+            if (found.size() == 1 && leaves.size() == 1 && leaves.contains(resolveArm(*blocks[found.front()].ifStatementTrue)))
+                found.clear();
             for (const auto id : headers) {
                 if (id == headerId || leaves.size() != 2)
                     continue;

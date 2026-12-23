@@ -290,7 +290,14 @@ class SourceGenerator : public Visitor {
             EmitStringBody(texts[i], '`');
             std::stringstream valueBuf;
             valueBuf.swap(buffer);
+            // each `{}` takes one value
+            bool ignored = false;
+            auto *const call = NodeAs<CallExpressionNode>(lpNode->arguments[i]);
+            auto *const method = NodeAs<NameCallExpressionNode>(lpNode->arguments[i]);
+            bool &adjusted = call ? call->bAdjustToOne : method ? method->bAdjustToOne : ignored;
+            const bool kept = std::exchange(adjusted, false);
             EmitWithPrecedence(0, lpNode->arguments[i].get());
+            adjusted = kept;
             valueBuf.swap(buffer);
             const std::string value = valueBuf.str();
             // Luau rejects `{{` inside an interpolated string

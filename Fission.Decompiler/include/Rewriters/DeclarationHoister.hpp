@@ -476,6 +476,7 @@ class DeclarationHoister {
         int depth;
         bool isLoopBody; // a while/repeat/for body: a decl here re-runs every iteration
         std::vector<std::shared_ptr<Statement>> *body;
+        std::shared_ptr<Expression> until = nullptr;
     };
 
     std::vector<ScopeInfo> m_scopes;
@@ -886,6 +887,7 @@ class DeclarationHoister {
             const auto r = std::static_pointer_cast<RepeatStatementNode>(s);
             if (r->body) {
                 const int c = NewScope(scopeId, /*isLoopBody*/ true, &r->body->body);
+                m_scopes[c].until = r->condition;
                 WalkBlock(r->body->body, c);
                 CollectExpr(r->condition, c); // until-cond is inside the body scope (Luau)
             } else {
@@ -1284,11 +1286,13 @@ class DeclarationHoister {
         return true;
     }
 
-    // AssignedBeforeRead over the statements that can matter: one that neither mentions `name` nor holds an exit leaves the
-    // walk as it was
-    bool AssignedBeforeReadIn(const std::vector<std::shared_ptr<Statement>> &body, const std::string &name, bool &assigned) {
+    // AssignedBeforeRead over a scope, the test that ends it included. Only the statements that can matter are walked: one
+    // that neither mentions `name` nor holds an exit leaves the walk as it was
+    bool AssignedBeforeReadIn(const ScopeInfo &scope, const std::string &name, bool &assigned) {
         const Matters matters = [&](const std::shared_ptr<Statement> &statement) { return HoldsExit(statement) || StatementMentions(statement, name); };
-        return AssignedBeforeRead(body, name, assigned, nullptr, &matters);
+        bool left = false;
+        return AssignedBeforeRead(*scope.body, name, assigned, &left, &matters) &&
+               ((assigned && !left) || !scope.until || !ExpressionMentions(scope.until, name));
     }
 
     boost::unordered_flat_map<std::shared_ptr<Statement>, bool> m_holdsExit;
@@ -1328,7 +1332,7 @@ class DeclarationHoister {
             return false;
         for (const auto &[child, members] : groups) {
             bool assigned = false;
-            if (!AssignedBeforeReadIn(*m_scopes[child].body, name, assigned))
+            if (!AssignedBeforeReadIn(m_scopes[child], name, assigned))
                 return false;
         }
         for (const auto &[child, members] : groups) {
@@ -1427,8 +1431,8 @@ class DeclarationHoister {
             if (m_scopes[target].isLoopBody && !m_capturedNames.contains(name) && promote(*m_scopes[target].body))
                 continue;
             // a captured name set before any read in each iteration is that iteration's cell; above the loop all closures would share one
-            if (bool assigned = false; m_scopes[target].isLoopBody && m_capturedNames.contains(name) &&
-                                       AssignedBeforeReadIn(*m_scopes[target].body, name, assigned) && assigned) {
+            if (bool assigned = false;
+                m_scopes[target].isLoopBody && m_capturedNames.contains(name) && AssignedBeforeReadIn(m_scopes[target], name, assigned) && assigned) {
                 InsertLeadingDeclaration(*m_scopes[target].body, name);
                 m_firstMentions.clear();
                 continue;

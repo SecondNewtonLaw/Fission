@@ -99,6 +99,7 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         ElseContinuedArms(stmts, m_tailScopeExpr);
         if (!m_loopRepeat)
             ContinueNestedTails(stmts);
+        GuardClosingReturn(stmts);
         if (stmts.size() < 3 || (!NodeCast<AssignmentStatementNode>(stmts.back()) && !NodeCast<ExpressionStatementNode>(stmts.back())) ||
             DeclaresTailRead(std::span(stmts).last(1), m_tailScopeExpr))
             return;
@@ -124,6 +125,20 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         auto chain = tail->body.front();
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(first), stmts.end());
         stmts.push_back(chain);
+    }
+
+    // `if c then ...; return else rest end` closing a loop body: the bare return leaves the loop, so it is a guard before rest
+    void GuardClosingReturn(std::vector<std::shared_ptr<Statement>> &stmts) const {
+        auto *const branch = stmts.empty() ? nullptr : NodeAs<IfStatementNode>(stmts.back());
+        if (!branch || !branch->thenBranch || branch->thenBranch->body.empty() || !branch->elseBranch || branch->elseBranch->body.empty())
+            return;
+        const auto returned = NodeCast<ReturnStatementNode>(branch->thenBranch->body.back());
+        auto &rest = branch->elseBranch->body;
+        if (!returned || !returned->returnValues.empty() || NodeAs<IfStatementNode>(rest.front()) || AlwaysExits(rest) || !MayOpen(rest, {}))
+            return;
+        const auto moved = std::move(rest);
+        branch->elseBranch.reset();
+        stmts.insert(stmts.end(), moved.begin(), moved.end());
     }
 
     // in a body that falls to the latch, `if c then ...; continue end; rest` runs rest only when not c: the continue is the

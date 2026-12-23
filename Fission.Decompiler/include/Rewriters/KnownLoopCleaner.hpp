@@ -761,6 +761,9 @@ class KnownLoopCleaner : Fission::KnownValues {
             turns = turns || !IsNoop((*exit.rest)[index]);
         if (turns && Controls(body, 0, exit.at) > exit.controls)
             return false;
+        // written out twice, the code before the test reads worse than the `break` it was
+        if (turns && !m_flattened && std::any_of(body.begin(), body.begin() + static_cast<std::ptrdiff_t>(exit.at), [](const Stmt &at) { return !IsNoop(at); }))
+            return false;
         const auto carried = Carried(body, exit.at, *before, turns ? Span{before->end, span.end} : *arm);
         if (!carried)
             return false;

@@ -41,6 +41,15 @@ inline bool IsBoolean(const std::shared_ptr<Expression> &expression) {
     return IsComparison(binary->op);
 }
 
+// Whether the value is exactly true wherever it is truthy: `x and x > 1`.
+inline bool IsTrueWhenTruthy(const std::shared_ptr<Expression> &expression) {
+    if (const auto both = AsLogical(expression, "and"))
+        return IsTrueWhenTruthy(both->right);
+    if (const auto either = AsLogical(expression, "or"))
+        return IsTrueWhenTruthy(either->left) && IsTrueWhenTruthy(either->right);
+    return IsBoolean(expression);
+}
+
 // The value of `not expression`.
 inline std::shared_ptr<Expression> Negated(const std::shared_ptr<Expression> &expression) {
     if (const auto operand = NotOperand(expression); operand && IsBoolean(operand))

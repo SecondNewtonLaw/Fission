@@ -160,16 +160,19 @@ class ScopeBlockIntroducer {
         ForEachChildBlock(stmt, [&](std::vector<std::shared_ptr<Statement>> &body) { ScopeDeclarations(body); });
     }
 
+    static bool IsExported(const std::shared_ptr<Statement> &stmt) {
+        const auto *variable = NodeAs<VariableDeclarationNode>(stmt);
+        const auto *function = NodeAs<FunctionDeclarationNode>(stmt);
+        const auto *type = NodeAs<ClassDeclarationNode>(stmt);
+        return (variable && variable->bExported) || (function && function->bExported) || (type && type->bExported);
+    }
+
     // Module-level constructs (`export ...`, class declarations) must stay in the list they belong to:
     // wrapping one in a `do ... end` detaches it from the module's export surface.
     static bool IsModuleLevel(const std::shared_ptr<Statement> &stmt) {
         if (!stmt)
             return false;
-        if (NodeCast<ClassDeclarationNode>(stmt) != nullptr)
-            return true;
-        if (const auto declaration = NodeCast<VariableDeclarationNode>(stmt); declaration && declaration->bExported)
-            return true;
-        if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bExported)
+        if (NodeCast<ClassDeclarationNode>(stmt) != nullptr || IsExported(stmt))
             return true;
         if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bIsHoistedImpl)
             return true;
@@ -515,7 +518,7 @@ class ScopeBlockIntroducer {
             bool hasCrossing = false;
             for (size_t i = bounds[s]; i < bounds[s + 1]; ++i) {
                 hasLocal |= !declName[i].empty();
-                hasCrossing |= !declName[i].empty() && crossing[i];
+                hasCrossing |= (!declName[i].empty() && crossing[i]) || IsExported(stmts[i]);
             }
             wrapped[s] = hasLocal && !hasCrossing;
         }

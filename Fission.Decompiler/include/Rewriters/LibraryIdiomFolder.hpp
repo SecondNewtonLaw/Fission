@@ -320,10 +320,21 @@ class LibraryIdiomFolder {
 
     // `c and K or e` with K never false or nil picks like `if c then K else e`
     static std::shared_ptr<Expression> AsPick(const std::shared_ptr<Expression> &value) {
-        if (const auto alternative = Fission::Conditions::AsLogical(value, "or"))
-            if (const auto both = Fission::Conditions::AsLogical(alternative->left, "and"); both && AsLiteral<NumberLiteralNode>(both->right))
-                return Fission::MakeShared<IfExpressionNode>(both->left, both->right, AsPick(alternative->right));
-        return value;
+        std::vector<std::shared_ptr<Expression>> terms;
+        Fission::Conditions::OrTerms(value, terms);
+        const auto pick = [](const std::shared_ptr<Expression> &term) {
+            const auto both = Fission::Conditions::AsLogical(term, "and");
+            return both && AsLiteral<NumberLiteralNode>(both->right) ? both : nullptr;
+        };
+        const auto rest = std::find_if_not(terms.begin(), terms.end() - 1, pick);
+        if (rest == terms.begin())
+            return value;
+        auto result = Fission::Conditions::OrChain({rest, terms.end()});
+        for (auto at = rest; at != terms.begin();) {
+            const auto both = pick(*--at);
+            result = Fission::MakeShared<IfExpressionNode>(both->left, both->right, result);
+        }
+        return result;
     }
 
     static std::shared_ptr<Expression> PickOf(const IfStatementNode &branch, const std::string &name) {

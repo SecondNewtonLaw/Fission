@@ -523,7 +523,7 @@ bool ASTLifter::IsMultretCall(const LiftedInstruction &callDef, int32_t callDefI
     const auto &lifted = *m_currentFunction->lpLiftedFunction;
     const auto *guard = FastcallGuard(lifted.instructions, callDefIndex);
     // a builtin spreads unless it declares exactly one result (math.modf returns 2, select is variadic)
-    return !guard || Luau::Compile::getBuiltinInfo(guard->operands[0].value.imm.n).results != 1 ||
+    return !guard || !SkipsTo(*guard, callDefIndex) || Luau::Compile::getBuiltinInfo(guard->operands[0].value.imm.n).results != 1 ||
            (m_inlineSources && m_inlineSources->singleResultBuiltinsSpread);
 }
 

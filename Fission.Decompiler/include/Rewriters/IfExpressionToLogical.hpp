@@ -136,8 +136,10 @@ class IfExpressionToLogical : public ASTRewriter {
         ForEachSubExpression(slot, [&](const std::shared_ptr<Expression> &child) { Transform(const_cast<std::shared_ptr<Expression> &>(child), logical); });
 
         auto conditional = NodeCast<IfExpressionNode>(slot);
-        if (!conditional)
+        if (!conditional) {
+            Straighten(slot);
             return;
+        }
 
         // `if c then false else true` is exactly `not c`, and a comparison or `not` read as a value is already the boolean
         // `if c then true else false` picks
@@ -178,5 +180,28 @@ class IfExpressionToLogical : public ASTRewriter {
         for (auto it = arms.rbegin(); it != arms.rend(); ++it)
             result = Fission::MakeShared<BinaryExpressionNode>("or", Fission::MakeShared<BinaryExpressionNode>("and", it->first, it->second), result);
         slot = result;
+        Straighten(slot);
+    }
+
+    // `a and true or b` is `a or b` where `a` is a test, and `a or (b or c)` is `a or b or c`
+    static void Straighten(std::shared_ptr<Expression> &slot) {
+        const auto choice = NodeCast<BinaryExpressionNode>(slot);
+        if (!choice || (choice->op != "or" && choice->op != "and"))
+            return;
+        if (choice->op == "or")
+            if (const auto test = Fission::Conditions::AsLogical(choice->left, "and"); test && Fission::Conditions::IsTrueWhenTruthy(test->left))
+                if (const auto yes = AsLiteral<BooleanLiteralNode>(test->right); yes && yes->value)
+                    choice->left = test->left;
+        std::vector<std::shared_ptr<Expression>> terms;
+        for (auto next = choice; next; next = Fission::Conditions::AsLogical(next->right, choice->op.c_str())) {
+            terms.push_back(next->left);
+            if (!Fission::Conditions::AsLogical(next->right, choice->op.c_str()))
+                terms.push_back(next->right);
+        }
+        if (terms.size() < 3)
+            return;
+        slot = terms.front();
+        for (size_t at = 1; at < terms.size(); ++at)
+            slot = Fission::MakeShared<BinaryExpressionNode>(choice->op, slot, terms[at]);
     }
 };

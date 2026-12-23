@@ -219,6 +219,8 @@ class Identifier : public Declaration {
     bool bHeldRegister = false;
     // a merged value the bytecode copies out of its own register: a source local, foldable but never fused into its reader
     bool bCopiedMerge = false;
+    // the bytecode computed it in place for the one operation that reads it: never a local of the source
+    bool bTemporary = false;
     explicit Identifier(std::string name) : name(std::move(name)) { this->nodeKind = ASTNodeKind::Identifier; }
     void Accept(Visitor *visitor) override { visitor->Visit(this); }
 };

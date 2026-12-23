@@ -5004,11 +5004,14 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
             for (int32_t next = pc, first = firstLine(); next <= hi && next < static_cast<int32_t>(lines.size()); ++next) {
                 if (!calleeWork(next) && (first < 0 || next == pc || lines[next] != first || lines[next - 1] <= first))
                     continue;
-                if ((recovery = recoverFrom(next))) {
+                // the caller's own constants trail there too
+                if ((recovery = recoverFrom(next)) &&
+                    std::any_of(function.instructions.begin() + recovery->lo, function.instructions.begin() + recovery->hi + 1, Works)) {
                     std::fill(function.inlineOrigin.begin() + pc, function.inlineOrigin.begin() + next, restEnclosing);
                     pc = next;
                     break;
                 }
+                recovery.reset();
             }
         if (!recovery && !rest)
             recovery = recoverFrom(pc);

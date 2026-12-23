@@ -1047,6 +1047,7 @@ class ASTLifter : private ASTLifterFunctionState {
     int32_t DefinitionBlock(const LiftedInstruction *definition);
     const LiftedInstruction *ReachingDefinition(const SSARef &current, int32_t here);
     std::optional<int32_t> ReachingVersion(const SSARef &current, int32_t here);
+    bool NamedInBranch(uint8_t reg, uint32_t header);
     bool ArmLocalOutlives(uint32_t header, uint32_t join, int32_t reg);
     bool OnlyBoundsNumericFor(const LiftedOperand &target);
     // whether `def` is the nil a bare `local x` loads, read by nothing but merges nothing reads
@@ -1072,6 +1073,18 @@ class ASTLifter : private ASTLifterFunctionState {
     // loop header: each iteration owns a fresh cell, so its declaration belongs at the definition
     // instead of being hoisted above the loop (where every iteration would share one binding).
     const std::tuple<int32_t, int32_t, int32_t> &LoopSpanOf(uint32_t loopIndex) const;
+    int32_t PrunedJumpBack(int32_t last, int32_t exitHead) const;
+    int32_t PassEndOf(uint32_t loopIndex) const;
+    bool FillsFrameOf(const LiftedInstruction &reader, int32_t reg) const;
+    bool MayBeInlined(const LiftedInstruction *instruction);
+    bool HeldPast(int32_t reg, const LiftedInstruction *user);
+    bool FreedByStore(const LiftedInstruction &store, int32_t reg);
+    bool OutlivesRead(const SSARef &value);
+    bool IsTemporary(const SSARef &value);
+    boost::unordered_flat_map<SSARef, bool, std::hash<SSARef>> m_frameValues;
+    const AnalyzedFunction *m_frameValuesOf = nullptr;
+    // per register, where a recorded local holds it
+    std::array<std::vector<std::pair<int32_t, int32_t>>, 256> m_debugLocalRanges;
     bool DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const;
     // a CLOSEUPVALS that only precedes a return out of a loop ends no cell for the paths that continue
     bool ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) const;
@@ -1146,6 +1159,11 @@ class ASTLifter : private ASTLifterFunctionState {
     SharedTailRegion(uint32_t start, uint32_t stop, size_t maxInstructions = 64, size_t maxBlocks = 6, bool singleEntry = true) const;
 
     // Hoist phi targets that must outlive branch scopes.
+    // whether a call statement declares `name` among its results
+    static bool ResultNamed(const std::shared_ptr<Statement> &statement, const std::string &name);
+    // makes such a call assign its results, the others declared ahead of it; how many declarations that took
+    static size_t AssignResults(std::vector<std::shared_ptr<Statement>> &statements, size_t at, const std::string &name);
+    static bool AssignInstead(std::vector<std::shared_ptr<Statement>> &statements, const std::string &name);
     void HoistPhiLocals(
         int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,
         std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches

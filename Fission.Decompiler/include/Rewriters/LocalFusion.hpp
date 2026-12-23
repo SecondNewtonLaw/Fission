@@ -66,6 +66,8 @@ class LocalFusion : public ASTRewriter {
         std::shared_ptr<Expression> name, value;
         // the name is declared elsewhere
         bool assigned = false;
+        // proven no local of the source
+        bool proven = false;
     };
 
     struct Reached {
@@ -142,11 +144,10 @@ class LocalFusion : public ASTRewriter {
             if (!assignment->extraLeft.empty())
                 return std::nullopt;
             temporary = {assignment->left, assignment->right, true};
-        } else if (const auto *expression = NodeAs<ExpressionStatementNode>(statement);
-                   expression && (m_allowShuffledTemporaries || consumer->nodeKind == ASTNodeKind::ForNumeric)) {
+        } else if (const auto *expression = NodeAs<ExpressionStatementNode>(statement)) {
             // `local x = f()` is a call carrying the name of its result
             const auto *call = NodeAs<CallExpressionNode>(expression->expression);
-            const auto *method = m_allowShuffledTemporaries ? NodeAs<NameCallExpressionNode>(expression->expression) : nullptr;
+            const auto *method = NodeAs<NameCallExpressionNode>(expression->expression);
             if (call && call->bIsLocalDeclaration && call->rets.size() == 1 && !call->bSpreadsVarArgs)
                 temporary = {call->rets.front(), expression->expression};
             else if (method && method->bIsLocalDeclaration && method->rets.size() == 1)
@@ -156,6 +157,11 @@ class LocalFusion : public ASTRewriter {
         if (!temporary.value || !local || !local->identifier)
             return std::nullopt;
         const auto &identifier = *local->identifier;
+        temporary.proven = identifier.bTemporary;
+        // a call's result kept in a name is a local of the source as much as a temporary
+        if (!m_allowShuffledTemporaries && !temporary.proven && statement->nodeKind == ASTNodeKind::ExpressionStatement &&
+            (consumer->nodeKind != ASTNodeKind::ForNumeric || NodeAs<NameCallExpressionNode>(temporary.value)))
+            return std::nullopt;
         if (!IsGeneratedTemp(identifier.name) && !(declaration && identifier.bSynthetic))
             return std::nullopt;
         // which register a value sits in says nothing once the allocator shuffles them
@@ -257,16 +263,17 @@ class LocalFusion : public ASTRewriter {
     }
 
     // Values the source keeps on a line of their own before such a statement.
-    static bool StaysApart(const std::shared_ptr<Expression> &value, const std::shared_ptr<Statement> &consumer) {
+    static bool StaysApart(const Temporary &temporary, const std::shared_ptr<Statement> &consumer) {
+        const auto &value = temporary.value;
         // `local x = ...` truncates the varargs; their spread in an expression compiles differently
         if (value->nodeKind == ASTNodeKind::VarArgExpression)
             return true;
         // a for header takes a call bound, or the copy of a local it stages anyway; other computed bounds read better as their own local
-        if (consumer->nodeKind == ASTNodeKind::ForNumeric && value->nodeKind != ASTNodeKind::CallExpression &&
+        if (!temporary.proven && consumer->nodeKind == ASTNodeKind::ForNumeric && value->nodeKind != ASTNodeKind::CallExpression &&
             value->nodeKind != ASTNodeKind::MethodCallExpression && value->nodeKind != ASTNodeKind::IdentifierExpression)
             return true;
         // `local t = {...}; for k, v in pairs(t)`, and an exported chunk's `local T = {...}; return table.freeze(T)`
-        if (AsLiteral<TableLiteralNode>(value) && (consumer->nodeKind == ASTNodeKind::ForGeneral || ReturnsFrozenTable(consumer)))
+        if (!temporary.proven && AsLiteral<TableLiteralNode>(value) && (consumer->nodeKind == ASTNodeKind::ForGeneral || ReturnsFrozenTable(consumer)))
             return true;
         // a chain the compiler cannot recurse through stays split at its temporaries
         return SpineReaches(value.get(), DeepChainSplitter::kChunk * 2);
@@ -391,14 +398,17 @@ class LocalFusion : public ASTRewriter {
     }
 
     // Whether the value may be computed where the statement after it reads it, and belongs there.
-    bool FitsIn(const std::shared_ptr<Expression> &value, const std::shared_ptr<Statement> &consumer, const Place &place, uint32_t function) {
+    bool FitsIn(
+        const Temporary &temporary, const std::shared_ptr<Expression> &value, const std::shared_ptr<Statement> &consumer, const Place &place, uint32_t function
+    ) {
         const auto &model = ModelOf(function);
         const bool copied = model.IsRegisterLocal(value);
         const auto arrival = model.Before(consumer, place.slot->get(), copied);
         if (!arrival)
             return false;
         // a literal or a copied local reads the same anywhere; a computed value only takes a place it is sure to reach first
-        if (!copied && !IsScalarLiteral(value) && (arrival->conditional || !arrival->before.Unnoticed() || (!place.plain && !IsMovableValue(value))))
+        if (!copied && !IsScalarLiteral(value) &&
+            (arrival->conditional || !arrival->before.Unnoticed() || (!place.plain && !temporary.proven && !IsMovableValue(value))))
             return false;
         return Fission::MaySwap(model.OfExpression(value), arrival->before);
     }
@@ -418,7 +428,7 @@ class LocalFusion : public ASTRewriter {
     bool TryFuseAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t index, const std::optional<Span> &block) {
         const auto temporary = TemporaryAt(stmts, index);
         const auto consumer = stmts[index + 1];
-        if (!temporary || StaysApart(temporary->value, consumer))
+        if (!temporary || StaysApart(*temporary, consumer))
             return false;
         const auto &map = Map();
         const auto *stored = map.Find(temporary->name.get());
@@ -426,13 +436,13 @@ class LocalFusion : public ASTRewriter {
             return false;
         const auto reached = OnlyRead(stmts, index, *stored, temporary->assigned, block);
         const auto place = reached ? PlaceOf(consumer, reached->read->node) : std::nullopt;
-        if (!place || (place->target && !m_allowShuffledTemporaries))
+        if (!place || (place->target && ((!m_allowShuffledTemporaries && !temporary->proven) || AsLiteral<TableLiteralNode>(temporary->value))))
             return false;
         // a declared local the source goes on to reuse stays declared, unless its first value is only passed along
         if (reached->rebind && !temporary->assigned && !place->stored && !(place->argumentOf && OnlyInspects(*place->argumentOf)))
             return false;
         const auto value = Fission::WithoutResults(temporary->value);
-        if (!FitsIn(value, consumer, *place, stored->function))
+        if (!FitsIn(*temporary, value, consumer, *place, stored->function))
             return false;
 
         const auto *all = map.Occurrences().data();

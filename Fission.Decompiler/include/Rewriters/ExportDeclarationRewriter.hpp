@@ -62,6 +62,7 @@ class ExportDeclarationRewriter {
         std::shared_ptr<Expression> *slot;
         std::string key;
         uint32_t at;
+        uint32_t function;
         bool stored;
     };
 
@@ -171,7 +172,7 @@ class ExportDeclarationRewriter {
     void CollectMembersIn(std::shared_ptr<Expression> &slot) {
         if (const std::string *key = KeyOf(slot)) {
             const auto *table = m_map.Find(static_cast<const MemberExpressionNode &>(*slot).table.get());
-            m_members.push_back({&slot, *key, table->at, table->use == Map::Use::FieldWrite});
+            m_members.push_back({&slot, *key, table->at, table->function, table->use == Map::Use::FieldWrite});
             return;
         }
         if (const auto *function = NodeAs<FunctionDeclarationNode>(slot); function && function->lpFunctionBody)
@@ -421,8 +422,13 @@ class ExportDeclarationRewriter {
 
     void Apply() {
         const std::string table = m_map.Bindings()[m_exports].name;
-        for (const auto &member : m_members)
+        for (const auto &member : m_members) {
             *member.slot = NameOf(member.key);
+            // the functions around it now reach the key's own local
+            for (uint32_t at = member.function; m_map.Functions()[at].node; at = m_map.Functions()[at].parent)
+                if (!m_map.Functions()[at].node->capturedNames.insert(member.key).second)
+                    break;
+        }
         std::unordered_map<size_t, const Key *> declaredAt;
         for (const auto &key : m_keys)
             if (key.form != Form::Entry)

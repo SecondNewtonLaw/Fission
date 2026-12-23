@@ -402,6 +402,10 @@ class MultipleAssignmentFolder : public ASTRewriter {
         }
         if (temporaries == 0)
             return resume;
+        // a list reads a plain local in place, so a copy taken ahead of the stores is a local of its own
+        for (size_t index = 0; index < preps.size(); ++index)
+            if (roles[index] == Role::Value && LocalName(preps[index].value))
+                return resume;
         // one value held over stores that leave it alone is a local; one of them overwriting what it read makes the swap
         if (temporaries == 1 && moves.empty()) {
             const auto held = std::ranges::find(roles, Role::Value) - roles.begin();

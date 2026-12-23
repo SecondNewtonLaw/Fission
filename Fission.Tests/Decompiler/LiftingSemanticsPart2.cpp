@@ -14,6 +14,7 @@
 #include "Luau/Common.h"
 #include "Luau/Compiler.h"
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cctype>
 #include <cstring>
 #include <fstream>
@@ -22,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace lifting_semantics_test;
 
@@ -766,3 +768,67 @@ TEST_CASE("Lift: nested `if not X then X = Y end` is folded to an `or` expressio
 }
 
 // Numeric for loops
+
+// with every local recorded nothing about the source's statements is left to guess
+TEST_CASE("Lift: code with its debug names comes back line for line", "[Decompiler][Shape]") {
+    const std::string source = R"LUA(local function arguments(f, t, a, b, x, y)
+    f(a and x or y, if a == b then x else nil)
+    f(#t, t[a], -b, a .. b .. x)
+    return f(f(a, b), t.k.v, x or y)
+end
+
+local function stores(t, a, b, n)
+    t.a.b = a and b or n
+    t[#t + 1] = a or b
+    t.list[n + 1] = { a, b, k = n }
+    t.count += 1
+end
+
+local function methods(o, a, b)
+    o:first(a):second(b and a or 1)
+    return o.child:third(`{a}: {o:name(b)}`)
+end
+
+local function merged(a, b, c)
+    local kept = a or b or c
+    local picked = if a == b then c else b
+    print(kept, picked)
+    return kept, picked
+end
+
+local function reused(f, a)
+    local first = f(a)
+    print(first, first)
+
+    for i = 1, 3 do
+        local second = f(i)
+
+        if second == a then
+            print(second)
+            return
+        end
+
+        print(second, second)
+    end
+end
+
+return { arguments, stores, methods, merged, reused }
+)LUA";
+    const auto lines = [](const std::string &text) {
+        std::vector<std::string> result;
+        std::istringstream stream(text);
+        for (std::string line; std::getline(stream, line);) {
+            const auto start = line.find_first_not_of(" \t\r");
+            if (start == std::string::npos)
+                continue;
+            result.push_back(std::regex_replace(line.substr(start), std::regex(R"(\bconst )"), "local "));
+        }
+        return result;
+    };
+    Decompiler decompiler{};
+    const int optimization = GENERATE(1, 2);
+    const auto result = decompiler.DecompileTestCode(source, DecompilerFlags::OmitFissionComments, Luau::CompileOptions{optimization, 2});
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK(lines(result.decompilationOutput) == lines(source));
+}

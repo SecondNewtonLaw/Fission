@@ -165,7 +165,7 @@ class ShortCircuitFolder : public Fission::TailValueRewriter {
     bool TryFoldFallback(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
         const auto *bare = NodeAs<VariableDeclarationNode>(stmts[i]);
         const auto *branch = i + 1 < stmts.size() ? NodeAs<IfStatementNode>(stmts[i + 1]) : nullptr;
-        const auto condition = branch && branch->thenBranch && branch->elseBranch ? Fission::Conditions::NotOperand(branch->condition) : nullptr;
+        const auto condition = branch && branch->thenBranch && branch->elseBranch ? Fission::Conditions::Inverted(branch->condition) : nullptr;
         if (!bare || bare->value || !bare->extraIdentifiers.empty() || !condition || branch->thenBranch->body.size() != 1)
             return false;
         const auto &chosen = branch->elseBranch->body;

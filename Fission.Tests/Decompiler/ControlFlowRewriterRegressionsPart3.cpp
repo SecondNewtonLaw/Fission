@@ -653,10 +653,7 @@ TEST_CASE("Regress: numeric-for conditional step closure is merged", "[Decompile
     );
 
     INFO("decompile:\n" << out);
-    CHECK(ContainsRegex(out, std::regex(R"(const\s+v\d+\b)")));
-    CHECK(ContainsRegex(out, std::regex(R"(\bv\d+\s*=.*\bfunction\s*\()")));
-    const bool emitsUndeclaredStep = Contains(out, "for i = 57, v1, v2") && !Contains(out, "local v2");
-    CHECK_FALSE(emitsUndeclaredStep);
+    CHECK(ContainsRegex(out, std::regex(R"(for \w+ = 57, if .* else table\.field, if .* then #true else function\()")));
     CHECK(Recompiles(out));
 }
 
