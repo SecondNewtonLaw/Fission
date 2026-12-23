@@ -130,6 +130,10 @@ inline std::shared_ptr<Expression> Simplify(const std::shared_ptr<Expression> &e
         return expression;
     const auto thenExpr = Simplify(choice->thenExpr);
     const auto elseExpr = Simplify(choice->elseExpr);
+    // a test storing its own outcome
+    if (const auto yes = AsLiteral<BooleanLiteralNode>(thenExpr), no = AsLiteral<BooleanLiteralNode>(elseExpr);
+        yes && no && yes->value != no->value && IsBoolean(choice->condition))
+        return yes->value ? choice->condition : Negated(choice->condition);
     const auto merged = [](const bool negated, const std::shared_ptr<Expression> &condition, const std::shared_ptr<Expression> &yes,
                            const std::shared_ptr<Expression> &no) -> std::shared_ptr<Expression> {
         const auto test = [&] { return negated ? Negated(condition) : condition; };

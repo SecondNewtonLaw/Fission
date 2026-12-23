@@ -1220,7 +1220,23 @@ uint32_t ASTLifter::JoinOfArms(uint32_t testId, uint32_t trueIdx, uint32_t false
                    // no arm gets to the region's end, so none is cut short by a join that leaves too
                    (!reaches(trueIdx, stopBlockId) && !reaches(falseIdx, stopBlockId));
         };
-        if (join != InvalidBlockId && !IsInnermostLoopLatch(join) && staysBefore() &&
+        // a join one arm alone comes to closes that arm ahead of code that may still read its locals
+        const auto strandsLocals = [&] {
+            const bool fromTrue = reaches(trueIdx, join);
+            if (isArm(join) || fromTrue == reaches(falseIdx, join))
+                return false;
+            runsInto(fromTrue ? trueIdx : falseIdx, join);
+            for (const uint32_t id : around)
+                for (const auto *inst = blocks[id].lpHead; inst && inst <= blocks[id].lpTail; ++inst)
+                    if (const auto defs = m_defsByInstruction.find(inst); defs != m_defsByInstruction.end())
+                        for (const auto &value : defs->second)
+                            if (const auto users = m_currentFunction->users.find(value); users != m_currentFunction->users.end())
+                                for (const auto *user : users->second)
+                                    if (user->operation != LiftedOperation::PHI && BlockDominates(static_cast<int32_t>(join), DefinitionBlock(user)))
+                                        return true;
+            return false;
+        };
+        if (join != InvalidBlockId && !IsInnermostLoopLatch(join) && staysBefore() && !strandsLocals() &&
             // an `elseif` chain's arms jump to their shared return too; its only other join sits inside one arm
             (noJoinYet ? !joinsAtLatch(trueIdx) && !joinsAtLatch(falseIdx) : !isArm(join) && reaches(trueIdx, join) && reaches(falseIdx, join))) {
             merge = join;
@@ -1425,6 +1441,26 @@ uint32_t ASTLifter::JoinOfArms(uint32_t testId, uint32_t trueIdx, uint32_t false
         if (join != InvalidBlockId && !isArm(join) && runsInto(trueIdx, join) && runsInto(falseIdx, join) &&
             (stopBlockId == InvalidBlockId || join == stopBlockId || runsInto(join, stopBlockId)))
             merge = join;
+    }
+    // where the paths that do not return early meet: what both arms run has one way in
+    if (merge == InvalidBlockId && !earlyExit(trueIdx) && !earlyExit(falseIdx)) {
+        const bool trueEnds = flood(trueIdx, stopBlockId, m_cfAround, around);
+        const bool falseEnds = flood(falseIdx, stopBlockId, m_cfAfter, after);
+        const auto shared = [&](uint32_t id) { return m_cfAround.Contains(id) && m_cfAfter.Contains(id); };
+        bool several = false;
+        for (const uint32_t id : around)
+            if (shared(id) && !returnOnly(id) && std::ranges::any_of(blocks[id].predecessors, [&](uint32_t pred) {
+                    return pred != testId && !shared(pred) && (m_cfAround.Contains(pred) || m_cfAfter.Contains(pred));
+                })) {
+                several = merge != InvalidBlockId;
+                merge = id;
+                if (several)
+                    break;
+            }
+        if (several || isArm(merge) || (merge != InvalidBlockId && stopBlockId != InvalidBlockId && !runsInto(merge, stopBlockId)))
+            merge = InvalidBlockId;
+        else if (merge == InvalidBlockId && trueEnds && falseEnds)
+            merge = stopBlockId;
     }
 
     // only a direct comparison reads as the guard `if c then continue end`; a short-circuit test would have to be negated for it

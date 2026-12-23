@@ -6243,72 +6243,18 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                              (genDef->operation == LiftedOperation::CALL || genDef->operation == LiftedOperation::CALLFB ||
                               genDef->operation == LiftedOperation::NAMECALL));
 
-                        auto hoistGeneratorTable = [&](std::shared_ptr<Expression> &generator) {
-                            // `for k, v in pairs({...})`: the constructor is evaluated once at the loop
-                            // header either way; `local t = {...}` is the source shape and keeps the
-                            // register layout. Use a fresh name no other binding uses so a repeat's
-                            // until condition can never resolve to it.
-                            const auto call = NodeCast<CallExpressionNode>(generator);
-                            if (!call || call->arguments.size() != 1)
-                                return;
-                            const auto callee = NodeCast<IdentifierExpressionNode>(call->callee);
-                            const auto table = AsLiteral<TableLiteralNode>(call->arguments.front());
-                            if (!callee || !callee->identifier || !table ||
-                                (callee->identifier->name != "pairs" && callee->identifier->name != "ipairs" && callee->identifier->name != "next"))
-                                return;
-                            // A spread vararg constructor (`ipairs({...})`) is a source-level capture of
-                            // the varargs; keep it inline in the header.
-                            if (std::ranges::any_of(table->expressions, [](const auto &entry) {
-                                    return entry && entry->nodeKind == ASTNodeKind::VarArgExpression;
-                                }))
-                                return;
-                            const auto occupied = [&](const std::string &candidate) {
-                                if (m_currentFunction->enclosingNames.contains(candidate))
-                                    return true;
-                                for (const auto &entry : m_currentFunction->variableNames)
-                                    if (entry.second == candidate)
-                                        return true;
-                                if (m_currentFunction->ssaOverrides.Holds(candidate))
-                                    return true;
-                                for (const auto &entry : m_currentFunction->globalRegNames)
-                                    if (entry.second == candidate)
-                                        return true;
-                                for (const auto &entry : m_currentFunction->upvalueNames)
-                                    if (entry.second == candidate)
-                                        return true;
-                                for (const auto &debugLocal : m_currentFunction->lpLiftedFunction->lpDeserialized->locvars)
-                                    if (debugLocal.varname == candidate)
-                                        return true;
-                                return false;
-                            };
-                            std::string tableName;
-                            for (int candidate = 1000; tableName.empty(); ++candidate) {
-                                const std::string attempt = std::format("v{}", candidate);
-                                if (!occupied(attempt))
-                                    tableName = attempt;
-                            }
-                            call->arguments.front() = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(tableName));
-                            stmts.push_back(
-                                Fission::MakeShared<VariableDeclarationNode>(
-                                    Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(tableName)), table
-                                )
-                            );
-                        };
-
                         if (allFromSameCall) {
                             // e.g. for k,v in pairs(t) do; the call returns 3 values
                             forNode->generator = LiftCall(*genDef, genDef->instructionIndex, true);
                             // the ipairs bit stops a safe environment's table walk at the array part; the compiler sets it only after FORGPREP_INEXT
                             if (block.lpTail->operation == LiftedOperation::FORGPREP_NEXT && (static_cast<uint32_t>(latchTail->operands[2].value.imm.n) & 0x80000000u))
                                 throw Fission::DecompilerError("malformed bytecode: FORGLOOP ipairs bit on a FORGPREP_NEXT loop");
-                            hoistGeneratorTable(forNode->generator);
                             forNode->state = nullptr;
                             forNode->index = nullptr;
                         } else {
                             op.value.reg = baseReg;
                             op.ssaVersion = genVer;
                             forNode->generator = LiftExpression(op, false);
-                            hoistGeneratorTable(forNode->generator);
                             const auto *generatorDef = m_currentFunction->GetDefinition(op);
                             const bool globalGenerator =
                                 generatorDef && (generatorDef->operation == LiftedOperation::GETIMPORT || generatorDef->operation == LiftedOperation::GETGLOBAL);
@@ -6601,9 +6547,7 @@ std::vector<std::shared_ptr<Expression>> ASTLifter::FoldMultiAssignment(
         }))
         return {};
 
-    const auto declared = [&](const LiftedInstruction *move) {
-        return m_definedRegisters.contains(move->operands[0].value.reg) && !DeclaresLocal(*move, move->operands[0]);
-    };
+    const auto declared = [&](const LiftedInstruction *move) { return ClassifyRegisterWrite(*move).defined && !DeclaresLocal(*move, move->operands[0]); };
     declares = std::ranges::all_of(assigns, [&](const LiftedInstruction *assign) { return assign->operation == LiftedOperation::MOVE && !declared(assign); });
     std::vector<std::shared_ptr<Expression>> targets;
     for (const auto *assign : assigns) {
@@ -6826,6 +6770,11 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
         if (const auto compound = m_compoundAssignments.find(&inst); compound != m_compoundAssignments.end()) {
             const auto &op = *compound->second.operation;
             auto target = LiftStoreTarget(inst);
+            if (op.operation == LiftedOperation::CONCAT) {
+                const auto joined = LiftExpression(inst.operands[0]);
+                statements.push_back(Fission::MakeShared<CompoundBinaryExpressionNode>("..", target, NodeAs<BinaryExpressionNode>(joined)->right));
+                continue;
+            }
             auto rhs = HasConstantRightOperand(op.operation) ? ConstantLiteral(op.operands[2].value.imm.k) : LiftExpression(op.operands[2]);
             statements.push_back(Fission::MakeShared<CompoundBinaryExpressionNode>(BinaryOperatorSymbol(op.operation), target, rhs));
             continue;
@@ -7174,11 +7123,13 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             for (size_t r = 0; !folded && !keptUnread && r < defs.size(); ++r)
                 NodeAs<IdentifierExpressionNode>(lhs[r])->identifier->bTemporary = IsTemporary(defs[r]);
 
-            // a result landing in a register whose older named values all sit in closed sibling scopes is a new local
+            // results landing in registers whose older named values all sit in closed sibling scopes are new locals
             const auto *deserializedProto = m_currentFunction->lpLiftedFunction->lpDeserialized;
-            const bool freshResult = !folded && !keptUnread && defs.size() == 1 && deserializedProto->locvars.empty() &&
-                                     defs.front().regIndex >= deserializedProto->numparams && m_definedRegisters.contains(defs.front().regIndex) &&
-                                     BlockOf(&inst) >= 0 && !OlderLocalEncloses(defs.front(), BlockOf(&inst));
+            const auto holdsValue = [&](const SSARef &ref) { return m_definedRegisters.contains(ref.regIndex); };
+            const bool freshResult = !folded && !keptUnread && deserializedProto->locvars.empty() && BlockOf(&inst) >= 0 &&
+                                     std::ranges::any_of(defs, holdsValue) && std::ranges::all_of(defs, [&](const SSARef &ref) {
+                                         return ref.regIndex >= deserializedProto->numparams && (!holdsValue(ref) || !OlderLocalEncloses(ref, BlockOf(&inst)));
+                                     });
             std::vector<std::shared_ptr<Expression>> retTypes;
             if (!folded)
                 for (size_t r = 0; r < defs.size(); ++r)

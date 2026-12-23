@@ -25,11 +25,6 @@
 #include <span>
 #include <unordered_map>
 
-static bool IsFastCall(LiftedOperation operation) {
-    return operation == LiftedOperation::FASTCALL || operation == LiftedOperation::FASTCALL1 || operation == LiftedOperation::FASTCALL2 ||
-           operation == LiftedOperation::FASTCALL2K || operation == LiftedOperation::FASTCALL3;
-}
-
 static std::optional<int32_t> SourceLine(const DeserializedFunction &function, int32_t pc) {
     if (function.lineinfo.empty() || pc < 0 || static_cast<size_t>(pc) >= function.instructions.size())
         return std::nullopt;
@@ -354,7 +349,8 @@ void MarkInlinedCallees(LiftedFunction &root, const InlineSourceMap &map) {
 }
 
 // An inlined body returns by jumping to its end. Where the caller's own jump stands there, the compiler sent those returns straight on
-// to where that one goes; pointed back at it, every way out of the body ends in one place again.
+// to where that one goes; pointed back at it, every way out of the body ends in one place again. A jump to the function's return was
+// made a return itself, and those returns go to the one it was.
 static void RejoinBodyExits(LiftedFunction &function) {
     auto &code = function.instructions;
     const auto size = static_cast<int32_t>((std::min)(code.size(), function.inlineOrigin.size()));
@@ -372,16 +368,24 @@ static void RejoinBodyExits(LiftedFunction &function) {
                !(code[last].operation == LiftedOperation::JUMP && entry[last + 1] < first))
             ++last;
         int32_t leave = last;
-        if (code[leave].operation != LiftedOperation::JUMP)
+        const auto leaves = [&](int32_t at) { return code[at].operation == LiftedOperation::JUMP || code[at].operation == LiftedOperation::RETURN; };
+        if (!leaves(leave))
             for (++leave; leave < size && code[leave].operation == LiftedOperation::NOP;)
                 ++leave;
-        if (leave >= size || code[leave].operation != LiftedOperation::JUMP)
+        if (leave >= size || !leaves(leave))
             continue;
-        const int32_t onward = Fission::JumpTargetOf(code[leave], leave);
-        if (onward > leave)
-            for (int32_t at = first; at < leave; ++at)
-                if (code[at].operation != LiftedOperation::FORNPREP && JumpTarget(code[at]) == onward)
-                    Fission::PointJumpAt(code[at], at, leave);
+        const auto &way = code[leave];
+        const auto onward = [&](int32_t target) {
+            if (way.operation == LiftedOperation::JUMP)
+                return target > leave && target == Fission::JumpTargetOf(way, leave);
+            while (target < size && code[target].operation == LiftedOperation::NOP)
+                ++target;
+            return target > leave && target < size && code[target].operation == LiftedOperation::RETURN &&
+                   code[target].operands[0].value.reg == way.operands[0].value.reg && code[target].operands[1].value.imm.n == way.operands[1].value.imm.n;
+        };
+        for (int32_t at = first; at < leave; ++at)
+            if (const auto target = JumpTarget(code[at]); target && *target >= 0 && code[at].operation != LiftedOperation::FORNPREP && onward(*target))
+                Fission::PointJumpAt(code[at], at, leave);
     }
 }
 
@@ -1192,6 +1196,18 @@ static bool Works(const LiftedInstruction &instruction) {
            operation != LiftedOperation::JUMP && operation != LiftedOperation::RETURN && operation != LiftedOperation::GETUPVAL;
 }
 
+// Whether some work of `callee` is bound to show in every inlined body of it, and none of it does in `code`.
+static bool HoldsNoBodyOf(const LiftedFunction &callee, std::span<const LiftedInstruction> code) {
+    const auto &body = callee.instructions;
+    // a builtin's call can fold away, and an arm can be dropped
+    if (std::ranges::any_of(body, [](const LiftedInstruction &instruction) { return IsFastCall(instruction.operation) || JumpTarget(instruction); }))
+        return false;
+    return std::ranges::any_of(body, [&](const LiftedInstruction &instruction) {
+        return Works(instruction) && !Evaluates(instruction.operation) &&
+               std::ranges::none_of(code, [&](const LiftedInstruction &other) { return InlinesAs(instruction.operation, other.operation); });
+    });
+}
+
 // the first end at or past `minimum` and the largest end within `limit` closing [lo, end]: entered only at lo, left only to end + 1,
 // with no return inside
 static std::pair<int32_t, int32_t>
@@ -1867,6 +1883,8 @@ class InlinedCallProof {
         // the point where paths met that named it, and whether what it means depends on such a point
         int32_t owner = -1;
         bool moves = false;
+        // the value a variable of the region's function had until outside code could store this one
+        int32_t before = kUnknown;
         // of a literal; monostate is nil
         std::variant<std::monostate, bool, FoldValue, std::string> value{};
     };
@@ -2113,6 +2131,15 @@ class InlinedCallProof {
         return a != kUnknown && a == b;
     }
 
+    // Whether the region works on what the callee does. A caller's local is read in its register where the callee loaded its upvalue
+    // earlier, so with `x.k = f()` the inlined body finds what `f` left in `x`; the lines tell it is the callee's all the same.
+    bool Stands(const Pair &pair, int32_t called, int32_t inlined) {
+        for (int32_t value = Resolve(pair, inlined); value != kUnknown; value = m_terms[value].before)
+            if (value == Resolve(pair, called))
+                return true;
+        return false;
+    }
+
     Pair Start(std::span<const InlineArgument> arguments) {
         Pair pair;
         const auto &constants = m_code[kRegion]->lpDeserialized->constants;
@@ -2158,6 +2185,8 @@ class InlinedCallProof {
         for (auto &cell : pair.cells)
             if (cell.shared) {
                 const int32_t value = Fresh();
+                if (m_map.hasLineInfo && cell.at[kRegion].kind == Place::Kind::Register)
+                    m_terms[value].before = Resolve(pair, ValueOf(pair, cell, kRegion));
                 Store(pair, cell, kCallee, value);
                 Store(pair, cell, kRegion, value);
             }
@@ -2818,13 +2847,13 @@ class InlinedCallProof {
         if (called.kind == Stop::Kind::End)
             return true;
         if (called.kind == Stop::Kind::Test)
-            return Same(pair, called.a, inlined.a) && (Pure(called) || Same(pair, called.b, inlined.b));
+            return Stands(pair, called.a, inlined.a) && (Pure(called) || Stands(pair, called.b, inlined.b));
         if (called.operation == LiftedOperation::NEWCLOSURE)
             return Opened(pair, called, inlined).has_value();
         if (called.operation == LiftedOperation::DUPTABLE)
             return Presets(called, inlined).has_value();
-        const auto read = Operands(pair, kCallee, called);
-        return read && read == Operands(pair, kRegion, inlined);
+        const auto read = Operands(pair, kCallee, called), found = Operands(pair, kRegion, inlined);
+        return read && found && std::ranges::equal(*read, *found, [&](int32_t left, int32_t right) { return Stands(pair, left, right); });
     }
 
     std::optional<Captured> CapturedBy(const Pair &pair, int32_t side, const Stop &stop, int32_t upvalue) const {
@@ -3219,8 +3248,8 @@ static std::optional<InlineArgument> ArgumentFrom(const InlinedRegion &region, c
     }
     case LiftedOperandType::ImmediateConstant:
         if (operand.value.imm.k >= 0 && static_cast<size_t>(operand.value.imm.k) < constants.size())
-            if (const auto key = ConstantKey(constants[operand.value.imm.k]))
-                return InlineArgument{*key, operand};
+            if (const auto &constant = constants[operand.value.imm.k]; const auto key = ConstantKey(constant))
+                return constant.kType == LUA_TNIL ? ArgumentOf(constant, constants) : InlineArgument{*key, operand};
         return std::nullopt;
     case LiftedOperandType::ImmediateInteger:
         return InlineArgument{std::format("n{}", static_cast<double>(operand.value.imm.n)), operand};
@@ -3557,6 +3586,78 @@ static bool SolveFolded(const InlinedRegion &region, int32_t base, int32_t count
 }
 
 // The call that does all the region does when given `bound`, or none unless that is proven.
+// Whether `reg`, read by `reader` alone from here on, is a temporary: a slot of what `reader` puts together, or free again after it.
+static bool GivenUpTo(const std::vector<LiftedInstruction> &instructions, const LiftedInstruction &reader, int32_t reg) {
+    if (const auto range = SSABuilder::GetImplicitReads(reader); range && reg >= range->first && (range->open || reg < range->first + range->count))
+        return true;
+    // the first statement from `pc` on takes it, after what it evaluates above it for that
+    const auto taken = [&](size_t pc) {
+        for (bool above = false; pc < instructions.size(); ++pc) {
+            const auto &instruction = instructions[pc];
+            const auto written = Writes(instruction);
+            if (written.test(static_cast<size_t>(reg)))
+                return true;
+            if (instruction.operation == LiftedOperation::RETURN || JumpsAlways(instruction.operation) ||
+                (above && written.none() && !IsFastCall(instruction.operation) && instruction.operation != LiftedOperation::NOP))
+                return false;
+            above = above || (written >> static_cast<size_t>(reg)).any();
+        }
+        return false;
+    };
+    const auto target = JumpTarget(reader);
+    return taken(static_cast<size_t>(reader.instructionIndex)) || (target && *target > reader.instructionIndex && taken(static_cast<size_t>(*target)));
+}
+
+// For a callee that always returns one parameter as it came, the compiler evaluates the argument right where the result goes and copies
+// nothing: the register of such an argument, when a value after the region is made of what it holds.
+static std::optional<int32_t> ReturnedArgument(const InlinedRegion &region, const std::vector<std::optional<InlineArgument>> &bound) {
+    const auto &function = *region.analyzed.lpLiftedFunction;
+    std::optional<int32_t> parameter;
+    for (const auto *instruction : region.calleeBody) {
+        if (instruction->operation != LiftedOperation::RETURN)
+            continue;
+        const int32_t reg = instruction->operands[0].value.reg;
+        if (instruction->operands.size() < 2 || instruction->operands[1].value.imm.n != 2 || (parameter && *parameter != reg))
+            return std::nullopt;
+        parameter = reg;
+    }
+    if (!parameter || static_cast<size_t>(*parameter) >= bound.size() || !bound[static_cast<size_t>(*parameter)] ||
+        std::ranges::any_of(region.calleeBody, [&](const auto *instruction) { return Writes(*instruction).test(static_cast<size_t>(*parameter)); }))
+        return std::nullopt;
+    const auto &argument = *bound[static_cast<size_t>(*parameter)];
+    if (argument.operand.type != LiftedOperandType::Register)
+        return std::nullopt;
+    const int32_t reg = argument.operand.value.reg;
+    // a recorded local that outlives the region was there before the call
+    if (std::ranges::any_of(function.lpDeserialized->locvars, [&](const auto &local) {
+            return local.reg == reg && local.startpc <= region.lo && local.endpc > region.hi + 1;
+        }))
+        return std::nullopt;
+    for (int32_t pc = region.lo - 1; pc >= 0; --pc) {
+        const auto &instruction = function.instructions[static_cast<size_t>(pc)];
+        const auto written = Writes(instruction);
+        if (written.test(static_cast<size_t>(reg))) {
+            const auto made = region.cache.definitions.find(&instruction);
+            if (made == region.cache.definitions.end() || instruction.operation == LiftedOperation::NEWCLOSURE ||
+                instruction.operation == LiftedOperation::DUPCLOSURE)
+                return std::nullopt;
+            const auto value = std::ranges::find(made->second, reg, &SSARef::regIndex);
+            const auto users = value == made->second.end() ? region.analyzed.users.end() : region.analyzed.users.find(*value);
+            if (users == region.analyzed.users.end() || argument.key != std::format("r{}.{}", value->regIndex, value->version))
+                return std::nullopt;
+            const LiftedInstruction *reader = nullptr;
+            for (const auto *user : users->second)
+                if (!region.inBody.contains(user) && !IsFastCall(user->operation) && std::exchange(reader, user))
+                    return std::nullopt;
+            return reader && reader->instructionIndex > region.hi && GivenUpTo(function.instructions, *reader, reg) ? std::optional{reg} : std::nullopt;
+        }
+        if (JumpTarget(instruction) || (written << (255 - static_cast<size_t>(reg))).any() ||
+            (written.none() && instruction.operation != LiftedOperation::NOP && !IsFastCall(instruction.operation)))
+            return std::nullopt;
+    }
+    return std::nullopt;
+}
+
 static std::optional<Recovery> ProveCall(const InlinedRegion &region, const std::vector<std::optional<InlineArgument>> &bound) {
     const auto &analyzed = region.analyzed;
     const auto &chain = region.chain;
@@ -3880,6 +3981,14 @@ static std::optional<Recovery> ProveCall(const InlinedRegion &region, const std:
                 code.push_back(LiftedInstruction{LiftedOperation::MOVE, -1, {Register(base + slot), Register(frame + slot)}});
         return recovery;
     };
+    if (const auto kept = results.none() ? ReturnedArgument(region, bound) : std::nullopt) {
+        results.set(static_cast<size_t>(*kept));
+        first = last = *kept;
+        if (auto recovery = attempt(first))
+            return recovery;
+        results.reset();
+        first = 0, last = -1;
+    }
     if (auto recovery = attempt(lowest))
         return recovery;
     return lowest != first ? attempt(first) : std::nullopt;
@@ -4072,11 +4181,14 @@ static std::optional<Recovery> RecoverRegion(
         const auto bodyOperation = BaseOperation(body[b]->operation);
         // `if c then return end` inlined with its result unused is one test jumping out of the body: `if not c then <exit>`
         const auto guardReturn = [&] {
-            if (NegatedTest(calleeOperation) != bodyOperation || a + 1 >= m || calleeBody[a + 1]->operation != LiftedOperation::RETURN ||
+            size_t exit = a + 1;
+            while (exit < m && (calleeBody[exit]->operation == LiftedOperation::LOAD || calleeBody[exit]->operation == LiftedOperation::MOVE))
+                ++exit;
+            if (NegatedTest(calleeOperation) != bodyOperation || exit >= m || calleeBody[exit]->operation != LiftedOperation::RETURN ||
                 JumpTarget(*body[b]) != hi + 1)
                 return false;
             const auto target = JumpTarget(*calleeBody[a]);
-            return target && *target > calleeBody[a + 1]->instructionIndex && (a + 2 >= m || *target <= calleeBody[a + 2]->instructionIndex);
+            return target && *target > calleeBody[exit]->instructionIndex && (exit + 1 >= m || *target <= calleeBody[exit + 1]->instructionIndex);
         };
         if (!(InlinesAs(calleeOperation, bodyOperation) || guardReturn()) || AlignedOperands(*calleeBody[a]) != AlignedOperands(*body[b]))
             return false;
@@ -4366,6 +4478,65 @@ static std::optional<Recovery> RecoverRegion(
         for (const auto &piece : text.pieces)
             if (piece.parameter >= 0)
                 spelled.insert(piece.copy);
+    // the value the region's table template holds in place of a store of the callee's
+    const auto templateValue = [&](size_t a) -> std::optional<LiftedOperand> {
+        const auto &store = *calleeBody[a];
+        if (matchOf[a] >= 0 || store.operation != LiftedOperation::SETTABLEKS || store.operands.size() < 3 ||
+            store.operands[2].type != LiftedOperandType::ImmediateConstant)
+            return std::nullopt;
+        size_t table = a;
+        while (table-- > 0 &&
+               !(calleeBody[table]->operation == LiftedOperation::DUPTABLE && calleeBody[table]->operands[0].value.reg == store.operands[1].value.reg))
+            ;
+        if (table >= a || matchOf[table] < 0)
+            return std::nullopt;
+        const auto templateOf = [](const std::vector<LuauConstant> &constants, const LiftedOperand &operand) -> const LuauTable * {
+            if (operand.type != LiftedOperandType::ImmediateConstant || operand.value.imm.k < 0 || static_cast<size_t>(operand.value.imm.k) >= constants.size())
+                return nullptr;
+            return std::get_if<LuauTable>(&constants[operand.value.imm.k].constantData);
+        };
+        const auto *calleeTemplate = templateOf(callee->constants, calleeBody[table]->operands[1]);
+        const auto *bodyTemplate = templateOf(callerConstants, body[matchOf[table]]->operands[1]);
+        const auto *key = store.operands[2].value.imm.k >= 0 && static_cast<size_t>(store.operands[2].value.imm.k) < callee->constants.size()
+                              ? std::get_if<std::string>(&callee->constants[store.operands[2].value.imm.k].constantData)
+                              : nullptr;
+        if (!calleeTemplate || !bodyTemplate || !key)
+            return std::nullopt;
+        const auto valueOf = [&](const LuauTable &shape) -> int32_t {
+            const auto at = std::ranges::find(shape.keys, *key);
+            const auto index = static_cast<size_t>(at - shape.keys.begin());
+            return at == shape.keys.end() ? -2 : index < shape.valueConstantIndices.size() ? shape.valueConstantIndices[index] : -1;
+        };
+        if (valueOf(*calleeTemplate) != -1 || valueOf(*bodyTemplate) < 0)
+            return std::nullopt;
+        LiftedOperand value{};
+        value.type = LiftedOperandType::ImmediateConstant;
+        value.value.imm.k = valueOf(*bodyTemplate);
+        return value;
+    };
+    // the constant a matched instruction reads, or a table holds, in place of the result of work the inliner folded
+    const auto foldedResult = [&](size_t a) -> std::optional<LiftedOperand> {
+        const int32_t result = calleeBody[a]->operands[0].value.reg;
+        for (size_t c = a + 1; c < m; ++c) {
+            const auto &consumer = *calleeBody[c];
+            for (size_t index = 0; index < consumer.operands.size(); ++index) {
+                if (consumer.operands[index].type != LiftedOperandType::Register || consumer.operands[index].value.reg != result ||
+                    SSABuilder::GetRegisterAccess(consumer, index) != AccessType::Read)
+                    continue;
+                if (matchOf[c] < 0) {
+                    if (auto held = index == 0 ? templateValue(c) : std::nullopt)
+                        return held;
+                    continue;
+                }
+                const auto operand = SourceOperand(*body[matchOf[c]], index);
+                const auto *load = operand.type == LiftedOperandType::Register ? analyzed.GetDefinition(operand) : nullptr;
+                return load && load->operation == LiftedOperation::LOAD && load->operands.size() > 1 ? load->operands[1] : operand;
+            }
+            if (Writes(consumer).test(static_cast<size_t>(result)))
+                break;
+        }
+        return std::nullopt;
+    };
     // equalities the body tests against a constant, with the callee's operands that are parameters as they came: either side may be it
     std::vector<std::pair<const LiftedInstruction *, std::array<int32_t, 2>>> equalities;
     for (size_t a = 0; a < m; ++a) {
@@ -4389,7 +4560,8 @@ static std::optional<Recovery> RecoverRegion(
             // the place a copy is read from tells it from its neighbours, which the alignment cannot
             const auto placed = instruction.operation == LiftedOperation::MOVE && index == 1 ? loadedInstead(a) : std::nullopt;
             if (placed || matchOf[a] < 0) {
-                if (matchOf[a] < 0 && BaseOperation(instruction.operation) != LiftedOperation::JUMPXEQK && FoldedIntoMatched(calleeBody, matchOf, a))
+                if (matchOf[a] < 0 && BaseOperation(instruction.operation) != LiftedOperation::JUMPXEQK &&
+                    (FoldedIntoMatched(calleeBody, matchOf, a) || foldedResult(a)))
                     folded.insert(operand.value.reg);
                 if (placed && !bind(operand.value.reg, *placed))
                     return std::nullopt;
@@ -4464,40 +4636,11 @@ static std::optional<Recovery> RecoverRegion(
     }
     // `{ k = parameter }` with a constant argument: the inliner folded the store into the template's value for `k`
     for (size_t a = 0; a < m; ++a) {
-        const auto &store = *calleeBody[a];
-        if (matchOf[a] >= 0 || store.operation != LiftedOperation::SETTABLEKS || store.operands.size() < 3 ||
-            store.operands[0].type != LiftedOperandType::Register || store.operands[0].value.reg >= parameters || bound[store.operands[0].value.reg] ||
-            store.operands[2].type != LiftedOperandType::ImmediateConstant)
-            continue;
-        size_t table = a;
-        while (table-- > 0 && !(calleeBody[table]->operation == LiftedOperation::DUPTABLE && calleeBody[table]->operands[0].value.reg == store.operands[1].value.reg))
-            ;
-        if (table >= a || matchOf[table] < 0)
-            continue;
-        const auto templateOf = [](const std::vector<LuauConstant> &constants, const LiftedOperand &operand) -> const LuauTable * {
-            if (operand.type != LiftedOperandType::ImmediateConstant || operand.value.imm.k < 0 || static_cast<size_t>(operand.value.imm.k) >= constants.size())
-                return nullptr;
-            return std::get_if<LuauTable>(&constants[operand.value.imm.k].constantData);
-        };
-        const auto *calleeTemplate = templateOf(callee->constants, calleeBody[table]->operands[1]);
-        const auto *bodyTemplate = templateOf(callerConstants, body[matchOf[table]]->operands[1]);
-        const auto *key = store.operands[2].value.imm.k >= 0 && static_cast<size_t>(store.operands[2].value.imm.k) < callee->constants.size()
-                              ? std::get_if<std::string>(&callee->constants[store.operands[2].value.imm.k].constantData)
-                              : nullptr;
-        if (!calleeTemplate || !bodyTemplate || !key)
-            continue;
-        const auto valueOf = [&](const LuauTable &shape) -> int32_t {
-            const auto at = std::ranges::find(shape.keys, *key);
-            const auto index = static_cast<size_t>(at - shape.keys.begin());
-            return at == shape.keys.end() ? -2 : index < shape.valueConstantIndices.size() ? shape.valueConstantIndices[index] : -1;
-        };
-        if (valueOf(*calleeTemplate) != -1 || valueOf(*bodyTemplate) < 0)
-            continue;
-        LiftedOperand value{};
-        value.type = LiftedOperandType::ImmediateConstant;
-        value.value.imm.k = valueOf(*bodyTemplate);
-        if (const auto argument = argumentFrom(value))
-            bind(store.operands[0].value.reg, *argument);
+        const auto &operands = calleeBody[a]->operands;
+        if (const auto value = templateValue(a);
+            value && operands[0].type == LiftedOperandType::Register && operands[0].value.reg < parameters && !bound[operands[0].value.reg])
+            if (const auto argument = argumentFrom(*value))
+                bind(operands[0].value.reg, *argument);
     }
     // a parameter the callee never reads still had its argument evaluated, into a temporary nothing reads
     const auto calleeReads = [&](int32_t parameter) {
@@ -4511,12 +4654,14 @@ static std::optional<Recovery> RecoverRegion(
     };
     // a parameter only passed through (`return count, tag`) is whatever the body leaves in its result slot
     auto &passed = region.passed;
+    const auto returns = std::ranges::count(calleeBody, LiftedOperation::RETURN, &LiftedInstruction::operation);
     for (const auto *instruction : calleeBody)
-        if (instruction->operation == LiftedOperation::RETURN && instruction->operands.size() > 1 && instruction->operands[1].value.imm.n > 2)
+        if (instruction->operation == LiftedOperation::RETURN && instruction->operands.size() > 1 &&
+            instruction->operands[1].value.imm.n > (returns == 1 ? 1 : 2))
             for (int32_t slot = 0; slot < instruction->operands[1].value.imm.n - 1; ++slot)
                 if (const int32_t reg = instruction->operands[0].value.reg + slot; reg < parameters && !bound[reg] && !written.contains(reg))
                     passed.emplace(reg, slot);
-    if (!passed.empty() && std::ranges::count(calleeBody, LiftedOperation::RETURN, &LiftedInstruction::operation) != 1)
+    if (!passed.empty() && returns != 1)
         return std::nullopt;
     // whether a call after the region leaves `reg` below its frame: a local still holds it
     const auto heldPast = [&](int32_t reg) {
@@ -4584,7 +4729,9 @@ static std::optional<Recovery> RecoverRegion(
     };
     int32_t scan = lo - 1;
     for (int32_t parameter = parameters; parameter-- > 0;) {
-        if (bound[parameter] || passed.contains(parameter) || calleeReads(parameter))
+        // one only returned is unread too where the result is
+        const bool returned = passed.contains(parameter);
+        if (bound[parameter] || (!returned && calleeReads(parameter)))
             continue;
         auto evaluated = besideNeighbours(parameter);
         if (!evaluated) {
@@ -4597,7 +4744,7 @@ static std::optional<Recovery> RecoverRegion(
             const auto &[pc, value] = *evaluated;
             bound[parameter] = InlineArgument{std::format("r{}.{}", value.regIndex, value.version), Register(value.regIndex)};
             region.unread.push_back(pc);
-        } else {
+        } else if (!returned) {
             LiftedOperand nil{};
             nil.type = LiftedOperandType::ImmediateNil;
             bound[parameter] = InlineArgument{"nil", nil};
@@ -4617,30 +4764,26 @@ static std::optional<Recovery> RecoverRegion(
             const auto operation = BaseOperation(work.operation);
             if (matchOf[a] >= 0 || work.operands.size() != 3 || work.operands[0].type != LiftedOperandType::Register ||
                 (operation != LiftedOperation::ADD && operation != LiftedOperation::SUB && operation != LiftedOperation::MUL &&
-                 operation != LiftedOperation::DIV))
+                 operation != LiftedOperation::DIV && operation != LiftedOperation::OR))
                 continue;
             const auto reads = [&](size_t index) {
                 return work.operands[index].type == LiftedOperandType::Register && work.operands[index].value.reg == parameter;
             };
             if (!reads(1) && !reads(2))
                 continue;
-            // the constant a matched instruction reads in place of this work's result
-            std::optional<FoldValue> expected;
-            const int32_t result = work.operands[0].value.reg;
-            for (size_t c = a + 1; c < m && !expected; ++c) {
-                const auto &consumer = *calleeBody[c];
-                for (size_t index = 0; index < consumer.operands.size() && !expected && matchOf[c] >= 0; ++index)
-                    if (consumer.operands[index].type == LiftedOperandType::Register && consumer.operands[index].value.reg == result &&
-                        SSABuilder::GetRegisterAccess(consumer, index) == AccessType::Read) {
-                        auto operand = SourceOperand(*body[matchOf[c]], index);
-                        if (operand.type == LiftedOperandType::Register)
-                            if (const auto *load = analyzed.GetDefinition(operand); load && load->operation == LiftedOperation::LOAD && load->operands.size() > 1)
-                                operand = load->operands[1];
-                        expected = FoldLiteral(operand, callerConstants);
-                    }
-                if (Writes(consumer).test(result))
-                    break;
+            const auto held = foldedResult(a);
+            // `parameter or K` is the argument, or K for want of one
+            if (operation == LiftedOperation::OR) {
+                const auto argument = held && reads(1) ? argumentFrom(*held) : std::nullopt;
+                if (argument && argument->operand.type != LiftedOperandType::Register) {
+                    const auto fallback = work.operands[2].type == LiftedOperandType::ImmediateConstant ? OperandKey(work, 2, *callee) : std::nullopt;
+                    if (fallback == argument->key)
+                        offer(parameter, *ArgumentOf(LuauConstant{}, callerConstants), false);
+                    offer(parameter, *argument, false);
+                }
+                continue;
             }
+            const auto expected = held ? FoldLiteral(*held, callerConstants) : std::nullopt;
             const auto side = [&](size_t index) -> std::optional<FoldValue> {
                 if (work.operands[index].type != LiftedOperandType::Register)
                     return FoldLiteral(work.operands[index], callee->constants);
@@ -5521,10 +5664,22 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
             continue;
         }
         // the next neighbour encloses a run's last body (a trailing FASTCALL carries its argument's line), an earlier one only if it calls the callee twice
-        const bool endsRun = std::all_of(function.instructions.begin() + recovery->hi + 1, function.instructions.begin() + hi + 1, [](const auto &after) {
-            const auto operation = after.operation;
-            return operation == LiftedOperation::NOP || IsFastCall(operation);
-        });
+        const bool endsRun =
+            std::all_of(
+                function.instructions.begin() + recovery->hi + 1, function.instructions.begin() + hi + 1,
+                [](const auto &after) {
+                    const auto operation = after.operation;
+                    return operation == LiftedOperation::NOP || IsFastCall(operation);
+                }
+            ) ||
+            [&] {
+                const auto lifted = map.lifted.find(map.sources[origin[pc]].function);
+                return lifted != map.lifted.end() &&
+                       HoldsNoBodyOf(
+                           *lifted->second,
+                           std::span(function.instructions).subspan(static_cast<size_t>(recovery->hi) + 1, static_cast<size_t>(hi - recovery->hi))
+                       );
+            }();
         const auto trailing = [&](int32_t neighbour, bool last) {
             if (neighbour < 0 || neighbour == origin[pc] || !encloses(neighbour, origin[pc]) || !opensWithCall(neighbour))
                 return false;
@@ -5578,6 +5733,7 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
     CommitRecoveries(function, chain, std::move(insertions), map, state, recoveries);
     if (!recoveries.empty()) {
         Splice(function, recoveries);
+        RejoinBodyExits(function);
         ++state.generation;
         state.facts.erase(&function);
         changed = true;

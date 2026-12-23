@@ -356,9 +356,6 @@ struct ASTLifterFunctionState {
     // per loop: first and last instruction index and the earliest exit head
     mutable std::vector<std::optional<std::tuple<int32_t, int32_t, int32_t>>> m_loopSpans;
     mutable const void *m_loopSpansOf = nullptr;
-    // per register, the last generic-for prep over it (-1: none)
-    std::array<int32_t, 256> m_lastGenericPrep{};
-    const void *m_lastGenericPrepOf = nullptr;
     // debug locals per register, in declaration order
     mutable std::array<std::vector<const LuauLocalVar *>, 256> m_localsByReg;
     mutable const void *m_localsByRegOf = nullptr;
@@ -1066,6 +1063,8 @@ class ASTLifter : private ASTLifterFunctionState {
     // whether `object.key` names a builtin of a library alias that no FASTCALL in scope invokes, so the source indexed it with brackets
     bool UnresolvedBuiltinMember(const LiftedInstruction *object, const std::string &key) const;
     bool RegisterHeldAfterUse(int32_t reg, const LiftedInstruction *user, const std::function<bool(const LiftedInstruction *)> &inlined) const;
+    // whether `reader` is a branch ahead of `step`
+    bool DecidesBefore(const LiftedInstruction *reader, const LiftedInstruction &step) const;
     // whether every register above `reg` written after `user` feeds the next write of `reg`: an expression bound for it, not a local holding it
     bool OperandsOfNextWrite(int32_t reg, const LiftedInstruction *user) const;
     // The one instruction reading `ref`, not counting a table's own population stores or a fastcall peeking at its arguments.
@@ -1098,6 +1097,7 @@ class ASTLifter : private ASTLifterFunctionState {
     bool HeldPast(int32_t reg, const LiftedInstruction *user);
     bool FreedByStore(const LiftedInstruction &store, int32_t reg);
     bool FreedByRebuiltCall(const LiftedInstruction &reader, int32_t reg);
+    bool ReplacedByRebuiltCall(const LiftedInstruction &reader, int32_t reg) const;
     bool OutlivesRead(const SSARef &value);
     bool IsTemporary(const SSARef &value);
     boost::unordered_flat_map<SSARef, bool, std::hash<SSARef>> m_frameValues;

@@ -1600,11 +1600,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto basicBlockIdentificationEnd = std::chrono::steady_clock::now();
 
     const auto optimizeGraphStart = std::chrono::steady_clock::now();
-    if (!attempt.plain) {
-        controlFlowAnalyzer.DeferInlineSelects((flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline);
+    const bool recoverInline = (flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline;
+    controlFlowAnalyzer.DeferInlineSelects(recoverInline);
+    if (!attempt.plain)
         controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
-        controlFlowAnalyzer.DeferInlineSelects(false);
-    }
     const auto optimizeGraphEnd = std::chrono::steady_clock::now();
 
     // Dead code after an infinite loop must not contribute back-edges or exits to live loops.
@@ -1627,9 +1626,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Recover inlined call sites before any folding: the recovery matches the expanded body against the
     // line table, which constant propagation is free to rewrite.
     // A call recovered inside another inlined body joins that body's region, which the next round recovers.
-    for (int round = 0; round < settings.inlineRecoveryRounds && (flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline &&
-                        RecoverInlinedCalls(controlFlowAnalyzedFunction, *inlineSources);
-         ++round) {
+    for (int round = 0; round < settings.inlineRecoveryRounds && recoverInline && RecoverInlinedCalls(controlFlowAnalyzedFunction, *inlineSources); ++round) {
         std::ignore = controlFlowAnalyzer.TakeDeferredInlineSelect();
         controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
         controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
@@ -1637,7 +1634,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         controlFlowAnalyzer.IdentifyStructures(controlFlowAnalyzedFunction);
         ssaBuilder.Build(controlFlowAnalyzedFunction);
     }
-    // selects deferred for a recovery that never came fold now
+    controlFlowAnalyzer.DeferInlineSelects(false);
+    // selects and flag tests deferred for a recovery that never came fold now
     if (controlFlowAnalyzer.TakeDeferredInlineSelect()) {
         controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
         controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);

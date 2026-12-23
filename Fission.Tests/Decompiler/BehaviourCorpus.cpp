@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <regex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -346,4 +347,35 @@ TEST_CASE("Function bodies shared by the calls inlined around them stand ahead o
     CHECK(result.decompilationOutput.find("impl_") != std::string::npos);
     CHECK(result.errorMessage.empty());
     CHECK(fuzz::RunLuauTrace(Luau::compile(result.decompilationOutput, options), prelude).trace == fuzz::RunLuauTrace(compiled, prelude).trace);
+}
+
+TEST_CASE("Code beside an inlined body or a call reads back as written", "[Decompiler][Inlining]") {
+    fuzz::EnableLuauFlags();
+    const std::string code = GENERATE(
+        "return a.x == 0 and f() == 5\n", "return (a.x == 0 or f() == 5) and f() ~= 1\n", "return a.x == 0 and not f()\n",
+        "for _, v in pairs({ a = x, b = y }) do\n    check(v)\nend\n", "for _, v in ipairs({ x, y }) do\n    check(v)\nend\n",
+        "local function send(id, state)\n    if not ready[id] then\n        return false\n    end\n    post(id, state)\n    return true\nend\n"
+        "send(a, b or \"state\")\nsend(a, b)\n",
+        "local function plain(id)\n    return not secret(id)\nend\n"
+        "local function text(id)\n    return plain(id) and type(id) == \"string\"\nend\nif text(a) and text(b) then\n    use(a, b)\nend\n",
+        "local function pick(id)\n    local script\n    if id == 1 then\n        script = f(id)\n        if not script then\n            fail(id)\n"
+        "            return\n        end\n    else\n        script = g(id)\n    end\n    run(script, id)\n    note(id)\nend\nreturn pick\n"
+    );
+    Decompiler decompiler;
+    const auto result =
+        decompiler.DecompileTestCode(code, DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline, {2, 2});
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    CHECK(std::regex_replace(result.decompilationOutput, std::regex("\\n+"), "\n") == code);
+}
+
+TEST_CASE("Results of a call in registers a loop freed are new locals", "[Decompiler][Inlining]") {
+    fuzz::EnableLuauFlags();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(
+        "local function pair(x)\nreturn x % 9, (x * 3 + 1) % 9\nend\nwhile c(s) do\nlocal a, b = h(f)\ns = g(a, b, b)\nend\nlocal p, q = pair(s)\nt = q or 4\n",
+        DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline, {2, 1}
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK(std::regex_search(result.decompilationOutput, std::regex(R"(\n(local|const) \w+[^\n]*, \w+[^\n]* = pair\(s\))")));
 }

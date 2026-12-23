@@ -306,6 +306,12 @@ bool ASTLifter::RegisterHeldAfterUse(int32_t reg, const LiftedInstruction *user,
     return above;
 }
 
+bool ASTLifter::DecidesBefore(const LiftedInstruction *reader, const LiftedInstruction &step) const {
+    const auto &blocks = m_currentFunction->basicBlocks;
+    const int32_t block = BlockOf(reader);
+    return reader->instructionIndex < step.instructionIndex && block >= 0 && blocks[block].lpTail == reader && blocks[block].successors.size() == 2;
+}
+
 bool ASTLifter::OperandsOfNextWrite(int32_t reg, const LiftedInstruction *user) const {
     const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
     std::vector<SSARef> above;
@@ -325,7 +331,7 @@ bool ASTLifter::OperandsOfNextWrite(int32_t reg, const LiftedInstruction *user) 
         }
         if (above.empty())
             return false;
-        // each value written above flows, through readers before this write, into it
+        // each value written above flows, through readers before this write, into it, or decides what does
         return std::ranges::all_of(above, [&](const SSARef &def) {
             std::vector<SSARef> pending{def}, seen{def};
             while (!pending.empty() && seen.size() < 256) {
@@ -334,7 +340,7 @@ bool ASTLifter::OperandsOfNextWrite(int32_t reg, const LiftedInstruction *user) 
                 if (users == m_currentFunction->users.end())
                     continue;
                 for (const auto *reader : users->second) {
-                    if (reader == &step)
+                    if (reader == &step || DecidesBefore(reader, step))
                         return true;
                     if (reader->operation != LiftedOperation::PHI && (reader->instructionIndex <= user->instructionIndex || reader->instructionIndex > step.instructionIndex))
                         continue;
@@ -362,10 +368,6 @@ bool ASTLifter::OperandsOfNextWrite(int32_t reg, const LiftedInstruction *user) 
 bool ASTLifter::HeldPast(int32_t reg, const LiftedInstruction *user) {
     const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
     const auto &blocks = m_currentFunction->basicBlocks;
-    const auto chooses = [&](const LiftedInstruction *reader, const LiftedInstruction &step) {
-        const int32_t block = BlockOf(reader);
-        return reader->instructionIndex < step.instructionIndex && block >= 0 && blocks[block].lpTail == reader && blocks[block].successors.size() == 2;
-    };
     std::vector<SSARef> above;
     // the frame a rebuilt call runs in is not the compiler's
     const auto &rebuilt = m_currentFunction->lpLiftedFunction->recoveredCallAt;
@@ -417,7 +419,7 @@ bool ASTLifter::HeldPast(int32_t reg, const LiftedInstruction *user) {
                 if (users == m_currentFunction->users.end())
                     continue;
                 for (const auto *reader : users->second) {
-                    if (reader == &step || chooses(reader, step) || std::ranges::contains(readers, reader))
+                    if (reader == &step || DecidesBefore(reader, step) || std::ranges::contains(readers, reader))
                         return true;
                     if (const auto outputs = m_defsByInstruction.find(reader); outputs != m_defsByInstruction.end())
                         for (const auto &output : outputs->second)
@@ -481,7 +483,18 @@ bool ASTLifter::FreedByRebuiltCall(const LiftedInstruction &reader, int32_t reg)
         return false;
     while (last + 1 < rebuilt.size() && rebuilt[last + 1] == rebuilt[last])
         ++last;
-    return !HeldPast(reg, &function.instructions[last]);
+    return ReplacedByRebuiltCall(reader, reg) || !HeldPast(reg, &function.instructions[last]);
+}
+
+// whether the call, rebuilt from its inlined body, that `reader` passes `reg` to leaves its result there
+bool ASTLifter::ReplacedByRebuiltCall(const LiftedInstruction &reader, int32_t reg) const {
+    const auto &function = *m_currentFunction->lpLiftedFunction;
+    const auto &rebuilt = function.recoveredCallAt;
+    for (auto at = static_cast<size_t>(reader.instructionIndex) + 1; at < rebuilt.size() && rebuilt[at] >= 0 && rebuilt[at] == rebuilt[at - 1]; ++at)
+        if (const auto made = m_defsByInstruction.find(&function.instructions[at]);
+            made != m_defsByInstruction.end() && std::ranges::contains(made->second, reg, &SSARef::regIndex))
+            return true;
+    return false;
 }
 
 // whether `reader` takes `reg` as a slot of its own: a call's frame, a list, a concatenation, a loop header. Such a slot is filled for
@@ -1073,6 +1086,7 @@ static bool LoadsStoreTarget(const LiftedInstruction &load, const LiftedInstruct
 }
 
 // Luau compiles `target op= rhs` as `load R; op R, R, rhs; store R`; the plain `target = target op rhs` loads into another register.
+// `..=` compiles like the plain form, which would evaluate a table or key that is no local twice.
 void ASTLifter::CollectCompoundAssignments() {
     m_compoundAssignments.clear();
     m_compoundInlined.clear();
@@ -1084,12 +1098,13 @@ void ASTLifter::CollectCompoundAssignments() {
         if (store.operands.size() < targetOperands || store.operands[0].type != LiftedOperandType::Register)
             continue;
         const auto *op = m_currentFunction->GetDefinition(store.operands[0]);
-        const char *symbol = op ? BinaryOperatorSymbol(op->operation) : nullptr;
+        const bool joins = op && op->operation == LiftedOperation::CONCAT;
+        const char *symbol = joins ? ".." : op ? BinaryOperatorSymbol(op->operation) : nullptr;
         if (!symbol || std::string_view(symbol) == "and" || std::string_view(symbol) == "or" || op->operands.size() < 3 ||
-            op->operands[1].type != LiftedOperandType::Register || op->operands[1].value.reg != op->operands[0].value.reg)
+            op->operands[1].type != LiftedOperandType::Register || (!joins && op->operands[1].value.reg != op->operands[0].value.reg))
             continue;
         const auto *load = m_currentFunction->GetDefinition(op->operands[1]);
-        if (!load || load->operands[0].value.reg != op->operands[0].value.reg || !LoadsStoreTarget(*load, store))
+        if (!load || load->operands[0].value.reg != op->operands[1].value.reg || !LoadsStoreTarget(*load, store))
             continue;
         const int32_t reg = op->operands[0].value.reg;
         if (!m_currentFunction->IsSingleUse(load->operands[0]) || SoleUser(refOf(load->operands[0])) != op ||
@@ -1115,15 +1130,33 @@ void ASTLifter::CollectCompoundAssignments() {
                 continue;
             temporaries.push_back(definition);
         }
+        // whether all an instruction makes goes into a temporary after it: `t[k(1)]` evaluates `k(1)` past `t`
+        const auto feedsTemporary = [&](const LiftedInstruction &instruction) {
+            const auto made = m_defsByInstruction.find(&instruction);
+            return IsFastCall(instruction.operation) ||
+                   (made != m_defsByInstruction.end() && !made->second.empty() && std::ranges::all_of(made->second, [&](const SSARef &value) {
+                        const auto readers = m_currentFunction->users.find(value);
+                        return readers != m_currentFunction->users.end() && !readers->second.empty() &&
+                               std::ranges::all_of(readers->second, [&](const auto *reader) {
+                                   return reader->operation != LiftedOperation::PHI && reader->instructionIndex > instruction.instructionIndex &&
+                                          reader->instructionIndex < load->instructionIndex;
+                               });
+                    }));
+        };
         const auto contiguous = [&](const LiftedInstruction *temporary) {
             for (auto k = static_cast<size_t>(temporary->instructionIndex) + 1; k < static_cast<size_t>(load->instructionIndex); ++k)
-                if (instructions[k].operation != LiftedOperation::NOP && !std::ranges::contains(temporaries, &instructions[k]))
+                if (instructions[k].operation != LiftedOperation::NOP && !std::ranges::contains(temporaries, &instructions[k]) &&
+                    !feedsTemporary(instructions[k]))
                     return false;
             return true;
         };
         for (const auto *temporary : temporaries)
             if (contiguous(temporary))
                 compound.inlined.push_back(temporary);
+        if (joins && compound.inlined.size() == 2) {
+            m_compoundAssignments.erase(&store);
+            continue;
+        }
         m_compoundInlined.insert(compound.inlined.begin(), compound.inlined.end());
     }
 }
@@ -1144,8 +1177,25 @@ void ASTLifter::KeepOrderedCompoundAssignments() {
             for (auto k = static_cast<size_t>(load->instructionIndex) + 1; ordered && k < static_cast<size_t>(store->instructionIndex); ++k)
                 ordered = &instructions[k] == op || instructions[k].operation == LiftedOperation::NOP || IsFastCall(instructions[k].operation) ||
                           (k < static_cast<size_t>(op->instructionIndex) && RendersAfter(instructions[k], loaded, op));
-            if (ordered)
+            // what runs between the target's temporaries must render inside the later one
+            const auto out = std::find_if(it->second.inlined.begin() + 2, it->second.inlined.end(), [&](const LiftedInstruction *temporary) {
+                for (auto k = static_cast<size_t>(temporary->instructionIndex) + 1; k < static_cast<size_t>(load->instructionIndex); ++k)
+                    if (instructions[k].operation != LiftedOperation::NOP && !IsFastCall(instructions[k].operation) &&
+                        std::none_of(it->second.inlined.begin() + 2, it->second.inlined.end(), [&](const LiftedInstruction *later) {
+                            return later == &instructions[k] ||
+                                   (later->instructionIndex > instructions[k].instructionIndex && InlinedChainInto(instructions[k], later, 64));
+                        }))
+                        return true;
+                return false;
+            });
+            if (ordered && out == it->second.inlined.end())
                 continue;
+            if (ordered && (op->operation != LiftedOperation::CONCAT || it->second.inlined.size() > 3)) {
+                m_compoundInlined.erase(*out);
+                it->second.inlined.erase(out);
+                dropped = true;
+                break;
+            }
             for (const auto *member : it->second.inlined)
                 m_compoundInlined.erase(member);
             m_compoundAssignments.erase(it);
@@ -1166,7 +1216,6 @@ void ASTLifter::KeepOrderedCompoundAssignments() {
     m_tableHolesOf = nullptr;
     m_closesBeforeReturnOf = nullptr;
     m_loopSpansOf = nullptr;
-    m_lastGenericPrepOf = nullptr;
     m_localsByRegOf = nullptr;
     m_phiMergeBlocksOf = nullptr;
     m_phiIndexOf = nullptr;
@@ -1546,11 +1595,11 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         if (const auto *user = SoleUser(ownDef);
             user && user->operation != LiftedOperation::PHI &&
             (user->operation != LiftedOperation::MOVE ||
-             (deserialized->locvars.empty() && ((rebuiltCopy(user) && landsResult(user) && !bindsWrittenParameter(user)) || (!rebuiltCopy(user) && !knownInlined(user))))) &&
-            !user->operands.empty() &&
-            user->operands[0].type == LiftedOperandType::Register &&
-            SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write && user->operands[0].value.reg > inst->operands[0].value.reg &&
-            !RebuiltResultFeedsLowerCall(inst, false)) {
+             (deserialized->locvars.empty() &&
+              (rebuiltCopy(user) ? landsResult(user) && !bindsWrittenParameter(user) && !ReplacedByRebuiltCall(*user, ownDef.regIndex)
+                                 : !knownInlined(user)))) &&
+            !user->operands.empty() && user->operands[0].type == LiftedOperandType::Register && SSABuilder::GetRegisterAccess(*user, 0) == AccessType::Write &&
+            user->operands[0].value.reg > inst->operands[0].value.reg && !RebuiltResultFeedsLowerCall(inst, false)) {
             ExplainKeep(inst, "its consumer writes above its register", user);
             m_heldRegisterDefs.insert(inst);
             return true;
@@ -1918,72 +1967,19 @@ std::optional<bool> ASTLifter::InlinesConstructor(const LiftedInstruction *inst)
                     user->operation == LiftedOperation::SETTABLEKS || user->operation == LiftedOperation::SETTABLEN) &&
                    user->operands.size() > table && user->operands[table].value.reg == defRef.regIndex && user->operands[table].ssaVersion == defRef.version;
         };
-        // A bare constructor that reaches a generic-for generator is read once, at the loop header,
-        // so the inline path re-creates it after the statements built before the loop and renumbers
-        // those locals. Keep the binding at its definition instead.
-        bool genericForGenerator = false;
-        {
-            SSARef current = defRef;
-            for (int step = 0; step < 8 && !genericForGenerator; ++step) {
-                const auto consumers = m_currentFunction->users.find(current);
-                if (consumers == m_currentFunction->users.end())
-                    break;
-                const LiftedInstruction *copy = nullptr;
-                for (const auto *user : consumers->second) {
-                    if (user->operation == LiftedOperation::MOVE) {
-                        copy = user;
-                        continue;
-                    }
-                    if (user->operation != LiftedOperation::CALL && user->operation != LiftedOperation::CALLFB && user->operation != LiftedOperation::NAMECALL)
-                        continue;
-                    if (user->operands.empty() || user->operands[0].type != LiftedOperandType::Register)
-                        continue;
-                    const int32_t callBase = user->operands[0].value.reg;
-                    if (m_lastGenericPrepOf != m_currentFunction) {
-                        m_lastGenericPrep.fill(-1);
-                        for (const auto &candidate : m_currentFunction->lpLiftedFunction->instructions)
-                            if ((candidate.operation == LiftedOperation::FORGPREP || candidate.operation == LiftedOperation::FORGPREP_NEXT ||
-                                 candidate.operation == LiftedOperation::FORGPREP_INEXT) &&
-                                !candidate.operands.empty() && candidate.operands[0].type == LiftedOperandType::Register)
-                                m_lastGenericPrep[candidate.operands[0].value.reg] =
-                                    std::max(m_lastGenericPrep[candidate.operands[0].value.reg], candidate.instructionIndex);
-                        m_lastGenericPrepOf = m_currentFunction;
-                    }
-                    if (callBase >= 0 && callBase < 256 && m_lastGenericPrep[callBase] > user->instructionIndex)
-                        genericForGenerator = true;
-                }
-                if (!copy)
-                    break;
-                const auto outputs = m_defsByInstruction.find(copy);
-                if (outputs == m_defsByInstruction.end() || outputs->second.size() != 1)
-                    break;
-                current = outputs->second.front();
-            }
-        }
-        const bool spreadsVarArgs = users != m_currentFunction->users.end() && std::ranges::any_of(users->second, [&](const LiftedInstruction *user) {
-                                        if (user->operation != LiftedOperation::SETLIST)
-                                            return false;
-                                        return std::ranges::any_of(SetListElements(*user), [&](const LiftedOperand &element) {
-                                            const auto *definition = m_currentFunction->GetDefinition(element);
-                                            return definition && definition->operation == LiftedOperation::GETVARARGS;
-                                        });
-                                    });
-        if (genericForGenerator && users != m_currentFunction->users.end() && !spreadsVarArgs && std::ranges::none_of(users->second, ownStore)) {
-            ExplainKeep(inst, "constructor feeds a generic-for generator");
-            return false;
-        }
         if (users != m_currentFunction->users.end() &&
             std::ranges::any_of(users->second, [&](const LiftedInstruction *user) { return ownStore(user) && user->operation != LiftedOperation::SETLIST; })) {
             boost::unordered_flat_set<const LiftedInstruction *> readers;
             bool readTwice = false;
             for (const auto *user : users->second)
-                if (!ownStore(user) && !IsFastCall(user->operation) && !readers.insert(user).second && user->operation != LiftedOperation::SETLIST)
+                if (!ownStore(user) && !IsFastCall(user->operation) && user->operation != LiftedOperation::FORGLOOP && !readers.insert(user).second &&
+                    user->operation != LiftedOperation::SETLIST)
                     readTwice = true;
             if (readTwice) {
                 ExplainKeep(inst, "constructor is read more than once by its reader");
                 return false;
             }
-            if (readers.size() != 1 || BlockOf(*readers.begin()) != BlockOf(inst)) {
+            if (readers.size() != 1 || (BlockOf(*readers.begin()) != BlockOf(inst) && !OpensGenericFor(**readers.begin()))) {
                 ExplainKeep(inst, "constructor has no single reader in its block");
                 return false;
             }
@@ -2076,7 +2072,9 @@ std::optional<bool> ASTLifter::InlinesConstructor(const LiftedInstruction *inst)
                     user->operands[1].value.reg == inst->operands[0].value.reg)
                     return false;
 
-                if ((user->operation == LiftedOperation::SETLIST && user->operands[0].value.reg == inst->operands[0].value.reg) || IsFastCall(user->operation))
+                // a generic for steps what its prep already took
+                if ((user->operation == LiftedOperation::SETLIST && user->operands[0].value.reg == inst->operands[0].value.reg) ||
+                    IsFastCall(user->operation) || user->operation == LiftedOperation::FORGLOOP)
                     continue;
 
                 // a copy aliases the table under another name, unless it only places a rebuilt call's argument

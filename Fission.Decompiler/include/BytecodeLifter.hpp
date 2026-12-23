@@ -107,6 +107,11 @@ enum class LiftedOperation : uint32_t {
     PHI // phi node on SSA.
 };
 
+inline bool IsFastCall(LiftedOperation op) {
+    return op == LiftedOperation::FASTCALL || op == LiftedOperation::FASTCALL1 || op == LiftedOperation::FASTCALL2 || op == LiftedOperation::FASTCALL2K ||
+           op == LiftedOperation::FASTCALL3;
+}
+
 enum class LiftedOperandType : uint8_t { Register, ImmediateNil, ImmediateInteger, ImmediateBool, ImmediateConstant, ImmediateAux };
 
 struct LiftedOperand {

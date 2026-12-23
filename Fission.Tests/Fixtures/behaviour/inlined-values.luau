@@ -47,6 +47,91 @@ print((pcall(check, nil)))
 f(1, 2, 3, 4)
 f()
 f(nil, "x")
+--@ arms-that-return-early
+local log = {}
+local function note(...)
+    table.insert(log, table.concat({ ... }, ","))
+end
+local files = { a = "one" }
+local function clear(target, wanted)
+    local script
+    if target == "a" then
+        script = files[wanted]
+        if not script then
+            note("no", wanted)
+            return
+        end
+    else
+        script = "other " .. target
+    end
+    local job = function()
+        note(target, script)
+    end
+    note("run")
+    job()
+end
+local function pick(a, b, x)
+    if a then
+        x = b and 1
+        if x then
+            return x
+        end
+    else
+        x = 2
+    end
+    note(tostring(x))
+    note(tostring(x))
+    return nil
+end
+local function deep(a, b, c)
+    local kept = 0
+    if a then
+        kept = 1
+        if b then
+            note("b")
+            if c then
+                return "c"
+            end
+            kept = 2
+        end
+    elseif b then
+        return "b"
+    else
+        kept = 3
+    end
+    note("kept", kept)
+    kept += 1
+    return kept
+end
+local function events(event, state)
+    if event == "load" then
+        local ok, err = pcall(error, state)
+        if not ok and state then
+            note("failed", tostring(err))
+        end
+        if state == 1 then
+            return
+        end
+    elseif event == "end" then
+        local ok, err = pcall(tostring, state)
+        note(tostring(ok), tostring(err))
+    end
+    note("done", event)
+end
+clear("a", "a")
+clear("a", "b")
+clear("z")
+for i = 0, 7 do
+    local a, b, c = i % 2 == 1, i // 2 % 2 == 1, i // 4 == 1
+    note(tostring(pick(a, b)))
+    note(tostring(deep(a, b, c)))
+end
+for _, event in { "load", "end", "x" } do
+    events(event, 1)
+    events(event, 2)
+    events(event)
+end
+print(table.concat(log, ";"))
 --@ calls-inlined-with-constants
 local function expect(actual, expected, what)
     if actual ~= expected then
@@ -114,6 +199,51 @@ end
 print(choose())
 print(choose("known"))
 print(count)
+--@ conditions-that-call
+local log = {}
+local answers = {}
+local at = 0
+local function f(tag)
+    at += 1
+    table.insert(log, tag)
+    return answers[(at - 1) % #answers + 1]
+end
+local function show(value)
+    table.insert(log, tostring(value))
+end
+local function run(a, b, c)
+    local one = a.x == 0 and b.y == 5
+    show(one)
+    local two = a.x == 0 and b.y == 5 and c.z == 6
+    show(two)
+    local three = a.x == 0 and f("3") and c.z == 6
+    show(three)
+    local four = a.x == 0 and f("4") == 5 and f("4b") == 6
+    show(four)
+    local five = a.x == 0 or f("5") == 5
+    show(five)
+    local six = (a.x == 0 or f("6") == 5) and f("6b") == 1
+    show(six)
+    local seven = a.x == 0 and not f("7")
+    show(seven)
+    local eight = a.x == 0 and f("8") ~= 5
+    show(eight)
+    local nine = f("9") and f("9b") ~= 5
+    show(nine)
+    show(if a.x == 0 then true else false)
+    show(if f("10") then true else false)
+    show(if f("11") == 5 then false else true)
+    return a.x == 0 and f("12") ~= 5
+end
+for _, set in { { 5, 6 }, { false, 1, 5 }, { 1 }, { false } } do
+    answers = set
+    for x = 0, 1 do
+        for y = 5, 6 do
+            show(run({ x = x }, { y = y }, { z = 6 }))
+        end
+    end
+end
+print(at, table.concat(log, " "))
 --@ equality-with-constants
 local function same(a, b)
     if a == b then
@@ -137,6 +267,191 @@ local x = same(false, g())
 local y = same(g(), nil)
 print(x, y, same("q", g()))
 end
+--@ flags-tested-by-the-caller
+local held = { b = "zed" }
+local locks = { a = 0, b = 0 }
+local out = {}
+local function check(id, owner)
+    if id == "x" then
+        error("bad", 0)
+    end
+    if held[id] then
+        owner(held[id])
+        return false
+    end
+    return true
+end
+local function try(id)
+    local got = false
+    local owner
+    local ok, message = pcall(function()
+        got = check(id, function(o) owner = o end)
+    end)
+    if not ok then
+        return false, message
+    end
+    if not got then
+        return false, "held by " .. tostring(owner)
+    end
+    return true
+end
+local function beat(locks, now)
+    for _, id in { "a", "b" } do
+        local ok = try(id)
+        if ok then
+            locks[id] = now
+        end
+    end
+end
+local function join(player)
+    local id = player.id
+    local granted, reason = try(id)
+    if not granted then
+        table.insert(out, "in use: " .. tostring(reason))
+        return
+    end
+    locks[id] = 1
+end
+beat(locks, 7)
+join({ id = "a" })
+join({ id = "b" })
+join({ id = "x" })
+print(locks.a, locks.b, table.concat(out, ";"))
+--@ guards-whose-result-is-dropped
+local sent = {}
+local ready = { a = true }
+local function send(id, state)
+    if not ready[id] then
+        return false
+    end
+    table.insert(sent, id .. ":" .. state)
+    return true
+end
+local function show(id, command)
+    send(id, command or "state")
+    table.insert(sent, "shown " .. tostring(command))
+end
+local function both(id, extra)
+    send(id, "one")
+    send(id, extra or "two")
+    return #sent
+end
+show("a")
+show("a", "go")
+show("b", "go")
+print(both("a"), both("b"), both("a", "three"))
+print(table.concat(sent, ","))
+--@ helpers-inside-conditions
+local calls = 0
+local function secret(value)
+    calls += 1
+    return value == "hidden"
+end
+local function Plain(value)
+    return not secret(value)
+end
+local function PlainString(value)
+    return Plain(value) and type(value) == "string" and value ~= ""
+end
+local function use(key, name)
+    print("use", key, name)
+end
+local function Queue(key, name)
+    if not PlainString(key) or not PlainString(name) then
+        return
+    end
+    use(key, name)
+end
+local function One(key, name)
+    if PlainString(key) then
+        use(key, name)
+    end
+    local x = PlainString(name)
+    return x, PlainString(key)
+end
+local function Busy(state)
+    if state.busy and state.busy("p") then
+        return true
+    end
+end
+local function Scan(state, event)
+    if event == "load" then
+        if state.db and not Busy(state) then
+            print("scan", state.name)
+        end
+    elseif event == "end" then
+        print("end", state.name)
+    end
+end
+for _, key in { "k", "", "hidden", 5 } do
+    for _, name in { "n", "", "hidden" } do
+        Queue(key, name)
+        print(One(key, name))
+    end
+end
+for _, event in { "load", "end", "other" } do
+    Scan({ name = 1, db = true }, event)
+    Scan({ name = 2 }, event)
+    Scan({ name = 3, db = true, busy = function() return true end }, event)
+    Scan({ name = 4, db = true, busy = function() return false end }, event)
+end
+print(calls)
+--@ late-reads-of-captured-locals
+local snapshot = { ok = true, count = 0 }
+local clock = 0
+local log = {}
+local function now()
+    clock += 1
+    return clock
+end
+local function publish(tag)
+    snapshot.updated = now()
+    table.insert(log, tag .. snapshot.updated .. tostring(snapshot.error))
+end
+local function change(data)
+    if data then
+        snapshot = data
+    end
+    publish("c")
+end
+local function describe(kind, x)
+    return "<" .. kind .. (x or "") .. ">"
+end
+local function run(argv)
+    local ok = pcall(function()
+        if argv.fail then
+            snapshot.error = argv[1]
+            publish("f")
+            error("x")
+        end
+    end)
+    if not ok then
+        snapshot.error = describe("no")
+        publish("r")
+    end
+end
+local function set(key, value)
+    run({ "set", key, tostring(value), fail = value == nil })
+end
+local function command(cmd)
+    if cmd.action == "refresh" then
+        run({ "status" })
+    elseif cmd.action == "toggle" then
+        run({ "toggle", fail = true })
+    elseif cmd.action == "set" and cmd.key then
+        set(cmd.key, cmd.value)
+    end
+end
+publish("m")
+change({ count = 1 })
+publish("n")
+change()
+for _, cmd in {
+    { action = "refresh" }, { action = "toggle" }, { action = "set" }, { action = "set", key = "k" }, { action = "set", key = "k", value = 1 }, {},
+} do
+    command(cmd)
+end
+print(table.concat(log, ";"), clock, snapshot.count)
 --@ nested-constructors
 local log = {}
 local function note(value)
@@ -217,6 +532,138 @@ for _, p in { {}, { a = 1 }, { b = 2 } } do
     print(table.concat(log, ";"))
     table.clear(log)
 end
+--@ result-is-an-argument
+local trace, calls = {}, 0
+local function check(tag, cond)
+    table.insert(trace, tag .. (if cond then "1" else "0"))
+    return cond
+end
+local function rhs(v)
+    calls += 1
+    print("R" .. calls)
+    return v
+end
+local function flip(tag, value)
+    if tag == "n" then
+        return value
+    end
+    print(tag)
+    return value
+end
+local function f(v, t)
+    if check("z", v == 0) then
+        print(1)
+    end
+    if check("n", v < 0) and check("e", v % 2 == 0) or check("h", v > 5) and not check("m", v % 5 == 0) then
+        print(2)
+    end
+    local x = check("p", v > 5)
+    print(x, check("q", v > 6), check("c", v .. "a"))
+    local y = v > 3
+    check("y", y)
+    print(y, not y)
+    t[v] = 1
+    t[v] += check("r", 5)
+    t.x = check("s", v)
+    v = check("v", v + 1)
+    print(flip("n", v), flip("k", v * 2), flip("w", 5))
+    return check("u", v > 9)
+end
+for v = -2, 11 do
+    print(f(v, {}))
+end
+print(table.concat(trace, ","))
+local buckets = { a = 10, b = "s", c = { d = 4 } }
+local function bucket()
+    calls += 1
+    print("O" .. calls)
+    return buckets
+end
+local function key(k)
+    calls += 1
+    print("K" .. calls)
+    return k
+end
+local function compound(k)
+    bucket()[key("a")] += rhs(5)
+    bucket()[key("a")] *= rhs(2)
+    bucket()[key("b")] ..= rhs("_ok")
+    bucket()[key(k)] ..= rhs("_ok") .. rhs(k) .. calls
+    buckets[key(k)] ..= rhs("x")
+    bucket().c.d -= rhs(1)
+    bucket().c[key("d")] //= rhs(2)
+    bucket().b ..= key("!")
+    rhs(5)
+    rhs(key(k))
+    rhs(bucket().a)
+    buckets.a = rhs(7)
+    return rhs(6)
+end
+print(compound("b"), buckets.a, buckets.b, buckets.c.d)
+--@ results-after-a-loop
+local s, t = 5, 1
+local function pair(x)
+    return x % 9973, (x * 3 + 1) % 9973
+end
+local function f(x)
+    if x > 40 then
+        error("e", 0)
+    end
+    return x * 2
+end
+local function g(ok, a, b)
+    return if ok then a + b else 7
+end
+local passes = 0
+while passes < 6 do
+    passes += 1
+    local ok, fault = pcall(f, s)
+    s = g(ok, fault, fault)
+end
+local p, q = pair(s)
+t = (t * 3 + (q or 4)) % 9973
+print(s, t, p)
+for i = 1, 3 do
+    local a, b = pair(i)
+    s += a * b
+end
+local c, d = pair(s)
+print(d, c)
+c, d = pair(d)
+print(c, d)
+--@ tables-made-for-a-loop
+local x, y, n = 3, 4, 0
+local function check(k, v)
+    n += 1
+    print(k, v, n)
+end
+local function each(t)
+    local i = 0
+    return function()
+        i += 1
+        if t[i] then
+            return i, t[i]
+        end
+        return nil
+    end
+end
+for k, v in { [1] = x, [2] = y } do check(k, v) end
+for k, v in pairs({ a = x }) do check(k, v) end
+for k, v in pairs({ x, y }) do check(k, v) end
+for k, v in ipairs({ x, y }) do check(k, v) end
+for k, v in each({ x, y }) do check(k, v) end
+for k, v in pairs({ select(2, x, y, 9) }) do check(k, v) end
+for k, v in pairs({}) do check(k, v) end
+for k, v in {} do check(k, v) end
+local t = { n, 2 }
+for k, v in pairs(t) do
+    n += v
+end
+local w = { n, 2 }
+for k, v in w do
+    n += k * v
+end
+print(n)
 --@ wrappers-of-open-calls
 local calls = 0
 local function wrap(count)

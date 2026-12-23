@@ -6689,8 +6689,9 @@ static bool ThreadFlagLatches(AnalyzedFunction &func) {
 
 // A conditional branch often materialises its condition into a boolean register that a later block tests:
 // `test -> arm sets flag true/false -> test flag`. Thread known flag values through those test blocks so
-// the surrounding loops and branches see the original condition directly.
-static bool ThreadConstantFlagTests(AnalyzedFunction &func) {
+// the surrounding loops and branches see the original condition directly. With `held`, a flag an inlined body hands
+// its caller stays tested there, and `held` says so.
+static bool ThreadConstantFlagTests(AnalyzedFunction &func, bool *held) {
     auto &code = func.lpLiftedFunction->instructions;
     auto &blocks = func.basicBlocks;
     if (blocks.empty())
@@ -6824,6 +6825,15 @@ static bool ThreadConstantFlagTests(AnalyzedFunction &func) {
     };
 
     const auto cells = SharedCells(func.lpLiftedFunction->instructions);
+    const auto originOf = [&](const LiftedInstruction *instruction) {
+        const auto &origins = func.lpLiftedFunction->inlineOrigin;
+        const auto pc = static_cast<size_t>(pcOf(instruction));
+        return pc < origins.size() ? origins[pc] : -1;
+    };
+    const auto leavesInlinedBody = [&](uint32_t predId, const LiftedInstruction *branch) {
+        const int32_t origin = held && predId < blocks.size() && blocks[predId].lpTail ? originOf(blocks[predId].lpTail) : -1;
+        return origin >= 0 && origin != originOf(branch);
+    };
     for (const auto &test : blocks) {
         if (!test.lpHead || !test.lpTail || test.bType == BlockType::Dead || test.bTerminator != BlockTerminator::Conditional)
             continue;
@@ -6875,6 +6885,10 @@ static bool ThreadConstantFlagTests(AnalyzedFunction &func) {
             const uint32_t destination = *value ? trueBlock : falseBlock;
             if (destination == test.dwBlockId || destination >= blocks.size() || !blocks[destination].lpHead || splitsExit(predId, test, reg, *value))
                 continue;
+            if (leavesInlinedBody(predId, branch)) {
+                *held = true;
+                continue;
+            }
             edit.Begin();
             PointJumpAt(*pred.lpTail, predPc, pcOf(blocks[destination].lpHead));
         }
@@ -6901,6 +6915,10 @@ static bool ThreadConstantFlagTests(AnalyzedFunction &func) {
         const uint32_t destination = *known ? trueBlock : falseBlock;
         if (destination == test.dwBlockId || destination >= blocks.size() || !blocks[destination].lpHead)
             continue;
+        if (std::ranges::any_of(test.predecessors, [&](uint32_t predId) { return leavesInlinedBody(predId, branch); })) {
+            *held = true;
+            continue;
+        }
         edit.Begin();
         branch->operation = LiftedOperation::JUMP;
         branch->operands.assign(1, LiftedOperand{LiftedOperandType::ImmediateInteger, {}});
@@ -8167,7 +8185,7 @@ void ControlFlowAnalyzer::IdentifyStructures(AnalyzedFunction &func) {
     SetDebugFunction(func.lpLiftedFunction);
     const auto threadFlagTests = [&] {
         bool any = false;
-        for (int round = 0; round < 32 && ThreadConstantFlagTests(func); ++round) {
+        for (int round = 0; round < 32 && ThreadConstantFlagTests(func, m_deferInlineSelects ? &m_deferredInlineSelect : nullptr); ++round) {
             any = true;
             func.basicBlocks = PartitionBlocks(func.lpLiftedFunction);
             LinkBasicBlocks(func.basicBlocks);

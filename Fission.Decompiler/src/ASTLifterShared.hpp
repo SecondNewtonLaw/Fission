@@ -81,11 +81,6 @@ inline int32_t AssignedLocal(const LiftedInstruction &inst) {
     return -1;
 }
 
-inline bool IsFastCall(LiftedOperation op) {
-    return op == LiftedOperation::FASTCALL || op == LiftedOperation::FASTCALL1 || op == LiftedOperation::FASTCALL2 || op == LiftedOperation::FASTCALL2K ||
-           op == LiftedOperation::FASTCALL3;
-}
-
 inline std::shared_ptr<VectorNode> LiftVectorConstant(const LuauConstant &constant) {
     const auto &vector = std::get<LuauVectorConstant>(constant.constantData);
     return std::visit([](const auto &components) { return Fission::MakeShared<VectorNode>(components); }, vector.components);
