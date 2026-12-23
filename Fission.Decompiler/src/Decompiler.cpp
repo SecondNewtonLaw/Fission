@@ -1821,7 +1821,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("And-Chain Folder", [&] { AndChainFolder{}.Run(liftedAST.statements); });
     timeRewriter("If-Expression Folder 2", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
     timeRewriter("Write-Only Local Eliminator", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
-    timeRewriter("Bool Store Folder", [&] { BoolStoreFolder{}.Run(liftedAST.statements); });
+    if (deepArms)
+        timeRewriter("Bool Store Folder", [&] { BoolStoreFolder{}.Run(liftedAST.statements); });
     // junk loops and dispatchers go from an obfuscated program whether or not its unrolled loops are wanted back
     const bool allowLoopFolding = deepArms || (flags & DecompilerFlags::RerollLoops) == DecompilerFlags::RerollLoops;
     timeRewriter("Const Literal Folder", [&] { if (allowLoopFolding) ConstLiteralFolder{}.Run(liftedAST.statements); });
@@ -1830,22 +1831,24 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         timeRewriter("Junk Removal", [&] {
             DeadStoreEliminator::RetainUnreadTables(liftedAST.statements);
             DeadStoreEliminator{}.Run(liftedAST.statements);
-            if (KnownLoopCleaner{true, false}.Run(liftedAST.statements))
+            if (KnownLoopCleaner{false}.Run(liftedAST.statements))
                 DeadStoreEliminator{}.Run(liftedAST.statements);
         });
     timeRewriter("Dead Arm Pruner", [&] { DeadArmPruner{deepArms, true}.Run(liftedAST.statements); });
     if (deepArms)
         timeRewriter("Dead Store Eliminator", [&] { DeadStoreEliminator{}.Run(liftedAST.statements); });
+    // ordinary code keeps the loops its author wrote
     bool ranLoops = false;
-    timeRewriter("Known Loop Cleaner", [&] { ranLoops = allowLoopFolding && KnownLoopCleaner{deepArms}.Run(liftedAST.statements); });
+    if (deepArms)
+        timeRewriter("Known Loop Cleaner", [&] { ranLoops = KnownLoopCleaner{}.Run(liftedAST.statements); });
     // a dispatcher run out leaves its states' junk in straight code
-    if (ranLoops && deepArms)
+    if (ranLoops)
         timeRewriter("Junk Removal 2", [&] {
             DeadStoreEliminator{}.Run(liftedAST.statements);
             DeadArmPruner{true, true}.Run(liftedAST.statements);
             DeadStoreEliminator{}.Run(liftedAST.statements);
         });
-    if (allowLoopFolding)
+    if (deepArms)
         timeRewriter("State Machine Reducer", [&] { StateMachineReducer{}.Run(liftedAST.statements); });
     if (controlFlowAnalyzer.Flattened())
         timeRewriter("Exit Flag Folder", [&] { ExitFlagFolder{}.Run(liftedAST.statements); });
@@ -1896,17 +1899,19 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Leading Declaration Sink (late)", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });
     if (deepArms) {
         timeRewriter("Dead Store Eliminator 2", [&] { DeadStoreEliminator{}.Run(liftedAST.statements); });
-        timeRewriter("Known Loop Cleaner 2", [&] { KnownLoopCleaner{true}.Run(liftedAST.statements); });
+        timeRewriter("Known Loop Cleaner 2", [&] { KnownLoopCleaner{}.Run(liftedAST.statements); });
         timeRewriter("Counter Loop Folder", [&] { CounterLoopFolder{}.Run(liftedAST.statements); });
     }
     timeRewriter("Loop Variable Write Folder", [&] { LoopVariableWriteFolder{}.Run(liftedAST.statements); });
     if ((flags & DecompilerFlags::RerollLoops) == DecompilerFlags::RerollLoops)
         timeRewriter("Loop Reroller", [&] { LoopReroller{}.Run(liftedAST.statements); });
-    timeRewriter("Known Loop Cleaner 3", [&] { if (allowLoopFolding) KnownLoopCleaner{deepArms}.Run(liftedAST.statements); });
+    if (deepArms)
+        timeRewriter("Known Loop Cleaner 3", [&] { KnownLoopCleaner{}.Run(liftedAST.statements); });
     timeRewriter("Deep Chain Splitter", [&] { DeepChainSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Long If-Chain Splitter", [&] { LongIfChainSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Long Condition Splitter", [&] { LongConditionSplitter{}.Run(liftedAST.statements); });
-    timeRewriter("Known Loop Cleaner 4", [&] { if (allowLoopFolding) KnownLoopCleaner{deepArms}.Run(liftedAST.statements); });
+    if (deepArms)
+        timeRewriter("Known Loop Cleaner 4", [&] { KnownLoopCleaner{}.Run(liftedAST.statements); });
     timeRewriter("If-Expression To Logical 2", [&] { if (allowLoopFolding) IfExpressionToLogical{}.Run(liftedAST.statements, true); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(

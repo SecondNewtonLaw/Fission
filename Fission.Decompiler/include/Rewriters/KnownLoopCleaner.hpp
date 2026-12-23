@@ -33,8 +33,8 @@
 // Expressions stay as they are and a changed statement is a new node, so one map serves a whole round.
 class KnownLoopCleaner : Fission::KnownValues {
   public:
-    // `flattened`: a loop that ever switches on a variable is an obfuscator's; without `reshapes` a loop goes or stays as it is
-    explicit KnownLoopCleaner(const bool flattened = false, const bool reshapes = true) : m_flattened(flattened), m_reshapes(reshapes) {}
+    // for an obfuscated program, whose loops switching on a variable are the obfuscator's; without `reshapes` a loop goes or stays as it is
+    explicit KnownLoopCleaner(const bool reshapes = true) : m_reshapes(reshapes) {}
 
     // whether anything changed
     bool Run(std::vector<std::shared_ptr<Statement>> &statements) {
@@ -66,10 +66,8 @@ class KnownLoopCleaner : Fission::KnownValues {
     using NameSet = boost::unordered_flat_set<std::string>;
     using StatementSet = boost::unordered_flat_set<const Statement *>;
 
-    bool m_flattened, m_reshapes;
+    bool m_reshapes;
     std::optional<Fission::EffectModel> m_model;
-    // a result the loop computes may be written out in a function the source did not name
-    bool m_foldsResults = false;
     // loops keep their shape
     bool m_plain = false;
     std::vector<Frame> m_path;
@@ -101,7 +99,6 @@ class KnownLoopCleaner : Fission::KnownValues {
             Body &body = function ? function->lpFunctionBody->body : root;
             m_function = index;
             m_model.emplace(*m_map, index);
-            m_foldsResults = function && (function->functionName.empty() || function->bAnonymousInSource || function->bAnonymousInline);
             m_path.clear();
             State state;
             Body out;
@@ -595,7 +592,8 @@ class KnownLoopCleaner : Fission::KnownValues {
             const auto &name = static_cast<const IdentifierExpressionNode *>(occurrence->node)->identifier;
             results.push_back(Fission::MakeShared<AssignmentStatementNode>(Fission::MakeShared<IdentifierExpressionNode>(name), value));
         }
-        if (computes && !dropped && !m_foldsResults)
+        // a loop all of whose results are read is the program's own
+        if (computes && !dropped)
             return false;
         state = std::move(after);
         out.insert(out.end(), std::make_move_iterator(results.begin()), std::make_move_iterator(results.end()));
@@ -761,9 +759,6 @@ class KnownLoopCleaner : Fission::KnownValues {
             turns = turns || !IsNoop((*exit.rest)[index]);
         if (turns && Controls(body, 0, exit.at) > exit.controls)
             return false;
-        // written out twice, the code before the test reads worse than the `break` it was
-        if (turns && !m_flattened && std::any_of(body.begin(), body.begin() + static_cast<std::ptrdiff_t>(exit.at), [](const Stmt &at) { return !IsNoop(at); }))
-            return false;
         const auto carried = Carried(body, exit.at, *before, turns ? Span{before->end, span.end} : *arm);
         if (!carried)
             return false;
@@ -853,7 +848,7 @@ class KnownLoopCleaner : Fission::KnownValues {
         size_t at = 0;
         while (at < body.size() && (IsNoop(body[at]) || IsStep(body[at])))
             ++at;
-        const auto *branch = m_flattened && at != 0 && at < body.size() ? NodeAs<IfStatementNode>(body[at]) : nullptr;
+        const auto *branch = at != 0 && at < body.size() ? NodeAs<IfStatementNode>(body[at]) : nullptr;
         if (!branch || !branch->thenBranch || branch->elseBranch)
             return false;
         const Body &arm = branch->thenBranch->body;
@@ -938,7 +933,7 @@ class KnownLoopCleaner : Fission::KnownValues {
     bool TakeOutInner(const WhileStatementNode &loop, const Span &span, State &state, Body &out) {
         const Body &body = loop.body->body;
         const size_t at = static_cast<size_t>(std::ranges::find_if(body, [](const Stmt &statement) { return !IsNoop(statement); }) - body.begin());
-        const auto *branch = m_flattened && at < body.size() ? NodeAs<IfStatementNode>(body[at]) : nullptr;
+        const auto *branch = at < body.size() ? NodeAs<IfStatementNode>(body[at]) : nullptr;
         if (!branch || !branch->thenBranch || branch->elseBranch || LastIndex(body) == at || HasOwnJump(body, at, body.size()) ||
             Leaves(branch->thenBranch->body))
             return false;
@@ -1037,13 +1032,12 @@ class KnownLoopCleaner : Fission::KnownValues {
     // A loop that switches on a variable is the run of passes from where it starts, if each knows the next and that is simpler.
     bool Unroll(const Stmt &statement, const WhileStatementNode &loop, const Span &span, State &state, Body &out) {
         const Body &body = loop.body->body;
-        const bool endless = IsTrue(loop.condition) || m_map->Of(loop.condition) != Map::kNone;
-        const auto enters = endless || m_flattened ? Evaluate(loop.condition, state) : std::nullopt;
+        const auto enters = Evaluate(loop.condition, state);
         if (!enters || !Truthy(*enters) || !DecidesFirst(body, state))
             return false;
         TestCounts counts;
         CountTests(body, counts);
-        if (std::ranges::none_of(counts, [&](const auto &entry) { return entry.second >= 2 || m_flattened; }))
+        if (counts.empty())
             return false;
 
         const bool plain = std::exchange(m_plain, true);

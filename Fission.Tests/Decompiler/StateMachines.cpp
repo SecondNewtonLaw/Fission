@@ -15,7 +15,7 @@ static std::string DecompiledAlike(const std::string &source) {
     const Luau::CompileOptions options{1, 0};
     Decompiler decompiler;
     auto result = decompiler.DecompileTestCode(
-        source, DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops, options
+        source, DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops | DecompilerFlags::OptimizeIR, options
     );
     INFO(result.decompilationOutput);
     REQUIRE(result.resultCode == DecompileResult::Success);
@@ -198,7 +198,7 @@ print(check(9, 1))
 )LUA");
     INFO(output);
     CHECK(output.find("for i") == std::string::npos);
-    CHECK(output.find("for v") == std::string::npos);
+    CHECK(output.find("{") == std::string::npos);
 }
 
 TEST_CASE("Loops writing to a table under another name stay", "[Decompiler][StateMachine]") {

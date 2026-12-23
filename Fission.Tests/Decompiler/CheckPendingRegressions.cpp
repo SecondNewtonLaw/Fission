@@ -3255,7 +3255,7 @@ end)LUA";
     }
 }
 
-TEST_CASE("A diamond storing true or false stores the test itself", "[Decompiler][CheckPending][Semantics]") {
+TEST_CASE("With OptimizeIR, a diamond storing true or false stores the test itself", "[Decompiler][CheckPending][Semantics]") {
     const auto source = R"LUA(local function both(a, b)
     local r
     if a > 0 then
@@ -3277,7 +3277,7 @@ local function notBelow(a, b)
 end
 print(both(1, 1), both(1, -1), both(-1, 1), truthy(nil), truthy(0), notBelow(0 / 0, 1), notBelow(2, 1)))LUA";
     for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 1}}) {
-        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR);
         INFO(output);
         CHECK(output.find("if ") == std::string::npos);
         CHECK(lifting_semantics_test::Contains(output, "not not "));
@@ -7406,7 +7406,7 @@ print(all(true, true), all(true, false), all(false, true), veto(true, false), ve
     CheckTraceWith(source, optimization, 1);
 }
 
-TEST_CASE("A boolean field store on a parameter folds into the test, read at the store as before", "[Decompiler][CheckPending][Conditions]") {
+TEST_CASE("With OptimizeIR, a boolean field store on a parameter folds into the test, read at the store as before", "[Decompiler][CheckPending][Conditions]") {
     const auto source = R"LUA(local function apply(object)
     local first = object
     local swap = setmetatable({}, { __index = function() object = { tag = "new" } return "fast" end })
@@ -7428,7 +7428,7 @@ end
 print(apply({}), plain({ mode = "fast" }, {}).fast, plain({}, { fast = "unset" }).fast)
 )LUA";
     const int optimization = GENERATE(0, 1);
-    const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+    const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR);
     INFO(output);
     CHECK(std::regex_search(output, std::regex(R"(\w+\.fast = \w+\.mode == "fast")")));
     CHECK_FALSE(lifting_semantics_test::Contains(output, "fast = true"));
