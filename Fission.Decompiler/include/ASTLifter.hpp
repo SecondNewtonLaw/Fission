@@ -815,6 +815,8 @@ class ASTLifter : private ASTLifterFunctionState {
     void SetKeepUnreadLocals(bool keep) { m_keepUnreadLocals = keep; }
     void ReleaseRetainedState();
     bool HadShuffledRegisters() const { return m_hadShuffledRegisters; }
+    // whether the chunk shows it was compiled above level 0
+    bool Optimized() const;
 
     struct PinnedRegisterScope {
         ASTLifter *m_lpLifter;

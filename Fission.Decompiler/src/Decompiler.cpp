@@ -1665,7 +1665,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const bool deepArms = settings.deepDeadArms.value_or(controlFlowAnalyzer.Flattened() || (flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR);
     astLifter.SetKeepUnreadLocals(!deepArms);
     auto liftedAST = astLifter.Lift(controlFlowAnalyzedFunction);
-    const bool shuffledAllocator = astLifter.HadShuffledRegisters();
+    const bool shuffledAllocator = astLifter.HadShuffledRegisters(), optimized = astLifter.Optimized();
     if (auto impls = TakeHoistedClosureImpls(); !impls.empty())
         liftedAST.statements.insert(liftedAST.statements.begin(), impls.begin(), impls.end());
     AddDecompilerOptionsToHeader(liftedAST, flags);
@@ -1848,15 +1848,15 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         ExportDeclarationRewriter::Run(liftedAST.statements);
     // Scope blocks run last against final statement lifetimes.
     rewriteStage = "Scoping";
-    timeRewriter("Scope Block Introducer", [&] { ScopeBlockIntroducer{}.Run(liftedAST.statements); });
+    // optimized code reuses a register without a scope ending
+    if (!optimized)
+        timeRewriter("Scope Block Introducer", [&] { ScopeBlockIntroducer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 3", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
     // Hoister 3 promotes loop/branch writes into declarations; fuse those bindings into the
     // expression that consumes them before the block structure is finalized.
     timeRewriter("Local Fusion 3", [&] { LocalFusion{shuffledAllocator}.Run(liftedAST.statements); });
     timeRewriter("Scope Block Flattener", [&] {
-        ScopeBlockFlattener{}.Run(
-            liftedAST.statements, (flags & DecompilerFlags::OmitFissionComments) == static_cast<DecompilerFlags>(0) || !vanillaEnvironment
-        );
+        ScopeBlockFlattener{}.Run(liftedAST.statements, (flags & DecompilerFlags::OmitFissionComments) == static_cast<DecompilerFlags>(0));
     });
     timeRewriter("If-Expression To Logical", [&] { IfExpressionToLogical{}.Run(liftedAST.statements, allowLoopFolding || (vanillaEnvironment && inlineSources->constantOperands)); });
     timeRewriter("Leading Declaration Sink", [&] { LeadingDeclarationSink{}.Run(liftedAST.statements); });

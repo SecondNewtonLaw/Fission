@@ -78,6 +78,9 @@ class ChunkFacts {
     // The compiler ran at level 0: it reads globals one by one, and shares no closure.
     [[nodiscard]] bool Unoptimized() const { return m_plainGlobals && !m_optimized; }
 
+    // The compiler ran above level 0, where a dead local's register goes to the next local.
+    [[nodiscard]] bool Optimized() const { return m_optimized; }
+
     // Whether anything may write the upvalue once it is captured.
     [[nodiscard]] bool UpvalueWritten(const DeserializedFunction *function, int32_t index) const {
         const auto known = m_writtenUpvalues.find(function);

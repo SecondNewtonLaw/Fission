@@ -872,3 +872,197 @@ print(build(5))
 if lib and other then
     print(build(other))
 end
+--@ closures-passed-through-helpers
+local list = {}
+local log = {}
+local queue = {}
+local function run(name, callback, delay)
+    table.insert(queue, function()
+        callback({ code = delay, items = { { name = name }, { name = "b" } } })
+    end)
+end
+local function map(all, pick)
+    local out = {}
+    for _, v in all do
+        table.insert(out, tostring(pick(v)))
+    end
+    return out
+end
+local function load(cb)
+    if #list ~= 0 then
+        cb(list)
+    else
+        run("x", function(r)
+            if r.code ~= 0 then
+                return cb({})
+            end
+            list = r.items
+            return cb(r.items)
+        end, #queue)
+    end
+end
+local function rows(text, cb)
+    load(function(all)
+        cb(map(all, function(v)
+            return v.name == text
+        end))
+    end)
+end
+local function show(text)
+    if text == "" then
+        rows(text, function(all)
+            table.insert(log, `{text}:{table.concat(all, ",")}`)
+        end)
+        return
+    end
+    rows(text, function(all)
+        table.insert(log, text .. #all .. table.concat(all, "+"))
+    end)
+end
+show("x")
+show("")
+for _, job in queue do
+    job()
+end
+show("b")
+show("")
+print(table.concat(log, " "), #queue, #list)
+--@ fallbacks-chosen-in-helpers
+local function num(v, d)
+    return if type(v) == "number" and v == v then v else d
+end
+local function approach(cur, target, rate, dt)
+    local k = 1 - math.exp(-rate * dt)
+    return cur + (target - cur) * k
+end
+local function pick(v, d)
+    local r = if type(v) == "string" then v else d
+    return string.rep(r, 2)
+end
+local function first(a, b, c)
+    return if a then a elseif b then b else c
+end
+local function sign(v, up, down)
+    return if v > 0 then up else down
+end
+local function velocity(a, s, c)
+    local dt = math.clamp(num(s.dt, 1 / 60), 0, 0.25)
+    local mx, mz = num(a.mx, 0), num(a.mz, 0)
+    local m = math.sqrt(mx * mx + mz * mz)
+    if m > 1 then
+        mx, mz, m = mx / m, mz / m, 1
+    end
+    local far = num(s.far, math.huge)
+    local speed = num(c.speed, 70)
+    if far > num(c.above, 60) then
+        speed = num(c.boost, speed)
+    end
+    if a.touch then
+        speed *= num(c.scale, 1)
+    end
+    local tx, tz = mx * speed, mz * speed
+    local up = math.clamp(num(a.up, 0), -1, 1)
+    local ty = up * num(c.climb, 30)
+    if s.blocked and m > 0.1 then
+        tx, tz = tx * 0.15, tz * 0.15
+        ty = math.max(ty, num(c.lift, 24))
+    end
+    local low = num(c.low, 3)
+    if far < low then
+        ty = math.max(ty, math.min(num(c.climb, 30), (low - far) * 6))
+    end
+    local top = num(c.top, 260)
+    if num(s.y, 0) > top then
+        ty = math.min(ty, -2)
+    end
+    local rate = num(c.rate, 2.5)
+    local vx = approach(num(s.vx, 0), tx, rate, dt)
+    local vz = approach(num(s.vz, 0), tz, rate, dt)
+    return vx, vz, approach(num(s.vy, 0), ty, rate * 2, dt)
+end
+print(velocity({ mx = 3, mz = 4 }, {}, {}))
+print(velocity({ mx = 0.5, up = 4, touch = true }, { dt = 1, blocked = true, far = 1, y = 300, vx = 2 }, { scale = 2, boost = 5, rate = 1 }))
+local function choices(i, s)
+    pick(i.name, "none")
+    local q = first(i.x, s.x, 3)
+    local w = sign(s.v, 1, -1)
+    return pick(s.name, "x"), q, first(i.y, 5, 4), w * sign(i.v, 2, s.u)
+end
+print(choices({ name = "n", v = 1 }, { v = 2, u = 7 }))
+print(choices({ x = 1, y = 2, v = -1 }, { name = "m", v = -2, u = 7 }))
+--@ messages-and-angles-folded
+local passed = {}
+local function check(name, condition, detail)
+    assert(condition, `FAILED: {name} ({detail})`)
+    table.insert(passed, name)
+end
+local function truthy(value, label)
+    if not value then
+        error((label or "value") .. " is missing", 0)
+    end
+end
+local function total(...)
+    local sum = 0
+    for _, v in { ... } do
+        sum += v
+    end
+    return sum
+end
+local function at(p, x, y, z, yaw)
+    return total(p.x, total(x, y, z), math.rad(yaw or 0))
+end
+local function prop(kind, parent, place, opts)
+    local out = {}
+    for k, v in opts or {} do
+        table.insert(out, `{k}={v}`)
+    end
+    parent[#parent + 1] = `{kind}@{string.format("%.3f", place)}[{table.concat(out, ",")}]`
+    if #parent > 6 then
+        return nil
+    end
+    return parent
+end
+local A, B = { c = 1 }, { c = 2 }
+local function put(ctx, kind, x, y, z, yaw, opts)
+    return prop(kind, ctx.p, at(ctx.h, x, y, z, yaw), opts)
+end
+local function build(ctx)
+    put(ctx, "counter", -15.6, 1.15, 3, -90, A)
+    put(ctx, "counter", -15.6, 1.15, 11, -45, B)
+    put(ctx, "fridge", -15.4, 1.15, 16.6, -90)
+    put(ctx, "chair", -9, 1.15, 14.6)
+    ctx.q = at(ctx.h, 1, 2, 3, 60)
+end
+local ctx = { p = {}, h = { x = 2 } }
+build(ctx)
+print(table.concat(ctx.p, " "), string.format("%.3f", ctx.q))
+local function run(w)
+    w.n += 1
+    check("first thing", w:Ask(1) == false, "in the open")
+    w.n += 1
+    check("second", w:Ask(2) == true, "zone")
+    check("third", w:Ask(3) == nil, "twice")
+    truthy(w.Main, "Main")
+    truthy(w.Other)
+    check("fourth", w.x, w.y)
+end
+local W = { n = 0 }
+local function try()
+    local ok, why = pcall(run, W)
+    return ok, (string.gsub(tostring(why), "^.-:%d+: ", ""))
+end
+function W.Ask(self, k)
+    if k == 1 then
+        return false
+    elseif k == 2 then
+        return self.n > 1
+    end
+    return nil
+end
+print(try())
+W.Main, W.n = 1, 0
+print(try())
+W.Other, W.y, W.n = 2, "why", 0
+print(try())
+W.x, W.n = true, 0
+print(try(), table.concat(passed, ","))
