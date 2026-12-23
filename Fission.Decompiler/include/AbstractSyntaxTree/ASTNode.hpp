@@ -400,6 +400,8 @@ class VariableDeclarationNode : public Declaration {
     bool bDroppedStore = false;
     // the register the lifter declared it in, and the register its call ran in above the statement's other targets
     int16_t declRegister = -1, listTemp = -1;
+    // where in a table the open end of its list goes: this local packs it, and the next statement moves it there
+    int32_t listTail = 0;
     std::optional<std::shared_ptr<Expression>> type = std::nullopt;
     // `type` was inferred from the value; the bytecode declared none
     bool bInferredType = false;
@@ -480,6 +482,8 @@ class TableLiteralNode : public LiteralNode {
     std::vector<std::shared_ptr<Expression>> expressions;
     // encoded hash size of the NEWTABLE this literal was lifted from; -1 when it came from elsewhere
     int32_t newTableHashSize = -1;
+    // record fields its template names whose stores are not among the entries; a slot left for one holds nil
+    std::set<std::string> unfilled;
     TableLiteralNode() : expressions() {
         this->nodeKind = ASTNodeKind::LiteralValue;
         this->bIsTableLiteral = true;

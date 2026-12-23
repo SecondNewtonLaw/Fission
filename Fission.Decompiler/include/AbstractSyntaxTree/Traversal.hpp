@@ -6,6 +6,8 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 inline std::shared_ptr<Expression> AsExpression(const std::shared_ptr<Statement> &statement) {
@@ -235,6 +237,27 @@ template <typename Visit> void ForEachSubExpression(const std::shared_ptr<Expres
         break;
     }
 }
+
+namespace Fission {
+
+    // whether an entry of a table constructor names its key
+    inline bool IsKeyedEntry(const std::shared_ptr<Expression> &entry) {
+        const auto *field = NodeAs<BinaryExpressionNode>(entry);
+        return field && field->op == "=";
+    }
+
+    // the string a constructor's entry is stored under, if it is one
+    inline std::optional<std::string> FieldName(const std::shared_ptr<Expression> &entry) {
+        if (!IsKeyedEntry(entry))
+            return std::nullopt;
+        const auto &key = static_cast<BinaryExpressionNode *>(entry.get())->left;
+        if (const auto text = AsLiteral<StringLiteralNode>(key))
+            return text->value;
+        const auto *name = entry->nodeKind == ASTNodeKind::BinaryExpression ? NodeAs<IdentifierExpressionNode>(key) : nullptr;
+        return name && name->identifier ? std::optional{name->identifier->name} : std::nullopt;
+    }
+
+} // namespace Fission
 
 inline bool IsLoopStatement(const std::shared_ptr<Statement> &statement) {
     return statement && (statement->nodeKind == ASTNodeKind::WhileStatement || statement->nodeKind == ASTNodeKind::RepeatStatement ||

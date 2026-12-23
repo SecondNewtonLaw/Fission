@@ -7,14 +7,18 @@
 #include "ControlFlowAnalyzer.hpp"
 #include "Decompiler.hpp"
 #include "Deserializer.hpp"
+#include "Rewriters/LocalLimiter.hpp"
+#include "SourceGenerator/Generator.hpp"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/generators/catch_generators_range.hpp>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
 #include <utility>
@@ -135,6 +139,116 @@ TEST_CASE("A condition holds the values its terms are given by calls", "[Decompi
     REQUIRE(result.resultCode == DecompileResult::Success);
     INFO(result.decompilationOutput);
     CHECK(result.decompilationOutput.find(expected + " then") != std::string::npos);
+}
+
+TEST_CASE("A constructor holds its fields and items whatever their values take", "[Decompiler][Tables]") {
+    fuzz::EnableLuauFlags();
+    const std::string constructor = GENERATE(
+        "{ [callback(1)] = 5, callback(2) }", "{ callback(1), if arg1 then callback(2) else false, ... }",
+        "{ [callback(1)] = 5, if arg1 then callback(2) else false, ... }", "{ if arg1 then callback(2) else false, [callback(1)] = 5, ... }",
+        "{ [if arg1 then \"a\" else \"b\"] = callback(5), callback(1), title = callback(6), ... }",
+        "{ callback(1), arg1 and callback(\"F\")({ [callback] = { arg1 and callback(2) } }), callback({ B = callback(3), C = callback(function() return 1 end), D = 2 }) }"
+    );
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(
+        "local function f(callback, arg1, ...)\nlocal t = " + constructor + "\nreturn t, t\nend\nreturn f",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::OmitFissionComments, {1, 1}
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    std::string flat;
+    for (const char c : result.decompilationOutput)
+        if (!std::isspace(static_cast<unsigned char>(c)))
+            flat += c;
+    std::string expected;
+    for (const char c : constructor)
+        if (!std::isspace(static_cast<unsigned char>(c)))
+            expected += c;
+    std::erase(flat, ',');
+    std::erase(expected, ',');
+    CHECK(flat.find(expected) != std::string::npos);
+}
+
+TEST_CASE("Tests that guard an assignment to an older variable read as one condition", "[Decompiler][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string test = GENERATE("n and x > 2", "x > 2 and n", "x > 2 and x < m.k", "x > 2 and m.k < x and n");
+    const std::string head = GENERATE("", "local n = m()\n", "local n = false\n", "local n = 5\n");
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(
+        "local function f(x, m, n)\n" + head + "if x and " + test + " then n = m end\nreturn n, m\nend\nreturn f", DecompilerFlags::AutoNameVariables, {1, 1}
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    const auto &output = result.decompilationOutput;
+    INFO(output);
+    CHECK(output.find("if ") == output.rfind("if "));
+}
+
+TEST_CASE("A chunk whose blocks reuse registers keeps to the locals Luau allows", "[Decompiler][Scopes]") {
+    fuzz::EnableLuauFlags();
+    std::string source = "local out = {}\n";
+    for (int at = 0; at < 48; ++at)
+        source += std::format("local a{0} = #out + {0}\nlocal function f{0}() a{0} += 1 return a{0} end\n", at);
+    for (int block = 0; block < 3; ++block) {
+        source += "do\n";
+        for (int at = 0; at < 60; ++at)
+            source += std::format("local b{0} = f{1}() + {2}\nout[#out + 1] = function() b{0} += 1 return b{0} end\n", at, at % 48, block);
+        source += "end\n";
+    }
+    source += "local s = 0\nfor _, f in out do s += f() + f() end\nprint(s)\n";
+    Luau::CompileOptions options;
+    options.optimizationLevel = 1;
+    options.debugLevel = 1;
+    REQUIRE(Luau::compile(source, options).front() != 0);
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(source, DecompilerFlags::AutoNameVariables | DecompilerFlags::OmitFissionComments, {1, 1});
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    const auto compiled = Luau::compile(result.decompilationOutput, options);
+    INFO((compiled.front() ? std::string{} : compiled));
+    REQUIRE(compiled.front() != 0);
+    const auto prelude = Luau::compile("");
+    CHECK(fuzz::RunLuauTrace(compiled, prelude).trace == fuzz::RunLuauTrace(Luau::compile(source, options), prelude).trace);
+    size_t blocks = 0;
+    for (size_t at = 0; (at = result.decompilationOutput.find("\ndo\n", at)) != std::string::npos; ++at)
+        ++blocks;
+    CHECK(blocks == 1);
+}
+
+TEST_CASE("Locals still used are declared ahead of the block that takes the finished ones along", "[Decompiler][Scopes]") {
+    using Expr = std::shared_ptr<Expression>;
+    const auto name = [](const std::string &text) -> Expr { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(text)); };
+    const auto call = [&](const std::string &callee, std::vector<Expr> arguments, std::vector<Expr> results = {}) {
+        auto node = Fission::MakeShared<CallExpressionNode>(name(callee), std::move(arguments), std::move(results), false, false);
+        node->bIsLocalDeclaration = !node->rets.empty();
+        return Fission::MakeShared<ExpressionStatementNode>(node);
+    };
+    std::vector<std::shared_ptr<Statement>> statements;
+    for (int at = 0; at < 300; ++at) {
+        const auto local = std::format("v{}", at);
+        if (at % 3 == 0)
+            statements.push_back(call("tostring", {Fission::MakeShared<NumberLiteralNode>(at)}, {name(local)}));
+        else
+            statements.push_back(Fission::MakeShared<VariableDeclarationNode>(name(local), Fission::MakeShared<NumberLiteralNode>(at)));
+        statements.push_back(call("print", {name(local)}));
+    }
+    for (int at = 0; at < 300; at += 5)
+        statements.push_back(call("print", {name(std::format("v{}", at))}));
+
+    const Fission::ScopeMap names{statements};
+    LocalLimiter{names}.Run(statements);
+    RootNode root{statements};
+    const auto output = SourceGenerator{}.GenerateSource(&root);
+    INFO(output);
+    const auto compiled = Luau::compile(output);
+    INFO((compiled.front() ? std::string{} : compiled));
+    REQUIRE(compiled.front() != 0);
+    std::string expected;
+    const auto printed = [&](int at) { expected += at % 3 == 0 ? std::format("\"{}\"\n", at) : std::format("{}\n", at); };
+    for (int at = 0; at < 300; ++at)
+        printed(at);
+    for (int at = 0; at < 300; at += 5)
+        printed(at);
+    CHECK(fuzz::RunLuauTrace(compiled, Luau::compile("")).trace == expected);
+    CHECK(std::ranges::count_if(statements, [](const auto &statement) { return NodeAs<BlockStatementNode>(statement) != nullptr; }) == 1);
 }
 
 // Each jump to a loop's jump back goes back itself, as tools that write bytecode have it.

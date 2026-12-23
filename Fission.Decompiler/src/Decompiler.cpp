@@ -8,53 +8,52 @@
 #include "Analysis/ConstantPropagation.hpp"
 #include "Analysis/RobloxTypeInferer.hpp"
 #include "FloatingPointClassify.hpp"
-#include "LuauIdentifiers.hpp"
 #include "Luau/Bytecode.h"
 #include "Luau/Common.h"
+#include "LuauIdentifiers.hpp"
 #include "Rewriters/AttributeRenamer.hpp"
+#include "Rewriters/BoolStoreFolder.hpp"
 #include "Rewriters/ChildLookupRenamer.hpp"
 #include "Rewriters/ClassMethodRewriter.hpp"
-#include "Rewriters/ConditionFolder.hpp"
 #include "Rewriters/CommutedNumberGuard.hpp"
-#include "Rewriters/ConstLocalMarker.hpp"
-#include "Rewriters/DeadStoreEliminator.hpp"
-#include "Rewriters/KnownLoopCleaner.hpp"
+#include "Rewriters/ConditionFolder.hpp"
 #include "Rewriters/ConstLiteralFolder.hpp"
-#include "Rewriters/ParameterAliasEliminator.hpp"
+#include "Rewriters/ConstLocalMarker.hpp"
 #include "Rewriters/ConstructorResultRenamer.hpp"
-#include "Rewriters/BoolStoreFolder.hpp"
+#include "Rewriters/CounterLoopFolder.hpp"
 #include "Rewriters/DeadArmPruner.hpp"
-#include "Rewriters/WriteOnlyLocalEliminator.hpp"
 #include "Rewriters/DeadLocalEliminator.hpp"
-#include "Rewriters/MultipleAssignmentFolder.hpp"
+#include "Rewriters/DeadStoreEliminator.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 #include "Rewriters/DeepChainSplitter.hpp"
-#include "Rewriters/LongConditionSplitter.hpp"
-#include "Rewriters/LongIfChainSplitter.hpp"
+#include "Rewriters/ExitFlagFolder.hpp"
 #include "Rewriters/ExportDeclarationRewriter.hpp"
 #include "Rewriters/GetterRenamer.hpp"
 #include "Rewriters/GlobalAssignmentRenamer.hpp"
 #include "Rewriters/GuardedArmOpener.hpp"
-#include "Rewriters/ExitFlagFolder.hpp"
-#include "Rewriters/StateMachineReducer.hpp"
 #include "Rewriters/IfChainSimplifier.hpp"
 #include "Rewriters/IfExpressionFolder.hpp"
 #include "Rewriters/IfExpressionToLogical.hpp"
 #include "Rewriters/IfExpressionToStatement.hpp"
+#include "Rewriters/ImpliedTestFolder.hpp"
 #include "Rewriters/InlineRegionMarker.hpp"
 #include "Rewriters/KindRenamer.hpp"
+#include "Rewriters/KnownLoopCleaner.hpp"
 #include "Rewriters/LeadingDeclarationSink.hpp"
 #include "Rewriters/LengthCountRenamer.hpp"
+#include "Rewriters/LibraryIdiomFolder.hpp"
 #include "Rewriters/LocalDeclarationSplitter.hpp"
 #include "Rewriters/LocalFusion.hpp"
-#include "Rewriters/ImpliedTestFolder.hpp"
-#include "Rewriters/LoopVariableRenamer.hpp"
+#include "Rewriters/LocalLimiter.hpp"
+#include "Rewriters/LongConditionSplitter.hpp"
+#include "Rewriters/LongIfChainSplitter.hpp"
 #include "Rewriters/LoopReroller.hpp"
 #include "Rewriters/LoopStrideFolder.hpp"
-#include "Rewriters/LibraryIdiomFolder.hpp"
-#include "Rewriters/CounterLoopFolder.hpp"
+#include "Rewriters/LoopVariableRenamer.hpp"
 #include "Rewriters/LoopVariableWriteFolder.hpp"
+#include "Rewriters/MultipleAssignmentFolder.hpp"
 #include "Rewriters/NameFieldRenamer.hpp"
+#include "Rewriters/ParameterAliasEliminator.hpp"
 #include "Rewriters/ParameterRenamer.hpp"
 #include "Rewriters/PatternRenamer.hpp"
 #include "Rewriters/PcallResultRenamer.hpp"
@@ -69,10 +68,12 @@
 #include "Rewriters/ShadowRenamer.hpp"
 #include "Rewriters/ShortCircuitChainFolder.hpp"
 #include "Rewriters/ShortCircuitFolder.hpp"
-#include "Rewriters/TableConstructorRebuilder.hpp"
 #include "Rewriters/SingleResultCalls.hpp"
+#include "Rewriters/StateMachineReducer.hpp"
+#include "Rewriters/TableConstructorRebuilder.hpp"
 #include "Rewriters/ValueCaptureKeeper.hpp"
 #include "Rewriters/WhileTrueRepeatRewriter.hpp"
+#include "Rewriters/WriteOnlyLocalEliminator.hpp"
 #include "SafetyGuard.hpp"
 #include "SourceGenerator/AstJsonSerializer.hpp"
 
@@ -1729,6 +1730,15 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Local Fusion", [&] { LocalFusion{shuffledAllocator}.Run(liftedAST.statements); });
 
     timeRewriter("Short-Circuit Folder", [&] { ShortCircuitFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
+    // a value a test chooses leaves the constructor around it written out, and that the value the constructor is part of
+    for (int round = 0; round < 16; ++round) {
+        TableConstructorRebuilder constructors{true};
+        timeRewriter("Nested Constructor Rebuilder", [&] { constructors.Run(liftedAST.statements); });
+        if (!constructors.Changed())
+            break;
+        timeRewriter("Local Fusion", [&] { LocalFusion{shuffledAllocator}.Run(liftedAST.statements); });
+        timeRewriter("Short-Circuit Folder", [&] { ShortCircuitFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
+    }
     // Conditions feed the loop and branch shape decisions below, so normalize them first.
     timeRewriter("Condition Folder", [&] { ConditionFolder{}.Run(liftedAST.statements); });
     timeRewriter("While-True Repeat Rewriter", [&] { WhileTrueRepeatRewriter{}.Run(liftedAST.statements); });
@@ -1943,9 +1953,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     if (inlineSources)
         InlineRegionMarker{inlineSources}.NoteRecovered(liftedAST.statements);
 
-    RootNode root{liftedAST.statements};
     const Fission::ScopeMap names{liftedAST.statements};
     SingleResultCalls{names}.Run(liftedAST.statements);
+    LocalLimiter{names}.Run(liftedAST.statements);
+    RootNode root{liftedAST.statements};
     const bool vanillaHost = dynamic_cast<Fission::RobloxClientDecoder *>(decoder) == nullptr;
 
     sourceGenerator.bOmitInformationalComments = (flags & DecompilerFlags::OmitFissionComments) == DecompilerFlags::OmitFissionComments;

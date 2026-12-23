@@ -347,9 +347,6 @@ struct ASTLifterFunctionState {
     };
     boost::unordered_flat_map<uint8_t, OlderLocals> m_olderLocals;
     const void *m_olderLocalsOf = nullptr;
-    // per table, its one variadic SETLIST (nullptr when several)
-    boost::unordered_flat_map<SSARef, const LiftedInstruction *, std::hash<SSARef>> m_variadicSetLists;
-    const void *m_variadicSetListsOf = nullptr;
     // per hash-free NEWTABLE, whether its length window can hold an interior hole
     boost::unordered_flat_map<const LiftedInstruction *, bool> m_tableHoles;
     const void *m_tableHolesOf = nullptr;
@@ -457,7 +454,6 @@ struct ASTLifterFunctionState {
     EmissionLedger m_emission;
     // blocks whose statements a walk rendered and none has reopened since
     boost::unordered_flat_set<uint32_t> m_renderedBlocks;
-    std::unordered_map<const LiftedInstruction *, std::string> m_setListKeySnapshots;
 
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_phiConsumers;
 
@@ -969,6 +965,8 @@ class ASTLifter : private ASTLifterFunctionState {
     // Resolve SETLIST elements for folded and deferred constructor paths.
     std::shared_ptr<Expression> LiftSetListElement(const LiftedInstruction &setList, size_t k, bool forceComputed);
     // Identify calls that require truncation when inlined into a spread-tail position.
+    // the inline source the call an instruction belongs to was rebuilt from, or -1
+    int32_t RebuiltFrom(int32_t instructionIndex) const;
     bool RecoveredCallReturnsOne(int32_t callDefIndex) const;
     bool IsMultretCall(const LiftedInstruction &callDef, int32_t callDefIndex) const;
     bool ShouldInline(const LiftedInstruction *inst);
@@ -1099,6 +1097,7 @@ class ASTLifter : private ASTLifterFunctionState {
     bool MayBeInlined(const LiftedInstruction *instruction);
     bool HeldPast(int32_t reg, const LiftedInstruction *user);
     bool FreedByStore(const LiftedInstruction &store, int32_t reg);
+    bool FreedByRebuiltCall(const LiftedInstruction &reader, int32_t reg);
     bool OutlivesRead(const SSARef &value);
     bool IsTemporary(const SSARef &value);
     boost::unordered_flat_map<SSARef, bool, std::hash<SSARef>> m_frameValues;

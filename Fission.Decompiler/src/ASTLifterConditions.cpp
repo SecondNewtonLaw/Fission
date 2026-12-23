@@ -2362,6 +2362,15 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         return term;
     };
 
+    // an arm's assignment stays an arm even where the variable's only read would print the choice in place
+    const auto entersMerge = [&](const LiftedInstruction &inst) {
+        const auto made = m_defsByInstruction.find(&inst);
+        return made != m_defsByInstruction.end() && std::ranges::any_of(made->second, [&](const SSARef &ref) {
+                   const auto users = m_currentFunction->users.find(ref);
+                   return users != m_currentFunction->users.end() &&
+                          std::ranges::any_of(users->second, [&](const LiftedInstruction *user) { return m_livePhis.contains(user); });
+               });
+    };
     std::set<uint32_t> headers, leaves, termBlocks, transparent;
     std::map<uint32_t, ValueTerm> valueTerms; // by entry
     std::map<uint32_t, uint32_t> termEntryOf; // test -> entry
@@ -2414,7 +2423,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                 bool inlineOnly = true;
                 for (const LiftedInstruction *inst = block.lpHead; inst && inst <= block.lpTail; ++inst)
                     if (inst->operation != LiftedOperation::NOP && inst->operation != LiftedOperation::PHI && inst->operation != LiftedOperation::JUMP &&
-                        !RendersInline(inst)) {
+                        (!RendersInline(inst) || entersMerge(*inst))) {
                         inlineOnly = false;
                         break;
                     }
@@ -2571,12 +2580,34 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         std::swap(body, exit);
     if (!bodiless && !elseContinues && (bareReturn(body) || exitLeavesIteration))
         std::swap(body, exit);
+    // a failed test that skips to the merge with what the variable held before it, as only `if a and b then x = y end` does
+    const auto leavesVariable = [&](uint32_t join) {
+        return std::ranges::any_of(blocks[join].phiNodes, [&](const LiftedInstruction &phi) {
+            for (size_t input = 1; input < phi.operands.size() && input <= blocks[join].predecessors.size(); ++input) {
+                const uint32_t from = blocks[join].predecessors[input - 1];
+                const auto &kept = phi.operands[input];
+                if (!headers.contains(from) || kept.type != LiftedOperandType::Register || kept.ssaVersion < 0)
+                    continue;
+                const auto *definition = m_currentFunction->GetDefinition(kept);
+                // a comparison loads the boolean it stands for ahead of its own jump
+                const bool spelled = from == headerId && definition && definition->operation == LiftedOperation::LOAD &&
+                                     definition->operands[1].type == LiftedOperandType::ImmediateBool;
+                const int32_t made = definition ? DefinitionBlock(definition) : -1;
+                const bool older = made < static_cast<int32_t>(headerId) || (made == static_cast<int32_t>(headerId) && !spelled);
+                if (older && std::ranges::none_of(blocks[from].lpTail->operands, [&](const LiftedOperand &tested) {
+                        return tested.type == LiftedOperandType::Register && tested.value.reg == kept.value.reg && tested.ssaVersion == kept.ssaVersion;
+                    }))
+                    return true;
+            }
+            return false;
+        });
+    };
     // pure value arms fold into one short-circuit value expression further up
     if (const int32_t join = bodiless || oneSided.contains(exit) ? -1 : FindMergeBlock(body, exit); join >= 0) {
         const auto pureArm = [&](uint32_t arm) {
             return arm == static_cast<uint32_t>(join) || IsDuplicableValueArm(arm, join) || IsDuplicablePureRegion(arm, join);
         };
-        if (pureArm(body) && pureArm(exit))
+        if (pureArm(body) && pureArm(exit) && !leavesVariable(static_cast<uint32_t>(join)))
             return std::nullopt;
     }
 

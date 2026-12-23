@@ -25,8 +25,6 @@ class ScopeBlockFlattener {
     }
 
   private:
-    // Luau gives every local of a scope its own register and stops at 200; nesting and temporaries need the rest
-    static constexpr size_t kMaxFlatLocals = 150;
     bool m_preserveInlinedRegions = true;
     // what each statement mentions (nullopt: any name); flattening only moves statements, so entries stay true
     DeclarationHoister::MentionCache m_mentions;
@@ -53,16 +51,6 @@ class ScopeBlockFlattener {
             collect(call->rets);
         else if (const auto call = NodeCast<NameCallExpressionNode>(expression->expression); call && call->bIsLocalDeclaration)
             collect(call->rets);
-    }
-
-    static size_t LocalsOpened(const std::shared_ptr<Statement> &statement) {
-        if (const auto function = NodeCast<FunctionDeclarationNode>(statement))
-            return function->bIsLocalDeclaration ? 1 : 0;
-        if (!DeclaredName(statement).empty())
-            return 1;
-        std::vector<std::string> calls;
-        CollectCallDeclarations(statement, calls);
-        return calls.size();
     }
 
     // the name `local x = f()` opens
@@ -292,24 +280,14 @@ class ScopeBlockFlattener {
             std::vector<std::shared_ptr<Statement>> flattened;
             flattened.reserve(statements.size());
             PassIndex scans(statements.size());
-            size_t locals = 0;
-            for (const auto &statement : statements)
-                if (!NodeCast<BlockStatementNode>(statement))
-                    locals += LocalsOpened(statement);
             for (size_t index = 0; index < statements.size(); ++index) {
                 const auto block = NodeCast<BlockStatementNode>(statements[index]);
                 if (block && CanFlatten(block, statements, index, tailExpr, scans)) {
-                    size_t opened = 0;
-                    for (const auto &child : block->body)
-                        opened += LocalsOpened(child);
-                    if (locals + opened <= kMaxFlatLocals) {
-                        locals += opened;
-                        for (auto &child : block->body)
-                            flattened.push_back(std::move(child));
-                        scans.Flattened(index);
-                        changed = true;
-                        continue;
-                    }
+                    for (auto &child : block->body)
+                        flattened.push_back(std::move(child));
+                    scans.Flattened(index);
+                    changed = true;
+                    continue;
                 }
                 flattened.push_back(std::move(statements[index]));
             }

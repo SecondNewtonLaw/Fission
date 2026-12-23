@@ -6677,44 +6677,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
         return false;
     };
 
-    const auto snapshotableKey = [&](const LiftedInstruction &table, const LiftedInstruction &store) {
-        if (store.operation != LiftedOperation::SETTABLE || store.operands.size() < 3 || store.operands[2].type != LiftedOperandType::Register ||
-            BlockOf(&store) != BlockOf(&table) || !m_definedRegisters.contains(store.operands[2].value.reg))
-            return false;
-        const auto *definition = m_currentFunction->GetDefinition(store.operands[2]);
-        if (!definition || (definition->operation != LiftedOperation::PHI && ShouldInline(definition)))
-            return false;
-        const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
-        for (int index = table.instructionIndex + 1; index < store.instructionIndex; ++index)
-            if (instructions[index].operation != LiftedOperation::NOP &&
-                (instructions[index].operation != LiftedOperation::LOAD ||
-                 (!instructions[index].operands.empty() && instructions[index].operands[0].value.reg == store.operands[2].value.reg)))
-                return false;
-        return true;
-    };
-
-    const auto storeSiteSnapshotableKey = [&](const LiftedInstruction &table, const LiftedInstruction &store) {
-        if (store.operation != LiftedOperation::SETTABLE || store.operands.size() < 3 || store.operands[2].type != LiftedOperandType::Register)
-            return false;
-        const auto *definition = m_currentFunction->GetDefinition(store.operands[2]);
-        if (definition && definition->operation == LiftedOperation::PHI)
-            return store.instructionIndex > table.instructionIndex;
-        if (!definition || definition->instructionIndex <= table.instructionIndex || BlockOf(definition) != BlockOf(&store))
-            return false;
-        if (!ShouldInline(definition))
-            return true;
-        if (definition->operation != LiftedOperation::CALL && definition->operation != LiftedOperation::CALLFB &&
-            definition->operation != LiftedOperation::NAMECALL && definition->operation != LiftedOperation::NAMECALLUDATA)
-            return false;
-        const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
-        for (int index = definition->instructionIndex + 1; index < store.instructionIndex; ++index)
-            if (instructions[index].operation != LiftedOperation::NOP && instructions[index].operation != LiftedOperation::LOAD)
-                return false;
-        return true;
-    };
-
-    const auto freshKeyName = [&](const LiftedInstruction &store) {
-        std::string name = std::format("__fission_key_{}", store.instructionIndex);
+    const auto freshListName = [&](const LiftedInstruction &setList) {
+        std::string name = std::format("__fission_list_{}", setList.instructionIndex);
         const auto occupied = [&](const std::string &candidate) {
             if (m_currentFunction->enclosingNames.contains(candidate))
                 return true;
@@ -6735,90 +6699,11 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             for (const auto &constant : m_currentFunction->lpLiftedFunction->lpDeserialized->constants)
                 if (constant.kType == LUA_TSTRING && std::get<std::string>(constant.constantData) == candidate)
                     return true;
-            for (const auto &[_, value] : m_setListKeySnapshots)
-                if (value == candidate)
-                    return true;
             return false;
         };
         for (int suffix = 2; occupied(name); ++suffix)
-            name = std::format("__fission_key_{}_{}", store.instructionIndex, suffix);
+            name = std::format("__fission_list_{}_{}", setList.instructionIndex, suffix);
         return name;
-    };
-
-    const auto delayedVariadicSetList = [&](const LiftedInstruction &table) -> const LiftedInstruction * {
-        if (table.operation != LiftedOperation::NEWTABLE || table.operands.empty() || ShouldInline(&table))
-            return nullptr;
-        const SSARef ref{table.operands[0].value.reg, table.operands[0].ssaVersion};
-        if (m_variadicSetListsOf != m_currentFunction) {
-            m_variadicSetLists.clear();
-            m_variadicSetListsOf = m_currentFunction;
-            for (const auto &[used, users] : m_currentFunction->users) {
-                const LiftedInstruction *only = nullptr;
-                for (const auto *user : users)
-                    if (user->operation == LiftedOperation::SETLIST && user->operands.size() > 2 && user->operands[0].value.reg == used.regIndex &&
-                        user->operands[0].ssaVersion == used.version && user->operands[2].value.imm.n == 0) {
-                        if (only) {
-                            only = nullptr;
-                            m_variadicSetLists[used] = nullptr;
-                            break;
-                        }
-                        only = m_variadicSetLists[used] = user;
-                    }
-            }
-        }
-        const auto variadic = m_variadicSetLists.find(ref);
-        if (variadic == m_variadicSetLists.end())
-            return nullptr;
-        const LiftedInstruction *setList = variadic->second;
-        const auto found = m_currentFunction->users.find(ref);
-        if (!setList || setList->instructionIndex <= table.instructionIndex)
-            return nullptr;
-        if (BlockOf(setList) < 0)
-            return nullptr;
-        std::vector<const LiftedInstruction *> prior;
-        for (const auto *user : found->second) {
-            if (user == setList)
-                continue;
-            if (user->instructionIndex < setList->instructionIndex) {
-                const bool list = user->operation == LiftedOperation::SETLIST && user->operands.size() > 3 && user->operands[0].value.reg == ref.regIndex &&
-                                  user->operands[0].ssaVersion == ref.version && user->operands[2].value.imm.n > 1;
-                const bool field = (user->operation == LiftedOperation::SETTABLEKS || user->operation == LiftedOperation::SETTABLEN) &&
-                                   user->operands.size() > 2 && user->operands[1].value.reg == ref.regIndex && user->operands[1].ssaVersion == ref.version;
-                bool computedField = user->operation == LiftedOperation::SETTABLE && user->operands.size() > 2 && user->operands[1].value.reg == ref.regIndex &&
-                                     user->operands[1].ssaVersion == ref.version && user->operands[2].type == LiftedOperandType::Register;
-                if (computedField) {
-                    const auto &key = user->operands[2];
-                    const SSARef keyRef{key.value.reg, key.ssaVersion};
-                    const auto *definition = m_currentFunction->GetDefinition(key);
-                    const bool literal = definition && definition->operation == LiftedOperation::LOAD;
-                    computedField = literal || (definition && (definition->operation == LiftedOperation::PHI || !ShouldInline(definition)) &&
-                                                !m_referenceCapturedValues.contains(keyRef));
-                    if (computedField)
-                        for (const auto &[other, write] : m_currentFunction->definitionMap)
-                            if (!literal && other.regIndex == keyRef.regIndex && write && write->instructionIndex > user->instructionIndex &&
-                                write->instructionIndex < setList->instructionIndex) {
-                                computedField = false;
-                                break;
-                            }
-                }
-                if (!list && !field && !computedField && !snapshotableKey(table, *user) && !storeSiteSnapshotableKey(table, *user))
-                    return nullptr;
-                prior.push_back(user);
-            } else if (BlockOf(user) != BlockOf(setList)) {
-                return nullptr;
-            }
-        }
-        std::ranges::sort(prior, {}, &LiftedInstruction::instructionIndex);
-        int nextArrayIndex = 1;
-        for (const auto *store : prior)
-            if (store->operation == LiftedOperation::SETLIST) {
-                if (store->operands[3].value.imm.n != nextArrayIndex)
-                    return nullptr;
-                nextArrayIndex += store->operands[2].value.imm.n - 1;
-            }
-        if (setList->operands.size() < 4 || setList->operands[3].value.imm.n != nextArrayIndex)
-            return nullptr;
-        return setList;
     };
 
     for (int i = block.lpHead->instructionIndex; i <= block.lpTail->instructionIndex; ++i) {
@@ -6977,19 +6862,24 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // A register reused from an earlier lifetime is already in m_definedRegisters, but a debug
             // local that starts at this instruction proves the source declared fresh names here.
             const bool debugDeclares = std::ranges::any_of(defs, [&](const SSARef &ref) { return BeginsDebugLocal(inst, ref.regIndex); });
-            if (defs.size() > 1 && (defined == 0 || defined == static_cast<std::ptrdiff_t>(defs.size()) || debugDeclares)) {
+            // as for a call's results: registers no older local holds here take new locals
+            const auto *proto = m_currentFunction->lpLiftedFunction->lpDeserialized;
+            const bool fresh =
+                defined > 0 && proto->locvars.empty() && BlockOf(&inst) >= 0 && std::ranges::all_of(defs, [&](const SSARef &ref) {
+                    return ref.regIndex >= proto->numparams && (!m_definedRegisters.contains(ref.regIndex) || !OlderLocalEncloses(ref, BlockOf(&inst)));
+                });
+            if (defs.size() > 1 && (defined == 0 || defined == static_cast<std::ptrdiff_t>(defs.size()) || debugDeclares || fresh)) {
                 std::vector<std::shared_ptr<Expression>> targets;
-                for (const auto &ref : defs)
-                    targets.push_back(
-                        Fission::MakeShared<IdentifierExpressionNode>(
-                            Fission::MakeShared<Identifier>(ResolveVariableName({LiftedOperandType::Register, {ref.regIndex}, ref.version}))
-                        )
-                    );
+                for (const auto &ref : defs) {
+                    auto name = Fission::MakeShared<Identifier>(ResolveVariableName({LiftedOperandType::Register, {ref.regIndex}, ref.version}));
+                    name->bTemporary = IsTemporary(ref);
+                    targets.push_back(Fission::MakeShared<IdentifierExpressionNode>(name));
+                }
                 auto spread = Fission::MakeShared<CallExpressionNode>(
                     Fission::MakeShared<VarArgExpression>(), std::vector<std::shared_ptr<Expression>>{}, targets, false, false
                 );
                 spread->bSpreadsVarArgs = true;
-                spread->bIsLocalDeclaration = defined == 0 || debugDeclares;
+                spread->bIsLocalDeclaration = defined == 0 || debugDeclares || fresh;
                 statements.push_back(Fission::MakeShared<ExpressionStatementNode>(spread));
                 m_emission.MarkEmitted(inst.instructionIndex);
                 break;
@@ -7023,21 +6913,6 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
         case LiftedOperation::SETUPVAL: {
             if (BindsClassGlobal(inst))
                 break;
-            if (inst.operation == LiftedOperation::SETTABLE)
-                if (const auto *table = m_currentFunction->GetDefinition(inst.operands[1]);
-                    table && delayedVariadicSetList(*table) && storeSiteSnapshotableKey(*table, inst)) {
-                    const auto snapshot = m_setListKeySnapshots.find(&inst);
-                    const std::string name = snapshot == m_setListKeySnapshots.end() ? freshKeyName(inst) : snapshot->second;
-                    auto key = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name));
-                    statements.push_back(Fission::MakeShared<VariableDeclarationNode>(key, LiftExpression(inst.operands[2])));
-                    m_setListKeySnapshots[&inst] = name;
-                    statements.push_back(
-                        Fission::MakeShared<AssignmentStatementNode>(
-                            Fission::MakeShared<IndexExpressionNode>(LiftExpression(inst.operands[1]), key), LiftExpression(inst.operands[0])
-                        )
-                    );
-                    break;
-                }
             // a store folding into a constructor that inlines at its reader renders there
             if (StoreTargetsFreshTable(&inst))
                 if (const auto *table = m_currentFunction->GetDefinition(inst.operands[1]); table && ShouldInline(table))
@@ -7079,56 +6954,6 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             break;
         }
         case LiftedOperation::SETLIST: {
-            if (const auto *table = m_currentFunction->GetDefinition(inst.operands[0]); table && delayedVariadicSetList(*table) == &inst) {
-                std::vector<std::shared_ptr<Expression>> elements;
-                const SSARef ref{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
-                const std::string name = ResolveVariableName(inst.operands[0], false);
-                const auto tableName = [&]() { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name)); };
-                std::vector<const LiftedInstruction *> prior;
-                for (const auto *user : m_currentFunction->users.at(ref))
-                    if (user->instructionIndex < inst.instructionIndex)
-                        prior.push_back(user);
-                std::ranges::sort(prior, {}, &LiftedInstruction::instructionIndex);
-                for (const auto *store : prior) {
-                    if (store->operation == LiftedOperation::SETLIST) {
-                        const int first = store->operands[3].value.imm.n;
-                        const int count = store->operands[2].value.imm.n - 1;
-                        for (int k = 0; k < count; ++k)
-                            elements.push_back(Fission::MakeShared<IndexExpressionNode>(tableName(), Fission::MakeShared<NumberLiteralNode>(first + k)));
-                    } else {
-                        std::shared_ptr<Expression> key;
-                        if (store->operation == LiftedOperation::SETTABLEKS)
-                            key = Fission::MakeShared<StringLiteralNode>(std::get<std::string>(ConstantAt(store->operands[2].value.imm.k).constantData));
-                        else if (store->operation == LiftedOperation::SETTABLEN)
-                            key = Fission::MakeShared<NumberLiteralNode>(store->operands[2].value.imm.n + 1);
-                        else {
-                            const auto snapshot = m_setListKeySnapshots.find(store);
-                            const auto *keyDefinition = m_currentFunction->GetDefinition(store->operands[2]);
-                            if (snapshot != m_setListKeySnapshots.end())
-                                key = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(snapshot->second));
-                            else if (keyDefinition && keyDefinition->operation == LiftedOperation::LOAD)
-                                key = LiftExpression(keyDefinition->operands[1]);
-                            else
-                                key = Fission::MakeShared<IdentifierExpressionNode>(
-                                    Fission::MakeShared<Identifier>(ResolveVariableName(store->operands[2], false))
-                                );
-                        }
-                        elements.push_back(
-                            Fission::MakeShared<TableBinaryExpressionNode>("=", key, Fission::MakeShared<IndexExpressionNode>(tableName(), key))
-                        );
-                    }
-                }
-                const auto operands = SetListElements(inst);
-                for (size_t k = 0; k < operands.size(); ++k)
-                    elements.push_back(LiftSetListElement(inst, k, false));
-                auto target = tableName();
-                target->identifier->bHeldRegister = m_heldRegisterDefs.contains(table);
-                if (prior.empty())
-                    statements.push_back(Fission::MakeShared<VariableDeclarationNode>(target, Fission::MakeShared<TableLiteralNode>(elements)));
-                else
-                    statements.push_back(Fission::MakeShared<AssignmentStatementNode>(target, Fission::MakeShared<TableLiteralNode>(elements)));
-                break;
-            }
             // A SETLIST that LiftTableLiteral declined to fold into a `{ ... }` constructor (an element
             // would forward-reference a value declared after the table). Emit each element as its own
             // `t[index] = elem` assignment; by now every contributing local is declared. operands[3] is
@@ -7169,15 +6994,16 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                                      (NodeCast<CallExpressionNode>(elem) || NodeCast<NameCallExpressionNode>(elem) ||
                                       NodeCast<VarArgExpression>(elem));
                 if (spreads) {
-                    const std::string packed = freshKeyName(inst);
+                    const std::string packed = freshListName(inst);
                     auto packCall = Fission::MakeShared<CallExpressionNode>(
                         globalTable("pack"), std::vector<std::shared_ptr<Expression>>{elem}, std::vector<std::shared_ptr<Expression>>{}, false, false
                     );
-                    statements.push_back(
-                        Fission::MakeShared<VariableDeclarationNode>(
-                            Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(packed)), packCall
-                        )
+                    packCall->inlineCall = true;
+                    auto packing = Fission::MakeShared<VariableDeclarationNode>(
+                        Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(packed)), packCall
                     );
+                    packing->listTail = aux + static_cast<int32_t>(k);
+                    statements.push_back(packing);
                     auto packedRef = [&]() { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(packed)); };
                     std::vector<std::shared_ptr<Expression>> moveArgs;
                     moveArgs.push_back(packedRef());
@@ -7345,8 +7171,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                                        : ResolveVariableName({LiftedOperandType::Register, {ref.regIndex}, ref.version})
                         ))
                     );
-            if (!folded && !keptUnread && defs.size() == 1)
-                NodeAs<IdentifierExpressionNode>(lhs.front())->identifier->bTemporary = IsTemporary(defs.front());
+            for (size_t r = 0; !folded && !keptUnread && r < defs.size(); ++r)
+                NodeAs<IdentifierExpressionNode>(lhs[r])->identifier->bTemporary = IsTemporary(defs[r]);
 
             // a result landing in a register whose older named values all sit in closed sibling scopes is a new local
             const auto *deserializedProto = m_currentFunction->lpLiftedFunction->lpDeserialized;
@@ -7990,16 +7816,6 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             if (inst.operands[0].type != LiftedOperandType::Register)
                 break;
 
-            if (inst.operation == LiftedOperation::NEWTABLE)
-                if (const auto *setList = delayedVariadicSetList(inst);
-                    setList && std::ranges::none_of(
-                                   m_currentFunction->users.at(SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion}),
-                                   [&](const LiftedInstruction *user) { return user->instructionIndex < setList->instructionIndex; }
-                               )) {
-                    m_emission.MarkEmitted(inst.instructionIndex);
-                    break;
-                }
-
             if (forceDefinitions && block.lpTail && inst.operation == LiftedOperation::LOAD) {
                 SSARef defRef{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
                 if (m_currentFunction->users.contains(defRef)) {
@@ -8057,11 +7873,6 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(inst.operands[0])));
                 target->identifier->bHeldRegister = fillsDeclaration;
                 target->identifier->bTemporary = !fillsDeclaration && IsTemporary(currentRef);
-                if (inst.operation == LiftedOperation::NEWTABLE)
-                    if (const auto *setList = delayedVariadicSetList(inst); setList)
-                        for (const auto *user : m_currentFunction->users.at(SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
-                            if (user->instructionIndex < setList->instructionIndex && storeSiteSnapshotableKey(inst, *user))
-                                m_setListKeySnapshots.try_emplace(user, freshKeyName(*user));
                 auto val = LiftExpression(inst.operands[0], true);
                 // a single target already adjusts `...` to one value
                 if (inst.operation == LiftedOperation::GETVARARGS)
@@ -8094,19 +7905,6 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     else
                         statements.push_back(Fission::MakeShared<AssignmentStatementNode>(target, val));
                 }
-                if (inst.operation == LiftedOperation::NEWTABLE)
-                    if (const auto *setList = delayedVariadicSetList(inst); setList)
-                        for (const auto *user : m_currentFunction->users.at(SSARef{inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
-                            if (user->instructionIndex < setList->instructionIndex && snapshotableKey(inst, *user)) {
-                                const std::string name = freshKeyName(*user);
-                                m_setListKeySnapshots[user] = name;
-                                statements.push_back(
-                                    Fission::MakeShared<VariableDeclarationNode>(
-                                        Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name)),
-                                        LiftExpression(user->operands[2], false)
-                                    )
-                                );
-                            }
                 // a constructor stays open so a block walked again (a shared state body) builds its table again
                 if (forceDefinitions || inst.operation == LiftedOperation::GETVARARGS)
                     m_emission.MarkEmitted(inst.instructionIndex);

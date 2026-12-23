@@ -5,6 +5,7 @@
 #include "ASTLifter.hpp"
 #include "ASTLifterShared.hpp"
 #include "AbstractSyntaxTree/Clone.hpp"
+#include "AbstractSyntaxTree/Traversal.hpp"
 #include "Analysis/ChunkFacts.hpp"
 #include "FissionAllocator.hpp"
 #include "FloatingPointClassify.hpp"
@@ -499,13 +500,19 @@ static std::string PathText(const std::shared_ptr<Expression> &expression) {
     return "";
 }
 
+int32_t ASTLifter::RebuiltFrom(int32_t instructionIndex) const {
+    const auto &lifted = *m_currentFunction->lpLiftedFunction;
+    const auto at = static_cast<size_t>(instructionIndex);
+    if (!m_inlineSources || instructionIndex < 0 || at >= lifted.recoveredCallAt.size() || lifted.recoveredCallAt[at] < 0)
+        return -1;
+    const int32_t source = lifted.recoveredCalls[lifted.recoveredCallAt[at]];
+    return static_cast<size_t>(source) < m_inlineSources->sources.size() ? source : -1;
+}
+
 // a call rebuilt from an inlined body: the callee is a never-reassigned local whose every return yields one value
 bool ASTLifter::RecoveredCallReturnsOne(int32_t callDefIndex) const {
-    const auto &lifted = *m_currentFunction->lpLiftedFunction;
-    if (!m_inlineSources || callDefIndex < 0 || static_cast<size_t>(callDefIndex) >= lifted.recoveredCallAt.size() || lifted.recoveredCallAt[callDefIndex] < 0)
-        return false;
-    const auto source = lifted.recoveredCalls[lifted.recoveredCallAt[callDefIndex]];
-    if (source < 0 || static_cast<size_t>(source) >= m_inlineSources->sources.size())
+    const int32_t source = RebuiltFrom(callDefIndex);
+    if (source < 0)
         return false;
     const auto callee = m_inlineSources->lifted.find(m_inlineSources->sources[source].function);
     return callee != m_inlineSources->lifted.end() && std::ranges::all_of(callee->second->instructions, [](const LiftedInstruction &instruction) {
@@ -694,12 +701,15 @@ ASTLifter::LiftCall(const LiftedInstruction &inst, int32_t instructionIndex, boo
         auto kIdx = resolvedInst.operands[2].value.imm.k;
         std::string method = std::get<std::string>(m_currentFunction->lpLiftedFunction->lpDeserialized->constants.at(kIdx).constantData);
 
-        return Fission::MakeShared<NameCallExpressionNode>(
+        auto call = Fission::MakeShared<NameCallExpressionNode>(
             callee, Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(method)), args, rets, isVararg, isNested
         );
+        call->recoveredFrom = RebuiltFrom(resolvedIdx);
+        return call;
     } else {
         auto call = Fission::MakeShared<CallExpressionNode>(callee, args, rets, isVararg, isNested);
         call->bReturnsOne = !IsMultretCall(resolvedInst, resolvedIdx);
+        call->recoveredFrom = RebuiltFrom(resolvedIdx);
         return call;
     }
 }
@@ -907,6 +917,19 @@ std::shared_ptr<Expression> ASTLifter::LiftStoreTarget(const LiftedInstruction &
     }
 }
 
+static std::unordered_set<std::string> TemplateKeys(const LiftedInstruction &inst, const std::vector<LuauConstant> &constants) {
+    std::unordered_set<std::string> keys;
+    if (inst.operation == LiftedOperation::DUPTABLE && inst.operands[1].value.imm.k >= 0 &&
+        static_cast<size_t>(inst.operands[1].value.imm.k) < constants.size())
+        if (const auto &constant = constants[inst.operands[1].value.imm.k]; constant.kType == LUA_TTABLE) {
+            const auto &shape = constant.GetValue<LuauTable>();
+            for (size_t i = 0; i < shape.keys.size(); ++i)
+                if (i >= shape.nonStringKeyConstants.size() || shape.nonStringKeyConstants[i] < 0)
+                    keys.insert(shape.keys[i]);
+        }
+    return keys;
+}
+
 std::shared_ptr<TableLiteralNode> ASTLifter::LiftTableLiteral(const LiftedInstruction &inst) {
     if (const auto cached = m_renderedTables.find(&inst); cached != m_renderedTables.end())
         return std::static_pointer_cast<TableLiteralNode>(CloneExpression(cached->second));
@@ -981,23 +1004,14 @@ std::shared_ptr<TableLiteralNode> ASTLifter::LiftTableLiteral(const LiftedInstru
     }
     const auto plan = PlanTableLiteral(inst, false);
     auto table = plan ? RenderTableLiteral(inst, *plan) : Fission::MakeShared<TableLiteralNode>();
+    if (!plan) {
+        auto names = TemplateKeys(inst, m_currentFunction->lpLiftedFunction->lpDeserialized->constants);
+        table->unfilled.insert(names.begin(), names.end());
+    }
     if (inst.operation == LiftedOperation::NEWTABLE && inst.operands.size() > 2 && inst.operands[2].value.imm.n == 0)
         table->newTableHashSize = inst.operands[1].value.imm.n;
     m_renderedTables.emplace(&inst, table);
     return table;
-}
-
-static std::unordered_set<std::string> TemplateKeys(const LiftedInstruction &inst, const std::vector<LuauConstant> &constants) {
-    std::unordered_set<std::string> keys;
-    if (inst.operation == LiftedOperation::DUPTABLE && inst.operands[1].value.imm.k >= 0 &&
-        static_cast<size_t>(inst.operands[1].value.imm.k) < constants.size())
-        if (const auto &constant = constants[inst.operands[1].value.imm.k]; constant.kType == LUA_TTABLE) {
-            const auto &shape = constant.GetValue<LuauTable>();
-            for (size_t i = 0; i < shape.keys.size(); ++i)
-                if (i >= shape.nonStringKeyConstants.size() || shape.nonStringKeyConstants[i] < 0)
-                    keys.insert(shape.keys[i]);
-        }
-    return keys;
 }
 
 // True when `operand` is statically nil: an explicit nil immediate, a nil constant, or a
@@ -1307,7 +1321,7 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
         if (!def)
             return false;
         if (def->operation == LiftedOperation::NEWCLOSURE || def->operation == LiftedOperation::DUPCLOSURE)
-            return true;
+            return def->instructionIndex > inst.instructionIndex;
         const size_t firstOperand = (def->operation == LiftedOperation::CALL || def->operation == LiftedOperation::CALLFB) ? 0 : 1;
         for (size_t i = firstOperand; i < def->operands.size(); ++i)
             if (dependsOnClosure(def->operands[i]))
@@ -1801,8 +1815,6 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
                 if (candidate.operands[1].value.reg == tableReg) {
                     if (bFoundSetList && lengthWindow.isNewtable && lengthWindow.hintHashRaw == 0 && lengthWindow.bulkHole)
                         break;
-                    if (m_setListKeySnapshots.contains(&candidate))
-                        break;
                     const bool closure = closureField(candidate.operands[0]);
                     const bool keyClosure = tableIsLocal && closureField(candidate.operands[2]);
                     if ((!closure && readsTableReg(candidate.operands[0])) || (!keyClosure && readsTableReg(candidate.operands[2])))
@@ -2065,5 +2077,10 @@ std::shared_ptr<TableLiteralNode> ASTLifter::RenderTableLiteral(const LiftedInst
             elements.back() = Fission::MakeShared<BinaryExpressionNode>("=", Fission::MakeShared<StringLiteralNode>(name->identifier->name), last->right);
     }
 
-    return elements.empty() ? Fission::MakeShared<TableLiteralNode>() : Fission::MakeShared<TableLiteralNode>(elements);
+    auto table = Fission::MakeShared<TableLiteralNode>(elements);
+    table->unfilled.insert(templateKeys.begin(), templateKeys.end());
+    for (const auto &element : elements)
+        if (const auto name = Fission::FieldName(element); name && !templateSlots.contains(*name))
+            table->unfilled.erase(*name);
+    return table;
 }

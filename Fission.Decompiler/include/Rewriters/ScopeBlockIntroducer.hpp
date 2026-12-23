@@ -133,9 +133,7 @@ class ScopeBlockIntroducer {
         });
     }
 
-    // Scope every nested list, not just function bodies: an inlined region can put hundreds of
-    // temporaries in one branch body, and Luau rejects a function with more than 200 locals in
-    // scope. Each child block is its own lifetime window.
+    // Each nested list is a lifetime window of its own.
     void RecurseFunctionBodies(const std::shared_ptr<Statement> &stmt) {
         if (!stmt)
             return;
@@ -271,10 +269,7 @@ class ScopeBlockIntroducer {
     }
 
     // A declaration whose uses all sit inside one contiguous run of this list is wrapped in its own
-    // `do ... end`. The lifter hoists names to the lowest scope dominating every access; for a big
-    // script that leaves dozens of function-scope locals alive to the end, and Luau's 200-register
-    // limit rejects the recompile although the original compiled fine. Wrapping ends the binding's
-    // lifetime at its last use.
+    // `do ... end` where its name is declared again below, which ends the binding's lifetime at its last use.
     void ScopeDeclarations(std::vector<std::shared_ptr<Statement>> &body) {
         for (const auto &stmt : body)
             RecurseFunctionBodies(stmt);
@@ -294,17 +289,11 @@ class ScopeBlockIntroducer {
             CollectDeclaredNames(body[i], declNames[i]);
         const std::vector<size_t> lifeLastUse = BindingLastUses(body, refs, declNames);
 
-        // Without blocks every binding of this list stays live to its end; a block is only worth its
-        // nesting when that approaches Luau's 200-local limit or a later redeclaration would be renamed.
-        constexpr size_t kLocalPressure = 150;
-        size_t declaredCount = 0;
+        // a block is only worth its nesting where a later redeclaration would be renamed
         std::unordered_map<std::string, size_t> lastDecl;
-        for (size_t i = 0; i < n; ++i) {
-            declaredCount += declNames[i].size();
+        for (size_t i = 0; i < n; ++i)
             for (const auto &name : declNames[i])
                 lastDecl[name] = i;
-        }
-        const bool pressure = declaredCount >= kLocalPressure;
         const std::vector<size_t> regionEnds = EnclosedRegionEnds(declNames, lifeLastUse);
         std::vector<size_t> moduleLevelBefore(n + 1, 0), declarationOnlyBefore(n + 1, 0);
         for (size_t i = 0; i < n; ++i) {
@@ -316,7 +305,7 @@ class ScopeBlockIntroducer {
         for (size_t d = 0; d < n; ++d) {
             if (declNames[d].empty() || IsModuleLevel(body[d]))
                 continue;
-            if (!pressure && !std::any_of(declNames[d].begin(), declNames[d].end(), [&](const std::string &name) { return lastDecl[name] > d; }))
+            if (!std::any_of(declNames[d].begin(), declNames[d].end(), [&](const std::string &name) { return lastDecl[name] > d; }))
                 continue;
             const size_t lastUse = lifeLastUse[d];
             // a binding that dies with the list gains nothing from a block

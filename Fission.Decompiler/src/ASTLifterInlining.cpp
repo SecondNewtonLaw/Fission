@@ -367,11 +367,26 @@ bool ASTLifter::HeldPast(int32_t reg, const LiftedInstruction *user) {
         return reader->instructionIndex < step.instructionIndex && block >= 0 && blocks[block].lpTail == reader && blocks[block].successors.size() == 2;
     };
     std::vector<SSARef> above;
+    // the frame a rebuilt call runs in is not the compiler's
+    const auto &rebuilt = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+    const auto callOf = [&](const LiftedInstruction &step) {
+        const auto at = static_cast<size_t>(step.instructionIndex);
+        return at < rebuilt.size() ? rebuilt[at] : -1;
+    };
+    const auto framed = [&](const SSARef &def, int32_t call) {
+        const auto users = m_currentFunction->users.find(def);
+        return users == m_currentFunction->users.end() ||
+               std::ranges::all_of(users->second, [&](const auto *reader) { return reader->operation != LiftedOperation::PHI && callOf(*reader) == call; });
+    };
     const size_t start = static_cast<size_t>(user->instructionIndex) + 1, end = (std::min)(instructions.size(), start + 256);
     for (size_t k = start; k < end; ++k) {
         const auto &step = instructions[k];
         if (step.operation == LiftedOperation::NOP)
             continue;
+        if (const int32_t call = callOf(step); call >= 0)
+            if (const auto made = m_defsByInstruction.find(&step);
+                made == m_defsByInstruction.end() || std::ranges::all_of(made->second, [&](const SSARef &def) { return framed(def, call); }))
+                continue;
         const int32_t block = BlockOf(&step);
         if (block < 0 || (blocks[block].lpHead == &step && blocks[block].predecessors.size() != 1) || MayBeInlined(&step) ||
             step.operation == LiftedOperation::JUMP || step.operation == LiftedOperation::RETURN || step.operation == LiftedOperation::BREAK ||
@@ -455,6 +470,20 @@ bool ASTLifter::OutlivesRead(const SSARef &value) {
            !FreedByStore(*reader, value.regIndex);
 }
 
+// whether `reg` is given up with the call, rebuilt from its inlined body, that `reader` passes it to: a local would hold it on
+bool ASTLifter::FreedByRebuiltCall(const LiftedInstruction &reader, int32_t reg) {
+    const auto &function = *m_currentFunction->lpLiftedFunction;
+    const auto &rebuilt = function.recoveredCallAt;
+    auto last = static_cast<size_t>(reader.instructionIndex);
+    // the first instruction of the call fetches the function
+    if (last == 0 || last >= rebuilt.size() || rebuilt[last] < 0 || rebuilt[last - 1] != rebuilt[last] || m_registersShuffled ||
+        !function.lpDeserialized->locvars.empty() || reg < function.lpDeserialized->numparams)
+        return false;
+    while (last + 1 < rebuilt.size() && rebuilt[last + 1] == rebuilt[last])
+        ++last;
+    return !HeldPast(reg, &function.instructions[last]);
+}
+
 // whether `reader` takes `reg` as a slot of its own: a call's frame, a list, a concatenation, a loop header. Such a slot is filled for
 // that reader alone, never a local. A method call whose object is not a local evaluates it where the method goes.
 bool ASTLifter::FillsFrameOf(const LiftedInstruction &reader, int32_t reg) const {
@@ -527,7 +556,9 @@ bool ASTLifter::IsTemporary(const SSARef &value) {
                 if (m_livePhis.contains(reader) && seen.insert(merge).second)
                     pending.push_back(merge);
             } else if (
-                recorded ? !held(*reader) : FillsFrameOf(*reader, value.regIndex) || (readers->second.size() == 1 && FreedByStore(*reader, value.regIndex))
+                recorded ? !held(*reader)
+                         : FillsFrameOf(*reader, value.regIndex) ||
+                               (readers->second.size() == 1 && (FreedByStore(*reader, value.regIndex) || FreedByRebuiltCall(*reader, value.regIndex)))
             ) {
                 filled = true;
             } else if (reader->operation != LiftedOperation::JUMPIF && reader->operation != LiftedOperation::JUMPIFNOT) {
@@ -1132,7 +1163,6 @@ void ASTLifter::KeepOrderedCompoundAssignments() {
     m_valueReads.clear();
     m_inlineBinaryDepth.clear();
     m_olderLocals.clear();
-    m_variadicSetListsOf = nullptr;
     m_tableHolesOf = nullptr;
     m_closesBeforeReturnOf = nullptr;
     m_loopSpansOf = nullptr;
@@ -1483,11 +1513,8 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     };
     // a parameter the callee reassigns gets a fresh slot from the inliner, so the value placed there was no local of the caller
     const auto bindsWrittenParameter = [&](const LiftedInstruction *copy) {
-        const auto &lifted = *m_currentFunction->lpLiftedFunction;
-        if (!m_inlineSources || copy->operation != LiftedOperation::MOVE || !rebuiltCopy(copy))
-            return false;
-        const auto source = lifted.recoveredCalls[rebuiltAt[copy->instructionIndex]];
-        if (source < 0 || static_cast<size_t>(source) >= m_inlineSources->sources.size())
+        const int32_t source = copy->operation == LiftedOperation::MOVE ? RebuiltFrom(copy->instructionIndex) : -1;
+        if (source < 0)
             return false;
         const auto callee = m_inlineSources->lifted.find(m_inlineSources->sources[source].function);
         const auto *call = SoleUser({static_cast<uint8_t>(copy->operands[0].value.reg), copy->operands[0].ssaVersion});
