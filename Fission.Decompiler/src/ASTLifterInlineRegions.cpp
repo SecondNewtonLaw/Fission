@@ -6,7 +6,6 @@
 #include "FissionAllocator.hpp"
 
 #include "AbstractSyntaxTree/Traversal.hpp"
-#include "Rewriters/InlineRegionMarker.hpp"
 
 #include <cstring>
 
@@ -31,7 +30,5 @@ void ASTLifter::StampInlineSources(std::vector<std::shared_ptr<Statement>> &stat
             }
         }
         ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { StampInlineSources(body); });
-        if (const int32_t call = at(lifted.recoveredCallAt, statement->originPc, -1); call >= 0)
-            InlineRegionMarker::MarkRecovered(statement, lifted.recoveredCalls[call]);
     }
 }

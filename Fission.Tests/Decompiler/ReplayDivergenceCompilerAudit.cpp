@@ -609,7 +609,7 @@ TEST_CASE("Compiler audit: closures a function creates of its own stay where it 
     CHECK(loops.find("recovered from its inlined body") == std::string::npos);
     const auto values = fuzz::FullDecompile(escaping).output;
     INFO(values);
-    CHECK(values.find("recovered from its inlined body") == std::string::npos);
+    CHECK(std::regex_search(values, std::regex(R"(\{ (\w+), \1\(1\), \1\(2\) \})")));
     const auto calls = fuzz::FullDecompile(lined).output;
     INFO(calls);
     CHECK(calls.find("-- Fission: INFO: call to 'f0' recovered from its inlined body\n") != std::string::npos);

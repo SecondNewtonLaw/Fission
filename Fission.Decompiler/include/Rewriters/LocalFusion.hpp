@@ -6,6 +6,7 @@
 #include "AbstractSyntaxTree/Scopes.hpp"
 #include "FissionAllocator.hpp"
 #include "Rewriters/ASTRewriter.hpp"
+#include "Rewriters/DeadCodeSupport.hpp"
 #include "Rewriters/DeepChainSplitter.hpp"
 
 #include <algorithm>
@@ -38,7 +39,7 @@ class LocalFusion : public ASTRewriter {
             return;
         bool found = false;
         for (size_t index = 0; index + 1 < stmts.size() && !found; ++index)
-            found = TemporaryAt(stmts, index).has_value();
+            found = TemporaryAt(stmts, index).has_value() || ResultsOf(stmts[index]);
         if (!found)
             return;
         const auto block = SpanOf(stmts);
@@ -148,10 +149,10 @@ class LocalFusion : public ASTRewriter {
             // `local x = f()` is a call carrying the name of its result
             const auto *call = NodeAs<CallExpressionNode>(expression->expression);
             const auto *method = NodeAs<NameCallExpressionNode>(expression->expression);
-            if (call && call->bIsLocalDeclaration && call->rets.size() == 1 && !call->bSpreadsVarArgs)
-                temporary = {call->rets.front(), expression->expression};
-            else if (method && method->bIsLocalDeclaration && method->rets.size() == 1)
-                temporary = {method->rets.front(), expression->expression};
+            if (call && call->rets.size() == 1 && !call->bSpreadsVarArgs)
+                temporary = {call->rets.front(), expression->expression, !call->bIsLocalDeclaration};
+            else if (method && method->rets.size() == 1)
+                temporary = {method->rets.front(), expression->expression, !method->bIsLocalDeclaration};
         }
         const auto *local = NodeAs<IdentifierExpressionNode>(temporary.name);
         if (!temporary.value || !local || !local->identifier)
@@ -297,6 +298,28 @@ class LocalFusion : public ASTRewriter {
         return method && alone(*method);
     }
 
+    // The one read of a stored temporary by the statement after it, when that statement stores over it: `v = f(); v = v(x)`
+    const ScopeMap::Occurrence *ReadByOverwriter(const std::vector<std::shared_ptr<Statement>> &stmts, size_t index, const ScopeMap::Occurrence &stored) {
+        const auto &map = Map();
+        const auto &all = map.Occurrences();
+        const auto span = map.SpanOf(stmts[index + 1].get());
+        if (!span)
+            return nullptr;
+        const auto &uses = map.Bindings()[stored.binding].occurrences;
+        const ScopeMap::Occurrence *read = nullptr, *written = nullptr;
+        for (auto use = std::ranges::upper_bound(uses, stored.at, {}, [&](uint32_t at) { return all[at].at; }); use != uses.end() && all[*use].at <= span->end;
+             ++use) {
+            if (m_gone[*use])
+                continue;
+            const auto &occurrence = all[*use];
+            auto &slot = occurrence.access == ScopeMap::Access::Write ? written : read;
+            if (slot || occurrence.access == ScopeMap::Access::ReadWrite)
+                return nullptr;
+            slot = &occurrence;
+        }
+        return read && written && StoresAlone(stmts[index + 1], written->node) ? read : nullptr;
+    }
+
     // The one read that can see what statement `index` stores, when the store and the read can go together. A variable used on
     // after it must first be stored over in this block; that store then declares it.
     std::optional<Reached> OnlyRead(
@@ -425,7 +448,63 @@ class LocalFusion : public ASTRewriter {
         }
     }
 
+    // the names `local a, b = f()` gives the values of a call or of `...`; null for any other statement
+    static const std::vector<std::shared_ptr<Expression>> *ResultsOf(const std::shared_ptr<Statement> &statement) {
+        const auto *expression = NodeAs<ExpressionStatementNode>(statement);
+        const auto of = [](const auto *call) { return call && call->rets.size() > 1 && call->bIsLocalDeclaration ? &call->rets : nullptr; };
+        if (!expression)
+            return nullptr;
+        const auto *results = of(NodeAs<CallExpressionNode>(expression->expression));
+        return results ? results : of(NodeAs<NameCallExpressionNode>(expression->expression));
+    }
+
+    // `local a, b = f(); g(x, a, b)` for a `g` rebuilt from its inlined body that takes no more than those: `g(x, f())`
+    bool TrySpreadAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t index, const std::optional<Span> &block) {
+        const auto *results = ResultsOf(stmts[index]);
+        const auto consumer = stmts[index + 1];
+        if (!results || !consumer)
+            return false;
+        const auto &map = Map();
+        std::vector<const ScopeMap::Occurrence *> taken;
+        for (const auto &result : *results) {
+            const auto *name = NodeAs<IdentifierExpressionNode>(result);
+            const auto *stored = map.Find(result.get());
+            if (!name || !name->identifier || !name->identifier->bTemporary || !stored || stored->binding == ScopeMap::kNone || !map.IsPrivate(stored->binding))
+                return false;
+            const auto reached = OnlyRead(stmts, index, *stored, false, block);
+            if (!reached || reached->rebind)
+                return false;
+            taken.insert(taken.end(), {stored, reached->read});
+        }
+        const auto place = PlaceOf(consumer, taken[1]->node);
+        if (!place || !place->argumentOf || place->argumentOf->recoveredFrom < 0)
+            return false;
+        auto &arguments = const_cast<CallExpressionNode *>(place->argumentOf)->arguments;
+        const auto first = static_cast<size_t>(place->slot - arguments.data());
+        const auto *function = Fission::FunctionOf(map, map.Of(place->argumentOf->callee));
+        if (!function || function->bIsVarArg || arguments.size() != static_cast<size_t>(function->argumentCount) || first + results->size() != arguments.size())
+            return false;
+        for (size_t at = 0; at < results->size(); ++at)
+            if (arguments[first + at].get() != taken[at * 2 + 1]->node)
+                return false;
+        const auto &expression = static_cast<ExpressionStatementNode *>(stmts[index].get())->expression;
+        const auto *call = NodeAs<CallExpressionNode>(expression);
+        const std::shared_ptr<Expression> value = call && call->bSpreadsVarArgs ? Fission::MakeShared<VarArgExpression>() : Fission::WithoutResults(expression);
+        if (!FitsIn({results->front(), value, false, true}, value, consumer, *place, taken[0]->function))
+            return false;
+        for (const auto *occurrence : taken)
+            m_gone[static_cast<size_t>(occurrence - map.Occurrences().data())] = true;
+        m_removed.push_back(stmts[index]);
+        m_removed.insert(m_removed.end(), arguments.begin() + static_cast<std::ptrdiff_t>(first), arguments.end());
+        arguments.resize(first);
+        arguments.push_back(value);
+        stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));
+        return true;
+    }
+
     bool TryFuseAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t index, const std::optional<Span> &block) {
+        if (TrySpreadAt(stmts, index, block))
+            return true;
         const auto temporary = TemporaryAt(stmts, index);
         const auto consumer = stmts[index + 1];
         if (!temporary || StaysApart(*temporary, consumer))
@@ -434,7 +513,8 @@ class LocalFusion : public ASTRewriter {
         const auto *stored = map.Find(temporary->name.get());
         if (!stored || stored->binding == ScopeMap::kNone || !map.IsPrivate(stored->binding))
             return false;
-        const auto reached = OnlyRead(stmts, index, *stored, temporary->assigned, block);
+        const auto *overwriter = temporary->assigned && temporary->proven ? ReadByOverwriter(stmts, index, *stored) : nullptr;
+        const auto reached = overwriter ? std::optional{Reached{overwriter, std::nullopt}} : OnlyRead(stmts, index, *stored, temporary->assigned, block);
         const auto place = reached ? PlaceOf(consumer, reached->read->node) : std::nullopt;
         if (!place || (place->target && ((!m_allowShuffledTemporaries && !temporary->proven) || AsLiteral<TableLiteralNode>(temporary->value))))
             return false;

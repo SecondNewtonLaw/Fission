@@ -2,7 +2,8 @@
 // Created by Dottik on 22/12/2026.
 //
 
-// Drops the parentheses that keep a call to one value where the local function it calls always returns exactly one.
+// Drops the parentheses that keep a call to one value where the local function it calls always returns exactly one, or where it is the
+// last argument of a call rebuilt from its inlined body.
 
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
@@ -15,6 +16,7 @@
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 class SingleResultCalls {
@@ -46,18 +48,19 @@ class SingleResultCalls {
             call->bAdjustToOne = false;
             call->bReturnsOne = true;
         }
+        if (auto *call = NodeAs<CallExpressionNode>(expression); call && call->recoveredFrom >= 0 && !call->arguments.empty())
+            if (const auto *function = Fission::FunctionOf(m_map, m_map.Of(call->callee)); function && !function->bIsVarArg) {
+                // the values kept from the parameters left are theirs again as a `nil`
+                if (Spread(call->arguments.back()) && call->arguments.size() < static_cast<size_t>(function->argumentCount))
+                    call->arguments.push_back(Fission::MakeShared<NilLiteralNode>());
+            }
         ForEachSubExpression(expression, [&](const Expr &child) { Walk(child); });
     }
 
-    [[nodiscard]] const FunctionDeclarationNode *FunctionIn(uint32_t binding) const {
-        const auto *statement = m_map.Bindings()[binding].declaration;
-        if (!statement || !m_map.IsConstant(binding))
-            return nullptr;
-        if (const auto *declaration = Fission::SoleDeclaration(m_map, binding))
-            return NodeAs<FunctionDeclarationNode>(declaration->value);
-        if (statement->nodeKind == ASTNodeKind::ExpressionStatement)
-            statement = static_cast<const ExpressionStatementNode *>(statement)->expression.get();
-        return statement && statement->nodeKind == ASTNodeKind::FunctionDeclarationNode ? static_cast<const FunctionDeclarationNode *>(statement) : nullptr;
+    // drops the parentheses that keep a last argument to one value, if it has them
+    static bool Spread(const Expr &expression) {
+        const auto drop = [](auto *values) { return values && std::exchange(values->bAdjustToOne, false); };
+        return drop(NodeAs<CallExpressionNode>(expression)) || drop(NodeAs<NameCallExpressionNode>(expression)) || drop(NodeAs<VarArgExpression>(expression));
     }
 
     bool GivesOne(const Expr &callee) {
@@ -67,7 +70,7 @@ class SingleResultCalls {
         // a function calling itself counts as unknown while it is looked at
         if (const auto [known, fresh] = m_known.try_emplace(binding, false); !fresh)
             return known->second;
-        const auto *function = FunctionIn(binding);
+        const auto *function = Fission::FunctionOf(m_map, binding);
         const bool one = function && function->lpFunctionBody && Returns(function->lpFunctionBody->body) && EveryReturnGivesOne(function->lpFunctionBody->body);
         return m_known[binding] = one;
     }

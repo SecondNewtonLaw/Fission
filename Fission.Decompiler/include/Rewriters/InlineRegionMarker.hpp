@@ -32,23 +32,6 @@ class InlineRegionMarker {
             Mark(statements, -1, nullptr);
     }
 
-    // `statement` runs a call rebuilt from the body the compiler inlined for `source`
-    static void MarkRecovered(const std::shared_ptr<Statement> &statement, int32_t source) {
-        bool marked = false;
-        std::function<void(const std::shared_ptr<Expression> &)> mark = [&](const std::shared_ptr<Expression> &expression) {
-            if (marked || !expression || NodeCast<FunctionDeclarationNode>(expression))
-                return;
-            if (const auto call = NodeCast<CallExpressionNode>(expression))
-                call->recoveredFrom = source, marked = true;
-            else if (const auto method = NodeCast<NameCallExpressionNode>(expression))
-                method->recoveredFrom = source, marked = true;
-            else
-                ForEachSubExpression(expression, mark);
-        };
-        mark(AsExpression(statement));
-        ForEachStatementExpression(statement, mark);
-    }
-
     // Says which calls were rebuilt, ahead of the statements they ended up in; a note any earlier would keep passes from folding them.
     void NoteRecovered(std::vector<std::shared_ptr<Statement>> &statements, bool chained = false) const {
         std::vector<std::shared_ptr<Statement>> noted;

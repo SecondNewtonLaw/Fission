@@ -169,6 +169,26 @@ TEST_CASE("A constructor holds its fields and items whatever their values take",
     CHECK(flat.find(expected) != std::string::npos);
 }
 
+TEST_CASE("A call inlined with constant arguments reads as the call", "[Decompiler][Inlining]") {
+    fuzz::EnableLuauFlags();
+    const std::string call = GENERATE(
+        "expect(probe(1), 1, \"first\")", "expect(probe(1), nil, \"100%\")", "optional(probe(1))", "optional(probe(1), probe(2))",
+        "optional(5, \"here\")", "optional(probe(1), probe(2), probe(3))", "print(probe(1) or label(\"a\", \"b\"))",
+        "print(label(probe(1), \"%*\"))", "print(label(\"\", probe(1)))"
+    );
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(
+        "local function expect(a, b, what)\nif a ~= b then\nerror(`{what}: {b}, not {a}`, 2)\nend\nprint(what)\nend\n"
+        "local function label(kind, id)\nreturn `<{kind}:{id}>`\nend\n"
+        "local function optional(id, name, unread)\nif id and name then\nprint(id, name)\nelse\nprint(\"no \" .. tostring(id))\nend\nend\n" +
+            call + "\n",
+        DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline, {2, 1}
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK(result.decompilationOutput.find("\n" + call) != std::string::npos);
+}
+
 TEST_CASE("Tests that guard an assignment to an older variable read as one condition", "[Decompiler][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string test = GENERATE("n and x > 2", "x > 2 and n", "x > 2 and x < m.k", "x > 2 and m.k < x and n");

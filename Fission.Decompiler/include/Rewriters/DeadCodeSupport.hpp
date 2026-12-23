@@ -24,6 +24,18 @@ inline const VariableDeclarationNode *SoleDeclaration(const ScopeMap &map, uint3
     return alone && map.Of(declaration->identifier) == binding ? declaration : nullptr;
 }
 
+// The function a variable never stored to again is declared as; null when there is none.
+inline const FunctionDeclarationNode *FunctionOf(const ScopeMap &map, uint32_t binding) {
+    if (binding == ScopeMap::kNone || !map.IsConstant(binding) || !map.Bindings()[binding].declaration)
+        return nullptr;
+    if (const auto *declaration = SoleDeclaration(map, binding))
+        return NodeAs<FunctionDeclarationNode>(declaration->value);
+    const ASTNode *statement = map.Bindings()[binding].declaration;
+    if (statement->nodeKind == ASTNodeKind::ExpressionStatement)
+        statement = static_cast<const ExpressionStatementNode *>(statement)->expression.get();
+    return statement && statement->nodeKind == ASTNodeKind::FunctionDeclarationNode ? static_cast<const FunctionDeclarationNode *>(statement) : nullptr;
+}
+
 // The `x = value` that makes this write and no other; null when there is none.
 inline const AssignmentStatementNode *SoleStore(const ScopeMap::Occurrence &occurrence) {
     if (occurrence.access != ScopeMap::Access::Write || !occurrence.statement || occurrence.statement->nodeKind != ASTNodeKind::AssignmentStatement)
