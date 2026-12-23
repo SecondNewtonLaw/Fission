@@ -120,19 +120,6 @@ static std::optional<std::string> MethodName(const NameCallExpressionNode &call)
     return StringValue(call.callWhat);
 }
 
-// An auto-generated register/loop/closure name (v3, uv_0, arg1, a2, i_4, anon_5_0) is a runtime value, never a type.
-static bool IsGeneratedName(const std::string &name) {
-    const auto digitsFrom = [&](size_t at) { return at < name.size() && std::isdigit(static_cast<unsigned char>(name[at])); };
-    if (name.starts_with("uv_") || name.starts_with("arg"))
-        return digitsFrom(3);
-    if (name.starts_with("anon_"))
-        return digitsFrom(5);
-    if (name.starts_with("i_"))
-        return digitsFrom(2);
-    return name.size() >= 2 && (name[0] == 'v' || name[0] == 'a') &&
-           std::all_of(name.begin() + 1, name.end(), [](char character) { return std::isdigit(static_cast<unsigned char>(character)); });
-}
-
 // `typeof` in a type opens `typeof(value)`
 static bool IsTypeName(const std::string &name) { return Fission::IsValidLuauIdentifier(name) && name != "typeof"; }
 
@@ -320,7 +307,7 @@ class RobloxTypeWalk {
         return type;
     }
 
-    [[nodiscard]] static std::optional<std::string> GlobalCallType(const std::string &name, const Arguments &arguments) {
+    [[nodiscard]] static std::optional<std::string> GlobalCallType(const std::string &name) {
         static const std::unordered_map<std::string, std::string> kResults = {
             {"type", "string"},
             {"typeof", "string"},
@@ -336,13 +323,8 @@ class RobloxTypeWalk {
             {"pairs", "(...any) -> ...any"},
             {"ipairs", "(...any) -> ...any"},
         };
-        if (name == "setmetatable") {
-            // conventionally typed as the class its metatable is
-            const auto *metatable = arguments.size() >= 2 ? NodeAs<IdentifierExpressionNode>(arguments[1]) : nullptr;
-            if (metatable && metatable->identifier && !IsGeneratedName(metatable->identifier->name) && IsTypeName(metatable->identifier->name))
-                return metatable->identifier->name;
+        if (name == "setmetatable")
             return "table";
-        }
         const auto result = kResults.find(name);
         return result == kResults.end() ? std::nullopt : std::optional{result->second};
     }
@@ -351,7 +333,7 @@ class RobloxTypeWalk {
         if (call.bSpreadsVarArgs || !call.callee)
             return std::nullopt;
         if (const auto name = FixedGlobal(call.callee))
-            return GlobalCallType(*name, call.arguments);
+            return GlobalCallType(*name);
         const auto *member = NodeAs<MemberExpressionNode>(call.callee);
         const auto method = member ? StringValue(member->key) : std::nullopt;
         if (!method)

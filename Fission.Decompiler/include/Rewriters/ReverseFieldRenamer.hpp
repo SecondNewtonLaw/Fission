@@ -43,16 +43,6 @@ class ReverseFieldRenamer {
         return "";
     }
 
-    static std::string FieldOwner(const std::shared_ptr<Expression> &lhs) {
-        std::shared_ptr<Expression> owner;
-        if (auto mem = NodeCast<MemberExpressionNode>(lhs))
-            owner = mem->table;
-        else if (auto idx = NodeCast<IndexExpressionNode>(lhs))
-            owner = idx->left;
-        auto id = NodeCast<IdentifierExpressionNode>(owner);
-        return id && id->identifier ? id->identifier->name : "";
-    }
-
     // `{ key = v3 }`: a constructor field names the local it stores
     static void CollectTableFields(const std::shared_ptr<Expression> &expression, std::vector<std::pair<std::string, std::string>> &candidates) {
         if (const auto table = AsLiteral<TableLiteralNode>(expression))
@@ -61,7 +51,7 @@ class ReverseFieldRenamer {
                     if (const auto key = NodeCast<IdentifierExpressionNode>(field->left); key && key->identifier)
                         if (const auto value = NodeCast<IdentifierExpressionNode>(field->right);
                             value && value->identifier && ScopeAwareRenamer::IsAutoName(value->identifier->name) &&
-                            ScopeAwareRenamer::IsBareIdentifier(key->identifier->name))
+                            ScopeAwareRenamer::IsBareIdentifier(key->identifier->name) && !key->identifier->name.starts_with("__"))
                             candidates.emplace_back(value->identifier->name, ScopeAwareRenamer::LowerFirst(key->identifier->name));
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectTableFields(child, candidates); });
     }
@@ -80,7 +70,8 @@ class ReverseFieldRenamer {
         if (!rhs || !rhs->identifier || !ScopeAwareRenamer::IsAutoName(rhs->identifier->name))
             return;
         const std::string key = FieldKey(asn->left);
-        if (key.empty() || (key == "__index" && FieldOwner(asn->left) == rhs->identifier->name))
+        // a metamethod's name says nothing of what serves it
+        if (key.empty() || key.starts_with("__"))
             return;
         candidates.emplace_back(rhs->identifier->name, ScopeAwareRenamer::LowerFirst(key));
     }

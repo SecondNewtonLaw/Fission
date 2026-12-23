@@ -40,9 +40,12 @@ class PatternRenamer {
         Sources sources;
         for (const auto &statement : scope)
             CountSources(statement, sources);
-        Candidates candidates = ScopeAwareRenamer::FromValues(scope, FromValue, /*sole=*/true);
+        Candidates candidates;
         if (chunk)
             ModuleTable(scope, sources, candidates);
+        ClassTables(scope, sources, candidates);
+        for (auto &named : ScopeAwareRenamer::FromValues(scope, FromValue, /*sole=*/true))
+            candidates.push_back(std::move(named));
         for (const auto &statement : scope)
             if (const auto expression = NodeCast<ExpressionStatementNode>(statement))
                 if (const auto call = NodeCast<CallExpressionNode>(expression->expression); call && !call->bIsLocalDeclaration && IsInstanceCall(*call))
@@ -762,6 +765,30 @@ class PatternRenamer {
         return "";
     }
 
+    // whether the one value of `name` is a table made there, given a metatable or not
+    static bool HoldsNewTable(const Sources &sources, const std::string &name) {
+        const auto source = sources.byName.find(name);
+        if (source == sources.byName.end() || source->second.count != 1)
+            return false;
+        const auto call = NodeCast<CallExpressionNode>(source->second.value);
+        const auto callee = call && call->arguments.size() == 2 ? NodeCast<IdentifierExpressionNode>(call->callee) : nullptr;
+        const bool based = callee && callee->identifier && callee->identifier->bIsGlobal && callee->identifier->name == "setmetatable";
+        return AsLiteral<TableLiteralNode>(based ? call->arguments[0] : source->second.value) != nullptr;
+    }
+
+    // `t.__index = t`: the instances of a class look their methods up in it
+    static void ClassTables(const Statements &scope, const Sources &sources, Candidates &candidates) {
+        for (const auto &statement : scope) {
+            const auto assignment = NodeCast<AssignmentStatementNode>(statement);
+            const auto member = assignment ? NodeCast<MemberExpressionNode>(assignment->left) : nullptr;
+            const auto owner = member && Key(member->key) == "__index" ? NodeCast<IdentifierExpressionNode>(member->table) : nullptr;
+            const auto value = owner ? NodeCast<IdentifierExpressionNode>(assignment->right) : nullptr;
+            if (value && value->identifier && owner->identifier && owner->identifier->name == value->identifier->name &&
+                ScopeAwareRenamer::IsAutoName(value->identifier->name) && HoldsNewTable(sources, value->identifier->name))
+                candidates.emplace_back(value->identifier->name, "class");
+        }
+    }
+
     // a table the chunk declares, gives functions to and returns is its module
     static void ModuleTable(const Statements &scope, const Sources &sources, Candidates &candidates) {
         std::shared_ptr<Statement> last;
@@ -777,8 +804,7 @@ class PatternRenamer {
         if (!id || !id->identifier)
             return;
         const std::string &name = id->identifier->name;
-        const auto source = sources.byName.find(name);
-        if (source == sources.byName.end() || source->second.count != 1 || !AsLiteral<TableLiteralNode>(source->second.value))
+        if (!HoldsNewTable(sources, name))
             return;
         const bool hasMethods = std::ranges::any_of(scope, [&](const std::shared_ptr<Statement> &statement) {
             const auto function = NodeCast<FunctionDeclarationNode>(statement);

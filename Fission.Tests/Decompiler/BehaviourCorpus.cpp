@@ -967,3 +967,54 @@ TEST_CASE("The value a local is declared with names it before a later one does",
     CHECK(std::regex_search(chained, std::regex(R"(assert\(\w+:IsReady\(\) and)")));
     CHECK_FALSE(chained.contains("huge ="));
 }
+
+TEST_CASE("A class table is named as one and types nothing", "[Decompiler][Naming][Types]") {
+    const std::string classes = Output(
+        "local Animal = {}\nAnimal.__index = Animal\nfunction Animal.new(name)\nlocal self = setmetatable({}, Animal)\nself.name = name\nreturn self\nend\n"
+        "function Animal:Speak()\nreturn self.name\nend\nlocal Dog = setmetatable({}, { __index = Animal })\nDog.__index = Dog\n"
+        "function Dog.new(name)\nlocal self = setmetatable(Animal.new(name), Dog)\nself.kind = 1\nreturn self\nend\nprint(Dog.new(\"rex\"):Speak())\n",
+        1, 1
+    );
+    INFO(classes);
+    CHECK(classes.contains("const class = {}"));
+    CHECK(classes.contains("const class2 = setmetatable({}, { __index = class })"));
+    CHECK(std::regex_search(classes, std::regex(R"(const self = setmetatable\(class\.new\(\w+\), class2\))")));
+
+    const std::string module = Output(
+        "local Base = require(script.Base)\nlocal Press = setmetatable({}, Base)\nPress.__index = Press\nfunction Press.new(x)\n"
+        "local self = setmetatable(Base.new(x), Press)\nself.active = false\nreturn self\nend\nreturn Press\n",
+        1, 1
+    );
+    INFO(module);
+    CHECK(module.contains("const module = setmetatable({}, Base)"));
+    CHECK(module.contains("return module"));
+
+    // a table with a metatable is no class of its own
+    const std::string weak = Output("local seen = setmetatable({}, { __mode = \"k\" })\nseen[print] = 1\nprint(seen, seen)\n", 1, 1);
+    INFO(weak);
+    CHECK_FALSE(std::regex_search(weak, std::regex(R"(const (class|module)\b)")));
+}
+
+TEST_CASE("A lookup ahead of a call with a chosen argument stays whole", "[Decompiler][Lifting]") {
+    const int debug = GENERATE(0, 1);
+    const std::string built = Output(
+        "return function(list, source, out, recent)\nfor _, p in list do\nlocal n = source.names[p.Id]\n"
+        "table.insert(out, { p = p, c = if p.Hub then recent[string.lower(p.Hub)] or 0 else 0, b = n and string.lower(n.name) })\nend\nend\n",
+        1, debug
+    );
+    INFO(built);
+    CHECK(std::regex_search(built, std::regex(R"(= \w+\.names\[\w+\.Id\]\n)")));
+
+    const std::string passed = Output(
+        "return function(theme, me, use)\nlocal row = theme.stack(me.feed, me.dir, if me.wide then theme.big or 6 else 4)\nuse(row, row)\nend\n", 1, debug
+    );
+    INFO(passed);
+    CHECK(std::regex_search(passed, std::regex(R"(= \w+\.stack\(\w+\.feed, \w+\.dir, )")));
+
+    // read again past the call, the field was a local
+    const std::string kept = Output(
+        "return function(source, out)\nlocal names = source.names\nout(names.x, names.y)\nout(names.z, 1)\nend\n", 1, debug
+    );
+    INFO(kept);
+    CHECK(std::regex_search(kept, std::regex(R"(const names = \w+\.names\n)")));
+}

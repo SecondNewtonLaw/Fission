@@ -335,6 +335,13 @@ bool ASTLifter::OperandsOfNextWrite(int32_t reg, const LiftedInstruction *user) 
         }
         if (above.empty())
             return false;
+        // the call this write loads the callee or an argument of reads it with the arguments above
+        std::vector<const LiftedInstruction *> takers{&step};
+        for (const auto &def : defs->second)
+            if (const auto users = m_currentFunction->users.find(def); def.regIndex == reg && users != m_currentFunction->users.end())
+                for (const auto *reader : users->second)
+                    if ((reader->operation == LiftedOperation::CALL || reader->operation == LiftedOperation::CALLFB) && reader->operands[0].value.reg <= reg)
+                        takers.push_back(reader);
         // each value written above flows, through readers before this write, into it, or decides what does
         return std::ranges::all_of(above, [&](const SSARef &def) {
             std::vector<SSARef> pending{def}, seen{def};
@@ -344,7 +351,7 @@ bool ASTLifter::OperandsOfNextWrite(int32_t reg, const LiftedInstruction *user) 
                 if (users == m_currentFunction->users.end())
                     continue;
                 for (const auto *reader : users->second) {
-                    if (reader == &step || DecidesBefore(reader, step))
+                    if (std::ranges::contains(takers, reader) || DecidesBefore(reader, step))
                         return true;
                     if (reader->operation != LiftedOperation::PHI && (reader->instructionIndex <= user->instructionIndex || reader->instructionIndex > step.instructionIndex))
                         continue;
@@ -353,6 +360,9 @@ bool ASTLifter::OperandsOfNextWrite(int32_t reg, const LiftedInstruction *user) 
                         outputs = defs->second;
                     else if (reader->operation == LiftedOperation::PHI && !reader->operands.empty())
                         outputs.emplace_back(reader->operands[0].value.reg, reader->operands[0].ssaVersion);
+                    // a field stored while its table is built goes where the table does
+                    else if (IsTableStore(*reader) && StoredTable(*reader).type == LiftedOperandType::Register && StoredTable(*reader).value.reg > reg)
+                        outputs.emplace_back(StoredTable(*reader).value.reg, StoredTable(*reader).ssaVersion);
                     for (const auto &output : outputs)
                         if (std::ranges::find(seen, output) == seen.end()) {
                             seen.push_back(output);
