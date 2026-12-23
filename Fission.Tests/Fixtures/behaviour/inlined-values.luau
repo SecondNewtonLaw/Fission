@@ -1066,3 +1066,298 @@ W.Other, W.y, W.n = 2, "why", 0
 print(try())
 W.x, W.n = true, 0
 print(try(), table.concat(passed, ","))
+--@ checks-with-nested-messages
+local function show(v)
+    if type(v) == "string" then
+        return `"{v}"`
+    end
+    return tostring(v)
+end
+local function describe(v)
+    if type(v) == "string" then
+        return `"{v}"`
+    end
+    if type(v) == "table" then
+        local out = {}
+        for k, e in pairs(v) do
+            table.insert(out, describe(k) .. "=" .. describe(e))
+        end
+        return `<{table.concat(out, ",")}>`
+    end
+    return tostring(v)
+end
+local function shallow(value, inverted)
+    local function check(cond, message, want, got)
+        if inverted then
+            cond = not cond
+        end
+        if not cond then
+            local text = message
+            if want ~= nil or got ~= nil then
+                text = text .. `\nwant {show(want)}` .. `\ngot {show(got or value)}`
+            end
+            print(text, 3)
+        end
+    end
+    return {
+        exist = function()
+            check(value ~= nil, "to exist", "non-nil", "nil")
+        end,
+        none = function()
+            check(value == nil, "to be nil", "nil", value)
+        end,
+        fun = function()
+            check(type(value) == "function", "to be a function", "function", type(value))
+        end,
+        eq = function(x)
+            check(value == x, "to be equal", x, value)
+        end,
+    }
+end
+local function deep(value, inverted)
+    local function check(cond, message, want, got)
+        if inverted then
+            cond = not cond
+        end
+        if not cond then
+            local text = message
+            if want ~= nil or got ~= nil then
+                text = text .. `\nwant {describe(want)}` .. `\ngot {describe(got or value)}`
+            end
+            print(text, 3)
+        end
+    end
+    return {
+        exist = function()
+            check(value ~= nil, "to exist", "non-nil", "nil")
+        end,
+        none = function()
+            check(value == nil, "to be nil", "nil", value)
+        end,
+        fun = function()
+            check(type(value) == "function", "to be a function", "function", type(value))
+        end,
+        eq = function(x)
+            check(value == x, "to be equal", x, value)
+        end,
+    }
+end
+for _, make in { shallow, deep } do
+    for _, inverted in { false, true } do
+        for _, value in { 1, "a", false } do
+            local e = make(value, inverted)
+            e.exist()
+            e.none()
+            e.fun()
+            e.eq("a")
+        end
+        local e = make(nil, inverted)
+        e.exist()
+        e.none()
+        e.fun()
+        e.eq(nil)
+    end
+end
+deep({ 5 }, false).none()
+--@ handlers-fired-or-queued
+local look = {}
+function look.touch(id)
+    return { id = id }
+end
+function look.lift(store, t)
+    local id = store[t.id]
+    store[t.id] = nil
+    return id
+end
+function look.ended(store, t)
+    store.last = t.id
+    print("ended", t.id)
+end
+local function setTouch(sc, id, down)
+    if down then
+        sc.fired[id] = (sc.fired[id] or 0) + 1
+    end
+    sc.held[id] = down
+end
+local function onEnded(sc, t)
+    local id = look.lift(sc.look, t)
+    if id then
+        setTouch(sc, id, false)
+        print("lifted", id)
+    end
+    look.ended(sc.look, t)
+end
+local function fire(sc, handler)
+    if sc.deferred then
+        table.insert(sc.queue, handler)
+    else
+        handler()
+    end
+end
+local function up(sc, t, first)
+    local function inputEnded()
+        onEnded(sc, t)
+    end
+    local function touchEnded()
+        look.ended(sc.look, t)
+    end
+    if first then
+        fire(sc, touchEnded)
+        fire(sc, inputEnded)
+    else
+        fire(sc, inputEnded)
+        fire(sc, touchEnded)
+    end
+end
+local function run(sc)
+    local t = look.touch(1)
+    up(sc, t)
+    print("a", sc.look.last)
+    local u = look.touch(2)
+    up(sc, u)
+    up(sc, t, true)
+    print("b", sc.look.last)
+end
+local function screen(deferred)
+    return { look = { "one", "two" }, queue = {}, held = {}, fired = {}, deferred = deferred }
+end
+for _, deferred in { false, true } do
+    local sc = screen(deferred)
+    run(sc)
+    for _, handler in sc.queue do
+        handler()
+    end
+    print(#sc.queue, sc.held.one, sc.held.two, sc.look.last)
+    up(sc, look.touch(3), deferred)
+end
+--@ results-kept-in-captured-locals
+local function each(offsets, translate, record)
+    local marks = {}
+    for i = #offsets, 1, -1 do
+        local offset = offsets[i]
+        local position = i + offset
+        table.insert(marks, function(delta)
+            position += delta
+            return position, i
+        end)
+        if offset == 0 then
+            continue
+        end
+        offset, position = pcall(translate, offset, position, i)
+        record(i, offset, position)
+    end
+    return marks
+end
+local marks = each({ 3, 0, 5, -1 }, function(offset, position, i)
+    if offset < 0 then
+        error("low", 0)
+    end
+    return offset * 10 + position + i
+end, print)
+for _, mark in marks do
+    local ok, at, i = pcall(mark, 1)
+    print(ok, ok and at, i)
+end
+local function clamped(p, limit)
+    if p > limit then
+        p = limit
+    elseif p < -limit then
+        p = -limit
+    end
+    return p, limit
+end
+local function turn(cam, dy)
+    local pitch, limit = clamped(cam.pitch + dy * cam.smooth, cam.limit)
+    cam.pitch = pitch
+    return string.format("%d of %d", pitch, limit)
+end
+local cam = { pitch = 0, smooth = 2, limit = 9 }
+for _, dy in { 3, 4, -5, -20 } do
+    print(turn(cam, dy))
+end
+--@ several-fallbacks-returned
+local ns = {}
+local function shade(name, fr, fg, fb)
+    local theme = ns.theme
+    if theme and theme.pick then
+        local r, g, b = theme.pick(name)
+        if r then
+            return r, g, b
+        end
+    end
+    return fr, fg, fb
+end
+local function span(a, lo, hi)
+    if a.from then
+        return a.from, a.to
+    end
+    return lo, hi
+end
+local function use(a)
+    if a.plain then
+        local r, g, b = shade("muted", 0.5, 0.54, 0.63)
+        return r, g, b, false
+    end
+    local r, g, b
+    if a.good then
+        r, g, b = shade("ok", 0.4, 0.8, 0.6)
+    elseif a.bad then
+        r, g, b = shade("bad", 0.9, 0.4, 0.4)
+    end
+    local s, e = span(a, 1, 9)
+    print("span", s, e)
+    local s2, e2 = span(a.inner, a.lo, a.hi)
+    return r, g, b, s2 + e2
+end
+local inner = { from = 3, to = 4 }
+for pass = 1, 3 do
+    print(use({ plain = true }))
+    print(use({ good = true, inner = inner }))
+    print(use({ bad = true, from = 7, to = 8, inner = {}, lo = 5, hi = 6 }))
+    print(use({ inner = inner }))
+    ns.theme = pass == 1 and {} or {
+        pick = function(name)
+            if name ~= "bad" then
+                return #name, 2, 3
+            end
+        end,
+    }
+end
+--@ typed-ranges-scaled
+local function word(b)
+    local s = b.state
+    s = bit32.bxor(s, bit32.lshift(s, 13))
+    s = bit32.bxor(s, bit32.rshift(s, 17))
+    b.state = s
+    return s
+end
+local function uniform(b: any, low: number, high: number): number
+    local upper = bit32.rshift(word(b), 5)
+    local lower = bit32.rshift(word(b), 6)
+    return low + (high - low) * ((upper * 67108864 + lower) / 9007199254740992)
+end
+local function pair(b, limit: number)
+    local x = uniform(b, -limit, limit)
+    local y = uniform(b, -limit, limit)
+    return { x, y }
+end
+local function length(b)
+    local x = uniform(b, -1, 1)
+    local y = uniform(b, 0, 1)
+    return math.sqrt(x * x + y * y)
+end
+local function run(limit)
+    local b = { state = 5 }
+    local out, more = {}, {}
+    for i = 1, 5 do
+        out[i] = uniform(b, -8, 8)
+        more[i] = pair(b, 4096)
+    end
+    return out, more, length(b), pair(b, limit)
+end
+local out, more, size, last = run(3)
+print(table.concat(out, " "))
+for _, p in more do
+    print(p[1], p[2])
+end
+print(size, last[1], last[2])

@@ -93,7 +93,7 @@ struct DecompilerSettings {
     std::set<std::string, std::less<>> disabledRewriters{};
     // Unset keeps the derivation from a flattened CFG or OptimizeIR.
     std::optional<bool> deepDeadArms{};
-    int inlineRecoveryRounds = 4;
+    int inlineRecoveryRounds = 10;
     int constantPropagationRounds = 16;
 
     DecompilerSettings() = default;

@@ -369,7 +369,23 @@ TEST_CASE("Code beside an inlined body or a call reads back as written", "[Decom
         "local function mix(func, a, b, s)\n    a = a + func(b, a) + 5\n    return rshift(a, 32 - s) * b\nend\n"
         "local function go(a, b)\n    a = mix(f, a, b, 7)\n    return a\nend\nreturn go\n",
         "const on = game == nil\nconst lib = if on then require(\"lib\") else nil\nconst create = if on then lib.New else fallback\n"
-        "local function make(x)\n    return create(x)\nend\nmake(lib)\n"
+        "local function make(x)\n    return create(x)\nend\nmake(lib)\n",
+        "local function show(v: string)\n    if type(v) == \"string\" then\n        return `\"{v}\"`\n    end\n"
+        "    return tostring(v) .. describe(v)\nend\nlocal function check(cond: boolean, message: string, want: string, got: string)\n"
+        "    if not cond then\n        local text = message\n        if want ~= nil or got ~= nil then\n"
+        "            text = `{text}\\n{show(want)}\\n{show(got or value)}`\n        end\n        error(text, 3)\n    end\nend\n"
+        "check(value ~= nil, \"exist\", \"some\", \"none\")\ncheck(value == nil, \"none\", \"nil\", value)\ncheck(value == x, \"equal\", x, value)\n",
+        "local function scaled(low: number, high: number, by: number)\n    const part = next(by) * 4\n"
+        "    return low + (high - low) * (by + part * 2)\nend\nuse(scaled(-1, 1, x))\nuse(scaled(0, 8, y))\n",
+        "local function ended(store, t)\n    store.last = t\n    note(store, t)\nend\nlocal function fire(store: any, handler: (...any) -> ...any)\n"
+        "    if store.deferred then\n        push(store.queue, handler)\n    else\n        handler()\n    end\nend\n"
+        "local function up(store: any, t: any, first: boolean)\n    local function inner()\n        ended(store, t)\n    end\n"
+        "    local function outer()\n        note(store.last, t)\n    end\n    if first then\n        fire(store, outer)\n"
+        "        fire(store, inner)\n    else\n        fire(store, inner)\n        fire(store, outer)\n    end\nend\nup(a, x)\nup(b, y, true)\n",
+        "local function shade(name: string, r: number, g: number, b: number)\n    if theme then\n        const x, y, z = theme.pick(name)\n"
+        "        if x then\n            note(x, y, z)\n            return x, y, z\n        end\n        note(name)\n    end\n    return r, g, b\n"
+        "end\nuse(shade(\"muted\", 0.5, 0.25, 0.75))\nlocal r\nlocal g\nlocal b\nif good then\n    r, g, b = shade(\"ok\", 1, 2, 3)\n"
+        "elseif bad then\n    r, g, b = shade(\"bad\", 3, 2, 1)\nend\nuse(r, g, b)\n"
     );
     Decompiler decompiler;
     const auto result =

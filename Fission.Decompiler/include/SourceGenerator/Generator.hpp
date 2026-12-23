@@ -1156,7 +1156,9 @@ class SourceGenerator : public Visitor {
                 lpNode->extraTypes[index]->Accept(this);
             }
         }
-        if (lpNode->value != nullptr) {
+        const auto isNil = [](const std::shared_ptr<Expression> &value) { return value && NodeCast<NilLiteralNode>(value); };
+        const bool bare = !lpNode->bConst && !lpNode->bExported && isNil(lpNode->value) && std::ranges::all_of(lpNode->extraValues, isNil);
+        if (lpNode->value != nullptr && !bare) {
             buffer << " = ";
             lpNode->value->Accept(this);
             for (const auto &value : lpNode->extraValues) {
