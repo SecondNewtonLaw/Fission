@@ -813,3 +813,276 @@ end
 print(junk(seed, 4)) print(junk(9, 1))
 print(aliased(true)) print(aliased(false))
 print(handed()) print(swapped())
+--@ code-that-only-resembles-a-helper
+local items, out = {}, { n = 0 }
+local function add(id, name, extra)
+    local entry = { id = id, name = name }
+    if extra then
+        entry.extra = extra
+    end
+    items[id] = entry
+end
+local function say(text, loud)
+    if loud then
+        out.n += 100
+    end
+    print(out.n, text)
+end
+local function main(a)
+    add(1, a.x, a.y)
+    items[2] = { id = 3, name = a.x }
+    items[4] = { name = a.y, id = 4, other = true }
+    say(a.x, a.y)
+    out.n += 100
+    print(out.n, a.y)
+    print(out.n + 1, a.x)
+end
+main({ x = "x", y = "y" })
+main({ x = "z" })
+for id, entry in items do
+    print(id, entry.id, entry.name, entry.extra, entry.other)
+end
+--@ helpers-also-passed-on
+local seen = {}
+local function watch(item)
+    if not item.live then
+        return
+    end
+    table.insert(seen, item.name)
+    item.on(function()
+        table.insert(seen, item.name .. "!")
+    end)
+end
+local function each(list, f)
+    for _, item in list do
+        f(item)
+    end
+end
+local function start(items)
+    each(items, watch)
+    for _, item in items do
+        watch(item)
+    end
+end
+local function item(name, live)
+    return { name = name, live = live, on = function(f)
+        f()
+    end }
+end
+start({ item("a", true), item("b", false), item("c", true) })
+print(table.concat(seen, " "))
+local function reset(list)
+    if #list > 3 then
+        table.clear(list)
+        print("cleared")
+    end
+    if list.extra then
+        list.extra = nil
+        print("no extra")
+    end
+end
+each({ seen }, reset)
+local function own(list)
+    if #list > 3 then
+        table.clear(list)
+        print("cleared")
+    end
+    print("mine", #list)
+end
+own({ 1, 2, 3, 4 })
+--@ helpers-given-constants
+local items = {}
+local function add(id, name, extra)
+    local entry = { id = id, name = name, seen = false }
+    if extra then
+        for key, value in extra do
+            entry[key] = value
+        end
+    end
+    items[id] = entry
+end
+local function extras(n)
+    return { price = n, tag = "t" .. n }
+end
+local function show()
+    local ids = {}
+    for id in items do
+        table.insert(ids, id)
+    end
+    table.sort(ids, function(a, b)
+        return tostring(a) < tostring(b)
+    end)
+    for _, id in ids do
+        local entry = items[id]
+        print(id, entry.id, entry.name, entry.seen, entry.price, entry.tag)
+    end
+end
+add(1, "one")
+add(2, "two", extras(3))
+add("k", tostring(5), nil)
+add(4, "four", extras(6))
+show()
+--@ helpers-that-leave-early-called-last
+local busy, count = false, 0
+local function ask(who)
+    if busy or who.id == 0 then
+        return
+    end
+    busy = true
+    count += 1
+    print("asked", who.id, count)
+end
+local function first(who, ready)
+    print("first", who.id)
+    if ready then
+        ask(who)
+    end
+end
+local function second(who)
+    print("second", who.id)
+    ask(who)
+end
+local function third(who, ready)
+    if ready then
+        ask(who)
+    else
+        print("not ready", who.id)
+    end
+end
+local function pick(list, key)
+    for _, item in list do
+        if item.key == key then
+            return item.value
+        end
+    end
+    return "none"
+end
+local function chosen(list, key)
+    print("choosing")
+    return pick(list, key)
+end
+first({ id = 1 }, false)
+first({ id = 0 }, true)
+first({ id = 2 }, true)
+second({ id = 3 })
+busy = false
+second({ id = 4 })
+busy = false
+third({ id = 5 }, true)
+third({ id = 6 }, true)
+third({ id = 7 }, false)
+print(chosen({ { key = 1, value = "a" }, { key = 2, value = "b" } }, 2), chosen({}, 1))
+--@ helpers-that-use-helpers
+local made = {}
+local colors = { red = 1, blue = 2 }
+local function make(class, name, parent)
+    local child = { class = class }
+    child.name = name
+    child.parent = parent and parent.name
+    table.insert(made, child)
+    return child
+end
+local function block(parent, name, size, color, class, solid)
+    local part = make(class or "part", name, parent)
+    part.size = size
+    part.color = colors[color]
+    part.solid = solid == true
+    part.fixed = solid ~= false
+    return part
+end
+local function build(root, sizes)
+    local a = block(root, "a", sizes.a, "red")
+    local b = block(root, "b", sizes.b, "blue", "wedge")
+    block(a, "c", sizes.c, "red", nil, true)
+    block(b, "d", sizes.d, sizes.color, sizes.class, sizes.solid)
+    return b
+end
+print(build({ name = "root" }, { a = 1, b = 2, c = 3, d = 4, color = "blue", class = "ball", solid = false }).name)
+for _, part in made do
+    print(part.class, part.name, part.parent, part.size, part.color, part.solid, part.fixed)
+end
+--@ helpers-with-default-arguments
+local log, fallback = {}, { name = "fallback" }
+local function attach(name, parent)
+    local ok, value = pcall(string.rep, name, 2)
+    if ok and value then
+        local owner = parent or fallback
+        owner[#owner + 1] = value
+        table.insert(log, owner.name .. ":" .. value)
+    else
+        table.insert(log, "failed " .. tostring(name))
+    end
+end
+local function run(other)
+    attach("a")
+    attach("b", other)
+    attach(nil, other)
+    attach("c")
+end
+run({ name = "given" })
+print(table.concat(log, " "), #fallback)
+--@ helpers-with-flags
+local out = { n = 0 }
+local function say(text, loud, times)
+    if loud then
+        out.n += 100
+    end
+    if times > 2 then
+        print("many", text, times)
+    else
+        print("few", text)
+    end
+    out.n += times
+end
+local function kind(value, how)
+    if how == "error" then
+        out.last = value
+        print("error", value)
+    elseif how == "note" then
+        print("note", value)
+    else
+        print("other", how, value)
+    end
+    out.n += 1
+end
+local function main(a, b)
+    say(a.x, true, 1)
+    say(a.y, false, 5)
+    say(a.z, b, 2)
+    say(a.x, b, a.n)
+    kind(a.x, "error")
+    kind(a.y, "note")
+    kind(a.z, a.y)
+    kind(a.z)
+end
+main({ x = "x", y = "y", z = "z", n = 3 }, nil)
+main({ x = 1, y = 2, z = 3, n = 1 }, true)
+print(out.n, out.last)
+--@ lists-that-name-later-values
+local function row(kind, props, children)
+    return { kind = kind, props = props, children = if children and #children > 0 then children else nil }
+end
+local function view(folded, extra)
+    local list = {
+        row("row", { row("icon", { key = "a", name = if folded then "x" else "y" }) }),
+        row("row", { key = "space" }, {}),
+        row("row", { key = extra }, { extra }),
+    }
+    return list
+end
+local function show(value, depth)
+    if type(value) ~= "table" then
+        return tostring(value)
+    end
+    local keys, parts = {}, {}
+    for key in value do
+        table.insert(keys, tostring(key))
+    end
+    table.sort(keys)
+    for _, key in keys do
+        table.insert(parts, key .. "=" .. show(value[tonumber(key) or key], depth + 1))
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
+end
+print(show(view(true, "e"), 0))
+print(show(view(false, 4), 0))

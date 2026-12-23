@@ -1536,7 +1536,9 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
         const bool singleUse = ucIt == m_currentFunction->useCounts.end() || ucIt->second <= 1;
         const bool inlineTable = (def->operation == LiftedOperation::NEWTABLE || def->operation == LiftedOperation::DUPTABLE) && ShouldInline(def);
         const bool canForce = def->operation != LiftedOperation::PHI || !m_definedRegisters.contains(reg);
-        if (inlineTable || (singleUse && (canForce || ShouldInline(def))))
+        if (inlineTable)
+            return readsLaterName(element);
+        if (singleUse && (canForce || ShouldInline(def)))
             return std::ranges::any_of(ValueInputs(*def), readsLaterName);
         return isLaterName(def);
     };

@@ -471,6 +471,79 @@ TEST_CASE("Without line info a helper given constants is still a call", "[Decomp
     CHECK(std::distance(std::sregex_iterator(result.decompilationOutput.begin(), result.decompilationOutput.end(), call), {}) == 3);
 }
 
+// how often each local function of the output is called, in the order they are declared
+static std::vector<int> CallsOfLocals(const std::string &code) {
+    std::vector<int> calls;
+    const std::regex declared(R"(local function (\w+)\()");
+    for (auto found = std::sregex_iterator(code.begin(), code.end(), declared); found != std::sregex_iterator(); ++found) {
+        const std::regex call("\\b" + (*found)[1].str() + "\\(");
+        calls.push_back(static_cast<int>(std::distance(std::sregex_iterator(code.begin(), code.end(), call), {})) - 1);
+    }
+    return calls;
+}
+
+TEST_CASE("Without line info a helper is a call whatever its arguments settle", "[Decompiler][Inlining]") {
+    fuzz::EnableLuauFlags();
+    const auto [what, code, calls] = GENERATE(table<std::string, std::string, std::vector<int>>({
+        {"a constant in the table it builds",
+         "local function add(id, extra)\nlocal t = { id = id }\nif extra then\nt.x = extra\nend\nitems[id] = t\nend\nadd(1, s.x)\nadd(2, s.y)\nadd(\"k\", s.z)\n",
+         {3}},
+        {"constants among the fields of a node",
+         "local function node(kind, size)\nlocal n = { size = size, kind = kind }\nn.next = s.head\ns.head = n\nreturn n\nend\nlocal a = node(\"box\", s.w)\n"
+         "local b = node(\"ball\", 4)\nuse(a, b)\n",
+         {2}},
+        {"tables written out by hand", "local function add(id, x)\nitems[id] = { id = id, x = x }\nlog(id)\nend\nitems[1] = { id = 2, x = s.x }\nlog(1)\nitems[3] = { id = 3 }\nlog(3)\n", {0}},
+        {"a default left out",
+         "local function load(id, parent)\nlocal ok, value = pcall(s.Load, s, id)\nif ok and value then\nvalue.Parent = parent or s.Home\nelse\nprint(\"no \" .. id)\nend\nend\n"
+         "return function()\nload(11)\nload(12)\nload(13, s.Other)\nend\n",
+         {3}},
+        {"flags", "local function say(text, loud)\nif loud then\ns:Beep()\nend\nprint(s.name, text)\nend\nsay(s.a)\nsay(s.b, true)\nsay(s.c, false)\nsay(s.d, s.e)\n", {4}},
+        {"a kind", "local function show(text, kind)\nif kind == \"error\" then\nwarn(text)\ns.n += 1\nelse\nprint(text)\nend\ns.last = text\nend\nshow(s.a, \"error\")\nshow(s.b, \"info\")\n"
+                   "show(s.c, s.k)\n",
+         {3}},
+        {"a number compared", "local function put(x, n)\nif n > 3 then\ns.big(x)\nelse\ns.small(x, n)\nend\ns.total += n\nend\nput(s.a, 5)\nput(s.b, 2)\nput(s.c, s.n)\n", {3}},
+        {"code that only starts alike", "local function say(text, loud)\nif loud then\ns:Beep()\nend\nprint(s.name, text)\nend\nif s.x then\ns:Beep()\nend\nprint(s.name)\nsay(s.d, s.e)\n", {1}},
+        {"an early return, called last",
+         "local busy = false\nlocal function ask(c)\nif busy or c.id == 0 then\nreturn\nend\nbusy = true\nsend(c)\nend\nreturn function(c)\nif c.ready then\nask(c)\nend\nend, "
+         "function(c)\nif c.ready then\nask(c)\nelse\nwait(c)\nend\nend\n",
+         {2}},
+        {"helpers in helpers",
+         "local function make(class, name, parent)\nlocal c = Instance.new(class)\nc.Name = name\nc.Parent = parent\nreturn c\nend\nlocal function block(parent, name, size, color, class, solid)\n"
+         "local p = make(class or \"Part\", name, parent)\np.Size = size\np.Color = s.colors[color]\np.CanCollide = solid == true\np.CanQuery = solid == true\nreturn p\nend\n"
+         "local a = block(s, \"a\", s.x, \"red\")\nblock(s, \"b\", s.y, \"blue\")\nblock(a, \"c\", s.z, \"red\", \"Wedge\", true)\nreturn a\n",
+         {1, 3}},
+        {"a helper also passed on",
+         "local function watch(m)\nif not m:IsA(\"Model\") then\nreturn\nend\nm:Changed(\"a\"):Connect(function()\nprint(m)\nend)\nend\ns.Added:Connect(watch)\nfor _, m in s:GetChildren() do\n"
+         "watch(m)\nend\n",
+         {1}},
+        {"half of a helper also passed on",
+         "local function stop(h)\nif s.on then\ns.on:Disconnect()\ns.on = nil\nend\nif h then\nh.Stand = false\nh:ChangeState(s.state)\nend\nend\ns.Left:Connect(stop)\nreturn function()\nif s.on "
+         "then\ns.on:Disconnect()\ns.on = nil\nend\nend\n",
+         {0}},
+    }));
+    const std::string source = "local s, items = ...\n" + code;
+    INFO(what << "\n" << source);
+    Decompiler decompiler;
+    const auto result =
+        decompiler.DecompileTestCode(source, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline | DecompilerFlags::OptimizeIR, {2, 0});
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK(CallsOfLocals(result.decompilationOutput) == calls);
+}
+
+TEST_CASE("A list does not name a table made after it", "[Decompiler][Tables]") {
+    fuzz::EnableLuauFlags();
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(
+        "local function row(k, p, c)\nreturn { k = k, p = p, c = if c and #c > 0 then c else nil }\nend\nlocal list = {\n"
+        "row(\"row\", { row(\"icon\", { key = \"a\", name = if folded then \"x\" else \"y\" }) }),\nrow(\"row\", { key = \"b\" }, {}),\n}\n",
+        DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR | DecompilerFlags::FissionDebugNotes, {2, 0}
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK_FALSE(result.debugNotes.contains("set aside"));
+}
+
 TEST_CASE("The value an inlined search ends with needs no flag", "[Decompiler][Inlining]") {
     fuzz::EnableLuauFlags();
     Decompiler decompiler;
