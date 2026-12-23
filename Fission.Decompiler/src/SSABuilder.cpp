@@ -293,6 +293,63 @@ std::optional<RegisterRange> SSABuilder::ImplicitReads(const LiftedInstruction &
     return range;
 }
 
+void SSABuilder::FindNotedPaths(const AnalyzedFunction &func) {
+    notedPaths.clear();
+    if (func.selectorsFrom == 0)
+        return;
+    const auto &blocks = func.basicBlocks;
+    const auto &constants = func.lpLiftedFunction->lpDeserialized->constants;
+    // the test alone in its block, of a selector
+    const auto testIn = [&](uint32_t id) -> const LiftedInstruction * {
+        if (id >= blocks.size() || !blocks[id].lpHead || !blocks[id].ifStatementTrue || !blocks[id].ifStatementFalse)
+            return nullptr;
+        const auto *at = blocks[id].lpHead;
+        while (at < blocks[id].lpTail && at->operation == LiftedOperation::NOP)
+            ++at;
+        const bool tests = at->operation == LiftedOperation::JUMPIF || at->operation == LiftedOperation::JUMPIFNOT ||
+                           (at->operation == LiftedOperation::JUMPXEQK && at->operands.size() == 4);
+        return at == blocks[id].lpTail && tests && at->operands[0].value.reg >= func.selectorsFrom ? at : nullptr;
+    };
+    for (const auto &block : blocks) {
+        const auto *test = block.lpHead && block.successors.size() == 1 ? testIn(block.successors.front()) : nullptr;
+        if (!test)
+            continue;
+        const uint8_t selector = test->operands[0].value.reg;
+        const auto *note = block.lpTail;
+        uint32_t in = block.dwBlockId;
+        for (size_t steps = 0; steps < blocks.size() && (note->operation == LiftedOperation::NOP || note->operation == LiftedOperation::JUMP); ++steps)
+            if (note > blocks[in].lpHead) {
+                --note;
+            } else if (const auto &before = blocks[in].predecessors; before.size() == 1 && blocks[before.front()].successors.size() == 1) {
+                in = before.front();
+                note = blocks[in].lpTail;
+            } else {
+                break;
+            }
+        if (note->operation != LiftedOperation::LOAD || note->operands[0].value.reg != selector)
+            continue;
+        const auto &noted = note->operands[1];
+        uint32_t at = block.successors.front();
+        for (size_t steps = 0; test && test->operands[0].value.reg == selector && steps < blocks.size(); ++steps, test = testIn(at)) {
+            std::optional<bool> jumps;
+            if (test->operation == LiftedOperation::JUMPXEQK) {
+                const auto &constant = constants[test->operands[2].value.imm.k].constantData;
+                if (const auto *number = std::get_if<LuauNumber>(&constant); number && noted.type == LiftedOperandType::ImmediateInteger)
+                    jumps = (*number == static_cast<double>(noted.value.imm.n)) != test->operands[3].value.imm.b;
+            } else if (noted.type == LiftedOperandType::ImmediateBool) {
+                jumps = noted.value.imm.b == (test->operation == LiftedOperation::JUMPIF);
+            }
+            if (!jumps)
+                break;
+            at = *jumps ? *blocks[at].ifStatementTrue : *blocks[at].ifStatementFalse;
+            if (at >= blocks.size())
+                break;
+        }
+        if (at < blocks.size() && at != block.successors.front())
+            notedPaths[block.dwBlockId].target = at;
+    }
+}
+
 // The CFG routes the loop latch back into the FOR*PREP block, but the VM runs the prep once: its reads
 // happen on entry edges only. `liveInNormal` omits those reads and is what the latch edge observes.
 void SSABuilder::ComputeLiveness(
@@ -339,6 +396,8 @@ void SSABuilder::ComputeLiveness(
         for (const uint32_t succ : block.successors)
             if (succ < numBlocks)
                 predecessors[succ].push_back(block.dwBlockId);
+    for (const auto &[from, noted] : notedPaths)
+        predecessors[noted.target].push_back(from);
     std::vector<uint32_t> worklist(numBlocks);
     for (size_t i = 0; i < numBlocks; ++i)
         worklist[i] = static_cast<uint32_t>(i);
@@ -354,6 +413,12 @@ void SSABuilder::ComputeLiveness(
                 continue; // hostile bytecode: wild jump target
             const bool latchEdge = func.basicBlocks[succ].loopLatch == bid;
             liveOut |= latchEdge ? liveInNormal[succ] : (liveIn[succ] & ~genericVariables[succ]);
+        }
+        if (const auto noted = notedPaths.find(bid); noted != notedPaths.end()) {
+            const auto *test = func.basicBlocks[func.basicBlocks[bid].successors.front()].lpTail;
+            liveOut &= liveIn[noted->second.target];
+            liveOut[test->operands[0].value.reg] = true;
+            noted->second.read = liveOut;
         }
         const auto normal = use[bid] | (liveOut & ~def[bid]);
         const auto incoming = normal | entryUse[bid];
@@ -382,6 +447,7 @@ void SSABuilder::CreatePhiNodes(AnalyzedFunction *lpOriginalFunction, const std:
 
     std::vector<std::bitset<256>> liveIn, liveInNormal;
     FindOpenTops(*lpOriginalFunction);
+    FindNotedPaths(*lpOriginalFunction);
     ComputeLiveness(*lpOriginalFunction, maxRegs, liveIn, liveInNormal);
     entryOnlyPhis.assign(lpOriginalFunction->basicBlocks.size(), {});
 
@@ -614,6 +680,7 @@ std::vector<int> SSABuilder::RenameBlock(int blockId, AnalyzedFunction &func) {
             continue;
         const auto predIndex = static_cast<size_t>(edge - succ.predecessors.begin());
         const bool latchEdge = succ.loopLatch == block.dwBlockId;
+        const auto noted = notedPaths.find(block.dwBlockId);
 
         for (auto &phi : succ.phiNodes) {
             const int reg = phi.operands[0].value.reg;
@@ -626,6 +693,11 @@ std::vector<int> SSABuilder::RenameBlock(int blockId, AnalyzedFunction &func) {
             if (latchEdge && entryOnlyPhis[succId][reg]) {
                 input.ssaVersion = -1;
                 Explain(succ, "phi R{} input[{}] from latch B{} = undefined because only the loop prep reads it", reg, predIndex, block.dwBlockId);
+                continue;
+            }
+            if (noted != notedPaths.end() && !noted->second.read[reg]) {
+                input.ssaVersion = -1;
+                Explain(succ, "phi R{} input[{}] from B{} = undefined because nothing on that path reads it", reg, predIndex, block.dwBlockId);
                 continue;
             }
             // an entry value of a register above the parameters is a stack leftover; the lifter refuses a read that can see it

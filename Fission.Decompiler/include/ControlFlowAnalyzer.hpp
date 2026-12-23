@@ -711,6 +711,10 @@ struct AnalyzedFunction {
     mutable std::optional<boost::unordered_flat_set<SSARef, std::hash<SSARef>>> phiConsumed{};
     // filled by IdentifyStructures alone, for the block list it leaves behind
     Fission::LoopTable loopTable{};
+    // the analyzer laid its code out again
+    bool relaid{false};
+    // the first register RouteThroughSelector added; 0 when it added none
+    uint8_t selectorsFrom{0};
 };
 
 inline std::string BlockTypeToString(BlockType type) {
@@ -756,6 +760,11 @@ inline std::string BlockTerminatorToString(BlockTerminator term) {
 }
 
 struct AppendedCopies;
+
+namespace Fission {
+    // For tests: how many shared blocks of each function are routed through a selector before it is lifted.
+    inline int g_routesForced = 0;
+} // namespace Fission
 
 class ControlFlowAnalyzer {
     FissionDebugNotes *m_debugNotes = nullptr;
@@ -881,6 +890,10 @@ class ControlFlowAnalyzer {
     void PruneUnreachable(AnalyzedFunction &func);
 
     void IdentifyStructures(AnalyzedFunction &func);
+
+    // Gives a block several paths share one way in: each path notes in a new register where it goes, all meet behind the code they
+    // run through, and tests of that register go on from there. Leaves the structures identified; false when nothing changed.
+    bool RouteThroughSelector(AnalyzedFunction &func, uint32_t shared);
 };
 
 enum class GraphContent : uint8_t { IROnly, SSAOnly, Both };

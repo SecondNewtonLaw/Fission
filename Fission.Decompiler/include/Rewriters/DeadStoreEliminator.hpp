@@ -101,12 +101,24 @@ class DeadStoreEliminator : Fission::KnownValues {
     bool Sweep(Body &root) {
         Load(root);
         boost::unordered_flat_set<const Statement *> dead;
+        std::vector<std::vector<uint32_t>> followed(m_map->Functions().size());
+        for (uint32_t id = 0; id < m_map->Bindings().size(); ++id) {
+            const auto &variable = m_map->Bindings()[id];
+            const bool local = variable.kind == Map::BindingKind::Local || variable.kind == Map::BindingKind::Parameter;
+            if (local && variable.function < followed.size() && m_map->IsPrivate(id) && !variable.exported && !IsRetained(variable.declaration))
+                followed[variable.function].push_back(id);
+        }
+        m_slots.assign(m_map->Bindings().size(), kNone);
         for (uint32_t index = 0; index < m_map->Functions().size(); ++index) {
             const auto *function = m_map->Functions()[index].node;
             if (function && !function->lpFunctionBody)
                 continue;
             m_model.emplace(*m_map, index);
-            FindDead(function ? function->lpFunctionBody->body : root, index, dead);
+            for (uint32_t slot = 0; slot < followed[index].size(); ++slot)
+                m_slots[followed[index][slot]] = slot;
+            FindDead(function ? function->lpFunctionBody->body : root, index, followed[index].size(), dead);
+            for (const uint32_t id : followed[index])
+                m_slots[id] = kNone;
         }
         const bool changes = !dead.empty();
         // a declaration goes only with all that names the variable
@@ -202,16 +214,8 @@ class DeadStoreEliminator : Fission::KnownValues {
             Fission::VisitEveryBlock(root, erase);
     }
 
-    void FindDead(const Body &body, const uint32_t function, boost::unordered_flat_set<const Statement *> &dead) {
-        uint32_t count = 0;
+    void FindDead(const Body &body, const uint32_t function, const size_t count, boost::unordered_flat_set<const Statement *> &dead) {
         m_function = function;
-        m_slots.assign(m_map->Bindings().size(), kNone);
-        for (uint32_t id = 0; id < m_slots.size(); ++id) {
-            const auto &variable = m_map->Bindings()[id];
-            const bool local = variable.kind == Map::BindingKind::Local || variable.kind == Map::BindingKind::Parameter;
-            if (local && variable.function == function && m_map->IsPrivate(id) && !variable.exported && !IsRetained(variable.declaration))
-                m_slots[id] = count++;
-        }
         m_nodes.clear();
         m_known = count != 0;
         const uint32_t entry = Build(body, 0, kNone, kNone, kNone);

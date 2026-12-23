@@ -365,7 +365,7 @@ class LoopForest {
     }
 
     // Where code entered at `from` first gets past what is laid out from `first` to `last`, or turns back ahead of it. What returns
-    // from in between gets nowhere.
+    // from in between gets nowhere, and what is also entered around the loop's header `first` is past it wherever it was moved.
     [[nodiscard]] std::vector<uint32_t> Landings(const std::vector<uint32_t> &from, uint32_t first, uint32_t last) {
         std::vector<uint32_t> found, pending = from;
         m_seen.Clear();
@@ -376,7 +376,7 @@ class LoopForest {
             if (!m_seen.Add(id))
                 continue;
             const bool appended = id > m_lastCode && IsGlue(id);
-            bool lands = id <= first || (id > last && !appended);
+            bool lands = id <= first || (!appended && (id > last || !Dominates(first, id)));
             if (!lands) {
                 for (const uint32_t to : m_blocks[id].successors) {
                     if (to <= first)

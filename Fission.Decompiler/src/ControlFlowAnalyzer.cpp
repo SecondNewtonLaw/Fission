@@ -1164,7 +1164,7 @@ void ControlFlowAnalyzer::IdentifyStructuresInternal(AnalyzedFunction &func) {
     if (std::ranges::none_of(blocks, [](const BasicBlock &block) { return block.bType == BlockType::Dead; }))
         PruneUnreachableBlocks(blocks);
 
-    const bool relaid = m_relaid.contains(func.lpLiftedFunction);
+    const bool relaid = func.relaid = m_relaid.contains(func.lpLiftedFunction);
     std::optional<Fission::LoopForest> forest;
     for (forest.emplace(func, relaid); !forest->LooseJumpsBack().empty(); forest.emplace(func, relaid)) {
         if (!GiveJumpsBack(func, forest->LooseJumpsBack()))
@@ -8448,6 +8448,281 @@ void ControlFlowAnalyzer::IdentifyStructures(AnalyzedFunction &func) {
 
     for (auto &f : func.innerFunctions)
         this->IdentifyStructures(f);
+}
+
+// An instruction put in ahead of the word `before`. It jumps to a word of the code around, or to piece `~target` put in with it.
+struct Splice {
+    int32_t before;
+    LiftedInstruction instruction;
+    std::optional<int32_t> target{};
+};
+
+// Puts `pieces` in and sends the jumps `redirected` names elsewhere. A jump to a word lands past what was put in ahead of it.
+// Returns where each word went.
+static std::vector<int32_t>
+SpliceCode(LiftedFunction &lifted, const std::vector<Splice> &pieces, const boost::unordered_flat_map<int32_t, int32_t> &redirected) {
+    auto &code = lifted.instructions;
+    const auto size = static_cast<int32_t>(code.size());
+    std::vector<size_t> order(pieces.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::ranges::stable_sort(order, {}, [&](size_t piece) { return pieces[piece].before; });
+
+    std::vector<LiftedInstruction> rebuilt;
+    std::vector<int32_t> origin, moved(static_cast<size_t>(size) + 1), placed(pieces.size());
+    std::vector<std::optional<int32_t>> goals;
+    rebuilt.reserve(code.size() + pieces.size());
+    size_t next = 0;
+    for (int32_t pc = 0; pc <= size; ++pc) {
+        for (; next < order.size() && pieces[order[next]].before == pc; ++next) {
+            placed[order[next]] = static_cast<int32_t>(rebuilt.size());
+            rebuilt.push_back(pieces[order[next]].instruction);
+            origin.push_back(-1);
+            goals.push_back(pieces[order[next]].target);
+        }
+        moved[pc] = static_cast<int32_t>(rebuilt.size());
+        if (pc == size)
+            break;
+        std::optional<int32_t> goal;
+        if (const auto jump = ControlFlowAnalyzer::JumpOperand(code[pc].operation); jump && code[pc].operands.size() > jump->first)
+            if (const int32_t target = JumpTargetOf(code[pc], pc); target >= 0 && target < size)
+                goal = target;
+        if (const auto elsewhere = redirected.find(pc); elsewhere != redirected.end())
+            goal = elsewhere->second;
+        rebuilt.push_back(std::move(code[pc]));
+        origin.push_back(pc);
+        goals.push_back(goal);
+    }
+    for (int32_t at = 0; at < static_cast<int32_t>(rebuilt.size()); ++at) {
+        rebuilt[at].instructionIndex = at;
+        if (goals[at])
+            PointJumpAt(rebuilt[at], at, *goals[at] < 0 ? placed[~*goals[at]] : moved[*goals[at]]);
+    }
+    code = std::move(rebuilt);
+
+    for (auto *table : {&lifted.inlineOrigin, &lifted.inlineLine, &lifted.recoveredCallAt})
+        if (table->size() == static_cast<size_t>(size)) {
+            std::vector<int32_t> carried(origin.size());
+            for (size_t at = 0; at < origin.size(); ++at)
+                carried[at] = origin[at] < 0 ? -1 : (*table)[origin[at]];
+            *table = std::move(carried);
+        }
+    for (auto &[pc, reg] : lifted.upvalueCloses)
+        if (pc >= 0 && pc <= size)
+            pc = moved[pc];
+    for (auto &local : lifted.lpDeserialized->locvars) {
+        local.startpc = moved[std::clamp(local.startpc, 0, size)];
+        local.endpc = moved[std::clamp(local.endpc, 0, size)];
+    }
+    ReencodeLines(*lifted.lpDeserialized, origin, size);
+    return moved;
+}
+
+bool ControlFlowAnalyzer::RouteThroughSelector(AnalyzedFunction &func, uint32_t shared) {
+    auto &lifted = *func.lpLiftedFunction;
+    auto &debug = *lifted.lpDeserialized;
+    auto &code = lifted.instructions;
+    if (shared >= func.basicBlocks.size() || !func.basicBlocks[shared].lpHead || debug.maxstacksize >= 250)
+        return false;
+    // the tests of a selector have to be shared
+    if (const auto &head = *func.basicBlocks[shared].lpHead; func.selectorsFrom != 0 &&
+                                                             (head.operation == LiftedOperation::JUMPIFNOT || head.operation == LiftedOperation::JUMPXEQK) &&
+                                                             head.operands[0].value.reg >= func.selectorsFrom)
+        return false;
+    SetDebugFunction(&lifted);
+    if (func.relaid)
+        m_relaid.insert(&lifted);
+    const auto pcOf = [&](const LiftedInstruction *instruction) { return static_cast<int32_t>(instruction - code.data()); };
+    const int32_t sharedAt = pcOf(func.basicBlocks[shared].lpHead);
+
+    // the graph as the code spells it: every block a path runs through has its own jump to point elsewhere
+    AnalyzedFunction plain{&lifted, PartitionBlocks(&lifted), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+    auto &blocks = plain.basicBlocks;
+    LinkBasicBlocks(blocks);
+    PruneUnreachableBlocks(blocks);
+    const auto entry = std::ranges::find_if(blocks, [&](const BasicBlock &block) { return pcOf(block.lpHead) == sharedAt; });
+    if (entry == blocks.end() || entry->bType == BlockType::Dead)
+        return false;
+    const uint32_t joined = entry->dwBlockId;
+    const auto dominators = ImmediateDominators(plain);
+    const DominatorIntervals intervals(dominators);
+    const auto dominates = [&](uint32_t ancestor, uint32_t block) { return intervals.Dominates(static_cast<int32_t>(ancestor), static_cast<int32_t>(block)); };
+    const int32_t fork = DominatorOf(dominators, static_cast<int32_t>(joined));
+    // a loop's own way back stays; past that there have to be several ways in
+    if (fork < 0 || std::ranges::count_if(entry->predecessors, [&](uint32_t from) { return !dominates(joined, from); }) < 2)
+        return false;
+
+    // what runs from where the paths part up to the shared block
+    std::vector<uint8_t> between(blocks.size(), 0);
+    std::vector<uint32_t> pending;
+    between[fork] = 1;
+    const auto reach = [&](uint32_t id) {
+        if (!between[id] && !dominates(joined, id)) {
+            between[id] = 1;
+            pending.push_back(id);
+        }
+    };
+    std::ranges::for_each(blocks[joined].predecessors, reach);
+    while (!pending.empty()) {
+        const uint32_t id = pending.back();
+        pending.pop_back();
+        std::ranges::for_each(blocks[id].predecessors, reach);
+    }
+
+    // where it goes on: a block only one path returns in stays with that path
+    std::vector<uint32_t> targets{joined};
+    for (const auto &block : blocks)
+        if (between[block.dwBlockId])
+            for (const uint32_t to : block.successors)
+                if (!between[to] && !std::ranges::contains(targets, to) && !(blocks[to].bType == BlockType::Return && blocks[to].predecessors.size() == 1) &&
+                    !(blocks[to].bTerminator == BlockTerminator::Return && blocks[to].predecessors.size() == 1))
+                    targets.push_back(to);
+    if (targets.size() < 2 || targets.size() > 64)
+        return false;
+    std::ranges::sort(targets.begin() + 1, targets.end());
+
+    // a register an earlier selector is done with, or a new one: it is needed no longer than from the notes to the tests
+    const auto readAfter = [&](uint8_t reg) {
+        std::vector<uint8_t> seen(blocks.size(), 0);
+        std::vector<uint32_t> ahead = targets;
+        while (!ahead.empty()) {
+            const uint32_t id = ahead.back();
+            ahead.pop_back();
+            if (std::exchange(seen[id], 1))
+                continue;
+            bool written = false;
+            for (const auto *at = blocks[id].lpHead; at <= blocks[id].lpTail && !written; ++at)
+                if (!at->operands.empty() && at->operands[0].type == LiftedOperandType::Register && at->operands[0].value.reg == reg) {
+                    if (at->operation != LiftedOperation::LOAD)
+                        return true;
+                    written = true;
+                }
+            if (!written)
+                ahead.insert(ahead.end(), blocks[id].successors.begin(), blocks[id].successors.end());
+        }
+        return false;
+    };
+    uint8_t selector = debug.maxstacksize;
+    for (uint8_t reg = func.selectorsFrom; reg != 0 && reg < debug.maxstacksize && selector == debug.maxstacksize; ++reg)
+        if (!readAfter(reg))
+            selector = reg;
+    const auto operand = [](LiftedOperandType type) {
+        LiftedOperand value{};
+        value.type = type;
+        return value;
+    };
+    const auto reads = [&](LiftedOperation operation) {
+        LiftedInstruction instruction{operation, 0, {operand(LiftedOperandType::Register), operand(LiftedOperandType::ImmediateInteger)}};
+        instruction.operands[0].value.reg = selector;
+        return instruction;
+    };
+    const LiftedInstruction jump{LiftedOperation::JUMP, 0, {operand(LiftedOperandType::ImmediateInteger)}};
+    const bool two = targets.size() == 2;
+
+    std::vector<Splice> pieces;
+    boost::unordered_flat_map<int32_t, int32_t> redirected;
+    std::vector<int32_t> notes(targets.size(), -1); // per target, the piece noting it
+    std::vector<size_t> meets;                      // pieces that jump to the tests
+    const auto note = [&](size_t target, int32_t before) {
+        auto load = reads(LiftedOperation::LOAD);
+        if (two) {
+            load.operands[1] = operand(LiftedOperandType::ImmediateBool);
+            load.operands[1].value.imm.b = target == 0;
+        } else {
+            load.operands[1].value.imm.n = static_cast<int32_t>(target) + 1;
+        }
+        notes[target] = static_cast<int32_t>(pieces.size());
+        pieces.push_back({before, std::move(load)});
+        meets.push_back(pieces.size());
+        pieces.push_back({before, jump});
+    };
+    const auto targetAt = [&](int32_t pc) {
+        return static_cast<size_t>(std::ranges::find_if(targets, [&](uint32_t target) { return pcOf(blocks[target].lpHead) == pc; }) - targets.begin());
+    };
+    const auto falls = [](LiftedOperation operation) {
+        return operation != LiftedOperation::JUMP && operation != LiftedOperation::LOADNJUMP && operation != LiftedOperation::RETURN;
+    };
+    int32_t behind = 0;
+    for (const auto &block : blocks)
+        if (between[block.dwBlockId]) {
+            const int32_t next = pcOf(block.lpTail) + 1;
+            behind = (std::max)(behind, next);
+            if (falls(block.lpTail->operation))
+                if (const size_t target = targetAt(next); target < targets.size())
+                    note(target, next);
+        }
+    // code falling out of the last of them to a block of its own steps over what is put in there
+    if (const auto last = std::ranges::find_if(blocks, [&](const BasicBlock &block) { return pcOf(block.lpTail) + 1 == behind; });
+        last != blocks.end() && falls(last->lpTail->operation) && targetAt(behind) == targets.size() && static_cast<size_t>(behind) < code.size())
+        pieces.push_back({behind, jump, behind});
+    for (const auto &block : blocks) {
+        if (!between[block.dwBlockId])
+            continue;
+        const auto to = JumpOperand(block.lpTail->operation);
+        const int32_t at = pcOf(block.lpTail);
+        const size_t target = to ? targetAt(JumpTargetOf(*block.lpTail, at)) : targets.size();
+        if (target == targets.size())
+            continue;
+        if (notes[target] < 0)
+            note(target, behind);
+        redirected.emplace(at, ~notes[target]);
+    }
+    const auto tests = static_cast<int32_t>(pieces.size());
+    for (const size_t piece : meets)
+        pieces[piece].target = ~tests;
+    const auto constantOf = [&](double value) {
+        for (size_t index = 0; index < debug.constants.size(); ++index)
+            if (const auto &constant = debug.constants[index]; constant.kType == LUA_TNUMBER && std::holds_alternative<LuauNumber>(constant.constantData) &&
+                                                               std::get<LuauNumber>(constant.constantData) == value)
+                return static_cast<int32_t>(index);
+        LuauConstant constant(LUA_TNUMBER);
+        constant.constantData = LuauNumber{value};
+        debug.constants.push_back(std::move(constant));
+        return static_cast<int32_t>(debug.constants.size() - 1);
+    };
+    if (two)
+        pieces.push_back({behind, reads(LiftedOperation::JUMPIFNOT), pcOf(blocks[targets[1]].lpHead)});
+    else
+        for (size_t target = targets.size(); --target > 0;) {
+            auto test = reads(LiftedOperation::JUMPXEQK);
+            test.operands.push_back(operand(LiftedOperandType::ImmediateConstant));
+            test.operands.push_back(operand(LiftedOperandType::ImmediateBool));
+            test.operands[2].value.imm.k = constantOf(static_cast<double>(target) + 1);
+            test.operands[3].value.imm.b = false;
+            pieces.push_back({behind, std::move(test), pcOf(blocks[targets[target]].lpHead)});
+            pieces.push_back({behind, LiftedInstruction{LiftedOperation::NOP, 0, {}}});
+        }
+    pieces.push_back({behind, jump, sharedAt});
+
+    ProvenEdit edit(func);
+    edit.Adds(selector);
+    edit.Begin();
+    const auto moved = SpliceCode(lifted, pieces, redirected);
+    if (!edit.Holds())
+        return false;
+    if (selector == debug.maxstacksize) {
+        if (func.selectorsFrom == 0)
+            func.selectorsFrom = selector;
+        ++debug.maxstacksize;
+    }
+    if (debug.codeMovedTo.empty())
+        debug.codeMovedTo = moved;
+    else
+        for (auto &pc : debug.codeMovedTo)
+            pc = pc < static_cast<int32_t>(moved.size()) ? moved[pc] : pc;
+    const auto rebuild = [&] {
+        func.basicBlocks = PartitionBlocks(&lifted);
+        LinkBasicBlocks(func.basicBlocks);
+        OptimiseGraphInternal(func.basicBlocks);
+        PruneUnreachableBlocks(func.basicBlocks);
+    };
+    rebuild();
+    if (NormalizeLayout(func)) {
+        rebuild();
+        // no telling where each word is now
+        std::ranges::fill(debug.codeMovedTo, INT32_MAX);
+    }
+    IdentifyStructuresInternal(func);
+    return true;
 }
 
 std::string GraphVisualizer::EscapeHtml(const std::string &str) {

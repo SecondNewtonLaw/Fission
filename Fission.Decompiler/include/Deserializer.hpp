@@ -152,6 +152,8 @@ struct DeserializedFunction {
     std::vector<std::uint8_t> lineinfo;
     // Offset avoids a pointer that would dangle when the enclosing function moves.
     std::size_t abslineinfoOffset = 0;
+    // where code put in later moved each word; empty while the code is as compiled
+    std::vector<std::int32_t> codeMovedTo{};
     std::vector<LuauLocalVar> locvars{};
     std::vector<std::string> upvalueNames;
     std::shared_ptr<const LuauUserdataTypeNames> userdataTypeNames;
@@ -319,7 +321,12 @@ class Deserializer {
                 continue;
             if (baseType > LBC_TYPE_BUFFER && baseType < LBC_TYPE_TAGGED_USERDATA_BASE)
                 continue;
-            result.push_back({reg, startpc, startpc + length, GetBytecodeTypeName(typeByte, lpFunc->userdataTypeNames.get())});
+            const auto movedTo = [&](uint32_t pc) {
+                return lpFunc->codeMovedTo.empty()
+                           ? pc
+                           : static_cast<uint32_t>(lpFunc->codeMovedTo[(std::min)(static_cast<size_t>(pc), lpFunc->codeMovedTo.size() - 1)]);
+            };
+            result.push_back({reg, movedTo(startpc), movedTo(startpc + length), GetBytecodeTypeName(typeByte, lpFunc->userdataTypeNames.get())});
         }
         return result;
     }

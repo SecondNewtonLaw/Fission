@@ -503,6 +503,8 @@ struct ASTLifterFunctionState {
     static constexpr std::size_t kMaxPureRegionBlocks = 32;
     std::size_t m_clonedNodes = 0;
     std::size_t m_cloneNodeBudget = 0;
+    // what of that each shared block cost
+    boost::unordered_flat_map<uint32_t, std::size_t> m_copiedAt;
 
     // what a control-flow query reads besides the blocks it is asked about; an answer holds only in the context it was worked out in
     struct CfContext {
@@ -930,6 +932,16 @@ class ASTLifter : private ASTLifterFunctionState {
     // Declares the by-reference captured locals all passes of the loop share, those nothing closes inside it, and values the loop
     // leaves behind for a closure.
     void DeclareSharedCells(uint32_t loop, std::vector<std::shared_ptr<Statement>> &nodes);
+    // Routed paths can move code that reads what a pass made to past the loop; the compiler never emits such a read.
+    [[nodiscard]] std::vector<const LiftedInstruction *> ReadersPast(const SSARef &value, const Fission::LoopInfo &loop);
+    // Declares them ahead of the loop, which then has to assign them.
+    void DeclareOutliving(uint32_t loop, std::vector<std::shared_ptr<Statement>> &nodes);
+    boost::unordered_flat_map<uint32_t, std::set<std::string>> m_outliving; // per loop
+    // Keeps the last value of the loop variable in `reg` for such reads. True when there are any.
+    bool KeepLoopVariable(
+        const Fission::LoopInfo &loop, uint8_t reg, std::shared_ptr<Expression> &variable, std::vector<std::shared_ptr<Statement>> &body,
+        std::vector<std::shared_ptr<Statement>> &nodes
+    );
     // Where the block is a `break` or `continue` of a loop around the innermost: flags it and leaves the innermost.
     bool LeaveSeveralLoops(uint32_t to, std::vector<std::shared_ptr<Statement>> &nodes);
     bool IsNameTaken(const std::string &name) const;
@@ -1060,6 +1072,14 @@ class ASTLifter : private ASTLifterFunctionState {
     bool OperandsOfNextWrite(int32_t reg, const LiftedInstruction *user) const;
     // The one instruction reading `ref`, not counting a table's own population stores or a fastcall peeking at its arguments.
     const LiftedInstruction *ValueReader(const SSARef &ref) const;
+    // What reads the value of `inst`, what reads the result of that, and so on, each with the value it reads.
+    std::vector<std::pair<const LiftedInstruction *, SSARef>> ReadersUp(const LiftedInstruction &inst) const;
+    struct Meeting {
+        const LiftedInstruction *at;
+        bool firstAhead;
+    };
+    // The first instruction the values of both go into, and whether it evaluates `first` ahead of `second`.
+    std::optional<Meeting> MeetingOf(const LiftedInstruction &first, const LiftedInstruction &second) const;
     // Follows the inlined value `inst` defines through its single readers, entering an inlined constructor through its population
     // store, until it reaches `target` (a reader, or a constructor it is stored into); returns the value read there.
     std::optional<SSARef> InlinedChainInto(const LiftedInstruction &inst, const LiftedInstruction *target, int depthLimit = 16);
@@ -1163,7 +1183,7 @@ class ASTLifter : private ASTLifterFunctionState {
     static bool ResultNamed(const std::shared_ptr<Statement> &statement, const std::string &name);
     // makes such a call assign its results, the others declared ahead of it; how many declarations that took
     static size_t AssignResults(std::vector<std::shared_ptr<Statement>> &statements, size_t at, const std::string &name);
-    static bool AssignInstead(std::vector<std::shared_ptr<Statement>> &statements, const std::string &name);
+    static bool AssignInstead(std::vector<std::shared_ptr<Statement>> &statements, const std::string &name, bool inLoops = false);
     void HoistPhiLocals(
         int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,
         std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches

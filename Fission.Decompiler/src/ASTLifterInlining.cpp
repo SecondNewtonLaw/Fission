@@ -3228,6 +3228,56 @@ const LiftedInstruction *ASTLifter::ValueReader(const SSARef &ref) const {
     return m_valueReaders.emplace(ref, reader).first->second;
 }
 
+std::vector<std::pair<const LiftedInstruction *, SSARef>> ASTLifter::ReadersUp(const LiftedInstruction &inst) const {
+    std::vector<std::pair<const LiftedInstruction *, SSARef>> readers;
+    const LiftedInstruction *current = &inst;
+    for (int depth = 0; depth < 64; ++depth) {
+        const LiftedInstruction *next = nullptr;
+        SSARef value{
+            static_cast<uint8_t>(current->operands.empty() ? 0 : current->operands[0].value.reg),
+            current->operands.empty() ? 0 : current->operands[0].ssaVersion
+        };
+        if (LooksUpMethod(*current)) {
+            next = NextInstruction(m_currentFunction->lpLiftedFunction->instructions, *current);
+            if (!next || !IsCall(*next))
+                break;
+        } else {
+            if (current->operation != LiftedOperation::PHI) {
+                const auto defs = m_defsByInstruction.find(current);
+                if (defs == m_defsByInstruction.end() || defs->second.size() != 1)
+                    break;
+                value = defs->second.front();
+            }
+            next = ValueReader(value);
+        }
+        if (!next)
+            break;
+        readers.emplace_back(next, value);
+        current = next;
+    }
+    return readers;
+}
+
+std::optional<ASTLifter::Meeting> ASTLifter::MeetingOf(const LiftedInstruction &first, const LiftedInstruction &second) const {
+    const auto ofFirst = ReadersUp(first), ofSecond = ReadersUp(second);
+    const auto goesInto = [](const auto &readers, const LiftedInstruction &inst) {
+        return std::ranges::any_of(readers, [&](const auto &reader) { return reader.first == &inst; });
+    };
+    if (goesInto(ofFirst, second))
+        return Meeting{&second, true};
+    if (goesInto(ofSecond, first))
+        return Meeting{&first, false};
+    for (const auto &[reader, value] : ofFirst)
+        for (const auto &[other, otherValue] : ofSecond)
+            if (reader == other) {
+                const auto rank = InputRank(*reader, value), otherRank = InputRank(*reader, otherValue);
+                if (!rank || !otherRank || *rank == *otherRank)
+                    return std::nullopt;
+                return Meeting{reader, *rank < *otherRank};
+            }
+    return std::nullopt;
+}
+
 std::optional<SSARef> ASTLifter::InlinedChainInto(const LiftedInstruction &inst, const LiftedInstruction *target, int depthLimit) {
     const LiftedInstruction *current = &inst;
     for (int depth = 0; depth < depthLimit && BlockOf(current) == BlockOf(target); ++depth) {

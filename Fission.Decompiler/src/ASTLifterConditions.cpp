@@ -262,6 +262,12 @@ void ASTLifter::HoistPhiLocals(
         bool hoist = armsDeclare && mergeIdx != static_cast<int32_t>(stopBlockId);
         const bool untracked =
             m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() || IsTemporary({static_cast<uint8_t>(reg), phi.operands[0].ssaVersion});
+        // A phi that consumes a value produced before the test merges into the slot's existing
+        // binding (`local x = a or b` keeps the tested `a`), so the arms must keep assigning it.
+        const bool mergesPriorValue = std::any_of(phi.operands.begin() + 1, phi.operands.end(), [&](const LiftedOperand &operand) {
+            const auto *definition = operand.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(operand) : nullptr;
+            return definition && dominatesHeader(DefinitionBlock(definition));
+        });
         if ((hoist || (untracked && mergeIdx != static_cast<int32_t>(stopBlockId))) && definedBeforeBranches.contains(reg)) {
             // The register slot already holds a value from an enclosing scope, but that alone does not
             // prove the merge targets the same binding: the allocator recycles dead slots, so the
@@ -281,16 +287,6 @@ void ASTLifter::HoistPhiLocals(
                 nameNamesAJoint = true;
                 nameOpenBeforeTest |= headerIndex >= 0 && local.startpc <= headerIndex && headerIndex < local.endpc;
             }
-            // A phi that consumes a value produced before the test merges into the slot's existing
-            // binding (`local x = a or b` keeps the tested `a`), so the arms must keep assigning it.
-            bool mergesPriorValue = false;
-            for (size_t input = 1; input < phi.operands.size() && !mergesPriorValue; ++input) {
-                const auto &operand = phi.operands[input];
-                if (operand.type != LiftedOperandType::Register)
-                    continue;
-                if (const auto *definition = m_currentFunction->GetDefinition(operand))
-                    mergesPriorValue = dominatesHeader(DefinitionBlock(definition));
-            }
             // without debug locals the slot's earlier values say whether a binding still holds it
             if (untracked)
                 hoist = !mergesPriorValue &&
@@ -299,11 +295,17 @@ void ASTLifter::HoistPhiLocals(
             else
                 hoist = nameNamesAJoint && !nameOpenBeforeTest && !mergesPriorValue && !declaredInBlock().contains(name);
         }
+        // a value only some of the routed paths wrote starts here; the tests after the merge decide which of them read it
+        const bool starts = !definedBeforeBranches.contains(reg) && mergeIdx != static_cast<int32_t>(stopBlockId) &&
+                            mergeBlock.bType != BlockType::LoopHeader && std::ranges::any_of(phi.operands, [](const LiftedOperand &operand) {
+                                return operand.type == LiftedOperandType::Register && operand.ssaVersion < 0;
+                            });
+        hoist = (hoist || starts) && !mergesPriorValue;
         // A merge value that is tested again by an enclosing short-circuit (`local a = (if c then x else y) or
         // z`) belongs to that expression's binding, which the enclosing statement declares. Declaring it at
         // this merge would put the binding inside the inner value's scope, so the outer assignment would read
         // a freshly shadowed local instead of the value computed here.
-        if (hoist) {
+        if (hoist && !starts) {
             const SSARef merged{static_cast<uint8_t>(reg), phi.operands[0].ssaVersion};
             // The tested value can be moved into another register before the test (`or`/`and` on a merged
             // value); follow one move hop so the guard still recognises the short-circuit consumer.
@@ -1575,9 +1577,12 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectOrChain(uint32_t headerId
         if ((b.lpTail->operation != LiftedOperation::JUMPIF && b.lpTail->operation != LiftedOperation::JUMPIFNOT) || b.lpTail->operands.empty() ||
             b.lpTail->operands[0].type != LiftedOperandType::Register)
             return false;
-        const auto *definition = m_currentFunction->GetDefinition(b.lpTail->operands[0]);
+        const auto &tested = b.lpTail->operands[0];
+        const auto *definition = m_currentFunction->GetDefinition(tested);
+        // a closure may have written a captured one since
         if (!definition || definition->operands.size() < 2 ||
-            (definition->operation != LiftedOperation::LOAD && definition->operation != LiftedOperation::LOADNJUMP))
+            (definition->operation != LiftedOperation::LOAD && definition->operation != LiftedOperation::LOADNJUMP) ||
+            m_referenceCapturedValues.contains({static_cast<uint8_t>(tested.value.reg), tested.ssaVersion}))
             return false;
         // Skipping the block as a chain link is only sound when the block does nothing but load the
         // tested constant and branch: a value diamond's join can carry stores of its own, and walking
@@ -1979,10 +1984,20 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         std::set<uint32_t> region;
         std::vector<const LiftedInstruction *> leading;
     };
+    // what an instruction writes; the first operand of a call is what it calls
+    const auto written = [&](const LiftedInstruction *inst) {
+        auto target = inst->operands[0];
+        if (const auto *made = m_defsByInstruction.find(inst); made != DefinitionsByInstruction::end() && !made->second.empty()) {
+            target.value.reg = made->second.front().regIndex;
+            target.ssaVersion = made->second.front().version;
+        }
+        return target;
+    };
     const auto leadsTest = [&](const LiftedInstruction *inst, const BasicBlock &test, const LiftedOperand &joined) {
         if (inst->operands.empty() || inst->operands[0].type != LiftedOperandType::Register || !test.lpTail)
             return false;
-        const SSARef ref{static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion};
+        const auto target = written(inst);
+        const SSARef ref{static_cast<uint8_t>(target.value.reg), target.ssaVersion};
         const auto users = m_currentFunction->users.find(ref);
         if (users == m_currentFunction->users.end() || users->second.size() != 1 || users->second.front() != test.lpTail)
             return false;
@@ -2068,6 +2083,15 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             return Expr(Fission::MakeShared<BinaryExpressionNode>("and", condition, *yes));
         if (boolean && literal(*yes, true))
             return Expr(Fission::MakeShared<BinaryExpressionNode>("or", condition, *no));
+        // both ways end in one value: `c and a or b`
+        const auto endsIn = [](const Expr &value, const Expr &last, const char *op) -> Expr {
+            const auto either = NodeCast<BinaryExpressionNode>(value);
+            return either && either->op == op && either->right == last ? either->left : nullptr;
+        };
+        if (const auto first = endsIn(*yes, *no, "or"))
+            return Expr(Fission::MakeShared<BinaryExpressionNode>("or", Fission::MakeShared<BinaryExpressionNode>("and", condition, first), *no));
+        if (const auto first = endsIn(*no, *yes, "and"))
+            return Expr(Fission::MakeShared<BinaryExpressionNode>("and", Fission::MakeShared<BinaryExpressionNode>("or", condition, first), *yes));
         if (const auto negated = NodeCast<UnaryExpressionNode>(condition); negated && negated->op == "not ")
             return Expr(Fission::MakeShared<IfExpressionNode>(negated->operand, *no, *yes));
         return Expr(Fission::MakeShared<IfExpressionNode>(condition, *yes, *no));
@@ -2160,7 +2184,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         default:
             break;
         }
-        const auto reader = soleReader(inst->operands[0]);
+        const auto reader = soleReader(written(inst));
         if (!reader || !*reader)
             return false;
         const int32_t readAt = DefinitionBlock(*reader);
@@ -2169,6 +2193,26 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                blocks[at].successors.front() > at && blocks[at].successors.front() < blocks.size())
             at = blocks[at].successors.front();
         return static_cast<int32_t>(at) == readAt;
+    };
+    // whether the call or sum around the joined value evaluates `inst` ahead of it, as it does what else acts after `inst`: `f(a and g(a) or b)`
+    const auto leadsValue = [&](const LiftedInstruction *inst, const BasicBlock &entry, uint32_t testId) {
+        const auto &test = blocks[testId];
+        const auto meeting = MeetingOf(*inst, test.phiNodes.front());
+        if (!meeting || !meeting->firstAhead || meeting->at == test.lpTail || BlockOf(meeting->at) != static_cast<int32_t>(testId))
+            return false;
+        const auto acts = [&](const LiftedInstruction &at) { return !IsFastCall(at.operation) && (CanOperationRaise(at.operation) || RunsCode(at)); };
+        const auto follows = [&](const LiftedInstruction &at) {
+            const auto order = MeetingOf(*inst, at);
+            return order && order->firstAhead;
+        };
+        const auto staysAhead = [&](const LiftedInstruction &at) {
+            const auto readers = ReadersUp(at);
+            return std::ranges::none_of(readers, [&](const auto &reader) { return BlockOf(reader.first) == static_cast<int32_t>(testId); });
+        };
+        return std::all_of<const LiftedInstruction *>(
+                   inst + 1, entry.lpTail, [&](const LiftedInstruction &at) { return !acts(at) || follows(at) || staysAhead(at); }
+               ) &&
+               std::all_of<const LiftedInstruction *>(test.lpHead, meeting->at, [&](const LiftedInstruction &at) { return !acts(at) || follows(at); });
     };
     const auto detectValueTerm = [&](uint32_t entryId) -> std::optional<ValueTerm> {
         const auto &entry = blocks[entryId];
@@ -2286,14 +2330,15 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                 if (inst == block.lpTail && (block.bTerminator == BlockTerminator::Conditional || inst->operation == LiftedOperation::JUMP))
                     continue;
                 if (id != testId && m_defsByInstruction.contains(inst) && !inst->operands.empty() && inst->operands[0].type == LiftedOperandType::Register) {
-                    if (readVersions.contains({inst->operands[0].value.reg, inst->operands[0].ssaVersion})) {
+                    const auto target = written(inst);
+                    if (readVersions.contains({target.value.reg, target.ssaVersion})) {
                         if (!printsAsRun(inst, id))
                             return std::nullopt;
                         continue;
                     }
                     // a temporary the term reads before reusing the register (`b % 4 == 0` evaluated into it) inlines like any other
-                    if (inst->operands[0].value.reg == valueReg) {
-                        const auto users = m_currentFunction->users.find(SSARef{static_cast<uint8_t>(valueReg), inst->operands[0].ssaVersion});
+                    if (target.value.reg == valueReg) {
+                        const auto users = m_currentFunction->users.find(SSARef{static_cast<uint8_t>(valueReg), target.ssaVersion});
                         if (users == m_currentFunction->users.end() || !std::ranges::all_of(users->second, [&](const LiftedInstruction *user) {
                                 const int32_t at = BlockOf(user);
                                 return user->operation != LiftedOperation::PHI && at >= 0 &&
@@ -2304,7 +2349,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                 }
                 if (!RendersInline(inst)) {
                     // the test's operand computed ahead of the term renders ahead of it too: `(b % 4 == 0) == (b ~= 255 and c)`
-                    if (id == entryId && leadsTest(inst, test, phiOut)) {
+                    if (id == entryId && (leadsTest(inst, test, phiOut) || leadsValue(inst, block, testId))) {
                         term.leading.push_back(inst);
                         continue;
                     }
@@ -2553,9 +2598,10 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         const auto &block = blocks[*it];
         const auto termEntry = termEntryOf.find(*it);
         if (termEntry != termEntryOf.end()) {
-            for (const auto *leading : valueTerms.at(termEntry->second).leading)
-                m_valueTermOverrides[SSARef{static_cast<uint8_t>(leading->operands[0].value.reg), leading->operands[0].ssaVersion}] =
-                    LiftExpression(leading->operands[0], true);
+            for (const auto *leading : valueTerms.at(termEntry->second).leading) {
+                const auto target = written(leading);
+                m_valueTermOverrides[SSARef{static_cast<uint8_t>(target.value.reg), target.ssaVersion}] = LiftExpression(target, true);
+            }
             const auto &out = block.phiNodes.front().operands[0];
             m_valueTermOverrides[SSARef{static_cast<uint8_t>(out.value.reg), out.ssaVersion}] =
                 *valueOf(valueTerms.at(termEntry->second), termEntry->second, *it, true);

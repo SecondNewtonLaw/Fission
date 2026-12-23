@@ -116,6 +116,7 @@ static void PrintUsage(const char *program) {
         "  --debug-notes                Print decompiler debug notes to stderr\n"
         "  --write-ir                   Write the lifted IR to ir_out.txt\n"
         "  --disable-rewriter <name>    Skip an AST rewriter by its pipeline name (repeatable; required passes still run)\n"
+        "  --force-routes <n>           Give n shared blocks of each function one way in before lifting (testing)\n"
         "  -o, --output <file>          Write the decompiled source (or AST JSON) to <file> instead of stdout\n"
         "  -h, --help                   Show this help\n"
         "\n"
@@ -209,6 +210,11 @@ int main(int argc, char **argv) {
             if (!name)
                 return fail(arg + " expects a rewriter name");
             disabledRewriters.emplace(name);
+        } else if (arg == "--force-routes") {
+            const char *count = value();
+            if (!count)
+                return fail(arg + " expects a number");
+            Fission::g_routesForced = std::atoi(count);
         } else if (arg == "-o" || arg == "--output") {
             const char *path = value();
             if (!path)

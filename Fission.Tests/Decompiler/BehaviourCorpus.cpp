@@ -4,10 +4,13 @@
 
 #include "../../Fission.Fuzzing/include/FuzzOracle.hpp"
 #include "../../Fission.Fuzzing/include/SemanticOracle.hpp"
+#include "ControlFlowAnalyzer.hpp"
 #include "Decompiler.hpp"
 #include "Deserializer.hpp"
+#include <algorithm>
 #include <array>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/generators/catch_generators_range.hpp>
 #include <cstdint>
 #include <cstring>
@@ -65,6 +68,73 @@ TEST_CASE("Behaviour corpus: every program runs as it did", "[Decompiler][Behavi
             CHECK(actual.status == expected.status);
             CHECK(actual.trace == expected.trace);
         }
+}
+
+// Routing is what a function falls back on, so few programs reach it by themselves.
+TEST_CASE("Behaviour corpus: every program runs as it did with its shared blocks given one way in", "[Decompiler][Behaviour]") {
+    fuzz::EnableLuauFlags();
+    struct Forced {
+        Forced() { Fission::g_routesForced = 3; }
+        ~Forced() { Fission::g_routesForced = 0; }
+    } forced;
+    const auto file = GENERATE(from_range(Corpora()));
+    const auto prelude = Luau::compile("");
+    Decompiler decompiler;
+    for (const auto &[name, source] : Programs(file))
+        for (const auto &[optimization, debug] : {std::pair{0, 0}, std::pair{1, 1}}) {
+            INFO(file.filename().string() << ": " << name << " at O" << optimization << " g" << debug << "\n" << source);
+            const Luau::CompileOptions options{optimization, debug};
+            const auto result = decompiler.DecompileTestCode(source, DecompilerFlags::AutoNameVariables, options);
+            REQUIRE(result.resultCode == DecompileResult::Success);
+            INFO("decompiled:\n" << result.decompilationOutput);
+            const auto expected = fuzz::RunLuauTrace(Luau::compile(source, options), prelude);
+            const auto actual = fuzz::RunLuauTrace(Luau::compile(result.decompilationOutput, options), prelude);
+            CHECK(actual.status == expected.status);
+            CHECK(actual.trace == expected.trace);
+        }
+}
+
+// A test that runs a function written in place folds into no condition, so every arm after it is shared by the ways past it.
+TEST_CASE("A long chain of arms shared by several tests is lifted once each", "[Decompiler][Behaviour]") {
+    fuzz::EnableLuauFlags();
+    std::string source = "local seen = 0\nlocal function note() seen += 1 return seen % 3 end\nlocal function run(op, n, x)\n";
+    for (int arm = 0; arm < 20; ++arm) {
+        const auto k = std::to_string(arm);
+        source += std::string(arm == 0 ? "if" : "elseif") + " op == " + k + " or (op == n and (function() x += 1 return note() end)() > " +
+                  std::to_string(arm % 3) + ") then\nfor i = 1, " + std::to_string(arm % 4 + 1) + " do\nif x % 2 == 0 then x = x // 2 + i else x = (x * 3 + " + k +
+                  ") % 101 end\nif x == " + std::to_string(arm + 50) + " then break end\nprint(i, x)\nend\nprint('arm', " + k + ", x, n)\n";
+    }
+    source += "end\nreturn x\nend\nfor op = 0, 21 do print(op, run(op, op, op * 7), run(op, 3, 11), seen) end\n";
+    const auto prelude = Luau::compile("");
+    Decompiler decompiler;
+    for (const auto &[optimization, debug] : {std::pair{0, 0}, std::pair{1, 1}, std::pair{2, 1}}) {
+        const Luau::CompileOptions options{optimization, debug};
+        const auto result = decompiler.DecompileTestCode(source, DecompilerFlags::AutoNameVariables | DecompilerFlags::OmitFissionComments, options);
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        INFO("decompiled:\n" << result.decompilationOutput);
+        CHECK(result.decompilationOutput.find("could not decompile") == std::string::npos);
+        CHECK(std::ranges::count(result.decompilationOutput, '\n') < 2000);
+        CHECK(fuzz::RunLuauTrace(Luau::compile(result.decompilationOutput, options), prelude).trace ==
+              fuzz::RunLuauTrace(Luau::compile(source, options), prelude).trace);
+    }
+}
+
+TEST_CASE("A condition holds the values its terms are given by calls", "[Decompiler][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string head = "local function note(v) print(v) return v end\nlocal function pick(v) return v end\nlocal function run(op, n, x)\nif ";
+    const std::string tail = " then\nprint('arm', op)\nelseif op == 2 then\nprint('two', x)\nelse\nprint('other', n)\nend\nreturn x\nend\nprint(run(1, 2, 3))";
+    const auto [test, expected] = GENERATE(table<std::string, std::string>({
+        {"op == 1 or op == n and (if x > 2 then note(x) else n) > 3", "== 1 or arg0 == arg1 and (if arg2 > 2 then note(arg2) else arg1) > 3"},
+        {"op == n or (if x > 2 then note(x) else note(n) + 1)", "== arg1 or (if arg2 > 2 then note(arg2) else note(arg1) + 1)"},
+        {"op == 1 or op == n and pick(x > 3 and note(x) or x) > 2", "== 1 or arg0 == arg1 and pick(arg2 > 3 and note(arg2) or arg2) > 2"},
+        {"op == 1 or op == n and note((if x > 2 then note(x) else op) + 1) > 3",
+         "== 1 or arg0 == arg1 and note((if arg2 > 2 then note(arg2) else arg0) + 1) > 3"},
+    }));
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(head + test + tail, DecompilerFlags::AutoNameVariables, {1, 1});
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    INFO(result.decompilationOutput);
+    CHECK(result.decompilationOutput.find(expected + " then") != std::string::npos);
 }
 
 // Each jump to a loop's jump back goes back itself, as tools that write bytecode have it.

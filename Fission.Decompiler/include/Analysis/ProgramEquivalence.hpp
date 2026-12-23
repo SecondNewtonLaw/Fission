@@ -123,6 +123,9 @@ class ProgramComparison {
 
     ProgramComparison(Program before, Program after) : m_before(before), m_after(after) {}
 
+    // `after` keeps something of its own in `reg`, where `before` has nothing it still needs
+    void Adds(uint8_t reg) { m_added.set(reg); }
+
     // Whether `after` from `b` runs what `before` runs from `a`.
     [[nodiscard]] bool RunsAlike(int32_t a, int32_t b) { return Walk(a, b, false); }
 
@@ -141,7 +144,7 @@ class ProgramComparison {
 
   private:
     Program m_before, m_after;
-    std::bitset<256> m_shared;
+    std::bitset<256> m_shared, m_added;
 
     struct Constant {
         enum class Kind : uint8_t { Nil, False, True, Number, String } kind = Kind::Nil;
@@ -161,11 +164,14 @@ class ProgramComparison {
     // registers holding a constant, in order
     class Constants {
       public:
+        Constants() : m_own(false) {}
         [[nodiscard]] const Constant *Find(uint8_t reg) const {
             const auto at = Locate(reg);
             return at != m_values.end() && at->first == reg ? &at->second : nullptr;
         }
-        void Set(uint8_t reg, const std::optional<Constant> &value) {
+        // `own`: held on top of what the other side can hold
+        void Set(uint8_t reg, const std::optional<Constant> &value, bool own = false) {
+            m_own |= own;
             const auto at = Locate(reg);
             const bool held = at != m_values.end() && at->first == reg;
             if (!value) {
@@ -173,7 +179,7 @@ class ProgramComparison {
                     m_values.erase(at);
             } else if (held)
                 m_values[at - m_values.begin()].second = *value;
-            else if (m_values.size() < kHeld)
+            else if (m_values.size() < kHeld + m_own || own)
                 m_values.emplace(at, reg, *value);
         }
         void DropFrom(uint8_t first) { m_values.erase(Locate(first), m_values.end()); }
@@ -189,6 +195,7 @@ class ProgramComparison {
 
       private:
         static constexpr size_t kHeld = 32;
+        bool m_own;
         std::vector<std::pair<uint8_t, Constant>> m_values;
         [[nodiscard]] std::vector<std::pair<uint8_t, Constant>>::const_iterator Locate(uint8_t reg) const {
             return std::ranges::lower_bound(m_values, reg, {}, &std::pair<uint8_t, Constant>::first);
@@ -349,7 +356,7 @@ class ProgramComparison {
     // One side ran a store the other has not run.
     void StoreAlone(const Program &program, const LiftedInstruction &store, Constants &own, Knowledge &knowledge) const {
         const uint8_t reg = store.operands[0].value.reg;
-        own.Set(reg, Stored(program, store, own));
+        own.Set(reg, Stored(program, store, own), m_added.test(reg));
         const auto *before = knowledge.before.Find(reg), *after = knowledge.after.Find(reg);
         knowledge.differs.set(reg, !before || !after || !before->Identical(*after) || before->eitherZero);
     }
@@ -525,7 +532,20 @@ class ProgramComparison {
                 bool same = SameInstruction(p, q);
                 const bool negated = !same && SameInstruction(p, q, true);
                 if (knowing) {
-                    const auto decidedX = Decides(m_before, p, knowledge.before), decidedY = Decides(m_after, q, knowledge.after);
+                    const auto decidedY = Decides(m_after, q, knowledge.after);
+                    // what only `after` keeps is its own business: `before` waits
+                    if (!same && !q.operands.empty() && q.operands[0].type == LiftedOperandType::Register && m_added.test(q.operands[0].value.reg) &&
+                        (OnlyStores(q) || decidedY)) {
+                        ranY = true;
+                        if (decidedY) {
+                            y = *decidedY ? JumpTargetOf(q, y) : y + 1;
+                        } else {
+                            StoreAlone(m_after, q, knowledge.after, knowledge);
+                            y = after(q, y);
+                        }
+                        continue;
+                    }
+                    const auto decidedX = Decides(m_before, p, knowledge.before);
                     if (decidedX || decidedY) {
                         ranX |= decidedX.has_value();
                         ranY |= decidedY.has_value();
@@ -535,8 +555,13 @@ class ProgramComparison {
                             y = *decidedY ? JumpTargetOf(q, y) : y + 1;
                         continue;
                     }
-                    const auto differs = [&](uint8_t reg) { return knowledge.differs.test(reg); };
-                    const bool stale = knowledge.differs.any() && (ReadsAny(p, differs) || ReadsAny(q, differs));
+                    // a list open to the stack's top has the values of the call ahead of it, never what `after` keeps above the frame
+                    const auto stops = [&](const LiftedInstruction &instruction) {
+                        const auto reads = SSABuilder::GetImplicitReads(instruction);
+                        const auto apart = reads && reads->open ? knowledge.differs & ~m_added : knowledge.differs;
+                        return apart.any() && ReadsAny(instruction, [&](uint8_t reg) { return apart.test(reg); });
+                    };
+                    const bool stale = knowledge.differs.any() && (stops(p) || stops(q));
                     if (stale || (!same && !negated)) {
                         const bool storeX = OnlyStores(p), storeY = OnlyStores(q);
                         if (storeX)
@@ -599,7 +624,7 @@ class ProvenEdit {
             return;
         const auto &lifted = *m_func.lpLiftedFunction;
         const auto &debug = *lifted.lpDeserialized;
-        m_before = State{lifted.instructions, lifted.inlineOrigin, lifted.recoveredCallAt, lifted.upvalueCloses,
+        m_before = State{lifted.instructions, lifted.inlineOrigin, lifted.inlineLine,       lifted.recoveredCallAt, lifted.upvalueCloses,
                          debug.lineinfo,      debug.locvars,       debug.abslineinfoOffset, debug.linegaplog2};
         const auto *base = lifted.instructions.data();
         for (const auto &block : m_func.basicBlocks)
@@ -608,6 +633,9 @@ class ProvenEdit {
 
     [[nodiscard]] bool Begun() const { return m_before.has_value(); }
 
+    // the edit keeps something of its own in `reg`
+    void Adds(uint8_t reg) { m_added = reg; }
+
     // Whether there is a change and it holds.
     [[nodiscard]] bool Holds() {
         if (!m_before)
@@ -615,6 +643,8 @@ class ProvenEdit {
         const auto &lifted = *m_func.lpLiftedFunction;
         const auto &constants = lifted.lpDeserialized->constants;
         ProgramComparison comparison{{m_before->instructions, m_before->upvalueCloses, constants}, {lifted.instructions, lifted.upvalueCloses, constants}};
+        if (m_added)
+            comparison.Adds(*m_added);
         if (comparison.RunsAlikeKnowingConstants(0, 0))
             return true;
         Undo();
@@ -624,7 +654,7 @@ class ProvenEdit {
   private:
     struct State {
         std::vector<LiftedInstruction> instructions;
-        std::vector<int32_t> inlineOrigin, recoveredCallAt;
+        std::vector<int32_t> inlineOrigin, inlineLine, recoveredCallAt;
         std::vector<std::pair<int32_t, uint8_t>> upvalueCloses;
         decltype(DeserializedFunction::lineinfo) lineinfo;
         decltype(DeserializedFunction::locvars) locvars;
@@ -633,6 +663,7 @@ class ProvenEdit {
     };
     AnalyzedFunction &m_func;
     std::optional<State> m_before;
+    std::optional<uint8_t> m_added;
     std::vector<std::pair<std::ptrdiff_t, std::ptrdiff_t>> m_spans; // each block's first and last instruction
 
     void Undo() {
@@ -640,6 +671,7 @@ class ProvenEdit {
         auto &debug = *lifted.lpDeserialized;
         lifted.instructions = std::move(m_before->instructions);
         lifted.inlineOrigin = std::move(m_before->inlineOrigin);
+        lifted.inlineLine = std::move(m_before->inlineLine);
         lifted.recoveredCallAt = std::move(m_before->recoveredCallAt);
         lifted.upvalueCloses = std::move(m_before->upvalueCloses);
         debug.lineinfo = std::move(m_before->lineinfo);

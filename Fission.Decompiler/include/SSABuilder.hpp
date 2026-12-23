@@ -65,6 +65,16 @@ class SSABuilder {
      *  Block x register: a generic-for header's variables, which no entry edge brings a value for.
      */
     std::vector<std::bitset<256>> genericVariables;
+    /*
+     *  Where a block noting a selector's value goes on past the selector's tests, and the registers a path from there still reads.
+     */
+    struct NotedPath {
+        uint32_t target;
+        std::bitset<256> read;
+    };
+    boost::unordered_flat_map<uint32_t, NotedPath> notedPaths;
+
+    void FindNotedPaths(const AnalyzedFunction &func);
 
     std::vector<int> &VersionsOf(int32_t reg);
 
