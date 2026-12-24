@@ -659,6 +659,396 @@ namespace {
         }
     };
 
+    // Programs whose values all have a known type, so they run to their end: helpers that return out of loops, endless
+    // loops, dispatchers, captured and reassigned locals. `fuel` ends whatever would run on.
+    struct FlowProgram {
+        Builder &b;
+        std::string out;
+        // names in scope by what they hold; a maybe is a number or nil
+        std::vector<std::string> numbers, flags, maybes, closures;
+        std::vector<std::string> numberHelpers, maybeHelpers;
+        int made = 0, budget = 0;
+        bool returnsNumber = true;
+
+        struct Loop {
+            bool breaks = false, canContinue = true;
+        };
+
+        std::string text(int value) { return std::to_string(value); }
+        const std::string &any(const std::vector<std::string> &from) { return from[b.rnd(static_cast<int>(from.size()))]; }
+        std::string fresh(const std::vector<std::string> &like) { return !like.empty() && b.chance(12) ? any(like) : "v" + text(++made); }
+        void line(const std::string &s) { out += s + "\n"; }
+
+        std::string number(int depth) {
+            const int kind = b.rnd(depth <= 0 ? 6 : 16);
+            if (kind < 2 || (kind < 5 && numbers.empty()))
+                return text(b.rnd(12));
+            if (kind < 5)
+                return any(numbers);
+            switch (kind) {
+            case 5:
+                return maybes.empty() ? "#log" : "(" + any(maybes) + " or " + text(b.rnd(4)) + ")";
+            case 6:
+            case 7:
+            case 8: {
+                static const std::array<const char *, 3> ops = {" + ", " - ", " * "};
+                return "(" + number(depth - 1) + ops[b.rnd(3)] + number(depth - 1) + ")";
+            }
+            case 9:
+                return "(" + number(depth - 1) + " % " + text(2 + b.rnd(9)) + ")";
+            case 10:
+                return "(if " + test(depth - 1) + " then " + number(depth - 1) + " else " + number(depth - 1) + ")";
+            case 11:
+                return "(" + test(depth - 1) + " and " + number(depth - 1) + " or " + number(depth - 1) + ")";
+            case 12:
+            case 13:
+                if (!numberHelpers.empty())
+                    return any(numberHelpers) + "(" + number(depth - 1) + ", " + number(depth - 1) + ")";
+                return "t[1 + " + number(depth - 1) + " % 3]";
+            case 14:
+                if (!maybeHelpers.empty())
+                    return "(" + any(maybeHelpers) + "(" + number(depth - 1) + ") or " + text(b.rnd(4)) + ")";
+                return "t[1 + " + number(depth - 1) + " % 3]";
+            default:
+                return closures.empty() ? "t.sum" : any(closures) + "(" + number(depth - 1) + ")";
+            }
+        }
+
+        std::string test(int depth) {
+            static const std::array<const char *, 6> ops = {" < ", " <= ", " == ", " ~= ", " > ", " >= "};
+            switch (b.rnd(depth <= 0 ? 6 : 10)) {
+            case 0:
+                return number(0) + " % " + text(2 + b.rnd(3)) + " == " + text(b.rnd(2));
+            case 1:
+                if (!flags.empty())
+                    return any(flags);
+                break;
+            case 2:
+                if (!maybes.empty())
+                    return any(maybes) + (b.chance(50) ? "" : b.chance(50) ? " ~= nil" : " == nil");
+                break;
+            case 6:
+                return "not (" + test(depth - 1) + ")";
+            case 7:
+                return "(" + test(depth - 1) + " and " + test(depth - 1) + ")";
+            case 8:
+                return "(" + test(depth - 1) + " or " + test(depth - 1) + ")";
+            case 9:
+                return number(depth - 1) + ops[b.rnd(6)] + number(depth - 1);
+            default:
+                break;
+            }
+            return number(0) + ops[b.rnd(6)] + number(0);
+        }
+
+        std::string maybe(int depth) {
+            if (!maybeHelpers.empty() && b.chance(50))
+                return any(maybeHelpers) + "(" + number(depth) + ")";
+            if (!maybes.empty() && b.chance(20))
+                return any(maybes);
+            return "if " + test(depth) + " then " + number(depth) + " else nil";
+        }
+
+        std::string result() { return returnsNumber || b.chance(70) ? number(1) : maybe(1); }
+
+        void leave(Loop *loop) {
+            if (loop && b.chance(45)) {
+                loop->breaks = true;
+                line("break");
+            } else if (loop && loop->canContinue && b.chance(30)) {
+                line("continue");
+            } else {
+                line("return " + result());
+            }
+        }
+
+        std::array<size_t, 4> names() const { return {numbers.size(), flags.size(), maybes.size(), closures.size()}; }
+        void leaveScope(const std::array<size_t, 4> &outer) {
+            numbers.resize(outer[0]);
+            flags.resize(outer[1]);
+            maybes.resize(outer[2]);
+            closures.resize(outer[3]);
+        }
+
+        // whether the block's end can be reached
+        bool block(int depth, Loop *loop, int most, bool mayLeave = true) {
+            const auto outer = names();
+            bool open = true;
+            for (int left = 1 + b.rnd(most); left > 0 && budget > 0 && open; --left)
+                open = statement(depth, loop);
+            if (open && mayLeave && b.chance(25)) {
+                leave(loop);
+                open = false;
+            }
+            leaveScope(outer);
+            return open;
+        }
+
+        bool branch(int depth, Loop *loop) {
+            line("if " + test(2) + " then");
+            bool open = block(depth - 1, loop, 3);
+            while (b.chance(20)) {
+                line("elseif " + test(2) + " then");
+                open |= block(depth - 1, loop, 2);
+            }
+            if (b.chance(50)) {
+                line("else");
+                open |= block(depth - 1, loop, 3);
+            } else {
+                open = true;
+            }
+            line("end");
+            return open;
+        }
+
+        void spend(Loop &loop, bool guarded) {
+            line("fuel -= 1");
+            if (guarded)
+                return;
+            // code ahead of the way out must not skip it
+            loop.canContinue = false;
+            if (b.chance(40) && budget > 0)
+                statement(0, nullptr);
+            loop.canContinue = true;
+            line("if fuel < 0 " + (b.chance(60) ? "or " + test(1) + " " : std::string()) + "then");
+            if (b.chance(40))
+                line("print(\"out\", " + number(1) + ")");
+            if (b.chance(50)) {
+                loop.breaks = true;
+                line("break");
+            } else {
+                line("return " + result());
+            }
+            line("end");
+        }
+
+        bool loop(int depth) {
+            Loop loop;
+            switch (b.rnd(6)) {
+            case 0: {
+                line("while " + (b.chance(50) ? "fuel > 0 and " + test(1) : test(1) + " and fuel > 0") + " do");
+                spend(loop, true);
+                block(depth - 1, &loop, 3);
+                line("end");
+                return true;
+            }
+            case 1:
+            case 2: {
+                line("while true do");
+                spend(loop, false);
+                block(depth - 1, &loop, 3);
+                line("end");
+                return loop.breaks;
+            }
+            case 3: {
+                line("repeat");
+                const bool endless = b.chance(30);
+                spend(loop, !endless);
+                block(depth - 1, &loop, 3, false);
+                line(endless ? "until false" : "until fuel < 0 or " + test(1));
+                return !endless || loop.breaks;
+            }
+            case 4: {
+                const std::string name = "i" + text(++made);
+                line("for " + name + " = " + (b.chance(80) ? "1, " + text(1 + b.rnd(4)) : text(3 + b.rnd(4)) + ", 1, -" + text(1 + b.rnd(2))) + " do");
+                numbers.push_back(name);
+                block(depth - 1, &loop, 3);
+                numbers.pop_back();
+                line("end");
+                return true;
+            }
+            default: {
+                const std::string name = "e" + text(++made);
+                line("for k" + text(made) + ", " + name + (b.chance(50) ? " in ipairs(t) do" : " in { 4, 7, " + number(0) + " } do"));
+                numbers.push_back(name);
+                block(depth - 1, &loop, 3);
+                numbers.pop_back();
+                line("end");
+                return true;
+            }
+            }
+        }
+
+        void dispatcher(int depth) {
+            const int arms = 3 + b.rnd(4);
+            std::vector<int> states;
+            for (int value = 3 + b.rnd(40); static_cast<int>(states.size()) <= arms; value += 7 + b.rnd(90))
+                states.push_back(value);
+            for (int at = arms; at > 0; --at)
+                std::swap(states[at], states[b.rnd(at + 1)]);
+            const std::string state = "s" + text(++made);
+            const auto go = [&](int from, int to) {
+                return b.chance(35) ? state + " += " + text(states[to] - states[from]) : state + " = " + text(states[to]);
+            };
+            line("local " + state + " = " + text(states[0]));
+            const bool repeats = b.chance(30);
+            line(repeats ? "repeat" : "while " + state + " ~= " + text(states[arms]) + " do");
+            std::vector<int> order;
+            for (int at = 0; at < arms; ++at)
+                order.push_back(at);
+            for (int at = arms - 1; at > 0; --at)
+                std::swap(order[at], order[b.rnd(at + 1)]);
+            const bool nested = b.chance(40);
+            int closing = 1;
+            for (int at = 0; at < arms; ++at) {
+                const int arm = order[at];
+                const auto forward = [&] { return arm + 1 + b.rnd((std::min)(2, arms - arm)); };
+                const bool last = at == arms - 1;
+                if (at != 0 && !last && nested) {
+                    line("else");
+                    ++closing;
+                }
+                if (last)
+                    line("else");
+                else
+                    line((at == 0 || nested ? "if " : "elseif ") + state + " == " + text(states[arm]) + " then");
+                if (budget > 0 && b.chance(70))
+                    block(depth - 1, nullptr, 2, false);
+                switch (b.rnd(3)) {
+                case 0:
+                    line(go(arm, forward()));
+                    break;
+                case 1:
+                    line("if " + test(1) + " then\n" + go(arm, forward()) + "\nelse\n" + go(arm, forward()) + "\nend");
+                    break;
+                default:
+                    line("fuel -= 1\nif fuel > 0 and " + test(1) + " then\n" + go(arm, b.rnd(arm + 1)) + "\nelse\n" + go(arm, forward()) + "\nend");
+                    break;
+                }
+            }
+            while (closing-- > 0)
+                line("end");
+            line(repeats ? "until " + state + " == " + text(states[arms]) : "end");
+        }
+
+        // whether control goes on behind the statement
+        bool statement(int depth, Loop *around) {
+            --budget;
+            const int kind = b.rnd(depth <= 0 ? 12 : 20);
+            switch (kind) {
+            case 0:
+            case 1: {
+                const std::string value = number(2), name = fresh(numbers);
+                line("local " + name + " = " + value);
+                numbers.push_back(name);
+                return true;
+            }
+            case 2: {
+                const std::string value = test(2), name = fresh(flags);
+                line("local " + name + " = " + value);
+                flags.push_back(name);
+                return true;
+            }
+            case 3: {
+                const std::string value = b.chance(20) ? "" : " = " + maybe(1), name = fresh(maybes);
+                line("local " + name + value);
+                maybes.push_back(name);
+                return true;
+            }
+            case 4:
+            case 5:
+                line(
+                    numbers.empty() ? "count += 1"
+                                    : any(numbers) + (b.chance(50)   ? " = " + number(2) + " % 997"
+                                                      : b.chance(50) ? " += " + number(1)
+                                                                     : " -= 1")
+                );
+                return true;
+            case 6:
+                if (!maybes.empty())
+                    line(any(maybes) + " = " + (b.chance(25) ? "nil" : maybe(1)));
+                else if (!flags.empty())
+                    line(any(flags) + " = " + test(1));
+                return true;
+            case 7:
+                line("print(" + text(++made) + ", " + number(2) + (maybes.empty() ? "" : ", " + any(maybes)) + ")");
+                return true;
+            case 8:
+                line("log[#log + 1] = " + number(1) + " % 997");
+                return true;
+            case 9:
+                line(b.chance(50) ? "t.sum = " + number(1) + " % 997" : "t[1 + " + number(0) + " % 3] = " + number(1) + " % 997");
+                return true;
+            case 10:
+                if (numbers.size() > 1) {
+                    const std::string first = any(numbers), second = any(numbers);
+                    if (first != second)
+                        line(first + ", " + second + " = " + second + ", " + number(1) + " % 997");
+                }
+                return true;
+            case 11: {
+                const std::string name = "g" + text(++made), param = "p" + text(made);
+                const std::string held = numbers.empty() ? "count" : any(numbers);
+                line("local function " + name + "(" + param + ")");
+                if (b.chance(50))
+                    line(held + " = (" + held + " + " + param + ") % 997");
+                line("return " + held + " + " + param + "\nend");
+                if (b.chance(40))
+                    line("later[#later + 1] = " + name);
+                closures.push_back(name);
+                return true;
+            }
+            case 12:
+            case 13:
+            case 14:
+            case 15:
+                return branch(depth, around);
+            case 16:
+            case 17:
+            case 18: {
+                const auto outer = names();
+                const bool open = loop(depth);
+                leaveScope(outer);
+                return open;
+            }
+            default:
+                if (b.chance(50)) {
+                    dispatcher(depth);
+                    return true;
+                }
+                line("do");
+                const bool open = block(depth - 1, around, 3);
+                line("end");
+                return open;
+            }
+        }
+
+        void function(const std::string &head, std::vector<std::string> params, int size, int depth, bool number) {
+            numbers = std::move(params);
+            flags.clear();
+            maybes.clear();
+            closures.clear();
+            budget = size;
+            returnsNumber = number;
+            line(head);
+            bool open = true;
+            while (open && budget > 0)
+                open = statement(depth, nullptr);
+            if (open && (number || b.chance(60)))
+                line("return " + result());
+            line("end");
+        }
+
+        std::string program() {
+            line("-- fuzz-case: control-flow\nlocal fuel, count, log, later, t = 0, 0, {}, {}, { 5, 8, 2, sum = 0 }");
+            for (int helper = 1 + b.rnd(3); helper > 0; --helper) {
+                const bool number = b.chance(50);
+                const std::string name = "h" + text(++made);
+                function(
+                    "local function " + name + (number ? "(a, b)" : "(a)"), number ? std::vector<std::string>{"a", "b"} : std::vector<std::string>{"a"},
+                    1 + b.rnd(5), 2, number
+                );
+                (number ? numberHelpers : maybeHelpers).push_back(name);
+            }
+            function("local function run(n)", {"n"}, 6 + b.rnd(18), 3, true);
+            line(
+                "for k = 0, 3 do\nfuel = 25\nprint(run(k))\nend\nfor _, g in later do\nprint(g(1))\nend\nreturn count, #log, table.concat(log, \" \", 1, "
+                "math.min(#log, 40)), t.sum"
+            );
+            return out;
+        }
+    };
+
     // This Luau version has no transpiler, so print the generated subset directly.
     // Binary/unary/group are fully parenthesised so precedence is always correct without tracking it;
     // the decompiler re-parses the source, so redundant parens are harmless.
@@ -1380,6 +1770,11 @@ std::string LuauAstGenerator::Minimize(std::string source, const std::function<b
 
 std::string LuauAstGenerator::Generate(bool sugarOnly) {
     Builder b{m_state};
+    if (!sugarOnly && b.chance(35)) {
+        std::string out = FlowProgram{b, {}, {}, {}, {}, {}, {}, {}}.program();
+        m_state = b.st;
+        return out;
+    }
     const int structuredVariant = sugarOnly ? 12 + b.rnd(3) : b.rnd(15);
     if (structuredVariant >= 12) {
         const bool methods = structuredVariant == 13;
