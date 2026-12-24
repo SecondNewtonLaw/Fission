@@ -1186,3 +1186,55 @@ TEST_CASE("Recorded locals keep their statements and names", "[Decompiler][Lifti
     INFO(hidden);
     CHECK(hidden.find("log_2(") != std::string::npos);
 }
+
+TEST_CASE("Functions beside a method take their receiver as self", "[Decompiler][Lifting]") {
+    const std::string code = Output(
+        "local Base = {}\nBase.__index = Base\nfunction Base.new(name) return setmetatable({ name = name }, Base) end\nfunction Base:Name() return self.name end\n"
+        "function Base:Kind() return \"base\" end\nfunction Base:Ping(n) return n + 1 end\nfunction Base:SetOn() self.on = true end\n"
+        "function Base.Parse(text) return tonumber(text) end\nfunction Base.Max(a, b) return math.max(a.x, b) end\nprint(Base.Max({ x = 1 }, 2))\n"
+        "local store = {}\nfunction store.weigh(t) return t.w * t.h end\nfunction store.none(a) return 1 end\n"
+        "local shape = {}\nfunction shape:area() return self.w * self.h end\nfunction shape:reset() self.w = 0 end\nfunction shape.of(from) return { from } end\n"
+        "local function total(a, b) return a:area() + b:area() end\nreturn { Base, store, shape, total }\n",
+        1, 1
+    );
+    INFO(code);
+    for (const char *method : {":Name()", ":Kind()", ":Ping(", ":SetOn()", ":area()", ":reset()"})
+        CHECK(std::regex_search(code, std::regex("function \\w+" + std::regex_replace(std::string{method}, std::regex(R"([()])"), "\\$&"))));
+    // called with a dot, given a value, or on a table nothing shows to have methods
+    for (const char *function : {".new(", ".Parse(", ".Max(", ".weigh(", ".none(", ".of("})
+        CHECK(code.find(function) != std::string::npos);
+}
+
+TEST_CASE("A lookup is no second value of the local it reads", "[Decompiler][Lifting]") {
+    const std::string code = Output(
+        "return function(a, b, f, use)\nlocal ra, rb = f(a).Order, f(b).Order\nuse(ra, rb, ra > rb)\nlocal w = f(\"x\")\nlocal last = w.package.version\n"
+        "use(last, last)\nlocal n = b\nwhile use(n) do n = n.Parent end\nlocal s = f(3)\ns = s:gsub(\"a\", \"b\")\nuse(s, s)\nend\n",
+        1, 1
+    );
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"(const (\w+) = \w+\(arg0\)\.Order\n\s*const (\w+) = \w+\(arg1\)\.Order\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+\("x"\)\n\s*const \w+ = \1\.package\.version\n)")));
+    // stepping through a chain and a call that replaces its object assign
+    CHECK(std::regex_search(code, std::regex(R"(\b(\w+) = \1\.Parent\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(\b(\w+) = \1:gsub\()")));
+}
+
+TEST_CASE("Returning tests of one value are an elseif chain", "[Decompiler][Lifting]") {
+    const std::string code = Output(
+        "return function(stage, event, use)\nlocal kind = stage.Kind\nif kind == \"Talk\" then\nreturn event.a == 1\nelseif kind == \"Train\" then\nuse(1)\n"
+        "return event.b == 2\nelseif kind == Enum.Kind.Three then\nreturn event.c == 3\nend\nuse(kind)\nif use(2) then return 2 end\nif event.on then return 3 end\nuse(3)\nreturn false\nend\n",
+        1, 1
+    );
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"(elseif \w+ == "Train" then\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(elseif \w+ == Enum\.Kind\.Three then\n)")));
+    // tests of different things stay guards
+    CHECK(std::regex_search(code, std::regex(R"(\n    if \w+\(2\) then\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(\n    if \w+\.on then\n)")));
+
+    // the return after a dispatch follows it
+    const std::string dispatch =
+        Output("return function(k)\nif k == 1 then return \"a\" elseif k == 2 then return \"b\" elseif k == 3 then return \"c\" end\nreturn \"d\"\nend\n", 1, 1);
+    INFO(dispatch);
+    CHECK(std::regex_search(dispatch, std::regex(R"(elseif \w+ == 3 then\n\s*return "c"\n\s*end\n\s*return "d"\n)")));
+}

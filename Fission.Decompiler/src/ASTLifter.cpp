@@ -7723,13 +7723,17 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                             DeclaresLocal(inst, inst.operands[0]) ||
                             (OnlyBoundsNumericFor(inst.operands[0]) && !BeginsDebugLocal(inst, inst.operands[0].value.reg));
             bool freshLocalWrite = false, heldWrite = false;
+            const SSARef copied{static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion};
+            const bool movesDown = inst.operands[1].type == LiftedOperandType::Register && inst.operands[1].value.reg > inst.operands[0].value.reg;
+            // `local a, b = f(x).k, 1`: a lookup in a call's result not made for the top register
+            const auto *lookup = movesDown ? LookupOver(copied) : nullptr;
+            const bool lookedInto = lookup && SharesLine(inst, *lookup);
             if (!isNewDef && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty())
                 if (const auto write = ClassifyRegisterWrite(inst); !write.defined && write.fresh) {
                     isNewDef = true;
                     freshLocalWrite = true;
                     // a value computed above and moved down into the slot a dead local freed: only a `local` statement does that
-                    heldWrite = write.held && inst.operands[1].type == LiftedOperandType::Register && inst.operands[1].value.reg > inst.operands[0].value.reg &&
-                                !FillsLoopSlot({static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion});
+                    heldWrite = write.held && movesDown && !lookedInto && !FillsLoopSlot(copied);
                 }
             if (freshLocalWrite && m_registersShuffled && !m_phiConsumers.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}) &&
                 !m_currentFunction->ssaOverrides.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
@@ -7741,10 +7745,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             target->identifier->bHeldRegister = heldWrite;
             auto val = LiftExpression(inst.operands[1], false);
             // a value folded into its copy can be a local's
-            target->identifier->bTemporary = !heldWrite &&
-                                             (NodeAs<IdentifierExpressionNode>(val) || (inst.operands[1].type == LiftedOperandType::Register &&
-                                                                                        inst.operands[1].value.reg > inst.operands[0].value.reg)) &&
-                                             IsTemporary({static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion});
+            target->identifier->bTemporary = lookedInto || (!heldWrite && (NodeAs<IdentifierExpressionNode>(val) || movesDown) && IsTemporary(copied));
 
             if (auto valId = NodeCast<IdentifierExpressionNode>(val); valId && valId->identifier) {
                 if (target->identifier->name == valId->identifier->name)
@@ -8055,7 +8056,13 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
             }
             return false;
         };
-        const bool readsOld = readsInExpression(readsInExpression, &inst, 0);
+        // `local a = f(x); local b = a.k`: the first is dead once looked into, and the second takes its register
+        const auto *earlier = inst.operands.size() > 1 && m_optimized && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty()
+                                  ? m_currentFunction->GetDefinition(inst.operands[1])
+                                  : nullptr;
+        const bool stepsPast = earlier && earlier->operation != LiftedOperation::PHI && inst.operands[1].value.reg == current.regIndex &&
+                               LookupOver({current.regIndex, inst.operands[1].ssaVersion}) == &inst;
+        const bool readsOld = !stepsPast && readsInExpression(readsInExpression, &inst, 0);
         // a parameter's register reassigns the parameter when it takes a copy of a variable (`a, b = b, a`); a computed value there can open a new local
         const int32_t parameters = m_currentFunction->lpLiftedFunction->lpDeserialized->numparams;
         // the parameter register whose value a copy carries: its entry value or a merge of it

@@ -572,6 +572,21 @@ std::optional<SSARef> ASTLifter::WrittenOver(const SSARef &value) const {
     return SSARef{value.regIndex, reader->operands[0].ssaVersion};
 }
 
+// the lookup that is the one reader of a value and writes over it
+const LiftedInstruction *ASTLifter::LookupOver(const SSARef &value) const {
+    const auto next = WrittenOver(value);
+    const auto *made = next ? m_currentFunction->GetDefinition({LiftedOperandType::Register, {next->regIndex}, next->version}) : nullptr;
+    return made && (made->operation == LiftedOperation::GETTABLE || made->operation == LiftedOperation::GETTABLEKS ||
+                    made->operation == LiftedOperation::GETTABLEN)
+               ? made
+               : nullptr;
+}
+
+bool ASTLifter::SharesLine(const LiftedInstruction &first, const LiftedInstruction &second) const {
+    const auto *function = m_currentFunction->lpLiftedFunction->lpDeserialized;
+    return function->LineAt(first.instructionIndex) == function->LineAt(second.instructionIndex);
+}
+
 // whether a loop header takes the value. Its slots are the only temporaries a call's result is copied down to; anywhere else the
 // copy means a `local`
 bool ASTLifter::FillsLoopSlot(SSARef value) {
@@ -2371,6 +2386,12 @@ bool ASTLifter::InlinesCall(const LiftedInstruction *inst) {
         if (BeginsDebugLocal(*inst, usedRef.regIndex) && IsTableStore(*user) && user->operands.size() > 1 && StoredTable(*user).value.reg == usedRef.regIndex &&
             StoredTable(*user).ssaVersion == usedRef.version)
             return false;
+        // `f(x).a.b` is evaluated in one register from the call on: a result looked into from another was a local
+        if (!m_registersShuffled && user->operation == LiftedOperation::GETTABLEKS && user->operands[0].value.reg < usedRef.regIndex &&
+            LookupOver({static_cast<uint8_t>(user->operands[0].value.reg), user->operands[0].ssaVersion})) {
+            ExplainKeep(inst, "it is looked into from its own register", user);
+            return false;
+        }
         const bool assignsLocal = !m_registersShuffled && user->operation == LiftedOperation::MOVE && user->operands.size() > 1 &&
                                   user->operands[1].type == LiftedOperandType::Register && user->operands[0].value.reg < user->operands[1].value.reg;
         if (EvaluatesInlinedCall(user->operation, true) || assignsLocal || RebuiltResultFeedsLowerCall(inst, false))

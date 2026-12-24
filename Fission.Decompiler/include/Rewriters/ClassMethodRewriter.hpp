@@ -53,17 +53,25 @@ class ClassMethodRewriter : public ASTRewriter {
     // `table:key` pairs some call site invokes with `:`; `function T:m` and `function T.m(self)` compile alike, so the call sites pick the sugar
     std::unordered_set<std::string> m_methodCalls;
     // the names a method is called on
+    std::unordered_set<std::string> m_dotCalls;
+    // the names called with a colon on anything
+    std::unordered_set<std::string> m_calledKeys;
     std::unordered_set<const ASTNode *> m_calledOn;
 
     void CollectMethodCallsIn(const std::shared_ptr<Expression> &expression) {
         if (!expression)
             return;
-        if (const auto call = NodeCast<NameCallExpressionNode>(expression))
-            if (const auto receiver = NodeCast<IdentifierExpressionNode>(call->calledOn); receiver && receiver->identifier) {
-                m_calledOn.insert(receiver.get());
-                if (const auto id = NodeCast<IdentifierExpressionNode>(call->callWhat); id && id->identifier)
-                    m_methodCalls.insert(receiver->identifier->name + ":" + id->identifier->name);
+        if (const auto call = NodeCast<NameCallExpressionNode>(expression)) {
+            const std::string key = NameOf(call->callWhat);
+            m_calledKeys.insert(key);
+            if (const std::string receiver = NameOf(call->calledOn); !receiver.empty()) {
+                m_calledOn.insert(call->calledOn.get());
+                m_methodCalls.insert(receiver + ":" + key);
             }
+        }
+        if (const auto *call = NodeAs<CallExpressionNode>(expression))
+            if (const auto field = NamedField(call->callee))
+                m_dotCalls.insert(field->first + "." + field->second);
         if (const auto function = NodeCast<FunctionDeclarationNode>(expression); function && function->lpFunctionBody)
             for (const auto &statement : function->lpFunctionBody->body)
                 CollectMethodCalls(statement);
@@ -178,6 +186,22 @@ class ClassMethodRewriter : public ASTRewriter {
     // how a method declaration may take the first parameter as its receiver
     enum class Receiver { None, Named, Renamed };
 
+    [[nodiscard]] bool IsReceiver(const Fission::ScopeMap::Occurrence &place) const {
+        return place.use == Fission::ScopeMap::Use::FieldRead || place.use == Fission::ScopeMap::Use::FieldWrite || m_calledOn.contains(place.node);
+    }
+
+    // how often a function that does nothing with its first parameter but look into it does so
+    [[nodiscard]] std::optional<uint32_t> ReadsOfReceiver(const FunctionDeclarationNode &function) const {
+        const auto first = function.argumentsNames.find(0);
+        const uint32_t parameter = first == function.argumentsNames.end() || !first->second ? Fission::ScopeMap::kNone : m_map->Of(first->second->argumentName);
+        if (parameter == Fission::ScopeMap::kNone || !std::ranges::all_of(m_map->Bindings()[parameter].occurrences, [&](uint32_t index) {
+                const auto &place = m_map->Occurrences()[index];
+                return place.access == Fission::ScopeMap::Access::Declare || (place.access == Fission::ScopeMap::Access::Read && IsReceiver(place));
+            }))
+            return std::nullopt;
+        return m_map->Bindings()[parameter].reads;
+    }
+
     [[nodiscard]] Receiver ReceiverOf(const FunctionDeclarationNode &function, bool isInstanceMethod, bool isClass, bool isCalledAsMethod) const {
         const auto first = function.argumentsNames.find(0);
         const auto id = m_map->FunctionOf(&function);
@@ -198,10 +222,7 @@ class ClassMethodRewriter : public ASTRewriter {
                        (occurrence.binding != Fission::ScopeMap::kNone && m_map->WithinFunction(m_map->Bindings()[occurrence.binding].function, *id));
             }))
             return Receiver::Named;
-        const auto isReceiver = [&](uint32_t index) {
-            const auto &place = m_map->Occurrences()[index];
-            return place.use == Fission::ScopeMap::Use::FieldRead || place.use == Fission::ScopeMap::Use::FieldWrite || m_calledOn.contains(place.node);
-        };
+        const auto isReceiver = [&](uint32_t index) { return IsReceiver(m_map->Occurrences()[index]); };
         // on a class table an unread first parameter is a receiver the method ignores
         if (!isInstanceMethod && !(isCalledAsMethod && ((isClass && variable.reads == 0) || std::ranges::any_of(variable.occurrences, isReceiver))))
             return Receiver::None;
@@ -289,9 +310,8 @@ class ClassMethodRewriter : public ASTRewriter {
             // dot syntax with its parameters intact. The `:`/`.` definition style is pure sugar, so the
             // conversion is semantically identical and recompilable regardless of call sites.
             const Receiver receiver =
-                (isClass || isModule) && !metamethod
-                    ? ReceiverOf(*fn, receivers.contains(fn.get()), isClass, m_methodCalls.contains(tblId->identifier->name + ":" + keyStr->value))
-                    : Receiver::None;
+                !metamethod ? ReceiverOf(*fn, receivers.contains(fn.get()), isClass, m_methodCalls.contains(tblId->identifier->name + ":" + keyStr->value))
+                            : Receiver::None;
             if (source)
                 Consume(stmts, *source, removed);
             if (receiver != Receiver::None)
@@ -398,12 +418,14 @@ class ClassMethodRewriter : public ASTRewriter {
     }
 
     // the functions stored on a class or module table whose first parameter is an instance of it: they touch a key only its
-    // instances have (a field its constructors or other methods set, or one of its functions)
+    // instances have (a field its constructors or other methods set, or one of its functions), or only look into it and share the name
+    // of something called with a colon. Beside such a method, or on a class, one that only looks into its first parameter or ignores it
+    // is a method too, unless something calls it with a dot.
     template <typename FindSource>
-    static std::unordered_set<const FunctionDeclarationNode *> InstanceMethods(
-        const std::vector<std::shared_ptr<Statement>> &stmts, const std::unordered_set<std::string> &classes, const std::unordered_set<std::string> &moduleTables,
-        FindSource &&findSource
-    ) {
+    std::unordered_set<const FunctionDeclarationNode *> InstanceMethods(
+        const std::vector<std::shared_ptr<Statement>> &stmts, const std::unordered_set<std::string> &classes,
+        const std::unordered_set<std::string> &moduleTables, FindSource &&findSource
+    ) const {
         struct Method {
             std::shared_ptr<FunctionDeclarationNode> function;
             std::string table, key, receiver;
@@ -414,9 +436,12 @@ class ClassMethodRewriter : public ASTRewriter {
         for (size_t index = 0; index < stmts.size(); ++index) {
             const auto assignment = NodeCast<AssignmentStatementNode>(stmts[index]);
             const auto field = assignment ? NamedField(assignment->left) : std::nullopt;
-            if (!field || (!classes.contains(field->first) && !moduleTables.contains(field->first)))
+            if (!field)
                 continue;
             auto function = NodeCast<FunctionDeclarationNode>(assignment->right);
+            const bool declared = function && !function->bAnonymousInSource && function->functionName == field->second;
+            if (!declared && !classes.contains(field->first) && !moduleTables.contains(field->first))
+                continue;
             if (!function)
                 if (const auto source = findSource(index))
                     function = source->function;
@@ -461,6 +486,18 @@ class ClassMethodRewriter : public ASTRewriter {
                     instance.insert(written->second.begin(), written->second.end());
             }
         }
+        std::unordered_set<std::string> withMethods = classes;
+        std::vector<const Method *> looking;
+        for (const auto &method : methods) {
+            const auto reads = method.constructs || m_dotCalls.contains(method.table + "." + method.key) ? std::nullopt : ReadsOfReceiver(*method.function);
+            if (reads)
+                looking.push_back(&method);
+            if (method.isMethod || method.receiver == "self" || (reads.value_or(0) > 0 && m_calledKeys.contains(method.key)))
+                withMethods.insert(method.table);
+        }
+        for (const auto *method : looking)
+            if (withMethods.contains(method->table))
+                found.insert(method->function.get());
         return found;
     }
 
@@ -485,6 +522,11 @@ class ClassMethodRewriter : public ASTRewriter {
             out.insert(lhsId->identifier->name);
     }
 
+    static bool MakesTable(const std::shared_ptr<Expression> &value) {
+        const auto *call = NodeAs<CallExpressionNode>(value);
+        return AsLiteral<TableLiteralNode>(value) || (call && NameOf(call->callee) == "setmetatable");
+    }
+
     // A `local X = {...}` / `X = {...}` table-literal bind marks `X` as a module
     // table eligible for dot-declaration sugar (`function X.fn`). Constructed
     // tables only -- random globals receiving a closure are left untouched.
@@ -495,14 +537,14 @@ class ClassMethodRewriter : public ASTRewriter {
             auto id = decl->identifier && decl->identifier->nodeKind == ASTNodeKind::IdentifierExpression
                           ? std::static_pointer_cast<IdentifierExpressionNode>(decl->identifier)
                           : nullptr;
-            if (id && id->identifier && AsLiteral<TableLiteralNode>(decl->value))
+            if (id && id->identifier && MakesTable(decl->value))
                 out.insert(id->identifier->name);
             return;
         }
         if (auto asn = stmt->nodeKind == ASTNodeKind::AssignmentStatement ? std::static_pointer_cast<AssignmentStatementNode>(stmt) : nullptr) {
             auto id =
                 asn->left && asn->left->nodeKind == ASTNodeKind::IdentifierExpression ? std::static_pointer_cast<IdentifierExpressionNode>(asn->left) : nullptr;
-            if (id && id->identifier && AsLiteral<TableLiteralNode>(asn->right))
+            if (id && id->identifier && MakesTable(asn->right))
                 out.insert(id->identifier->name);
             return;
         }

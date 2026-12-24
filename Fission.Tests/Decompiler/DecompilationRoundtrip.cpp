@@ -237,7 +237,7 @@ TEST_CASE("Roundtrip: a function whose arms all return keeps its tail outside th
     )");
 
     INFO("decompile:\n" << out);
-    CHECK(out.find("else") == std::string::npos);
+    CHECK(ContainsRegex(out, std::regex(R"(elseif \w+ == 2 then\s+return \w+ \+ 2\s+end\s+\w+ \+= 1)")));
 }
 
 TEST_CASE("Roundtrip: a vararg read below its consumer is a local", "[Decompiler][Roundtrip]") {
@@ -279,7 +279,7 @@ TEST_CASE("Roundtrip: an elseif chain of returns keeps its shape", "[Decompiler]
     )");
 
     INFO("decompile:\n" << out);
-    CHECK(ContainsRegex(out, std::regex(R"(elseif\s+\w+\.idle\s+then\s+return\s+"idle"\s+else\s+return\s+"unknown"\s+end)")));
+    CHECK(ContainsRegex(out, std::regex(R"(elseif\s+\w+\.idle\s+then\s+return\s+"idle"\s+end\s+return\s+"unknown"\s+end)")));
 }
 
 TEST_CASE("Roundtrip: repeat-until loop", "[Decompiler][Roundtrip]") {

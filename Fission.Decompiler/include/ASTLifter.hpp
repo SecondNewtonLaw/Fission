@@ -1121,6 +1121,8 @@ class ASTLifter : private ASTLifterFunctionState {
     bool IsTemporary(const SSARef &value);
     const LiftedInstruction *CountsFrom(const LiftedInstruction &merge);
     std::optional<SSARef> WrittenOver(const SSARef &value) const;
+    const LiftedInstruction *LookupOver(const SSARef &value) const;
+    bool SharesLine(const LiftedInstruction &first, const LiftedInstruction &second) const;
     bool FillsLoopSlot(SSARef value);
     boost::unordered_flat_map<SSARef, bool, std::hash<SSARef>> m_frameValues;
     const AnalyzedFunction *m_frameValuesOf = nullptr;

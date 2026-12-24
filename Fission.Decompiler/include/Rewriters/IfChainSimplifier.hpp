@@ -34,6 +34,50 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         Simplify(stmts, IsChainLink(stmts));
         if (IsFunctionBody(stmts))
             FlattenClosingElse(stmts);
+        ChainOneSubject(stmts);
+    }
+
+    // the value a test compares with a plain one: `x.Kind` of `x.Kind == "Hit"`
+    static std::shared_ptr<Expression> ComparedValue(const std::shared_ptr<Expression> &condition) {
+        const auto *test = NodeAs<BinaryExpressionNode>(condition);
+        if (!test || test->op != "==")
+            return nullptr;
+        auto plain = test->right;
+        while (const auto *member = NodeAs<MemberExpressionNode>(plain))
+            plain = member->table;
+        return plain && (plain->nodeKind == ASTNodeKind::IdentifierExpression ||
+                         (plain->nodeKind == ASTNodeKind::LiteralValue && !AsLiteral<TableLiteralNode>(plain)))
+                   ? test->left
+                   : nullptr;
+    }
+
+    // Guards in a row that return for one value or another of the same thing are an elseif chain in the source.
+    void ChainOneSubject(std::vector<std::shared_ptr<Statement>> &stmts) {
+        constexpr size_t kLongest = 128;
+        const auto subjectOf = [&](size_t at) -> std::string {
+            const auto *guard = NodeAs<IfStatementNode>(stmts[at]);
+            const auto compared = guard && guard->thenBranch && !guard->thenBranch->body.empty() ? ComparedValue(guard->condition) : nullptr;
+            const auto *returned = compared ? NodeAs<ReturnStatementNode>(guard->thenBranch->body.back()) : nullptr;
+            return returned && !returned->returnValues.empty() ? Rendered(compared) : std::string{};
+        };
+        const auto open = [&](size_t at) { return !static_cast<const IfStatementNode &>(*stmts[at]).elseBranch; };
+        bool joined = false;
+        for (size_t first = 0; first + 1 < stmts.size();) {
+            const std::string subject = subjectOf(first);
+            size_t last = first;
+            while (!subject.empty() && open(last) && last + 1 < stmts.size() && subjectOf(last + 1) == subject)
+                ++last;
+            if (last - first < kLongest)
+                for (size_t at = last; at > first; --at) {
+                    auto rest = Fission::MakeShared<BlockStatementNode>();
+                    rest->body.push_back(std::move(stmts[at]));
+                    static_cast<IfStatementNode &>(*stmts[at - 1]).elseBranch = rest;
+                    joined = true;
+                }
+            first = last + 1;
+        }
+        if (joined)
+            std::erase(stmts, nullptr);
     }
 
     // before child rewrites flatten an arm that now ends in an exit out of its chain

@@ -85,6 +85,25 @@ class IfExpressionFolder {
                 body.pop_back();
         DropTailReturns(body);
         MergeTailGuards(body);
+        OpenClosingElse(body);
+    }
+
+    // Sources put the return a chain of returning arms falls to after the chain far more often than in an `else`.
+    static void OpenClosingElse(std::vector<std::shared_ptr<Statement>> &body) {
+        const auto returns = [](const std::shared_ptr<BlockStatementNode> &arm) {
+            const auto *last = arm && !arm->body.empty() ? NodeAs<ReturnStatementNode>(arm->body.back()) : nullptr;
+            return last && !last->returnValues.empty();
+        };
+        auto *arm = body.empty() ? nullptr : NodeAs<IfStatementNode>(body.back());
+        while (arm && returns(arm->thenBranch) && arm->elseBranch && arm->elseBranch->body.size() == 1) {
+            const auto rest = arm->elseBranch->body.front();
+            if (returns(arm->elseBranch)) {
+                arm->elseBranch.reset();
+                body.push_back(rest);
+                return;
+            }
+            arm = NodeAs<IfStatementNode>(rest);
+        }
     }
 
     // the variable an assignment gives one value, and that value
