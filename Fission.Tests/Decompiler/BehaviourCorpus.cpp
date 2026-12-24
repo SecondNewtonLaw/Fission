@@ -2104,6 +2104,60 @@ TEST_CASE("A value read after the loop that writes it is declared ahead of the l
     CheckSameTrace(source, code, optimization, debug);
 }
 
+TEST_CASE("A state that adds to itself keeps the stores it counts from", "[Decompiler][Behaviour][Loops]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = GENERATE(
+        as<std::string>{},
+        // clang-format off
+        "local function run(n)\nlocal total, log = n % 7, {}\nfor i = 1, 4 do\nlocal step, tries = 10, 0\nwhile step ~= 90 do\n"
+        "if step == 10 then\ntotal = total + 5\nif tries > 6 then\nstep = step + 20\nelse\nstep = 90\nend\n"
+        "elseif step == 30 then\nstep = 40\nelseif step == 40 then\nif i >= 2 then\nstep = step + 50\nelse\nstep = 90\nend\n"
+        "elseif step == 50 then\ntries += 1\nif tries < 4 then\nstep = step - 40\nelse\nstep = 40\nend\nend\nend\n"
+        "log[#log + 1] = total\nend\nreturn total, table.concat(log, \" \")\nend\nfor k = 0, 7 do print(run(k)) end\n",
+        "local function run(n)\nlocal total, log = n % 7, {}\nfor i = 1, 4 do\nlocal step, tries = 10, 0\nrepeat\n"
+        "if step == 10 then\ntotal = total + 5\nif tries > 6 then\nstep = step + 20\nelse\nstep = 90\nend\n"
+        "elseif step == 30 then\nstep = 40\nelseif step == 40 then\nif i >= 2 then\nstep = step + 50\nelse\nstep = 90\nend\n"
+        "elseif step == 50 then\ntries += 1\nif tries < 4 then\nstep = step - 40\nelse\nstep = 40\nend\nend\nuntil step == 90\n"
+        "log[#log + 1] = total\nend\nreturn total, table.concat(log, \" \")\nend\nfor k = 0, 7 do print(run(k)) end\n",
+        "local function run(n)\nlocal total, spare, used, log = n % 7, n % 5, 0, {}\nlocal step = 718\nlocal tries = 0\n"
+        "while step ~= 625 do\nif step ~= 721 then\nif step == 718 then\nend\ntries = tries * 3 + 1 - tries * 2\n"
+        "if tries > 2 then\nstep = step + 330\nelse\nstep = 721\nend\nelse\nstep = 625\nend\nend\n"
+        "return total, spare, used, table.concat(log, \" \")\nend\nfor k = 0, 7 do\nprint(run(k))\nend\n"
+        // clang-format on
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{1, 0}, std::pair{1, 1}, std::pair{2, 1});
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
+TEST_CASE("A state set in a loop and beside it is one variable", "[Decompiler][Behaviour][Loops]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = GENERATE(
+        as<std::string>{},
+        // clang-format off
+        "local function run(n)\nlocal total, spare, used, log = n % 7, n % 5, 0, {}\nfor i = 1, 4 do\nlocal step = 314\n"
+        "local tries = 0\nwhile step ~= 614 do\nif step == 878 then\nstep = 614\nelse\nif 95 ~= step then\nif 314 == step then\n"
+        "log[#log + 1] = total + 19\nstep = step + 361\nelse\nif 677 == step then\nstep = step + 201\nelse\nif step ~= 467 then\n"
+        "if 675 == step then\nlog[#log + 1] = total + 1\nif total % 4 == 0 then\nstep = step + -208\nelse\nstep = 755\nend\n"
+        "else\nused += 1\nused += 1\ntries += 1\nif tries < 5 then\nstep = step + -441\nelse\nstep = step + -660\nend\nend\n"
+        "else\nspare = (spare + 6) % 12\nstep = 677\nend\nend\nend\nelse\nlog[#log + 1] = total + 11\ntries += 1\nstep = 467\n"
+        "end\nend\nend\nend\nreturn total, spare, used, table.concat(log, \" \")\nend\nfor k = 0, 7 do\nprint(run(k))\nend\n",
+        "local function run(n)\nlocal total, spare, log = n % 7, 0, {}\nfor i = 1, 4 do\nlocal step = 10\nwhile step ~= 90 do\n"
+        "if step == 80 then\nstep = 90\nelseif step ~= 20 then\nif step == 10 then\nlog[#log + 1] = total + 19\n"
+        "step = step + 40\nelseif step == 70 then\nstep = step + 10\nelseif step ~= 60 then\nif step == 50 then\n"
+        "log[#log + 1] = total + 1\nif total % 4 == 0 then\nstep = step + 10\nelse\nstep = 80\nend\nelse\nspare += 1\n"
+        "if spare < 5 then\nstep = step - 50\nelse\nstep = step - 60\nend\nend\nelse\nspare += 3\nstep = 70\nend\nelse\n"
+        "log[#log + 1] = total + 11\nstep = 60\nend\nend\nend\nreturn total, spare, table.concat(log, \" \")\nend\n"
+        "for k = 0, 7 do print(run(k)) end\n"
+        // clang-format on
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{1, 0}, std::pair{1, 1}, std::pair{2, 1});
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
 TEST_CASE("The literals of a choice are no sign of junk", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string arms = GENERATE(as<std::string>{}, "1 or 2", "\"p\" or \"q\"", "1 or f(2)");

@@ -5913,8 +5913,11 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
     threaded = changed;
     std::bitset<256> liveScratch;
     scratchOver(liveScratch, [&](size_t id) { return in[id].has_value(); }, true);
-    // the edges the dataflow found live, for the dead state stores below
-    std::vector<std::vector<uint32_t>> effective(m_dispatchStates.contains(func.lpLiftedFunction) && stateRegisters.any() && !threaded ? blocks.size() : 0);
+    // the edges the code still has once the tests below are folded, for the dead state stores
+    std::vector<std::vector<uint32_t>> effective;
+    if (m_dispatchStates.contains(func.lpLiftedFunction) && stateRegisters.any() && !threaded)
+        for (const auto &block : blocks)
+            effective.push_back(block.successors);
     bool stateFolded = false;
     // `(a or b) and 1 or 2` compiled word for word tests the 1, shared by both ways in; the 2 is reached without that test
     const auto handsLiteralOn = [&](const BasicBlock &block) {
@@ -5946,18 +5949,16 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
         const bool gated = irreducible || stateTest ||
                            (m_optimizing && (testsScratch(block) || (in[id] && testsAmong(block, liveScratch)) || testsConstants(block) || testsFixed(block)));
         const bool handsOn = !gated && in[id] && handsLiteralOn(block);
-        if (!gated && !handsOn && effective.empty())
+        if (!gated && !handsOn)
             continue;
         // the compiler never folds a string comparison, so outside a threaded dispatcher's junk one is the source's own test
         const auto decision = decide(block, transfer(block, in[id] ? *in[id] : State{}), m_dispatchStates.contains(func.lpLiftedFunction));
-        if (!effective.empty() && in[id]) {
-            const LiftedInstruction *takenHead = decision ? block.lpTail + GetJumpOffset(block.lpTail) : nullptr;
-            for (const uint32_t succ : block.successors)
-                if (succ < blocks.size() && in[succ] && (!decision || (blocks[succ].lpHead == takenHead) == *decision))
-                    effective[id].push_back(succ);
-        }
         if (!decision || !(gated || (handsOn && *decision)))
             continue;
+        if (!effective.empty())
+            std::erase_if(effective[id], [&](const uint32_t succ) {
+                return succ < blocks.size() && (blocks[succ].lpHead == block.lpTail + GetJumpOffset(block.lpTail)) != *decision;
+            });
         stateFolded |= stateTest;
         auto *branch = block.lpTail;
         if (!testsOwnLiteral(block))

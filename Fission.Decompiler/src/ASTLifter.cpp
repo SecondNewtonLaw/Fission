@@ -4549,11 +4549,15 @@ ControlFlowTask ASTLifter::LiftLoop(uint32_t index, boost::unordered_flat_set<ui
             if (loop.follow)
                 // a value first written by the loop's break arms is read after it: declare it ahead of the loop
                 for (const auto &phi : blocks[*loop.follow].phiNodes) {
-                    if (phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register || m_definedRegisters.contains(phi.operands[0].value.reg) ||
-                        !std::all_of(phi.operands.begin() + 1, phi.operands.end(), [&](const LiftedOperand &input) {
-                            const auto *definition = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr;
-                            return definition && BlockDominates(static_cast<int32_t>(loop.header), BlockOf(definition));
-                        }))
+                    if (phi.operands.size() < 2 || phi.operands[0].type != LiftedOperandType::Register ||
+                        m_definedRegisters.contains(phi.operands[0].value.reg))
+                        continue;
+                    const auto writtenHere = std::count_if(phi.operands.begin() + 1, phi.operands.end(), [&](const LiftedOperand &input) {
+                        const auto *definition = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr;
+                        return definition && BlockDominates(static_cast<int32_t>(loop.header), BlockOf(definition));
+                    });
+                    // the arm of an `if` around the loop can join there too
+                    if (writtenHere != static_cast<std::ptrdiff_t>(phi.operands.size()) - 1 && (writtenHere == 0 || !m_livePhis.contains(&phi)))
                         continue;
                     nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(
                         Fission::MakeShared<Identifier>(m_currentFunction->GetVarName(phi.operands[0].value.reg, phi.operands[0].ssaVersion))
