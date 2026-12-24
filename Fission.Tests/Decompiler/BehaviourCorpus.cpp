@@ -2023,6 +2023,36 @@ TEST_CASE("Code no path reaches stays unless clean-up is asked for", "[Decompile
     CHECK(decompiler.DecompileTestCode(source, flags, {0, debug}).decompilationOutput == code);
 }
 
+TEST_CASE("A body the compiler jumps over is shown behind the constant that shuts it off", "[Decompiler][Behaviour][DeadCode]") {
+    fuzz::EnableLuauFlags();
+    // the brackets keep the compiler from leaving the body out
+    const std::string body = GENERATE(
+        as<std::string>{}, "if (x and DEBUG) then\nprint(\"cold\", x)\nend", "if (x and DEBUG) then\nprint(\"cold\", x)\nelse\nprint(\"warm\")\nend",
+        "if (x and DEBUG) then\nprint(\"cold\", x)\nelseif y then\nprint(\"warm\")\nelse\nprint(\"other\")\nend",
+        "if y then\nprint(\"warm\")\nelseif (x and DEBUG) then\nprint(\"cold\", x)\nelse\nprint(\"other\")\nend", "if (x and DEBUG) then\nfor i = 1, x do\nprint(\"cold\", i)\nend\nend",
+        "while x and DEBUG do\nprint(\"cold\")\nend", "if (x and DEBUG) then\nreturn \"cold\"\nend",
+        "for i = 1, 3 do\nif (x and DEBUG) then\nprint(\"cold\")\nbreak\nend\nprint(i)\nend", "for i = 1, 3 do\nif (x and DEBUG) then\nprint(\"cold\")\ncontinue\nend\nprint(i)\nend",
+        "if (x and DEBUG) then\nwhile y do\ny = print(\"cold\", x)\nend\nelse\nprint(\"warm\")\nend", "if (x and LEVEL > 5) then\nprint(\"cold\", x)\nend",
+        "if (x and DEBUG and y) then\nprint(\"cold\", x)\nend"
+    );
+    const std::string source = "local DEBUG = false\nlocal LEVEL = 3\nlocal function f(x, y)\n" + body + "\nreturn y\nend\nprint(f(1, false))\nprint(f(nil, true))\nprint(f(false))\n";
+    const int optimization = GENERATE(1, 2);
+    const auto code = Output(source, optimization, 1);
+    INFO(source << "\n" << code);
+    CHECK(CountOf(code, "\"cold\"") == 1);
+    CHECK(CountOf(code, "false") >= 2);
+    CheckSameTrace(source, code, optimization, 1);
+}
+
+TEST_CASE("A loop keeps the ways out behind a constant that never lets it run", "[Decompiler][Behaviour][DeadCode]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = "local DEBUG = false\nlocal function f(x, y)\nwhile x and DEBUG do\nif y then break end\nprint(\"cold\")\nend\nreturn y\nend\nprint(f(1, false))\n";
+    const auto code = Output(source, 1, 1);
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"(while \w+ and false and not \w+ do)")));
+    CheckSameTrace(source, code, 1, 1);
+}
+
 TEST_CASE("A literal several ways lead to is the middle of one choice", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string value = GENERATE(

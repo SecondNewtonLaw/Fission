@@ -70,6 +70,8 @@ inline std::shared_ptr<Expression> OnLinesOf(const std::shared_ptr<Expression> &
 inline std::shared_ptr<Expression> Negated(const std::shared_ptr<Expression> &expression) {
     if (const auto operand = NotOperand(expression); operand && IsBoolean(operand))
         return OnLinesOf(expression, operand);
+    if (const auto literal = AsLiteral<BooleanLiteralNode>(expression))
+        return OnLinesOf(expression, MakeShared<BooleanLiteralNode>(!literal->value));
     if (const auto *compare = NodeAs<BinaryExpressionNode>(expression); compare && (compare->op == "==" || compare->op == "~="))
         return OnLinesOf(expression, MakeShared<BinaryExpressionNode>(compare->op == "==" ? "~=" : "==", compare->left, compare->right));
     return OnLinesOf(expression, MakeShared<UnaryExpressionNode>("not ", expression));

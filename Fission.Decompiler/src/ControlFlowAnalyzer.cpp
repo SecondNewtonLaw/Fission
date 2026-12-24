@@ -7803,16 +7803,23 @@ bool ControlFlowAnalyzer::ReviveConstantTerms(AnalyzedFunction &func) {
     for (int32_t pc = 0; pc < size; ++pc)
         if (const auto target = targetOf(pc); target && *target >= 0 && *target <= size)
             ++entries[*target];
+    // a jump to a return is compiled as that return
+    const auto leavesFor = [&](int32_t pc, int32_t target) {
+        const auto &leave = instructions[pc];
+        if (leave.operation != LiftedOperation::RETURN || target >= size || instructions[target].operation != LiftedOperation::RETURN)
+            return leave.operation == LiftedOperation::JUMP && targetOf(pc) == target;
+        return std::ranges::equal(leave.operands, instructions[target].operands, [](const LiftedOperand &a, const LiftedOperand &b) { return a.Matches(b); });
+    };
     bool revived = false;
     for (int32_t pc = 1; pc + 1 < size; ++pc) {
-        if (instructions[pc].operation != LiftedOperation::JUMP)
+        if (instructions[pc].operation != LiftedOperation::JUMP && instructions[pc].operation != LiftedOperation::RETURN)
             continue;
-        const auto target = targetOf(pc);
         int32_t before = pc - 1;
         while (before > 0 && instructions[before].operation == LiftedOperation::NOP)
             --before;
         const auto kind = test(instructions[before]);
-        if (!target || *target <= pc + 1 || *target > size || !kind || targetOf(before) != target)
+        const auto target = kind ? targetOf(before) : std::nullopt;
+        if (!target || *target <= pc + 1 || *target > size || !leavesFor(pc, *target))
             continue;
         // the rest of the expression is only ever reached through the constant: nothing enters it, and it leaves only to the
         // false target, or as a value past the straight code that target loads instead
@@ -7836,6 +7843,14 @@ bool ControlFlowAnalyzer::ReviveConstantTerms(AnalyzedFunction &func) {
             closed = std::ranges::none_of(std::views::iota(*target, *beyond), [&](int32_t between) {
                 return targetOf(between).has_value() || instructions[between].operation == LiftedOperation::RETURN || (between > *target && entries[between] != 0);
             });
+        // `if (x and false) then ... end`: statements, which can also loop and leave for anywhere
+        if (!closed && !m_optimizing && last > pc) {
+            std::ranges::fill(internal, 0);
+            for (int32_t at = pc + 1; at < *target; ++at)
+                if (const auto inner = targetOf(at); inner && *inner > pc && *inner < *target)
+                    ++internal[*inner - pc];
+            closed = std::ranges::all_of(std::views::iota(pc + 1, *target), [&](int32_t at) { return entries[at] == internal[at - pc]; });
+        }
         if (!closed)
             continue;
         auto &jump = instructions[pc];

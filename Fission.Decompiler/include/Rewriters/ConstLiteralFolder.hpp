@@ -50,7 +50,7 @@ class ConstLiteralFolder : Fission::LiteralValues {
     struct Result {
         // what it always gives, when that is known
         std::optional<Constant> value;
-        // it named a variable
+        // it named a variable; with counters alone, one of them
         bool names = false;
     };
 
@@ -95,7 +95,7 @@ class ConstLiteralFolder : Fission::LiteralValues {
         case ASTNodeKind::IdentifierExpression: {
             const uint32_t binding = m_map->Of(expression);
             if (binding == Fission::ScopeMap::kNone || !m_values[binding])
-                return {std::nullopt, true};
+                return {std::nullopt, m_all};
             expression = Literal(*m_values[binding]);
             return {m_values[binding], true};
         }
@@ -124,7 +124,7 @@ class ConstLiteralFolder : Fission::LiteralValues {
             const auto first = Transform(choice->thenExpr);
             const auto second = Transform(choice->elseExpr);
             const bool names = condition.names || first.names || second.names;
-            if (!condition.value)
+            if (!condition.value || !(m_all || condition.names))
                 return {std::nullopt, names};
             const bool taken = Truthy(*condition.value);
             const auto &arm = taken ? choice->thenExpr : choice->elseExpr;
