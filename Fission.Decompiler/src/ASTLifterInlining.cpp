@@ -1144,11 +1144,24 @@ bool ASTLifter::NamedInBranch(uint8_t reg, uint32_t header) {
         return false;
     // a step of the test's own expression ends up in it, any other of its block is written ahead of it
     const auto *last = m_currentFunction->basicBlocks[header].lpTail;
+    // a field stands in its constructor, where the table is read
+    const auto tableReader = [&](const LiftedInstruction &store) -> const LiftedInstruction * {
+        const auto &table = StoredTable(store);
+        const auto users = m_currentFunction->users.find(SSARef{static_cast<uint8_t>(table.value.reg), table.ssaVersion});
+        const LiftedInstruction *first = nullptr;
+        if (users != m_currentFunction->users.end())
+            for (const auto *user : users->second)
+                if (!(IsTableStore(*user) && SameRegisterValue(StoredTable(*user), table)) && !IsFastCall(user->operation) && (!first || user < first))
+                    first = user;
+        return first;
+    };
     const auto tested = [&](const LiftedInstruction *step) {
-        for (const LiftedInstruction *next; step < last && ShouldInline(step); step = next) {
+        for (const LiftedInstruction *next; step < last && (IsTableStore(*step) ? RendersInline(step) : ShouldInline(step)); step = next) {
             // a call's first operand is its callee, not what it gives
             const auto made = m_defsByInstruction.find(step);
-            next = made != m_defsByInstruction.end() && !made->second.empty() ? SoleUser(made->second.front()) : nullptr;
+            next = IsTableStore(*step)                                          ? tableReader(*step)
+                   : made != m_defsByInstruction.end() && !made->second.empty() ? SoleUser(made->second.front())
+                                                                                : nullptr;
             if (!next || next <= step)
                 return true;
         }

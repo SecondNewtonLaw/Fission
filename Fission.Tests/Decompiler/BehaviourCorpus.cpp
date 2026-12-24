@@ -2209,6 +2209,73 @@ TEST_CASE("Functions of one name in one register are variables of their own", "[
     CheckSameTrace(source, code, optimization, debug);
 }
 
+TEST_CASE("A test holding a table reads the value the variable had", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string test = GENERATE(
+        as<std::string>{}, "{ [v] = v, ... }", "{ [v] = w }", "{ v, w }", "{ a = { v, w }, b = { k = v } }", "next({ v })", "take({ [v] = v })[2]", "t[v]", "v"
+    );
+    const std::string arm = GENERATE(as<std::string>{}, "\"value\"", "function(p) return p end");
+    const std::string source = "local function take(a)\nprint(a[2])\nreturn a\nend\nlocal function run(t, w, ...)\nlocal v = #t\nv = if " + test + " then " + arm +
+                               " else ...\nprint(type(v), v ~= nil)\nv = nil\nreturn v\nend\nprint(run({ 1, 2 }, 5, 6))\nprint(run({ 1, 2 }, 5))\n";
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
+    const std::string code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
+TEST_CASE("A value taken out of an endless loop is there past it", "[Decompiler][Behaviour][Loops]") {
+    fuzz::EnableLuauFlags();
+    const std::string result = GENERATE(as<std::string>{}, "return v", "local w = v + 1\nw = w * 2\nreturn w", "return if v > 3 then v else -v", "return function() return v end");
+    const std::string loop = GENERATE(
+        as<std::string>{}, "while true do\nlocal v = f()\nif v then\n@\nend\nend", "while true do\nlocal v = f()\nif not v then continue end\n@\nend",
+        "repeat\nlocal v = f()\nif v then\n@\nend\nprint(\"again\")\nuntil false"
+    );
+    const std::string use = GENERATE(
+        as<std::string>{}, "local r = pick(q)\nshow(r)", "local t = {}\nt.x = pick(q)\nshow(t.x)", "for i = 1, 3 do\nlocal r = pick(q)\nshow(r)\nend",
+        "local r = pick(q)\nlocal function g() return r end\nshow(g())\nr = 7\nshow(g())"
+    );
+    const std::string source = "local n = 0\nlocal function q() n += 1 return if n % 3 == 0 then n else nil end\n"
+                               "local function show(x) print(if type(x) == \"function\" then x() else x) end\nlocal function pick(f)\n" +
+                               std::string(loop).replace(loop.find('@'), 1, result) + "\nend\nlocal function run()\n" + use + "\nend\nrun()\nrun()\n";
+    const auto [optimization, debug] = GENERATE(std::pair{1, 1}, std::pair{2, 0}, std::pair{2, 1}, std::pair{2, 2});
+    const bool recover = GENERATE(false, true);
+    Decompiler decompiler;
+    const auto flags = recover ? DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline : DecompilerFlags::OmitFissionComments;
+    const auto output = decompiler.DecompileTestCode(source, flags, {optimization, debug});
+    REQUIRE(output.resultCode == DecompileResult::Success);
+    INFO(source << "\n" << output.decompilationOutput);
+    CheckSameTrace(source, output.decompilationOutput, optimization, debug);
+}
+
+TEST_CASE("A state stepped in a loop and read past it is one variable", "[Decompiler][Behaviour][Loops]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = "local function run(n)\nlocal total, spare, log = n % 7, n % 5, {}\nlocal step = 13\nlocal tries = 0\n"
+                               "while step ~= 406 do\nif step == 248 then\nstep = step + 158\nelse\nif step ~= 700 then\n"
+                               "if step == 696 then\nstep = 248\nelse\nif step ~= 13 then\nif 879 ~= step then\nif step ~= 649 then\n"
+                               "total = (total * 6 + spare) % 997\nspare = (spare + 9) % 16\nstep = step + 477\nelse\n"
+                               "tries = tries * 3 + 1 - tries * 2\ntries += 1\nstep = step + 51\nend\nelse\nstep = 248\nend\nelse\n"
+                               "log[#log + 1] = total + 41\nstep = 172\nend\nend\nelse\nlog[#log + 1] = total + 19\n"
+                               "tries = tries * 3 + 1 - tries * 2\ntries += 1\nif tries < 3 then\nstep = step + -687\nelse\n"
+                               "step = step + 179\nend\nend\nend\nend\nreturn total, spare, table.concat(log, \" \")\nend\n"
+                               "for k = 0, 7 do\nprint(run(k))\nend\n";
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
+TEST_CASE("A local no code past its loop reads stays in the loop", "[Decompiler][Loops]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = "local function run(f)\nwhile true do\nlocal v = f()\nif v then\nprint(v, v)\nbreak\nend\nend\nlocal w = f()\nprint(w, w)\nend\n"
+                               "run(function() return 1 end)\n";
+    const auto [optimization, debug] = GENERATE(std::pair{1, 0}, std::pair{1, 1}, std::pair{2, 1}, std::pair{1, 2});
+    const auto code = Output(source, optimization, debug);
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"((while true do|repeat)\s+(const|local) \w+(: \w+)? = \w+\(\))")));
+    CHECK_FALSE(std::regex_search(code, std::regex(R"(local \w+\n)")));
+    CheckSameTrace(source, code, optimization, debug);
+}
+
 TEST_CASE("The literals of a choice are no sign of junk", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string arms = GENERATE(as<std::string>{}, "1 or 2", "\"p\" or \"q\"", "1 or f(2)");

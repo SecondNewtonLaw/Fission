@@ -958,6 +958,7 @@ class ASTLifter : private ASTLifterFunctionState {
     // Declares the by-reference captured locals all passes of the loop share, those nothing closes inside it, and values the loop
     // leaves behind for a closure.
     void DeclareSharedCells(uint32_t loop, std::vector<std::shared_ptr<Statement>> &nodes);
+    void MoveOutOfLoop(uint32_t index, std::vector<std::shared_ptr<Statement>> &nodes, size_t start);
     // Routed paths can move code that reads what a pass made to past the loop; the compiler never emits such a read.
     [[nodiscard]] std::vector<const LiftedInstruction *> ReadersPast(const SSARef &value, const Fission::LoopInfo &loop);
     // Declares them ahead of the loop, which then has to assign them.

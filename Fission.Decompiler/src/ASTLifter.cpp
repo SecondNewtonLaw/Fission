@@ -4136,6 +4136,70 @@ void ASTLifter::DeclareOutliving(uint32_t index, std::vector<std::shared_ptr<Sta
     }
 }
 
+// a local the loop's code declares is declared ahead of the loop when code past it reads the value
+void ASTLifter::MoveOutOfLoop(uint32_t index, std::vector<std::shared_ptr<Statement>> &nodes, size_t start) {
+    const auto &blocks = m_currentFunction->basicBlocks;
+    const auto &loop = m_currentFunction->loopTable.loops[index];
+    const auto past = [&](int32_t at) {
+        return at >= 0 && ((loop.follow && BlockDominates(static_cast<int32_t>(*loop.follow), at)) || !BlockDominates(static_cast<int32_t>(loop.header), at));
+    };
+    const auto readPast = [&](const SSARef &value) {
+        std::vector<SSARef> held{value};
+        for (size_t at = 0; at < held.size(); ++at) {
+            const auto users = m_currentFunction->users.find(held[at]);
+            if (users == m_currentFunction->users.end())
+                continue;
+            for (const auto *user : users->second) {
+                const bool merge = user->operation == LiftedOperation::PHI;
+                if (merge && !m_livePhis.contains(user))
+                    continue;
+                if (past(DefinitionBlock(user)))
+                    return true;
+                // what takes the value in place is written where its own reader is
+                if (const auto defs = m_defsByInstruction.find(user); !merge && defs != m_defsByInstruction.end() && ShouldInline(user))
+                    held.insert(held.end(), defs->second.begin(), defs->second.end());
+            }
+        }
+        return false;
+    };
+    std::set<std::string> names;
+    const auto consider = [&](const SSARef &value) {
+        if (std::ranges::none_of(
+                blocks[loop.header].phiNodes,
+                [&](const LiftedInstruction &phi) { return phi.operands[0].value.reg == value.regIndex && m_livePhis.contains(&phi); }
+            ) &&
+            readPast(value))
+            names.insert(m_currentFunction->GetVarName(value.regIndex, value.version));
+    };
+    // the ways out are written in the loop too
+    std::vector<uint32_t> body{loop.header};
+    boost::unordered_flat_set<uint32_t> seen{loop.header};
+    for (size_t at = 0; at < body.size(); ++at) {
+        const auto &block = blocks[body[at]];
+        for (const uint32_t next : block.successors)
+            if (next < blocks.size() && !past(static_cast<int32_t>(next)) && seen.insert(next).second)
+                body.push_back(next);
+        if (at != 0)
+            for (const auto &phi : block.phiNodes)
+                consider({static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion});
+        for (const auto *inst = block.lpHead; inst && inst <= block.lpTail; ++inst)
+            if (const auto defs = m_defsByInstruction.find(inst); defs != m_defsByInstruction.end() && !ShouldInline(inst))
+                std::ranges::for_each(defs->second, consider);
+    }
+    for (const auto &name : names) {
+        bool moved = false;
+        for (size_t at = start; at < nodes.size(); ++at)
+            if (nodes[at]->nodeKind != ASTNodeKind::VariableDeclaration) {
+                std::vector one{nodes[at]};
+                moved |= AssignInstead(one, name, true);
+            }
+        if (moved)
+            nodes.insert(
+                nodes.begin() + static_cast<std::ptrdiff_t>(start), Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(name))
+            );
+    }
+}
+
 bool ASTLifter::KeepLoopVariable(
     const Fission::LoopInfo &loop, uint8_t reg, std::shared_ptr<Expression> &variable, std::vector<std::shared_ptr<Statement>> &body,
     std::vector<std::shared_ptr<Statement>> &nodes
@@ -4604,6 +4668,8 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         std::vector one{nodes[at]};
                         AssignInstead(one, name, true);
                     }
+        if (m_currentFunction->selectorsFrom == 0)
+            MoveOutOfLoop(opened, nodes, start);
         std::erase_if(m_leaves, [&](const LoopLeave &leave) {
             const auto flag = [&] { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(leave.flag)); };
             const bool here = leave.level + 1 == level;
