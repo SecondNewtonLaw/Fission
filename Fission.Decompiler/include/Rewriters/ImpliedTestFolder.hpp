@@ -7,6 +7,7 @@
 
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Effects.hpp"
 #include "AbstractSyntaxTree/LiteralValues.hpp"
 #include "AbstractSyntaxTree/Scopes.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
@@ -608,7 +609,24 @@ class ImpliedTestFolder : Fission::LiteralValues {
 
     // --- expressions
 
-    void WalkExpression(Expr &slot, const Env &env) {
+    // the last value of a list, where a call gives all it has
+    static const Expr *Tail(const Stmt &holder) {
+        const auto last = [](const std::vector<Expr> &values, const Expr *alone = nullptr) { return values.empty() ? alone : &values.back(); };
+        if (const auto *returned = NodeAs<ReturnStatementNode>(holder))
+            return last(returned->returnValues);
+        if (const auto *call = NodeAs<CallExpressionNode>(holder))
+            return last(call->arguments);
+        if (const auto *method = NodeAs<NameCallExpressionNode>(holder))
+            return last(method->arguments);
+        if (const auto *declaration = NodeAs<VariableDeclarationNode>(holder); declaration && !declaration->extraIdentifiers.empty())
+            return last(declaration->extraValues, &declaration->value);
+        if (const auto *assignment = NodeAs<AssignmentStatementNode>(holder); assignment && !assignment->extraLeft.empty())
+            return last(assignment->extraRight, &assignment->right);
+        const auto table = holder->nodeKind == ASTNodeKind::LiteralValue ? AsLiteral<TableLiteralNode>(std::static_pointer_cast<Expression>(holder)) : nullptr;
+        return table ? last(table->expressions) : nullptr;
+    }
+
+    void WalkExpression(Expr &slot, const Env &env, const bool tail = false) {
         if (!slot)
             return;
         if (slot->nodeKind == ASTNodeKind::FunctionDeclarationNode) {
@@ -626,8 +644,8 @@ class ImpliedTestFolder : Fission::LiteralValues {
             WalkExpression(choice->condition, env);
             if (const auto outcome = Settled(choice->condition, env)) {
                 const Expr arm = *outcome ? choice->thenExpr : choice->elseExpr;
-                slot = arm;
-                WalkExpression(slot, env);
+                slot = tail ? Fission::AdjustedToOne(arm) : arm;
+                WalkExpression(slot, env, tail);
                 return;
             }
             Trim(choice->condition, env);
@@ -645,11 +663,13 @@ class ImpliedTestFolder : Fission::LiteralValues {
             WalkExpression(logical->right, after);
             return;
         }
-        ForEachSubExpression(slot, [&](const Expr &child) { WalkExpression(const_cast<Expr &>(child), env); });
+        const auto *last = Tail(slot);
+        ForEachSubExpression(slot, [&](const Expr &child) { WalkExpression(const_cast<Expr &>(child), env, &child == last); });
     }
 
     void WalkOperands(const Stmt &statement, const Env &env) {
-        ForEachStatementExpression(statement, [&](const Expr &slot) { WalkExpression(const_cast<Expr &>(slot), env); });
+        const auto *tail = Tail(statement);
+        ForEachStatementExpression(statement, [&](const Expr &slot) { WalkExpression(const_cast<Expr &>(slot), env, &slot == tail); });
     }
 
     // what a local holds once `value` is stored in it

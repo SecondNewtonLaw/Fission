@@ -6613,7 +6613,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::LiftBlockInstructions(const B
 }
 
 std::vector<std::shared_ptr<Expression>> ASTLifter::FoldMultiAssignment(
-    const LiftedInstruction &def, const std::vector<SSARef> &defs, std::vector<std::shared_ptr<Statement>> &statements, bool &declares
+    const LiftedInstruction &def, const std::shared_ptr<Expression> &call, const std::vector<SSARef> &defs, std::vector<std::shared_ptr<Statement>> &statements,
+    bool &declares
 ) {
     declares = false;
     if (defs.size() < 2)
@@ -6674,8 +6675,9 @@ std::vector<std::shared_ptr<Expression>> ASTLifter::FoldMultiAssignment(
         }
         // beside a target declared before, a local still around it takes the value: the call may read what that one held
         const SSARef target{assign->operands[0].value.reg, assign->operands[0].ssaVersion};
-        const bool bare = !declares && !declared(assign) && !(m_definedRegisters.contains(target.regIndex) && OlderLocalEncloses(target, BlockOf(assign)));
         auto name = Fission::MakeShared<Identifier>(ResolveVariableName(assign->operands[0]));
+        const bool bare = !declares && !declared(assign) && !(m_definedRegisters.contains(target.regIndex) && OlderLocalEncloses(target, BlockOf(assign))) &&
+                          !(call && DeclarationHoister::ExpressionMentions(call, name->name));
         if (bare)
             statements.push_back(Fission::MakeShared<VariableDeclarationNode>(name));
         targets.push_back(Fission::MakeShared<IdentifierExpressionNode>(name));
@@ -6908,7 +6910,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             if (inst.operands.size() > 1 && inst.operands[1].value.imm.n == 2 && defs.size() == 1 && defs.front().regIndex == baseReg)
                 goto liftDefinition;
             bool declares = false;
-            if (auto targets = FoldMultiAssignment(inst, defs, statements, declares); !targets.empty()) {
+            if (auto targets = FoldMultiAssignment(inst, nullptr, defs, statements, declares); !targets.empty()) {
                 auto spread = Fission::MakeShared<CallExpressionNode>(
                     Fission::MakeShared<VarArgExpression>(), std::vector<std::shared_ptr<Expression>>{}, targets, false, false
                 );
@@ -7241,7 +7243,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
 
             std::erase_if(defs, [&](const SSARef &ref) { return ref.regIndex > lastUsed; });
             bool declares = true;
-            lhs = FoldMultiAssignment(resultInst, defs, statements, declares);
+            lhs = FoldMultiAssignment(resultInst, callExpr, defs, statements, declares);
             const bool folded = !lhs.empty();
             if (!folded)
                 for (const auto &ref : defs)

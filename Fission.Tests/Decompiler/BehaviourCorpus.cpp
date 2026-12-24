@@ -1902,6 +1902,40 @@ TEST_CASE("Checks in a row that each store what they test stay apart", "[Decompi
     CheckSameTrace(source, Output(source, optimization, debug), optimization, debug);
 }
 
+TEST_CASE("A function whose own name looks like a generated one is not hidden by a local", "[Decompiler][Behaviour][Naming]") {
+    fuzz::EnableLuauFlags();
+    const std::string name = "v" + std::to_string(GENERATE(range(0, 10)));
+    const int debug = GENERATE(1, 2);
+    const std::string source = "local function run(x, f)\nlocal a, b = f, x\nlocal function " + name + "(p) return p end\nfor _, w in { x, b } do\nlocal n = f(w)\nprint(type(" + name +
+                               "), n, " + name + "(w))\nend\nreturn a == f and " + name + "\nend\nprint(type(run(1, function(v) return v + 1 end)))\n";
+    CheckSameTrace(source, Output(source, 1, debug), 1, debug);
+}
+
+TEST_CASE("Results stored into a captured local the call reads keep what it read", "[Decompiler][Behaviour][Closures]") {
+    fuzz::EnableLuauFlags();
+    const std::string body = GENERATE(as<std::string>{},
+        "local v = f and x.a or f\nif not (v and not y) then\nv, y = f(3, v)\nlocal function g(p) v, p = p, v end\ng(1)\nend\n",
+        "local v = x.a or f\nif y then\nv, x.b = f(3, v)\nf(function() v = 2 end)\nend\n",
+        "for i = 1, 2 do\nlocal v = x.a or i\nif y then\nv, y = f(i, v)\nf(function() return v end)\nend\nend\n"
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
+    const std::string source = "local function run(x, y, f)\n" + body +
+                               "return y\nend\nfor n = 0, 3 do\nlocal x = { a = n > 1 and n or nil }\n"
+                               "print(run(x, n % 2 == 1, function(k, v) print(type(k), type(v) == \"function\" or v) return n, k end))\nprint(x.b)\nend\n";
+    CheckSameTrace(source, Output(source, optimization, debug), optimization, debug);
+}
+
+TEST_CASE("A choice settled by an earlier test still gives one value", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string use = GENERATE(as<std::string>{}, "return if v then 1 else f(v)\n", "return f(1, if v then 1 else f(v))\n", "return { if v then 1 else f(v) }\n",
+                                     "local a, b = if v then 1 else f(v)\nreturn a, b\n");
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1});
+    const std::string source = "local function run(x, f)\nlocal v = f(x)\nif f(7) and not v then\n" + use +
+                               "end\nend\nlocal function count(...) local t = ... print(select(\"#\", ...), type(t) == \"table\" and #t) end\n"
+                               "for x = 1, 2 do\ncount(run(x, function(...) print(...) if ... == 1 then return end return ..., 5 end))\nend\n";
+    CheckSameTrace(source, Output(source, optimization, debug), optimization, debug);
+}
+
 TEST_CASE("Code behind a switch in a table of settings is kept", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string body = GENERATE(as<std::string>{},

@@ -929,9 +929,12 @@ class ASTLifter : private ASTLifterFunctionState {
 
     std::vector<std::shared_ptr<Statement>> LiftBlockInstructions(const BasicBlock &block, bool forceDefinitions = false);
     std::vector<std::shared_ptr<Statement>> EmitBlockInstructions(const BasicBlock &block, bool forceDefinitions);
-    // targets of `a, t.k = <multi-value>` whose temporaries each feed one adjacent move or store; empty when not that shape
-    std::vector<std::shared_ptr<Expression>>
-    FoldMultiAssignment(const LiftedInstruction &def, const std::vector<SSARef> &defs, std::vector<std::shared_ptr<Statement>> &statements, bool &declares);
+    // targets of `a, t.k = <multi-value>` whose temporaries each feed one adjacent move or store; empty when not that shape.
+    // `call`: what gives the values, lifted
+    std::vector<std::shared_ptr<Expression>> FoldMultiAssignment(
+        const LiftedInstruction &def, const std::shared_ptr<Expression> &call, const std::vector<SSARef> &defs,
+        std::vector<std::shared_ptr<Statement>> &statements, bool &declares
+    );
     std::shared_ptr<BlockStatementNode> LatchCopy(uint32_t latchId);
     // clones of the first walk from `fromBlockId` up to `stopBlockId`; `second` when it ran into the innermost loop exit
     std::optional<std::pair<std::vector<std::shared_ptr<Statement>>, bool>> CloneLiftedWalk(uint32_t fromBlockId, uint32_t stopBlockId) const;

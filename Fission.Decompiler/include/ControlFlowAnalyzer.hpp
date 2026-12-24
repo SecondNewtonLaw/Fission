@@ -636,6 +636,8 @@ struct AnalyzedFunction {
                 for (const auto &upvalue : function.lpDeserialized->upvalueNames)
                     if (IsIdentifier(upvalue) && IsGeneratedNameShaped(upvalue))
                         this->reservedDebugNames.insert(upvalue);
+                if (const auto &own = function.lpDeserialized->debugName; own && IsIdentifier(*own) && IsGeneratedNameShaped(*own))
+                    this->reservedDebugNames.insert(*own);
                 for (const auto &inst : function.instructions) {
                     if ((inst.operation == LiftedOperation::GETGLOBAL || inst.operation == LiftedOperation::SETGLOBAL) && inst.operands.size() >= 2)
                         addIfShaped(inst.operands[1].value.imm.k);
