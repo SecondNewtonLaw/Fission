@@ -1190,13 +1190,9 @@ std::optional<int32_t> ASTLifter::ReachingVersion(const SSARef &current, int32_t
     }
     return std::nullopt;
 }
-// whether the value `reg` holds at the test ending `header` is read by name in the test or its arms
+// whether a value `reg` holds in `header` is read by name in the test ending it or in the arms of that test
 bool ASTLifter::NamedInBranch(uint8_t reg, uint32_t header) {
     const auto test = static_cast<int32_t>(header);
-    const auto version = ReachingVersion({reg, INT32_MAX}, test);
-    const auto *written = version ? m_currentFunction->GetDefinition({LiftedOperandType::Register, {reg}, *version}) : nullptr;
-    if (!written || (written->operation != LiftedOperation::PHI && ShouldInline(written)))
-        return false;
     // a step of the test's own expression ends up in it, any other of its block is written ahead of it
     const auto *last = m_currentFunction->basicBlocks[header].lpTail;
     // a field stands in its constructor, where the table is read
@@ -1222,13 +1218,25 @@ bool ASTLifter::NamedInBranch(uint8_t reg, uint32_t header) {
         }
         return step == last;
     };
-    const auto readers = m_currentFunction->users.find({reg, *version});
-    return readers != m_currentFunction->users.end() && std::ranges::any_of(readers->second, [&](const LiftedInstruction *reader) {
-               if (reader->operation == LiftedOperation::PHI)
-                   return false;
-               const int32_t block = BlockOf(reader);
-               return block == test ? tested(reader) : BlockDominates(test, block);
-           });
+    const auto named = [&](const LiftedInstruction *reader) {
+        // a loop of an arm carries it on
+        const bool merge = reader->operation == LiftedOperation::PHI;
+        const int32_t block = merge ? DefinitionBlock(reader) : BlockOf(reader);
+        return block == test ? !merge && tested(reader) : (!merge || m_livePhis.contains(reader)) && BlockDominates(test, block);
+    };
+    // steps of the test's own expression can stand in the register over the value the expression names
+    for (auto version = ReachingVersion({reg, INT32_MAX}, test); version; version = ReachingVersion({reg, *version}, test)) {
+        const auto *written = m_currentFunction->GetDefinition({LiftedOperandType::Register, {reg}, *version});
+        if (!written)
+            return false;
+        const auto readers = m_currentFunction->users.find({reg, *version});
+        if ((written->operation == LiftedOperation::PHI || !ShouldInline(written)) && readers != m_currentFunction->users.end() &&
+            std::ranges::any_of(readers->second, named))
+            return true;
+        if (written->operation == LiftedOperation::PHI || DefinitionBlock(written) != test)
+            return false;
+    }
+    return false;
 }
 // the value a register enters `join` with was written in an arm of the test ending `header`, and code from the join on reads it
 bool ASTLifter::ArmLocalOutlives(uint32_t header, uint32_t join, int32_t reg) {
@@ -1300,11 +1308,47 @@ bool ASTLifter::WritesDebugLocal(const LiftedInstruction *inst) const {
     });
 }
 
+// whether every way from the write `from` to `to` runs past a close of the register's cell in one of their two blocks
+bool ASTLifter::ClosedBetween(uint8_t reg, const LiftedInstruction *from, const LiftedInstruction *to) {
+    const int32_t there = DefinitionBlock(from), here = BlockOf(to);
+    const auto &blocks = m_currentFunction->basicBlocks;
+    if (there < 0 || here < 0 || !blocks[here].lpHead || !blocks[there].lpHead)
+        return false;
+    const auto closed = [&](int32_t since, int32_t until) {
+        for (auto close = ClosesFrom(since); close != m_currentFunction->lpLiftedFunction->upvalueCloses.end(); ++close)
+            if (close->first >= since && close->first < until && close->second <= reg)
+                return true;
+            else if (m_closesSorted && close->first >= until)
+                break;
+        return false;
+    };
+    const int32_t since = from->operation == LiftedOperation::PHI ? blocks[there].lpHead->instructionIndex : from->instructionIndex;
+    return there == here ? closed(since, to->instructionIndex)
+                         : closed(since, blocks[there].lpTail->instructionIndex + 1) || closed(blocks[here].lpHead->instructionIndex, to->instructionIndex);
+}
+
+// whether the cell an older value of the register shared was closed on the way here, so that the captured value has one of its own
+bool ASTLifter::StartsCellAnew(const LiftedInstruction &inst, const SSARef &value) {
+    const int32_t here = BlockOf(&inst);
+    const auto older = m_referenceCaptureStarts.contains(value) ? ReachingVersion(value, here) : std::nullopt;
+    const auto *written = older ? m_currentFunction->GetDefinition({LiftedOperandType::Register, {value.regIndex}, *older}) : nullptr;
+    if (!written || !m_referenceCapturedValues.contains({value.regIndex, *older}))
+        return false;
+    // the arms of a branch store to what their merge declares
+    if (const auto readers = m_currentFunction->users.find(value);
+        readers != m_currentFunction->users.end() &&
+        std::ranges::any_of(readers->second, [&](const LiftedInstruction *user) { return m_livePhis.contains(user); }))
+        return false;
+    return ClosedBetween(value.regIndex, written, &inst);
+}
+
 bool ASTLifter::DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand &target) {
     if (m_hoistedRegisters.contains(target.value.reg))
         return false;
     const SSARef value{static_cast<uint8_t>(target.value.reg), target.ssaVersion};
-    if (BeginsDebugLocal(inst, target.value.reg) || DeclaresLoopLocal(inst, target))
+    if (m_declaredAhead.contains(value))
+        return false;
+    if (BeginsDebugLocal(inst, target.value.reg) || DeclaresLoopLocal(inst, target) || StartsCellAnew(inst, value))
         return true;
     // a closure takes a parameter of an inlined body by value, and that can be a variable other values merge into
     return m_valueCapturedValues.contains(value) && !MergeSpansWrite(value.regIndex, BlockOf(&inst));
@@ -1417,7 +1461,7 @@ const std::tuple<int32_t, int32_t, int32_t> &ASTLifter::LoopSpanOf(uint32_t loop
     return *span;
 }
 
-bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const {
+bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) {
     if (target.type != LiftedOperandType::Register)
         return false;
     const SSARef ref{static_cast<uint8_t>(target.value.reg), target.ssaVersion};
@@ -1425,6 +1469,12 @@ bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOpe
         return false;
     const int32_t block = BlockOf(&inst);
     if (block < 0 || static_cast<size_t>(block) >= m_loopsOfBlock.size() || m_loopsOfBlock[block].empty())
+        return false;
+    // a recorded local open in the register takes the store; a `local function` opens on the closure itself
+    const bool closure = inst.operation == LiftedOperation::NEWCLOSURE || inst.operation == LiftedOperation::DUPCLOSURE;
+    const auto &recorded = LocalsOf(ref.regIndex);
+    if (const auto after = std::ranges::upper_bound(recorded, inst.instructionIndex - (closure ? 1 : 0), {}, &RecordedLocal::start);
+        after != recorded.begin() && std::prev(after)->latestEnd > inst.instructionIndex)
         return false;
 
     // The innermost loop holding the definition decides what "after the loop" means.
@@ -1467,6 +1517,21 @@ bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOpe
         for (const auto &phi : blocks[header].phiNodes)
             if (phi.operands[0].value.reg == target.value.reg && m_livePhis.contains(&phi))
                 return false;
+    // paths that skip this store bring the value from ahead of it to a merge the store reaches too: one variable
+    std::vector<SSARef> merged{ref};
+    for (size_t at = 0; at < merged.size() && merged.size() < 256; ++at)
+        if (const auto readers = m_currentFunction->users.find(merged[at]); readers != m_currentFunction->users.end())
+            for (const auto *phi : readers->second) {
+                if (phi->operation != LiftedOperation::PHI || !m_livePhis.contains(phi))
+                    continue;
+                for (const auto &input : phi->operands | std::views::drop(1))
+                    if (const auto *older = m_currentFunction->GetDefinition(input); older && older != &inst)
+                        if (const int32_t there = DefinitionBlock(older);
+                            there == block ? older->instructionIndex < inst.instructionIndex : BlockDominates(there, block))
+                            return false;
+                if (const SSARef into{ref.regIndex, phi->operands[0].ssaVersion}; !std::ranges::contains(merged, into))
+                    merged.push_back(into);
+            }
 
     // A read past the back edge outlives one iteration's binding, so it still needs an enclosing
     // declaration; the hoister supplies that one.
@@ -4427,9 +4492,16 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
             runsCode = TreeRunsCode(def);
         return *runsCode;
     };
+    bool fastCalled = false;
     for (int32_t k = defIdx + 1; k < useIdx && static_cast<size_t>(k) < insts.size(); ++k) {
+        fastCalled = fastCalled || IsFastCall(insts[k].operation);
         // a FASTCALL reads what the call it stands for reads
-        if (k == useOwnNameCall || IsFastCall(insts[k].operation) || fastCallCallee(k) || ownStore(insts[k]) || frameCopy(k))
+        if (k == useOwnNameCall || IsFastCall(insts[k].operation) || fastCallCallee(k) || ownStore(insts[k]))
+            continue;
+        // what stands in a shared cell is read where the copy is, but for a later argument and for what the call a FASTCALL stands for takes again
+        const bool copied = frameCopy(k);
+        if (copied && (fastCalled || (landing && landing->second == use && landing->first.regIndex < insts[k].operands[0].value.reg) ||
+                       !m_referenceCapturedValues.contains(SSARef{static_cast<uint8_t>(insts[k].operands[1].value.reg), insts[k].operands[1].ssaVersion})))
             continue;
         if (methodCall && InlinedChainInto(insts[k], methodCall)) {
             k = constructorEnd(k);
@@ -4506,6 +4578,8 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
             ExplainKeep(def, "intervening read of a location the definition may write", use, &insts[k]);
             return true;
         }
+        if (copied)
+            continue;
         if (IsCall(insts[k])) {
             ExplainKeep(def, "intervening call would execute first", use, &insts[k]);
             return true;

@@ -144,6 +144,8 @@ class Decompiler {
         bool plain = false;
         // take the tests constants decide out of the graph, the code behind them with them
         bool settleTests = false;
+        // leave loops that dispatch on a state as they are
+        bool keepDispatchers = false;
         // set by the run: its source does not say what its tree does
         bool faulty = false;
     };

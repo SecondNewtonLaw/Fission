@@ -55,16 +55,20 @@ TEST_CASE("Behaviour corpus: every program runs as it did", "[Decompiler][Behavi
     const auto programs = Programs(file);
     REQUIRE_FALSE(programs.empty());
     const auto prelude = Luau::compile("");
-    constexpr std::array<std::pair<int, int>, 5> kLevels{{{0, 0}, {1, 0}, {1, 1}, {2, 0}, {2, 1}}};
+    struct Level {
+        int optimization, debug;
+        // print the calls the compiler inlined as they are in the bytecode
+        bool inlined = false;
+    };
+    constexpr std::array<Level, 9> kLevels{{{0, 0}, {1, 0}, {1, 1}, {1, 2}, {2, 0}, {2, 1}, {2, 2}, {2, 1, true}, {2, 2, true}}};
     // one decompiler for all of them: a program must not see what an earlier one left
     Decompiler decompiler;
     for (const auto &[name, source] : programs)
-        for (const auto &[optimization, debug] : kLevels) {
-            INFO(file.filename().string() << ": " << name << " at O" << optimization << " g" << debug << "\n" << source);
+        for (const auto &[optimization, debug, inlined] : kLevels) {
+            INFO(file.filename().string() << ": " << name << " at O" << optimization << " g" << debug << (inlined ? " inlined" : "") << "\n" << source);
             const Luau::CompileOptions options{optimization, debug};
-            const auto result = decompiler.DecompileTestCode(
-                source, DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops, options
-            );
+            const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::RerollLoops;
+            const auto result = decompiler.DecompileTestCode(source, inlined ? flags : flags | DecompilerFlags::RecoverInline, options);
             REQUIRE(result.resultCode == DecompileResult::Success);
             INFO("decompiled:\n" << result.decompilationOutput);
             const auto expected = fuzz::RunLuauTrace(Luau::compile(source, options), prelude);

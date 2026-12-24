@@ -1568,9 +1568,11 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
 
     const auto started = std::chrono::steady_clock::now();
     auto outcome = run({settings});
+    bool threaded = controlFlowAnalyzer.Threaded();
     // keeps what the second run made when that is an improvement
     const auto runAgain = [&](Attempt attempt) {
         const std::string reason = outcome.result.errorMessage;
+        threaded = threaded || controlFlowAnalyzer.Threaded();
         astLifter.ReleaseRetainedState();
         sourceGenerator.ReleaseRetainedState();
         controlFlowAnalyzer.ForgetDispatchStates();
@@ -1598,11 +1600,18 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
         settled.settleTests = true;
         runAgain(std::move(settled));
     }
+    if (mayRunAgain() && threaded && outcome.result.resultCode != DecompileResult::Success && !deepClosures) {
+        // the states written out in the order they run can share code in ways the dispatcher does not
+        Attempt dispatched{settings};
+        dispatched.keepDispatchers = true;
+        runAgain(std::move(dispatched));
+    }
     if (mayRunAgain() && !outcome.malformed && !deepClosures) {
         // Something in the pipeline could not place or print the program: run it on the code as compiled.
         Attempt plain{settings, true};
         plain.settings.flags &= ~(DecompilerFlags::OptimizeIR | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops);
         plain.settings.deepDeadArms = false;
+        plain.keepDispatchers = true;
         SetLiftFailuresContained(true);
         struct Uncontained {
             ~Uncontained() { SetLiftFailuresContained(false); }
@@ -1734,6 +1743,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     controlFlowAnalyzer.SetOptimizing(
         attempt.settleTests || settings.deepDeadArms.value_or((flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR)
     );
+    controlFlowAnalyzer.KeepDispatchers(attempt.keepDispatchers);
     auto controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
     const auto basicBlockIdentificationEnd = std::chrono::steady_clock::now();
 

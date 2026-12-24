@@ -320,6 +320,7 @@ struct ASTLifterFunctionState {
     struct OlderValues {
         struct Prefix {
             int32_t lastIndex = std::numeric_limits<int32_t>::min();
+            int32_t lastMerge = -1; // where the lowest live merge of one is laid out
             bool phi = false, read = false, captured = false, referenceCaptured = false, forPrep = false;
         };
         std::vector<int32_t> versions;
@@ -781,6 +782,8 @@ struct ASTLifterFunctionState {
     // values a correlated read reaches outside their definition's dominance: each is a variable of its own
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_splitBindings;
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_pinnedBindings;
+    // values of a local declared ahead of the loop that writes them: their stores assign it
+    boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_declaredAhead;
     bool m_registersShuffled = false;
 
     SSARef VariableOf(const SSARef &ref) {
@@ -1154,7 +1157,9 @@ class ASTLifter : private ASTLifterFunctionState {
     bool FillsLoopSlot(SSARef value);
     bool TestsClosureCall(const LiftedInstruction &call, const LiftedInstruction &test) const;
     bool ComputedAbove(const LiftedInstruction &reader, int32_t reg);
-    bool DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const;
+    bool ClosedBetween(uint8_t reg, const LiftedInstruction *from, const LiftedInstruction *to);
+    bool StartsCellAnew(const LiftedInstruction &inst, const SSARef &value);
+    bool DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target);
     // a CLOSEUPVALS that only precedes a return out of a loop ends no cell for the paths that continue
     bool ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) const;
     bool ClosesInPass(int32_t closeIndex, uint32_t loop) const;
@@ -1218,8 +1223,9 @@ class ASTLifter : private ASTLifterFunctionState {
     RegisterWrite ClassifyRegisterWrite(const LiftedInstruction &inst);
     bool OnMainLine(int32_t there, int32_t here);
     bool FreedForNewLocal(const SSARef &value, int32_t here);
-    std::optional<int32_t> JoinedFrom(const SSARef &value, int32_t here, int32_t from);
+    std::optional<boost::unordered_flat_set<int32_t>> JoinedFrom(const SSARef &value, int32_t here, int32_t from);
     bool MergeStartsLocal(const SSARef &value, int32_t here, int32_t from);
+    bool MergeOpensRecordedLocal(const SSARef &merged, uint32_t header);
     void BuildPostDominators();
     // True if a pass of the innermost open loop ends in `blockId`, so going there is a `continue`.
     bool IsInnermostLoopLatch(uint32_t blockId) const;
@@ -1240,6 +1246,7 @@ class ASTLifter : private ASTLifterFunctionState {
     // makes such a call assign its results, the others declared ahead of it; how many declarations that took
     static size_t AssignResults(std::vector<std::shared_ptr<Statement>> &statements, size_t at, const std::string &name);
     static bool AssignInstead(std::vector<std::shared_ptr<Statement>> &statements, const std::string &name, bool inLoops = false);
+    void HoistOutlivingLocals(uint32_t header, uint32_t join, const IfStatementNode &branch, std::vector<std::shared_ptr<Statement>> &nodes);
     void HoistPhiLocals(
         int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,
         std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches

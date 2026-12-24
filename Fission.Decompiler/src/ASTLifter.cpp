@@ -1245,6 +1245,8 @@ const ASTLifterFunctionState::OlderValues &ASTLifter::OlderValuesOf(uint8_t reg)
         for (const auto *user : users) {
             running.read = running.read || user->operation != LiftedOperation::PHI;
             running.captured = running.captured || user->operation == LiftedOperation::CAPTURE;
+            if (const int32_t merge = m_livePhis.contains(user) ? DefinitionBlock(user) : -1; merge >= 0 && m_currentFunction->basicBlocks[merge].lpHead)
+                running.lastMerge = (std::max)(running.lastMerge, m_currentFunction->basicBlocks[merge].lpHead->instructionIndex);
             running.forPrep = running.forPrep || user->operation == LiftedOperation::FORGPREP || user->operation == LiftedOperation::FORGPREP_NEXT ||
                               user->operation == LiftedOperation::FORGPREP_INEXT || user->operation == LiftedOperation::FORNPREP;
         }
@@ -2450,9 +2452,16 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             // merges the value written before the loop with the writes inside it, so the initial write
             // has to be recognized as part of the captured local too.
             // `t -= b; t = (t * 7) % m` ahead of the capture reaches the cell's write only through temporaries
-            const auto feedsCell = [&](int32_t version) {
+            const bool closedAhead = !upvalueCloses.empty() && (!closesSorted || upvalueCloses.front().first < captureIndex);
+            const auto feedsCell = [&](int32_t version, const LiftedInstruction *definition) {
                 const auto &targets = feedTargets(reg, version);
-                return std::ranges::any_of(targets, [&](int32_t target) { return versions.contains(target); });
+                return std::ranges::any_of(targets, [&](int32_t target) {
+                    if (!versions.contains(target))
+                        return false;
+                    // a value computed from a cell that is over opens the next one
+                    const auto *fed = closedAhead ? analyzedFunction.GetDefinition({LiftedOperandType::Register, {reg}, target}) : nullptr;
+                    return !fed || fed->operation == LiftedOperation::PHI || !ClosedBetween(reg, definition, fed);
+                });
             };
             // nested merges (an `if` inside an `if`) chain phis, so their inputs expand to a fixpoint
             const auto arrive = [&](int32_t version, uint32_t at) {
@@ -2477,9 +2486,9 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 if (definition->operation == LiftedOperation::PHI) {
                     const int32_t owner = DefinitionBlock(definition);
                     if (owner >= 0 && blocks[owner].lpHead && blocks[owner].lpHead->instructionIndex < captureIndex && !pastCloseAt(at) &&
-                        feedsCell(version))
+                        feedsCell(version, definition))
                         arrive(version, at);
-                } else if (definition->instructionIndex < captureIndex && feedsCell(version))
+                } else if (definition->instructionIndex < captureIndex && feedsCell(version, definition))
                     arrive(version, at);
             });
             return versions;
@@ -2695,7 +2704,8 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                 for (const int32_t version : capturedVersions) {
                                     const auto *definition = definitionOf(version);
                                     if (version != start && definition && definition->operation != LiftedOperation::PHI &&
-                                        definition->instructionIndex < startDef->instructionIndex && feeds(version, start)) {
+                                        definition->instructionIndex < startDef->instructionIndex && feeds(version, start) &&
+                                        !ClosedBetween(reg, definition, startDef)) {
                                         starts = {version};
                                         moved = true;
                                         break;
@@ -3156,6 +3166,12 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 const int32_t last = lastWriteBefore(local);
                 // a later write on one arm of a branch is the last by index but not every path's initializer
                 if (last < 0 || !dominates(BlockOf(&instrs[last]), BlockOf(&opener)))
+                    continue;
+                // nor is a step of a loop that is over when the local opens
+                const int32_t written = BlockOf(&instrs[last]);
+                const int32_t opened = static_cast<size_t>(local.startpc) < instrs.size() ? BlockOf(&instrs[local.startpc]) : -1;
+                if (opened >= 0 &&
+                    std::ranges::any_of(m_loopsOfBlock[written], [&](const uint32_t loop) { return !std::ranges::contains(m_loopsOfBlock[opened], loop); }))
                     continue;
                 bool shadowedAtOpen = false;
                 if (const auto sameReg = localsByReg.find(local.reg); sameReg != localsByReg.end())
@@ -4500,9 +4516,11 @@ bool ASTLifter::AssignInstead(std::vector<std::shared_ptr<Statement>> &statement
                 found |= AssignInstead(branch->elseBranch->body, name, inLoops);
         } else if (const auto nested = NodeCast<BlockStatementNode>(*it)) {
             found |= AssignInstead(nested->body, name, inLoops);
-        } else if (const auto wrapped = inLoops ? NodeCast<ExpressionStatementNode>(*it) : nullptr) {
-            const auto function = NodeCast<FunctionDeclarationNode>(wrapped->expression);
-            if (function && function->bIsLocalDeclaration && function->functionName == name) {
+        } else if (
+            const auto wrapped = NodeCast<ExpressionStatementNode>(*it);
+            const auto function = wrapped ? NodeCast<FunctionDeclarationNode>(wrapped->expression) : NodeCast<FunctionDeclarationNode>(*it)
+        ) {
+            if (function->bIsLocalDeclaration && function->functionName == name) {
                 function->bIsLocalDeclaration = false;
                 found = true;
             }
@@ -4634,9 +4652,10 @@ ControlFlowTask ASTLifter::LiftLoop(uint32_t index, boost::unordered_flat_set<ui
             if (loop.follow)
                 // a value first written by the loop's break arms is read after it: declare it ahead of the loop
                 for (const auto &phi : blocks[*loop.follow].phiNodes) {
-                    if (phi.operands.size() < 2 || phi.operands[0].type != LiftedOperandType::Register ||
-                        m_definedRegisters.contains(phi.operands[0].value.reg))
+                    if (phi.operands.size() < 2 || phi.operands[0].type != LiftedOperandType::Register)
                         continue;
+                    const SSARef merged{static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion};
+                    const bool held = m_definedRegisters.contains(merged.regIndex);
                     const auto writtenHere = std::count_if(phi.operands.begin() + 1, phi.operands.end(), [&](const LiftedOperand &input) {
                         const auto *definition = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr;
                         return definition && BlockDominates(static_cast<int32_t>(loop.header), BlockOf(definition));
@@ -4644,11 +4663,14 @@ ControlFlowTask ASTLifter::LiftLoop(uint32_t index, boost::unordered_flat_set<ui
                     // the arm of an `if` around the loop can join there too
                     if (writtenHere != static_cast<std::ptrdiff_t>(phi.operands.size()) - 1 && (writtenHere == 0 || !m_livePhis.contains(&phi)))
                         continue;
+                    if (held && (!m_livePhis.contains(&phi) || !MergeOpensRecordedLocal(merged, loop.header)))
+                        continue;
                     nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(
                         Fission::MakeShared<Identifier>(m_currentFunction->GetVarName(phi.operands[0].value.reg, phi.operands[0].ssaVersion))
                     ));
-                    m_definedRegisters.insert(phi.operands[0].value.reg);
-                    m_hoistedRegisters.insert(phi.operands[0].value.reg);
+                    m_definedRegisters.insert(merged.regIndex);
+                    if (!held)
+                        m_hoistedRegisters.insert(merged.regIndex);
                 }
             m_enteredHeader = loop.header;
             body = co_await LiftControlFlow(loop.header, loop.latch, visited);
@@ -5797,6 +5819,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     static_cast<int32_t>(mergeIdx), latchJoinsOnlyThisIf ? InvalidBlockId : stopBlockId, currentBlockId,
                     block.lpTail ? block.lpTail->instructionIndex : -1, ifStmt, nodes, definedBeforeBranches
                 );
+                HoistOutlivingLocals(currentBlockId, mergeIdx, *ifStmt, nodes);
                 nodes.push_back(ifStmt);
 
                 // Undo the merge mask above (arm-added blocks intentionally stay). The old
@@ -5909,25 +5932,29 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             )
                         );
                         for (const auto &phi : m_currentFunction->basicBlocks[joinExit].phiNodes) {
-                            if (phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register ||
-                                m_definedRegisters.contains(phi.operands[0].value.reg))
+                            if (phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register)
                                 continue;
+                            const SSARef merged{static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion};
+                            const bool held = m_definedRegisters.contains(merged.regIndex);
                             bool early = false, normal = false;
                             for (size_t inputIndex = 1; inputIndex < phi.operands.size(); ++inputIndex) {
                                 const auto &input = phi.operands[inputIndex];
                                 const auto *definition = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr;
-                                const int origin = definition ? BlockOf(definition) : -1;
-                                early |= origin > static_cast<int>(currentBlockId) && origin < static_cast<int>(latchIdx);
-                                normal |= origin >= static_cast<int>(natural) && origin < static_cast<int>(joinExit);
+                                const int32_t origin = definition ? DefinitionBlock(definition) : -1;
+                                const bool ranOut = BlockDominates(static_cast<int32_t>(natural), origin);
+                                normal |= ranOut;
+                                early |=
+                                    !ranOut && origin != static_cast<int32_t>(currentBlockId) && BlockDominates(static_cast<int32_t>(currentBlockId), origin);
                             }
-                            if (early && normal) {
+                            if (early && normal && (!held || MergeOpensRecordedLocal(merged, currentBlockId))) {
                                 nodes.push_back(
                                     Fission::MakeShared<VariableDeclarationNode>(
                                         Fission::MakeShared<Identifier>(m_currentFunction->GetVarName(phi.operands[0].value.reg, phi.operands[0].ssaVersion))
                                     )
                                 );
-                                m_definedRegisters.insert(phi.operands[0].value.reg);
-                                m_hoistedRegisters.insert(phi.operands[0].value.reg);
+                                m_definedRegisters.insert(merged.regIndex);
+                                if (!held)
+                                    m_hoistedRegisters.insert(merged.regIndex);
                             }
                         }
                     }
@@ -8221,6 +8248,10 @@ bool ASTLifter::FreedForNewLocal(const SSARef &value, int32_t here) {
         return true;
     if (history.prefix[olderCount - 1].captured)
         return false;
+    // nothing reads this store, and code laid out below still merges the older local: it is a store to that one
+    const auto *written = m_currentFunction->GetDefinition({LiftedOperandType::Register, {value.regIndex}, value.version});
+    if (!m_registersShuffled && written && history.prefix[olderCount - 1].lastMerge > written->instructionIndex && m_currentFunction->UseCount(value) == 0)
+        return false;
     std::optional<bool> spans;
     const auto mergesAcross = [&] {
         if (!spans)
@@ -8251,16 +8282,15 @@ bool ASTLifter::FreedForNewLocal(const SSARef &value, int32_t here) {
     });
 }
 
-// the oldest value merges join `value` with, when all of them are written in block `here` from instruction `from` on or below it, and none
+// the values merges join `value` with, when all of them are written in block `here` from instruction `from` on or below it, and none
 // is written to a cell already shared by reference
-std::optional<int32_t> ASTLifter::JoinedFrom(const SSARef &value, int32_t here, int32_t from) {
+std::optional<boost::unordered_flat_set<int32_t>> ASTLifter::JoinedFrom(const SSARef &value, int32_t here, int32_t from) {
     boost::unordered_flat_set<int32_t> joined{value.version};
     std::vector<int32_t> pending{value.version};
     const auto join = [&](const LiftedOperand &operand) {
         if (joined.insert(operand.ssaVersion).second)
             pending.push_back(operand.ssaVersion);
     };
-    int32_t oldest = value.version;
     while (!pending.empty()) {
         const SSARef at{value.regIndex, pending.back()};
         pending.pop_back();
@@ -8269,7 +8299,6 @@ std::optional<int32_t> ASTLifter::JoinedFrom(const SSARef &value, int32_t here, 
         if (at.version <= 0 || joined.size() > 256 || (m_referenceCapturedValues.contains(at) && !m_referenceCaptureStarts.contains(at)) ||
             !BlockDominates(here, there) || (there == here && (written->operation == LiftedOperation::PHI || written->instructionIndex < from)))
             return std::nullopt;
-        oldest = (std::min)(oldest, at.version);
         if (written->operation == LiftedOperation::PHI)
             std::ranges::for_each(written->operands | std::views::drop(1), join);
         if (const auto readers = m_currentFunction->users.find(at); readers != m_currentFunction->users.end())
@@ -8277,15 +8306,15 @@ std::optional<int32_t> ASTLifter::JoinedFrom(const SSARef &value, int32_t here, 
                 if (reader->operation == LiftedOperation::PHI && m_livePhis.contains(reader))
                     join(reader->operands[0]);
     }
-    return oldest;
+    return joined;
 }
 
 // whether the merged `value` is a local of its own that starts there, in a register a dead local freed
 bool ASTLifter::MergeStartsLocal(const SSARef &value, int32_t here, int32_t from) {
     if (here < 0 || value.regIndex < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams || m_hoistedRegisters.contains(value.regIndex))
         return false;
-    const auto oldest = JoinedFrom(value, here, from);
-    return oldest && FreedForNewLocal({value.regIndex, *oldest}, here);
+    const auto joined = JoinedFrom(value, here, from);
+    return joined && FreedForNewLocal({value.regIndex, *std::ranges::min_element(*joined)}, here);
 }
 
 // how a write to a register reads against the register's older values: `defined` while it assigns the local they hold, `fresh`
@@ -8293,6 +8322,8 @@ bool ASTLifter::MergeStartsLocal(const SSARef &value, int32_t here, int32_t from
 ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstruction &inst) {
     if (m_splitBindings.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
         return {false, true, false, false};
+    if (m_declaredAhead.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
+        return {true, false, false, false};
     if (m_pinnedBindings.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
         return {m_definedRegisters.contains(inst.operands[0].value.reg), false, false, false};
     auto isDefined = m_definedRegisters.contains(inst.operands[0].value.reg);

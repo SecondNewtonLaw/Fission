@@ -156,6 +156,28 @@ static bool RendersAsDebugLocal(std::string_view name, std::string_view rendered
            std::ranges::all_of(name.substr(rendered.size() + 1), [](char c) { return c >= '0' && c <= '9'; });
 }
 
+// whether a merge past a loop is a recorded local that opens after the loop's head, in a register an older local held;
+// what the loop and the code past it write for the merge then assigns the declaration ahead of the loop
+bool ASTLifter::MergeOpensRecordedLocal(const SSARef &merged, uint32_t header) {
+    const auto *head = m_currentFunction->basicBlocks[header].lpHead;
+    if (!head || IsTemporary(merged))
+        return false;
+    const std::string name = m_currentFunction->GetVarName(merged.regIndex, merged.version);
+    bool opens = false;
+    for (const auto &local : m_currentFunction->lpLiftedFunction->lpDeserialized->locvars)
+        if (local.reg == merged.regIndex && !local.varname.empty() && RendersAsDebugLocal(name, m_currentFunction->DebugLocalName(local.varname))) {
+            if (local.startpc <= head->instructionIndex && head->instructionIndex < local.endpc)
+                return false;
+            opens = true;
+        }
+    const auto joined = opens ? JoinedFrom(merged, static_cast<int32_t>(header), head->instructionIndex) : std::nullopt;
+    if (!joined)
+        return false;
+    for (const int32_t version : *joined)
+        m_declaredAhead.insert({merged.regIndex, version});
+    return true;
+}
+
 // the results of a call statement and whether they are declared there
 static std::pair<std::vector<std::shared_ptr<Expression>> *, bool *> CallResults(const std::shared_ptr<Statement> &statement) {
     const auto expression = NodeCast<ExpressionStatementNode>(statement);
@@ -189,6 +211,66 @@ size_t ASTLifter::AssignResults(std::vector<std::shared_ptr<Statement>> &stateme
             );
     statements.insert(statements.begin() + static_cast<std::ptrdiff_t>(at), others.begin(), others.end());
     return others.size();
+}
+
+// whether a `break` of the loop the statements are the body of stands among them
+static bool Breaks(const std::vector<std::shared_ptr<Statement>> &body) {
+    return std::ranges::any_of(body, [](const std::shared_ptr<Statement> &statement) {
+        if (NodeAs<BreakStatementNode>(statement))
+            return true;
+        bool found = false;
+        if (NodeAs<IfStatementNode>(statement) || NodeAs<BlockStatementNode>(statement))
+            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &nested) { found = found || Breaks(nested); });
+        return found;
+    });
+}
+
+// whether what follows the block's statements can run after them
+static bool RunsOn(const std::shared_ptr<BlockStatementNode> &block) {
+    if (!block || block->body.empty())
+        return true;
+    const auto &last = block->body.back();
+    if (NodeAs<ReturnStatementNode>(last) || NodeAs<BreakStatementNode>(last) || NodeAs<ContinueStatementNode>(last))
+        return false;
+    if (const auto *branch = NodeAs<IfStatementNode>(last))
+        return RunsOn(branch->thenBranch) || RunsOn(branch->elseBranch);
+    const auto *loop = NodeAs<WhileStatementNode>(last);
+    const auto always = loop && loop->body ? NodeCast<BooleanLiteralNode>(loop->condition) : nullptr;
+    return !always || !always->value || Breaks(loop->body->body);
+}
+
+// a local written inside the branch, on every way to the join, and read from the join on is declared ahead of the branch
+void ASTLifter::HoistOutlivingLocals(uint32_t header, uint32_t join, const IfStatementNode &branch, std::vector<std::shared_ptr<Statement>> &nodes) {
+    const auto &blocks = m_currentFunction->basicBlocks;
+    const auto test = static_cast<int32_t>(header), past = static_cast<int32_t>(join);
+    if (join >= blocks.size() || !BlockDominates(test, past))
+        return;
+    const auto consider = [&](const SSARef &value) {
+        const auto readers = m_currentFunction->users.find(value);
+        if (readers == m_currentFunction->users.end() || std::ranges::none_of(readers->second, [&](const LiftedInstruction *reader) {
+                return (reader->operation != LiftedOperation::PHI || m_livePhis.contains(reader)) && BlockDominates(past, DefinitionBlock(reader));
+            }))
+            return;
+        const std::string name = m_currentFunction->GetVarName(value.regIndex, value.version);
+        bool found = false;
+        for (const auto &arm : {branch.thenBranch, branch.elseBranch})
+            if (arm && RunsOn(arm))
+                found |= AssignInstead(arm->body, name);
+        if (!found)
+            return;
+        nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(name)));
+        m_definedRegisters.insert(value.regIndex);
+    };
+    for (auto at = m_dominators->find(past); at != m_dominators->end() && at->second.idom >= 0 && at->second.idom != test && at->second.idom != at->first;) {
+        const auto &block = blocks[at->second.idom];
+        for (const auto &phi : block.phiNodes)
+            if (m_livePhis.contains(&phi))
+                consider({static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion});
+        for (const auto *inst = block.lpHead; inst && inst <= block.lpTail; ++inst)
+            if (const auto defs = m_defsByInstruction.find(inst); defs != m_defsByInstruction.end() && !ShouldInline(inst))
+                std::ranges::for_each(defs->second, consider);
+        at = m_dominators->find(at->second.idom);
+    }
 }
 
 void ASTLifter::HoistPhiLocals(

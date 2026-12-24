@@ -826,6 +826,7 @@ class ControlFlowAnalyzer {
     // fold on the state's constants
     boost::unordered_flat_map<const LiftedFunction *, std::bitset<256>> m_dispatchStates;
     bool m_threadingAllowed = false;
+    bool m_keepDispatchers = false;
     // functions whose threading was undone: a later pass over the same stream sees the undo's output, not the original
     boost::unordered_flat_set<const LiftedFunction *> m_threadingUndone;
     // functions with a test no source writes: one of constants made ahead of it, not of a literal beside it
@@ -893,6 +894,9 @@ class ControlFlowAnalyzer {
     // the program carries a flattened state machine: junk around it is the obfuscator's, not the source's
     [[nodiscard]] bool Flattened() const { return m_flattened; }
     void SetOptimizing(bool optimizing) { m_optimizing = optimizing; }
+    // leaves loops that dispatch on a state as they are
+    void KeepDispatchers(bool keep) { m_keepDispatchers = keep; }
+    bool Threaded() const { return !m_dispatchStates.empty(); }
     void DeferInlineSelects(bool defer) { m_deferInlineSelects = defer; }
     [[nodiscard]] bool TakeDeferredInlineSelect() { return std::exchange(m_deferredInlineSelect, false); }
 

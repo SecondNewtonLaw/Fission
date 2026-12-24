@@ -46,18 +46,16 @@ namespace {
 
     void Write(const fs::path &p, const std::string &content) { std::ofstream(p, std::ios::binary) << content; }
 
-    // In-memory breadcrumb: each worker keeps a tiny rolling list of its recent in-flight samples (no
-    // per-sample disk IO; that was the throughput bottleneck). If a worker thread hard-faults (segfault
-    // etc., not a catchable throw), the unhandled-exception filter runs on that thread and writes its
-    // last entry out, so the culprit survives the crash.
-    thread_local std::vector<std::string> g_breadcrumbTrail;
+    // The sample each worker has in flight, kept in memory. The pipeline runs on threads of its own, so a
+    // hard fault (not a catchable throw) writes out every worker's sample: one of them is the culprit.
+    std::vector<std::string> g_inFlight;
     std::string g_breadcrumbDir; // set before workers start
 
 #ifdef _WIN32
     LONG WINAPI HardFaultBreadcrumb(EXCEPTION_POINTERS *) {
-        if (!g_breadcrumbTrail.empty() && !g_breadcrumbDir.empty()) {
-            std::ofstream(g_breadcrumbDir + "/_HARD_FAULT_" + std::to_string(::GetCurrentThreadId()) + ".lua", std::ios::binary) << g_breadcrumbTrail.back();
-        }
+        for (std::size_t worker = 0; worker < g_inFlight.size(); ++worker)
+            if (!g_inFlight[worker].empty())
+                std::ofstream(g_breadcrumbDir + "/_HARD_FAULT_" + std::to_string(worker) + ".lua", std::ios::binary) << g_inFlight[worker];
         return EXCEPTION_EXECUTE_HANDLER; // terminate after the breadcrumb is on disk
     }
 #endif
@@ -1236,6 +1234,7 @@ int main(int argc, char **argv) {
     fs::create_directories(crashDir);
 
     g_breadcrumbDir = crashDir.string();
+    g_inFlight.resize(threads);
 #ifdef _WIN32
     SetUnhandledExceptionFilter(HardFaultBreadcrumb); // dump a faulting worker's in-flight sample before it dies
 #endif
@@ -1253,7 +1252,6 @@ int main(int argc, char **argv) {
         LuauAstGenerator luauGen{seed + static_cast<uint32_t>(tid) * 2654435761u + 1u};
         FissionAstGenerator fissionGen{(seed ^ 0x5bd1e995u) + static_cast<uint32_t>(tid) * 40503u + 1u};
         const std::string tag = "t" + std::to_string(tid) + "_";
-        g_breadcrumbTrail.clear();
 
         auto dumpCrash = [&](const std::string &stage, const std::string &source, const std::string &kind) {
             const fs::path d = crashDir / stage;
@@ -1278,11 +1276,7 @@ int main(int argc, char **argv) {
                 continue;
             }
 
-            // in-memory breadcrumb: push the in-flight sample to a tiny rolling trail (no disk IO). If this
-            // thread hard-faults, HardFaultBreadcrumb dumps the last entry. Keep only the last few.
-            if (g_breadcrumbTrail.size() >= 4)
-                g_breadcrumbTrail.erase(g_breadcrumbTrail.begin());
-            g_breadcrumbTrail.push_back(std::string("-- front=") + front + " seed=" + std::to_string(seed) + " idx=" + std::to_string(i) + "\n" + source);
+            g_inFlight[tid] = std::string("-- front=") + front + " seed=" + std::to_string(seed) + " idx=" + std::to_string(i) + "\n" + source;
 
             const std::string family = source.starts_with("-- fuzz-case: ") ? source.substr(14, source.find('\n') - 14) : "generic";
             c.buckets["family:" + family + ":generated"]++;
@@ -1485,7 +1479,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        g_breadcrumbTrail.clear(); // clean exit for this worker; no in-flight sample to blame
+        g_inFlight[tid].clear();
         return c;
     };
 

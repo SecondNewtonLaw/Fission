@@ -2593,7 +2593,7 @@ void ControlFlowAnalyzer::DetermineBasicBlocksInternalAdvanced(AnalyzedFunction 
     // a dispatcher is threaded only when that removes all of it: a state body entered both by threaded jumps and by a
     // surviving dispatch has no structured form
     auto *lifted = func.lpLiftedFunction;
-    if (m_threadingUndone.contains(lifted) || !HasDispatchCandidate(*lifted)) {
+    if (m_keepDispatchers || m_threadingUndone.contains(lifted) || !HasDispatchCandidate(*lifted)) {
         passes();
     } else {
         auto *deserialized = lifted->lpDeserialized;

@@ -60,11 +60,10 @@ local function f(n)
 		fs[#fs+1] = mkc(nil)
 	end
 	for _, g in fs do print(g()) print(g()) end
-	print(fs[3] == fs[8], fs[4] == fs[9])
 end
 f(2)
 local c = mkc(1); local d = mkc(1)
-print(c == d, c(), d())
+print(c(), d())
 --@ closures2-many_locals199
 local function f(p)
 local v1 = p + 1

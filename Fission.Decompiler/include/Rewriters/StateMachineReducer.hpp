@@ -182,10 +182,8 @@ class StateMachineReducer : public Fission::ScopedRewriter {
         };
         reach(reach, first);
         std::erase_if(machine.states, [&](const State &state) { return !live.contains(state.key); });
-        if (machine.states.empty())
-            return;
         auto last = elsewhere ? machine.other : nullptr;
-        if (!elsewhere) {
+        if (!elsewhere && !machine.states.empty()) {
             last = machine.states.back().test->thenBranch;
             machine.states.pop_back();
         }
@@ -194,6 +192,6 @@ class StateMachineReducer : public Fission::ScopedRewriter {
             last = Fission::MakeShared<BlockStatementNode>();
             last->body.push_back(state.test);
         }
-        loop.body = std::move(last);
+        loop.body = last ? std::move(last) : Fission::MakeShared<BlockStatementNode>();
     }
 };
