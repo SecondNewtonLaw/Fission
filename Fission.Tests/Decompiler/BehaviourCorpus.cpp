@@ -1996,6 +1996,24 @@ TEST_CASE("A constant local stays declared where it is read by name", "[Decompil
     CheckSameTrace(source, code, 0, debug);
 }
 
+TEST_CASE("A value read after the loop that writes it is declared ahead of the loop", "[Decompiler][Behaviour][Loops]") {
+    fuzz::EnableLuauFlags();
+    const std::string loop = GENERATE(
+        as<std::string>{}, "repeat\nseen, last = pull(seen)\nuntil seen > 3", "while seen < 4 do\nseen, last = pull(seen)\nend",
+        "for i = 1, 3 do\nseen, last = pull(seen)\nend", "repeat\nlocal own\nseen, own = pull(seen)\nprint(own)\nuntil seen > 3"
+    );
+    const std::string tail = GENERATE(as<std::string>{}, "print(last)", "last, open = pull(last)");
+    const std::string source = "local n = 0\nseen = 0\nlocal function pull(v)\nn += 1\nreturn (v or 0) + n, v and v * 2\nend\n"
+                               "local function run(box, open)\nlocal held = box.held\nlocal last\nif not (open or not held) then\n" +
+                               loop + "\n" + tail +
+                               "\nelseif not open then\nopen = last\nend\nlocal rest = box.more and held or seen\nreturn seen, open\nend\n"
+                               "print(run({ held = 1 }))\nprint(run({ held = 1 }, 2))\nprint(run({}))\n";
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{2, 2});
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
 TEST_CASE("The literals of a choice are no sign of junk", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string arms = GENERATE(as<std::string>{}, "1 or 2", "\"p\" or \"q\"", "1 or f(2)");

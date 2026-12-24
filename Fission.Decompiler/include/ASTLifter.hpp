@@ -1083,6 +1083,7 @@ class ASTLifter : private ASTLifterFunctionState {
     const LiftedInstruction *SoleUser(const SSARef &ref) const;
     // whether a write of `current` at `here` assigns an existing variable: a predeclared register, a value a read merge joins,
     // or an older named value of the register defined in a block dominating `here`
+    bool ReadPastItsLoop(const SSARef &value, int32_t here);
     bool OlderLocalEncloses(const SSARef &current, int32_t here);
     void EnsureDominatorIntervals();
     bool BlockDominates(int32_t dominator, int32_t block);

@@ -912,11 +912,28 @@ bool ASTLifter::HoldsLoopVariablePastInnerLoop(int32_t reg, int32_t here) {
     });
 }
 
+// whether a value written inside a loop is read once the loop is over: its local is declared ahead of the loop
+bool ASTLifter::ReadPastItsLoop(const SSARef &value, int32_t here) {
+    const auto readers = m_currentFunction->users.find(value);
+    if (here < 0 || m_loopsOfBlock[here].empty() || readers == m_currentFunction->users.end())
+        return false;
+    return std::ranges::any_of(m_loopsOfBlock[here], [&](const uint32_t loop) {
+        // a read laid out before the back edge sits on a path that leaves from inside the body
+        const int32_t last = std::get<1>(LoopSpanOf(loop));
+        return std::ranges::any_of(readers->second, [&](const LiftedInstruction *reader) {
+            const int32_t there = reader->operation == LiftedOperation::PHI ? -1 : BlockOf(reader);
+            return there >= 0 && reader->instructionIndex > last && !std::ranges::contains(m_loopsOfBlock[there], loop);
+        });
+    });
+}
+
 bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
     // a parameter's register holds that parameter for the whole function
     if (m_hoistedRegisters.contains(current.regIndex) || current.regIndex < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams)
         return true;
     if (HoldsLoopVariablePastInnerLoop(current.regIndex, here))
+        return true;
+    if (!IsTemporary(current) && ReadPastItsLoop(current, here))
         return true;
     // a value a read merge joins with others is one arm of a variable declared above the merge
     if (const auto read = m_currentFunction->users.find(current);
