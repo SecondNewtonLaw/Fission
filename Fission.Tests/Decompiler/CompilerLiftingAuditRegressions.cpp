@@ -13,6 +13,7 @@
 #include "Luau/Compiler.h"
 #pragma clang diagnostic pop
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <cstdint>
 #include <format>
@@ -807,6 +808,45 @@ TEST_CASE("Compiler audit: deep pruning stays linear over a long chain of tests 
     const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     REQUIRE(lifting_semantics_test::CompilesOk(out));
     CHECK(elapsed < 8.0);
+    lifting_semantics_test::CheckSameTrace(source, out, 1);
+}
+
+TEST_CASE("Compiler audit: deep pruning stays linear over a long run of stores that read each other", "[Decompiler][CompilerAudit][DeadArmPruner]") {
+    // each read worked its local's whole history out again, and so did every read inside that history
+    const std::string head = GENERATE("if p then", "for i = 1, s do", "do");
+    std::string source = "local function f(p, s)\nlocal a, b, c = s, s + 1, 0\n" + head + "\n";
+    for (int store = 0; store < 1500; ++store)
+        source += store % 3 == 0   ? std::format("c = c ~= {} and c or c + 1\n", store)
+                  : store % 3 == 1 ? std::format("a, b = b, a + {}\n", store)
+                                   : std::format("c = (c * 5 + a - b) % {}\n", store);
+    source += "end\nreturn a, b, c\nend\nprint(f(true, 3))\nprint(f(false, 2))\n";
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto out = lifting_semantics_test::DecompileOrFail(source, 1, DecompilerFlags::OptimizeIR, 1);
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    REQUIRE(lifting_semantics_test::CompilesOk(out));
+    CHECK(elapsed < 8.0);
+    lifting_semantics_test::CheckSameTrace(source, out, 1);
+}
+
+TEST_CASE("Compiler audit: a table changed since it was made empty is not taken for empty", "[Decompiler][CompilerAudit][DeadArmPruner]") {
+    // `list` is made after `x`, so what is known of it starts from a point where `x` was still empty
+    const auto [change, stays] = GENERATE(table<std::string, bool>({
+        {"for i = 1, n do\nif i % 2 == 0 then\nx[#x + 1] = i\nend\nend", true},
+        {"while n > #x do\ntable.insert(x, n)\nend", true},
+        {"local same = x\nsame[1] = n", true},
+        {"if n > 1 then\nx = { n }\nend", true},
+        {"local function add(v)\nx[#x + 1] = v\nend\nadd(n)", true},
+        {"print(#x)", false},
+    }));
+    const std::string source = "local function f(n)\nlocal x = {}\nlocal list = {}\n" + change +
+                               "\nif #x > 0 then\nlist[#list + 1] = x\nend\nfor i = 1, #list do\nprint(i, #list[i], list[i][1])\nend\nreturn #list\nend\n"
+                               "print(f(1))\nprint(f(4))\n";
+    INFO(source);
+    const auto out = lifting_semantics_test::DecompileOrFail(source, 1, DecompilerFlags::OptimizeIR, 1);
+    INFO(out);
+    if (stays)
+        CHECK(out.contains("for "));
     lifting_semantics_test::CheckSameTrace(source, out, 1);
 }
 

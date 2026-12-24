@@ -307,8 +307,99 @@ class DeadArmPruner : Fission::LiteralValues {
         ~EnterArm() { enclosing.pop_back(); }
     };
 
+    // what locals hold at points of a block being walked: finished statements only grow in number, so it stands for all later reads
+    struct KnownReads {
+        const std::vector<std::shared_ptr<Statement>> *kept, *body;
+        size_t enclosing, scopes;
+        const boost::unordered_flat_set<std::string> *testWrites, *carried;
+        boost::unordered_flat_map<std::string, boost::unordered_flat_map<uint64_t, std::optional<Constant>>> values{};
+        // the same past the start of the arm: the statements ahead of its test, then the arm's own
+        std::unique_ptr<KnownReads> beyond{};
+        std::vector<std::shared_ptr<Statement>> joined{};
+        boost::unordered_flat_set<std::string> merged{};
+        int running = 0;
+        // of the first `searched` statements, those ahead of this one store no table constructor
+        size_t searched = 0, constructor = 0;
+    };
+    mutable std::vector<KnownReads> m_knownReads;
+    size_t FirstConstructor(const Statements straight) const {
+        for (auto &block : m_knownReads | std::views::reverse)
+            for (auto *reads = &block; reads; reads = reads->beyond.get()) {
+                if (reads->kept->data() != straight.data())
+                    continue;
+                for (; reads->searched < straight.size() && reads->constructor == reads->searched; ++reads->searched)
+                    reads->constructor += !StoresConstructor(straight[reads->searched]);
+                return (std::min)(reads->constructor, straight.size());
+            }
+        return static_cast<size_t>(std::ranges::find_if(straight, StoresConstructor) - straight.begin());
+    }
+    KnownReads *ReadsKnown() const {
+        // a scope opened since binds a name for a trial
+        if (!m_deep || !m_classNames.empty() || (m_runClosures && !m_runClosures->statements.empty()) || m_knownReads.empty() ||
+            m_scopes.size() != m_knownReads.back().scopes)
+            return nullptr;
+        for (auto &block : m_knownReads | std::views::reverse)
+            for (auto *reads = &block; reads; reads = reads->beyond.get())
+                if (reads->kept->data() == m_straight->data())
+                    return m_straight->size() <= reads->kept->size() && m_walking == reads->body && m_enclosing.size() == reads->enclosing &&
+                                   m_testWrites == reads->testWrites && m_carriedWrites == reads->carried
+                               ? reads
+                               : nullptr;
+        return nullptr;
+    }
+
+    // `Forward` over the arm's statements and those ahead of its test
+    std::optional<Constant> ForwardBeyond(const std::string &name, std::shared_ptr<TableLiteralNode> *table = nullptr) const {
+        const auto enclosing = m_enclosing.back();
+        const size_t ahead = enclosing.straight.size(), size = ahead + m_straight->size();
+        auto *const reads = ReadsKnown();
+        std::unique_ptr<KnownReads> own;
+        const bool moves = reads && reads->beyond && reads->beyond->running && reads->beyond->joined.capacity() < size;
+        auto &joint = reads && !moves ? reads->beyond : own;
+        if (!joint) {
+            joint = std::make_unique<KnownReads>(KnownReads{
+                nullptr, enclosing.body, m_enclosing.size() - 1, m_scopes.size(), m_testWrites,
+                enclosing.loopWrites ? enclosing.loopWrites.get() : m_carriedWrites
+            });
+            joint->kept = &joint->joined;
+            if (m_carriedWrites && joint->carried != m_carriedWrites) {
+                joint->merged = *m_carriedWrites;
+                joint->merged.insert(enclosing.loopWrites->begin(), enclosing.loopWrites->end());
+                joint->carried = &joint->merged;
+            }
+            joint->joined.assign(enclosing.straight.begin(), enclosing.straight.end());
+        }
+        auto &joined = joint->joined;
+        if (joined.size() < size)
+            joined.insert(joined.end(), m_straight->begin() + static_cast<std::ptrdiff_t>(joined.size() - ahead), m_straight->end());
+        m_enclosing.pop_back();
+        const auto *walking = std::exchange(m_walking, enclosing.body);
+        const auto *carried = std::exchange(m_carriedWrites, joint->carried);
+        ++joint->running;
+        auto value = Forward(Statements(joined).first(size), name, table);
+        --joint->running;
+        m_carriedWrites = carried;
+        m_walking = walking;
+        m_enclosing.push_back(enclosing);
+        return value;
+    }
+
     // a local declared in this block holds what its last plain write stored, while no closure could write it since
     std::optional<Constant> Current(const std::string &name) const {
+        auto *const reads = ReadsKnown();
+        if (!reads)
+            return CurrentFresh(name);
+        const uint64_t at = (static_cast<uint64_t>(m_straight->size()) << 8) | static_cast<uint64_t>((std::min)(m_forwardDepth, kForwardDepth)) << 3 |
+                            (m_block ? 4u : 0u) | (m_past ? 2u : 0u) | (m_inValue ? 1u : 0u);
+        if (const auto known = reads->values.find(name); known != reads->values.end())
+            if (const auto value = known->second.find(at); value != known->second.end())
+                return value->second;
+        auto value = CurrentFresh(name);
+        reads->values[name].insert_or_assign(at, value);
+        return value;
+    }
+
+    std::optional<Constant> CurrentFresh(const std::string &name) const {
         if (auto forward = Forward(*m_straight, name))
             return forward;
         if (m_deep && m_walking && !m_enclosing.empty() && m_enclosing.back().arm == m_walking &&
@@ -322,26 +413,7 @@ class DeadArmPruner : Fission::LiteralValues {
                          (write && NameOf(write->left) && *NameOf(write->left) == name);
             }
             if (writes || !enclosing.loopWrites || !enclosing.loopWrites->contains(name)) {
-                std::vector<std::shared_ptr<Statement>> combined(enclosing.straight.begin(), enclosing.straight.end());
-                combined.insert(combined.end(), m_straight->begin(), m_straight->end());
-                m_enclosing.pop_back();
-                const auto *walking = std::exchange(m_walking, enclosing.body);
-                boost::unordered_flat_set<std::string> mergedCarried;
-                const auto *carried = m_carriedWrites;
-                if (enclosing.loopWrites) {
-                    if (!carried)
-                        carried = enclosing.loopWrites.get();
-                    else if (carried != enclosing.loopWrites.get()) {
-                        mergedCarried = *carried;
-                        mergedCarried.insert(enclosing.loopWrites->begin(), enclosing.loopWrites->end());
-                        carried = &mergedCarried;
-                    }
-                }
-                const auto *outerCarried = std::exchange(m_carriedWrites, carried);
-                const auto forwardOuter = Forward(Statements(combined), name);
-                m_carriedWrites = outerCarried;
-                m_walking = walking;
-                m_enclosing.push_back(enclosing);
+                auto forwardOuter = ForwardBeyond(name);
                 if (forwardOuter)
                     return forwardOuter;
             }
@@ -428,7 +500,11 @@ class DeadArmPruner : Fission::LiteralValues {
     using Env = boost::unordered_flat_map<std::string, std::optional<Constant>>;
     mutable Env *m_env = nullptr;
     // during a forward run, the constructor each tracked local holds while no store or escape has touched it
-    using Tables = boost::unordered_flat_map<std::string, std::shared_ptr<TableLiteralNode>>;
+    struct Tables : boost::unordered_flat_map<std::string, std::shared_ptr<TableLiteralNode>> {
+        // locals whose table the run may have changed: what stood ahead of the run says nothing of it any more
+        boost::unordered_flat_set<std::string> touched;
+        bool any = false;
+    };
     mutable Tables *m_tables = nullptr;
     // the uncaptured local whose plain store starts the current run
     mutable const std::string *m_anchor = nullptr;
@@ -645,19 +721,31 @@ class DeadArmPruner : Fission::LiteralValues {
                 shadowedTables.emplace_back(name, RunTable(name));
             }
             env[name] = std::move(value);
+            tables.touched.insert(name);
             if (table)
                 tables[name] = std::move(table);
             else
                 tables.erase(name);
         };
         // a statement that hands a tracked table or an instance anywhere may change it
+        const auto touch = [&](const std::shared_ptr<Statement> &statement) {
+            if (const auto &names = MentionedBy(statement))
+                tables.touched.insert(names->begin(), names->end());
+            else
+                tables.any = true;
+        };
         const auto release = [&](const std::shared_ptr<Statement> &statement) {
+            touch(statement);
             boost::unordered::erase_if(tables, [&](const auto &entry) { return m_mentions->Mentions(statement, entry.first); });
             m_replayStale = m_replayStale || std::ranges::any_of(m_instanceNames, [&](const std::string &name) { return m_mentions->Mentions(statement, name); });
         };
         // only reads of its length and fields leave a tracked table as it was
         const auto releaseEscapes = [&](const std::shared_ptr<Statement> &statement, const std::shared_ptr<Expression> &expression) {
             boost::unordered::erase_if(tables, [&](const auto &entry) { return m_mentions->Mentions(statement, entry.first) && Escapes(expression, entry.first); });
+            if (m_forwardDepth ? FactsOf(statement).closure : HasNestedClosure(statement))
+                touch(statement);
+            else
+                EscapingNames(expression, tables.touched);
         };
         const auto known = [&](std::optional<Constant> value) {
             m_exact = m_exact && value.has_value();
@@ -729,6 +817,7 @@ class DeadArmPruner : Fission::LiteralValues {
                     exactEntries(constructor);
                     auto value = constructor ? std::nullopt : known(Evaluate(write->right));
                     releaseEscapes(raw, write->right);
+                    tables.touched.insert(*name);
                     tables.erase(*name);
                     m_replayStale = m_replayStale || m_instanceNames.contains(*name);
                     if (const auto it = Slot(*name, env); it != env.end()) {
@@ -941,7 +1030,7 @@ class DeadArmPruner : Fission::LiteralValues {
                 return table;
         if (binding && binding->table)
             return binding->table;
-        if (!m_straight)
+        if (!m_straight || (m_tables && (m_tables->any || m_tables->touched.contains(name))))
             return nullptr;
         if (auto table = StraightTable(name))
             return table;
@@ -951,28 +1040,8 @@ class DeadArmPruner : Fission::LiteralValues {
         if (!table && m_deep && m_walking && !m_enclosing.empty() && m_enclosing.back().arm == m_walking &&
             !(m_testWrites && m_testWrites->contains(name))) {
             const auto enclosing = m_enclosing.back();
-            if (!enclosing.loopWrites || !enclosing.loopWrites->contains(name)) {
-                std::vector<std::shared_ptr<Statement>> combined(enclosing.straight.begin(), enclosing.straight.end());
-                combined.insert(combined.end(), m_straight->begin(), m_straight->end());
-                m_enclosing.pop_back();
-                const auto *walking = std::exchange(m_walking, enclosing.body);
-                boost::unordered_flat_set<std::string> mergedCarried;
-                const auto *carried = m_carriedWrites;
-                if (enclosing.loopWrites) {
-                    if (!carried)
-                        carried = enclosing.loopWrites.get();
-                    else if (carried != enclosing.loopWrites.get()) {
-                        mergedCarried = *carried;
-                        mergedCarried.insert(enclosing.loopWrites->begin(), enclosing.loopWrites->end());
-                        carried = &mergedCarried;
-                    }
-                }
-                const auto *outerCarried = std::exchange(m_carriedWrites, carried);
-                Forward(Statements(combined), name, &table);
-                m_carriedWrites = outerCarried;
-                m_walking = walking;
-                m_enclosing.push_back(enclosing);
-            }
+            if (!enclosing.loopWrites || !enclosing.loopWrites->contains(name))
+                ForwardBeyond(name, &table);
         }
         return table;
     }
@@ -1012,13 +1081,20 @@ class DeadArmPruner : Fission::LiteralValues {
         return static_cast<double>(held.size());
     }
 
+    static bool StoresConstructor(const std::shared_ptr<Statement> &statement) {
+        const auto declaration = NodeCast<VariableDeclarationNode>(statement);
+        const auto write = NodeCast<AssignmentStatementNode>(statement);
+        return AsLiteral<TableLiteralNode>(declaration ? declaration->value : write ? write->right : nullptr) != nullptr;
+    }
+
     // a run starts out tracking every constructor the statements ahead of it left untouched
     void SeedTables(Tables &tables) const {
         if (!m_straight)
             return;
+        const auto first = m_straight->begin() + static_cast<std::ptrdiff_t>(FirstConstructor(*m_straight));
         // StraightTable for every stored name in one backward pass: a name settles at its last mention
         boost::unordered_flat_set<std::string> settled;
-        for (auto it = m_straight->rbegin(); it != m_straight->rend(); ++it) {
+        for (auto it = m_straight->rbegin(); it != std::make_reverse_iterator(first); ++it) {
             const auto &statement = *it;
             if (!statement)
                 continue;
@@ -1192,6 +1268,21 @@ class DeadArmPruner : Fission::LiteralValues {
         bool escapes = false;
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { escapes = escapes || Escapes(child, name); });
         return escapes;
+    }
+
+    // the names that leave an expression without functions, as `Escapes` tells it
+    static void EscapingNames(const std::shared_ptr<Expression> &expression, boost::unordered_flat_set<std::string> &names) {
+        if (!expression)
+            return;
+        if (const auto *own = NameOf(expression)) {
+            names.insert(*own);
+            return;
+        }
+        if (const auto unary = NodeCast<UnaryExpressionNode>(expression); unary && unary->op == "#" && NameOf(unary->operand))
+            return;
+        if (std::shared_ptr<Expression> base, key; Access(expression, base, key) && NameOf(base))
+            return EscapingNames(key, names);
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { EscapingNames(child, names); });
     }
 
     static bool EscapesFrom(const std::vector<std::shared_ptr<Statement>> &body, const std::string &name) {
@@ -3283,6 +3374,11 @@ class DeadArmPruner : Fission::LiteralValues {
             const std::vector<std::shared_ptr<Statement>> *block;
             ~Counted() { counts.erase(block); }
         } counted{m_declarationCounts, &kept};
+        m_knownReads.push_back({&kept, &body, m_enclosing.size(), m_scopes.size(), m_testWrites, m_carriedWrites});
+        struct Known {
+            std::vector<KnownReads> &reads;
+            ~Known() { reads.pop_back(); }
+        } known{m_knownReads};
         bool unreachable = false;
         // statements ahead are not walked yet, so until the block is edited a scan for `_` stays true for every later index:
         // none from `clearFrom` on, and the one at `mentionAt` does
@@ -3694,8 +3790,11 @@ class DeadArmPruner : Fission::LiteralValues {
                 break;
             }
             // a later local of the block may take the tested one's name
-            if (!kept.empty() && RepeatsGuard(kept.back(), statement))
+            if (!kept.empty() && RepeatsGuard(kept.back(), statement)) {
+                m_knownReads.back().values.clear();
+                m_knownReads.back().beyond.reset();
                 continue;
+            }
             kept.push_back(std::move(statement));
             unreachable = unreachable || endless;
         }
