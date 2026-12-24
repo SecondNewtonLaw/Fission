@@ -2053,6 +2053,21 @@ TEST_CASE("A loop keeps the ways out behind a constant that never lets it run", 
     CheckSameTrace(source, code, 1, 1);
 }
 
+TEST_CASE("Clean-up keeps a text whose length is all that is read of it", "[Decompiler][Behaviour][Literals]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = "local word = \"secret text\"\nlocal function f(n)\nlocal own = \"inner words\"\nif #own == 3 then\nprint(\"never\")\nend\nprint(#word + n, #own)\n"
+                               "return -#word\nend\nprint(f(1))\n";
+    Decompiler decompiler;
+    const auto cleaned = decompiler.DecompileTestCode(source, DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR, {0, 1});
+    REQUIRE(cleaned.resultCode == DecompileResult::Success);
+    const auto &code = cleaned.decompilationOutput;
+    INFO(code);
+    CHECK(CountOf(code, "\"secret text\"") == 1);
+    CHECK(CountOf(code, "\"inner words\"") >= 1);
+    CHECK(CountOf(code, "never") == 0);
+    CheckSameTrace(source, code, 0, 1);
+}
+
 TEST_CASE("A literal several ways lead to is the middle of one choice", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string value = GENERATE(

@@ -104,6 +104,9 @@ class ConstLiteralFolder : Fission::LiteralValues {
             return {};
         case ASTNodeKind::UnaryExpression: {
             auto *unary = static_cast<UnaryExpressionNode *>(expression.get());
+            // the length alone would lose the text
+            if (unary->op == "#" && m_map->Of(unary->operand) != Fission::ScopeMap::kNone)
+                return {};
             const auto operand = Transform(unary->operand);
             return Settle(expression, operand.value ? Fold(unary->op, *operand.value) : std::nullopt, operand.names);
         }
