@@ -651,6 +651,8 @@ class NameCallExpressionNode : public Expression {
     bool bAdjustToOne = false;
     // the inline source this call was rebuilt from, or -1
     int32_t recoveredFrom = -1;
+    // the register its first result lands in
+    int16_t retRegister = -1;
 
     NameCallExpressionNode(
         std::shared_ptr<Expression> calledOn, std::shared_ptr<Expression> calledWhat, std::vector<std::shared_ptr<Expression>> args,
@@ -682,6 +684,8 @@ class CallExpressionNode : public Expression {
     bool bSpreadsVarArgs = false;
     // the inline source this call was rebuilt from, or -1
     int32_t recoveredFrom = -1;
+    // the register its first result lands in
+    int16_t retRegister = -1;
 
     CallExpressionNode(
         std::shared_ptr<Expression> func, std::vector<std::shared_ptr<Expression>> args, std::vector<std::shared_ptr<Expression>> rets, bool bIsVariadicCall,

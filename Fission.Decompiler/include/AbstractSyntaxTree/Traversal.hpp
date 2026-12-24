@@ -259,6 +259,14 @@ namespace Fission {
 
 } // namespace Fission
 
+// `made` in the place of `from`: made of the same instructions, on the same line
+template <typename Node> std::shared_ptr<Node> StandingFor(const std::shared_ptr<Statement> &from, std::shared_ptr<Node> made) {
+    made->originPc = from->originPc;
+    made->sourceLine = from->sourceLine;
+    made->inlineSource = from->inlineSource;
+    return made;
+}
+
 inline bool IsLoopStatement(const Statement *statement) {
     return statement && (statement->nodeKind == ASTNodeKind::WhileStatement || statement->nodeKind == ASTNodeKind::RepeatStatement ||
                          statement->nodeKind == ASTNodeKind::ForNumeric || statement->nodeKind == ASTNodeKind::ForGeneral);

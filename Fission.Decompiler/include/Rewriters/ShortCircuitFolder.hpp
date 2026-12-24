@@ -111,9 +111,9 @@ class ShortCircuitFolder : public Fission::TailValueRewriter {
             target->identifier = Fission::MakeShared<Identifier>(target->identifier->name);
             target->identifier->bCopiedMerge = copied;
             if (store.declares)
-                stmts[i] = Fission::MakeShared<VariableDeclarationNode>(store.target, value);
+                stmts[i] = StandingFor(stmts[i], Fission::MakeShared<VariableDeclarationNode>(store.target, value));
             else
-                stmts[i] = Fission::MakeShared<AssignmentStatementNode>(store.target, value);
+                stmts[i] = StandingFor(stmts[i], Fission::MakeShared<AssignmentStatementNode>(store.target, value));
         }
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i) + 1);
     }
@@ -188,7 +188,7 @@ class ShortCircuitFolder : public Fission::TailValueRewriter {
         }
         const auto value =
             Fission::MakeShared<BinaryExpressionNode>("or", Fission::MakeShared<BinaryExpressionNode>("and", condition, primary), fallback->value);
-        stmts[i + 1] = Fission::MakeShared<AssignmentStatementNode>(bare->identifier, value);
+        stmts[i + 1] = StandingFor(stmts[i + 1], Fission::MakeShared<AssignmentStatementNode>(bare->identifier, value));
         return true;
     }
 

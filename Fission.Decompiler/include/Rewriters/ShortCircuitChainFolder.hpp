@@ -103,9 +103,9 @@ class ShortCircuitChainFolder : public Fission::TailValueRewriter {
             return false;
         const auto value = Fission::MakeShared<BinaryExpressionNode>(select->op, first->value, select->right);
         if (first->declares)
-            stmts[at] = Fission::MakeShared<VariableDeclarationNode>(first->target, value);
+            stmts[at] = StandingFor(stmts[at], Fission::MakeShared<VariableDeclarationNode>(first->target, value));
         else
-            stmts[at] = Fission::MakeShared<AssignmentStatementNode>(first->target, value);
+            stmts[at] = StandingFor(stmts[at], Fission::MakeShared<AssignmentStatementNode>(first->target, value));
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(at) + 1);
         return true;
     }

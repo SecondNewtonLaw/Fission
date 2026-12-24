@@ -1428,6 +1428,20 @@ void ASTLifter::CollectListStores() {
                 return -1;
             const auto &value = store.operands[operand];
             const auto *made = m_currentFunction->GetDefinition(value);
+            if (made && made->operation == LiftedOperation::PHI) {
+                // a choice is made ahead of where its arms meet
+                const int32_t merge = DefinitionBlock(made);
+                const auto *head = merge >= 0 ? m_currentFunction->basicBlocks[merge].lpHead : nullptr;
+                const bool temporary = std::all_of(made->operands.begin() + 1, made->operands.end(), [&](const LiftedOperand &input) {
+                    const auto *arm = m_currentFunction->GetDefinition(input);
+                    return arm && arm->operation != LiftedOperation::PHI && !BeginsDebugLocal(*arm, value.value.reg) &&
+                           (lineOf(*arm) < 0 || lineOf(*arm) >= lineOf(store));
+                });
+                return head && temporary && head->instructionIndex <= store.instructionIndex &&
+                               SoleUser(SSARef{static_cast<uint8_t>(value.value.reg), value.ssaVersion}) == &store
+                           ? head->instructionIndex - 1
+                           : -1;
+            }
             return made && made->operation != LiftedOperation::MOVE && made->operation != LiftedOperation::NEWCLOSURE &&
                            made->operation != LiftedOperation::DUPCLOSURE && made->instructionIndex < store.instructionIndex &&
                            !BeginsDebugLocal(*made, value.value.reg) && (lineOf(*made) < 0 || lineOf(*made) >= lineOf(store)) &&
@@ -1461,16 +1475,16 @@ void ASTLifter::CollectListStores() {
             }
             bool list = owned > 1;
             const bool byLine = !list;
-            // stores of what locals hold, on one line and each to a name of its own; an unrolled loop repeats a name or counts keys
-            const auto named = [&](const LiftedInstruction &store) {
-                return store.operation != LiftedOperation::SETTABLE && store.operation != LiftedOperation::SETTABLEN && lineOf(store) >= 0 &&
-                       lineOf(store) == lineOf(*run[first]);
+            // stores of what locals hold, on one line and each to a name of its own; an unrolled loop repeats a name, or counts keys and
+            // stores one value to each
+            const auto named = [&](const LiftedInstruction &store) { return lineOf(store) >= 0 && lineOf(store) == lineOf(*run[first]); };
+            const auto keyed = [](const LiftedInstruction &store) {
+                return store.operation == LiftedOperation::SETTABLE || store.operation == LiftedOperation::SETTABLEN;
             };
+            const auto same = [](const auto &x, const auto &y) { return x.type == y.type && x.ssaVersion == y.ssaVersion && x.Payload() == y.Payload(); };
             const auto repeats = [&](const LiftedInstruction &a, const LiftedInstruction &b) {
-                return a.operation == b.operation &&
-                       std::ranges::equal(a.operands | std::views::drop(1), b.operands | std::views::drop(1), [](const auto &x, const auto &y) {
-                           return x.type == y.type && x.ssaVersion == y.ssaVersion && x.Payload() == y.Payload();
-                       });
+                return (a.operation == b.operation && std::ranges::equal(a.operands | std::views::drop(1), b.operands | std::views::drop(1), same)) ||
+                       ((keyed(a) || keyed(b)) && same(a.operands[0], b.operands[0]));
             };
             if (!list && named(*run[first])) {
                 last = first;

@@ -66,6 +66,8 @@ class MultipleAssignmentFolder : public ASTRewriter {
         for (size_t index = 0; index < stmts.size(); ++index)
             if (AsStore(stmts[index]) && (index == 0 || !AsStore(stmts[index - 1])))
                 index = FoldStores(stmts, index, mentions);
+        for (size_t index = 0; index + 1 < stmts.size(); ++index)
+            JoinDeclaredLine(stmts, index);
     }
 
   private:
@@ -194,6 +196,64 @@ class MultipleAssignmentFolder : public ASTRewriter {
         const auto count = static_cast<std::ptrdiff_t>(joined.size());
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(at) + 1, stmts.begin() + static_cast<std::ptrdiff_t>(at) + count);
         stmts[at] = folded;
+    }
+
+    // `local a, b = x, y` compiles as two declarations do; standing on one line, it was the one.
+    static void JoinDeclaredLine(std::vector<std::shared_ptr<Statement>> &stmts, const size_t at) {
+        const auto first = NodeCast<VariableDeclarationNode>(stmts[at]);
+        if (!first || first->sourceLine < 0 || first->bExported || !first->extraIdentifiers.empty())
+            return;
+        std::vector<std::shared_ptr<Expression>> identifiers, values, types;
+        std::vector<std::string> names;
+        bool constant = true, valued = false;
+        const auto take = [&](const std::shared_ptr<Expression> &identifier, const std::shared_ptr<Expression> &value) {
+            const auto *local = NodeAs<IdentifierExpressionNode>(identifier);
+            if (!local || !local->identifier ||
+                (value && std::ranges::any_of(names, [&](const std::string &name) { return DeclarationHoister::ExpressionMentions(value, name); })))
+                return false;
+            names.push_back(local->identifier->name);
+            identifiers.push_back(identifier);
+            return true;
+        };
+        const auto stands = [&](const std::shared_ptr<Statement> &statement) { return statement->sourceLine == first->sourceLine; };
+        const auto stop = static_cast<size_t>(std::find_if_not(stmts.begin() + static_cast<std::ptrdiff_t>(at), stmts.end(), stands) - stmts.begin());
+        // several statements packed on a line are no list
+        if (stop - at < 2 || (at > 0 && stands(stmts[at - 1])))
+            return;
+        for (size_t index = at; index < stop; ++index) {
+            const auto declaration = NodeCast<VariableDeclarationNode>(stmts[index]);
+            if (!declaration) {
+                // the last value a call, its results filling the names left
+                const auto statement = NodeCast<ExpressionStatementNode>(stmts[index]);
+                if (index + 1 != stop || !statement ||
+                    (!CloseWithCall<CallExpressionNode>(statement->expression, 0, 0, identifiers, types, constant, take) &&
+                     !CloseWithCall<NameCallExpressionNode>(statement->expression, 0, 0, identifiers, types, constant, take)))
+                    return;
+                values.push_back(statement->expression);
+                valued = true;
+                break;
+            }
+            if (declaration->bExported || declaration->inlineSource != first->inlineSource || !declaration->extraIdentifiers.empty() ||
+                !take(declaration->identifier, declaration->value))
+                return;
+            values.push_back(declaration->value);
+            types.push_back(declaration->type.value_or(nullptr));
+            constant = constant && declaration->bConst;
+            valued = valued || declaration->value;
+        }
+        if (valued)
+            for (auto &value : values)
+                if (!value)
+                    value = Fission::MakeShared<NilLiteralNode>();
+        first->value = values.front();
+        first->extraIdentifiers.assign(identifiers.begin() + 1, identifiers.end());
+        if (valued)
+            first->extraValues.assign(values.begin() + 1, values.end());
+        types.resize(identifiers.size());
+        if (std::ranges::any_of(types | std::views::drop(1), [](const auto &type) { return type != nullptr; }))
+            first->extraTypes.assign(types.begin() + 1, types.end());
+        first->bConst = constant;
+        stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(at) + 1, stmts.begin() + static_cast<std::ptrdiff_t>(stop));
     }
 
     // Puts the table or key a list computed for one of its targets back into that target.
@@ -442,8 +502,9 @@ class MultipleAssignmentFolder : public ASTRewriter {
             }
             // the last value a call, its results filling the targets left
             const auto statement = NodeCast<ExpressionStatementNode>(stmts[at]);
-            if (!statement || (!CloseWithCall<CallExpressionNode>(statement->expression, count, identifiers, types, constant, take) &&
-                                  !CloseWithCall<NameCallExpressionNode>(statement->expression, count, identifiers, types, constant, take)))
+            const int next = first->declRegister + static_cast<int>(identifiers.size());
+            if (!statement || (!CloseWithCall<CallExpressionNode>(statement->expression, next, count, identifiers, types, constant, take) &&
+                               !CloseWithCall<NameCallExpressionNode>(statement->expression, next, count, identifiers, types, constant, take)))
                 return;
         }
         if (identifiers.size() != count || identifiers.size() < 2)
@@ -458,10 +519,13 @@ class MultipleAssignmentFolder : public ASTRewriter {
     }
 
     template <typename Call, typename Take>
-    static bool CloseWithCall(const std::shared_ptr<Expression> &expression, size_t count, const std::vector<std::shared_ptr<Expression>> &identifiers,
-                              std::vector<std::shared_ptr<Expression>> &types, bool &constant, const Take &take) {
+    static bool CloseWithCall(
+        const std::shared_ptr<Expression> &expression, int lands, size_t count, const std::vector<std::shared_ptr<Expression>> &identifiers,
+        std::vector<std::shared_ptr<Expression>> &types, bool &constant, const Take &take
+    ) {
         const auto call = NodeCast<Call>(expression);
-        if (!call || call->rets.empty() || !call->bIsLocalDeclaration || identifiers.size() + call->rets.size() != count)
+        if (!call || call->rets.empty() || !call->bIsLocalDeclaration ||
+            (count && (call->retRegister != lands || identifiers.size() + call->rets.size() != count)))
             return false;
         if constexpr (requires { call->bSpreadsVarArgs; })
             if (call->bSpreadsVarArgs)
@@ -576,13 +640,13 @@ class MultipleAssignmentFolder : public ASTRewriter {
                 if (!LocalName(*slot) && !NodeCast<NilLiteralNode>(*slot) && !NodeCast<BooleanLiteralNode>(*slot) && !NodeCast<NumberLiteralNode>(*slot) &&
                     !NodeCast<IntegerLiteralNode>(*slot) && !NodeCast<StringLiteralNode>(*slot))
                     return resume;
-        boost::unordered_flat_set<std::string> used;
+        boost::unordered_flat_map<std::string, int> uses;
         for (const auto &store : stores) {
             for (const auto *slot : TargetSlots(store->left))
                 if (const auto *name = LocalName(*slot))
-                    used.insert(*name);
+                    ++uses[*name];
             if (const auto *name = LocalName(store->right))
-                used.insert(*name);
+                ++uses[*name];
         }
         std::vector<std::pair<std::shared_ptr<Expression>, std::string>> moves; // target, temporary
         for (; at < stmts.size(); ++at) {
@@ -592,10 +656,10 @@ class MultipleAssignmentFolder : public ASTRewriter {
             if (!source)
                 break;
             moves.emplace_back(assignment->left, *source);
-            used.insert(*source);
+            ++uses[*source];
         }
 
-        // the run starts at its earliest temporary; a declaration nothing here reads is a local of its own
+        // the run starts at its earliest temporary; a declaration nothing here reads, or a value read twice, is a local of its own
         std::vector<Prep> preps;
         boost::unordered_flat_set<std::string> seen;
         size_t kept = 0;
@@ -603,8 +667,9 @@ class MultipleAssignmentFolder : public ASTRewriter {
             auto prep = AsPrep(stmts[index]);
             if (!prep || !seen.insert(prep->name).second)
                 break;
-            const bool temporary = used.contains(prep->name);
-            if (!temporary && prep->declared)
+            const auto found = uses.find(prep->name);
+            const bool temporary = found != uses.end();
+            if (temporary ? found->second > 1 : prep->declared)
                 break;
             preps.push_back(std::move(*prep));
             if (temporary)
@@ -615,6 +680,9 @@ class MultipleAssignmentFolder : public ASTRewriter {
         if (preps.empty())
             return resume;
         const size_t start = firstStore - preps.size();
+        // the stores of a list stand where it begins; one on a later line than the first value is a statement of its own
+        if (stmts[start]->sourceLine >= 0 && stmts[firstStore]->sourceLine > stmts[start]->sourceLine)
+            return resume;
         boost::unordered_flat_set<std::string> prepNames;
         for (const auto &prep : preps)
             prepNames.insert(prep.name);

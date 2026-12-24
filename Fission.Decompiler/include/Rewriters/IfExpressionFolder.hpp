@@ -360,7 +360,8 @@ class IfExpressionFolder {
                 };
                 if (!DeclarationHoister::ExpressionMentions(value, spelled) || readsHidden()) {
                     stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i));
-                    stmts[i - 1] = Fission::MakeShared<VariableDeclarationNode>(decl->identifier, TakeSteps(value, decl->identifier, stmts, i));
+                    stmts[i - 1] =
+                        StandingFor(ifStmt, Fission::MakeShared<VariableDeclarationNode>(decl->identifier, TakeSteps(value, decl->identifier, stmts, i)));
                     --i;
                     continue;
                 }
@@ -369,7 +370,7 @@ class IfExpressionFolder {
             // stay statements, as a chain assigning an existing local reads; a duplicated arm collapsing into and/or was one expression
             if (held || (NodeCast<IfExpressionNode>(value) && Calls(value)))
                 continue;
-            stmts[i] = Fission::MakeShared<AssignmentStatementNode>(choice->target, value);
+            stmts[i] = StandingFor(ifStmt, Fission::MakeShared<AssignmentStatementNode>(choice->target, value));
         }
     }
 

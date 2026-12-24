@@ -7213,11 +7213,13 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     callNode->retTypes = retTypes;
                     if (folded || keptUnread || freshResult)
                         callNode->bIsLocalDeclaration = declares || keptUnread || freshResult;
+                    callNode->retRegister = inst.operands[0].value.reg;
                 } else if (auto nameCallNode = NodeCast<NameCallExpressionNode>(callExpr)) {
                     nameCallNode->rets = lhs;
                     nameCallNode->retTypes = retTypes;
                     if (folded || keptUnread || freshResult)
                         nameCallNode->bIsLocalDeclaration = declares || keptUnread || freshResult;
+                    nameCallNode->retRegister = inst.operands[0].value.reg;
                 }
             }
 

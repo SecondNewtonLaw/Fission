@@ -1212,7 +1212,7 @@ TEST_CASE("A lookup is no second value of the local it reads", "[Decompiler][Lif
         1, 1
     );
     INFO(code);
-    CHECK(std::regex_search(code, std::regex(R"(const (\w+) = \w+\(arg0\)\.Order\n\s*const (\w+) = \w+\(arg1\)\.Order\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(const (\w+), (\w+) = \w+\(arg0\)\.Order, \w+\(arg1\)\.Order\n)")));
     CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+\("x"\)\n\s*const \w+ = \1\.package\.version\n)")));
     // stepping through a chain and a call that replaces its object assign
     CHECK(std::regex_search(code, std::regex(R"(\b(\w+) = \1\.Parent\n)")));
@@ -1369,7 +1369,7 @@ TEST_CASE("Values assigned, listed or changed keep the variables they were writt
         "use(i)\nend\nend\n";
     for (const std::string &code : {Output(source, 1, 1), Output("--!native\n" + source, 1, 1)}) {
         INFO(code);
-        CHECK(std::regex_search(code, std::regex(R"(local x = \w+\.x\n\s*local y = \w+\.y\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(local x, y = \w+\.x, \w+\.y\n)")));
         CHECK(std::regex_search(code, std::regex(R"(then\n\s*x, y = \w+\(\w+\)\n\s*end\n)")));
         CHECK(std::regex_search(code, std::regex(R"(const (\w+), (\w+) = \w+\(\w+\)\n\s*\w+\(\1, \2\)\n)")));
         CHECK(std::regex_search(code, std::regex(R"(return (\w+), (\w+) or \w+\(\1, \2\)\n)")));
@@ -1655,4 +1655,33 @@ TEST_CASE("A parallel assignment of choices is one statement; separate stores of
         CHECK(std::regex_search(code, std::regex(R"((\w+)\[1\] = \w+ or \w+\[1\]\n\s*\1\[2\] = \w+ or \w+\[2\]\n)")));
         CheckSameTrace(source, code, 1, debug);
     }
+}
+
+TEST_CASE("Declarations and stores written on one line stay one statement", "[Decompiler][Lifting]") {
+    const std::string source =
+        "local M = {}\nlocal kind, call = type, pcall\nlocal deep = { m = math }\nlocal root, tau = deep.m.sqrt, deep.m.pi\nfunction M.a(o, r, g, fb)\n"
+        "local x, y = r or 1, g or 2\nlocal cell = o[g]\ncell[1], cell[2] = r or fb[1], g or fb[2]\ncell.p, cell.q = o.p, o.q\nM.last, M.first = x, y\n"
+        "return root(tau), kind(cell), call(o)\nend\nreturn M\n";
+    for (const int debug : {1, 2}) {
+        const std::string code = Output(source, 1, debug);
+        INFO(code);
+        CHECK(std::regex_search(code, std::regex(R"(const \w+, \w+ = type, pcall\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(const \w+, \w+ = \w+\.m\.sqrt, \w+\.m\.pi\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(const \w+, \w+ = \w+ or 1, \w+ or 2\n)")));
+        CHECK(std::regex_search(code, std::regex(R"((\w+)\[1\], \1\[2\] = \w+ or (\w+)\[1\], \w+ or \2\[2\]\n)")));
+        CHECK(std::regex_search(code, std::regex(R"((\w+)\.p, \1\.q = (\w+)\.p, \2\.q\n)")));
+        CHECK(std::regex_search(code, std::regex(R"((\w+)\.last, \1\.first = \w+, \w+\n)")));
+    }
+
+    // a line of their own each; a line shared with something else; a value made from the one before; a value read again
+    const std::string apart = Output(
+        "local M = {}\nlocal function twice(x) return x + x end\nlocal one = require(\"one\")\nlocal two = require(\"two\")\nfunction M.a(o, r, g, fb)\nlocal x = o.x\n"
+        "local y = o.y\nlocal cell = o[g]\nlocal v = r or fb[1]\nlocal w = g or fb[2]\ncell[1] = v\ncell[2] = w\ncell.p = x\ncell.q = y\n"
+        "local n = o.n fb(n) local m = o.m\nlocal s = o.s local t = s.t\nfb(m, s, t)\nend\nreturn { M, twice, one, two }\n",
+        1, 1
+    );
+    INFO(apart);
+    CHECK_FALSE(std::regex_search(apart, std::regex(R"(\n\s*(const|local) \w+, )")));
+    CHECK_FALSE(std::regex_search(apart, std::regex(R"(\n\s*\w+(\.\w+|\[\d\]), )")));
+    CHECK(std::regex_search(apart, std::regex(R"(const (\w+) = \w+\.s\n\s*const \w+ = \1\.t\n)")));
 }
