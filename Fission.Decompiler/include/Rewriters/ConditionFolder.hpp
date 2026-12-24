@@ -487,7 +487,7 @@ class ConjunctionSpeller : public ASTRewriter {
             switch (stmt->nodeKind) {
             case ASTNodeKind::IfStatement: {
                 const auto branch = std::static_pointer_cast<IfStatementNode>(stmt);
-                branch->condition = Fission::Conditions::SpelledTest(branch->condition);
+                branch->condition = AllOf(Fission::Conditions::SpelledTest(branch->condition));
                 break;
             }
             case ASTNodeKind::WhileStatement: {
@@ -512,6 +512,19 @@ class ConjunctionSpeller : public ASTRewriter {
     }
 
   private:
+    // `not a or not b or not c or not d` and longer is mostly written `not (a and b and c and d)`
+    static std::shared_ptr<Expression> AllOf(const std::shared_ptr<Expression> &test) {
+        constexpr size_t kFewest = 4;
+        std::vector<std::shared_ptr<Expression>> terms;
+        Fission::Conditions::Terms(test, "or", terms);
+        for (auto &term : terms) {
+            term = Fission::Conditions::NotOperand(term);
+            if (!term || NodeAs<BinaryExpressionNode>(term))
+                return test;
+        }
+        return terms.size() < kFewest ? test : Fission::MakeShared<UnaryExpressionNode>("not ", Fission::Conditions::Chain("and", terms));
+    }
+
     // `truthy`, `falsy`: whether anything takes the value itself when it is that
     static void Flip(std::shared_ptr<Expression> &slot, const bool truthy = true, const bool falsy = true) {
         if (auto flipped = Fission::Conditions::FlippedGroup(slot, !truthy && !falsy))

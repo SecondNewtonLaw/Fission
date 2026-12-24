@@ -772,7 +772,8 @@ check(true))LUA";
     fuzz::EnableLuauFlags();
     const auto output = fuzz::FullDecompile(source).output;
     INFO(output);
-    CHECK(output.find("if not arg0 or v0[true] ~= { [math] = pairs } then") != std::string::npos);
+    // an empty arm at the end of a function compiles as the guard it amounts to
+    CHECK(output.find("if arg0 and v0[true] == { [math] = pairs } then\n        return") != std::string::npos);
 }
 
 TEST_CASE("Compiler audit: inlined closures capture distinct arguments", "[Decompiler][ReplayRegress][Semantics]") {

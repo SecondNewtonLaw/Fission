@@ -37,9 +37,11 @@ class ParameterRenamer {
 
   private:
     static std::string TypeName(const std::shared_ptr<Expression> &type) {
-        if (const auto identifier = NodeCast<IdentifierExpressionNode>(type); identifier && identifier->identifier)
-            return identifier->identifier->name;
-        return {};
+        const auto *identifier = NodeAs<IdentifierExpressionNode>(type);
+        std::string name = identifier && identifier->identifier ? identifier->identifier->name : std::string{};
+        if (name.ends_with('?'))
+            name.pop_back();
+        return name;
     }
 
     static std::vector<std::string> PreferredNames(const std::string &type) {

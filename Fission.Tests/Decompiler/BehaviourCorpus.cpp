@@ -1857,6 +1857,30 @@ TEST_CASE("Locals sharing a register show whether the rest of a loop body was ne
     CheckSameTrace(source, code, 1, debug);
 }
 
+TEST_CASE("A guard with several tests closing a function comes back as a guard", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string body = GENERATE(as<std::string>{},
+        "if not x or x == 2 then return end\nf(x, y)\n", "if not x or x == 2 then\nreturn\nend\nf(x)\nf(y)\n",
+        "if x ~= y or f(x) ~= 1 or f({ k = y }) then return end\nfor i = 1, 2 do\nf(i)\nend\n",
+        "if f(x) then\nf(1)\nelse\nif not y or y == x then return end\nf(y)\nf(x)\nend\n",
+        "f(function(z)\nif x == z or y == 2 then return end\nf(z)\nf(x)\nend)\n",
+        "if not (x and y and f(1) and f(2)) then return end\nf(3)\n",
+        // written around the rest
+        "if x and x ~= 2 then\nf(x, y)\nend\n", "if x == y and f(x) == 1 and not f({ k = y }) then\nfor i = 1, 2 do\nf(i)\nend\nend\n",
+        "f(function(z)\nif x ~= z and y ~= 2 then\nf(z)\nf(x)\nend\nend)\n"
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2});
+    const std::string source = "local function run(x, y, f)\n" + body +
+                               "end\nfor bits = 0, 15 do\nlocal x, y = bits % 4, bits // 4\n"
+                               "run(x > 0 and x, y > 0 and y, function(v, w)\nprint(type(v), v == x, w == y)\nif type(v) == \"function\" then v(1) v(3) end\n"
+                               "return type(v) == \"number\" and v ~= 2 and v\nend)\nend\n";
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CHECK((CountOf(code, "return\n") > 0) == (CountOf(body, "return") > 0));
+    CHECK(CountOf(code, "not (") == CountOf(body, "not ("));
+    CheckSameTrace(source, code, optimization, debug);
+}
+
 TEST_CASE("A chain of comparisons used as a value is one expression", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string value = GENERATE(as<std::string>{},

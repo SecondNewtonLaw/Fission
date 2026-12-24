@@ -16,6 +16,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 class IfExpressionFolder {
@@ -56,6 +57,7 @@ class IfExpressionFolder {
         for (const auto &arm : {branch->thenBranch, branch->elseBranch}) {
             if (!arm)
                 continue;
+            OpenGuard(arm->body);
             if (arm->body.size() > 1 && EndsInBareReturn(arm))
                 arm->body.pop_back();
             // a line fits an `else` between the arms: no `elseif`
@@ -79,8 +81,29 @@ class IfExpressionFolder {
         }
     }
 
+    // `if a then S end; return` with that return laid out ahead of S: the source left first, `if not a then return end; S`
+    static void OpenGuard(std::vector<std::shared_ptr<Statement>> &body) {
+        const auto closing = body.empty() ? nullptr : NodeCast<IfStatementNode>(body.back());
+        const bool within = closing && closing->elseBranch && closing->elseBranch->body.size() == 1;
+        const auto branch = within ? closing : body.size() < 2 ? nullptr : NodeCast<IfStatementNode>(body[body.size() - 2]);
+        const auto exit = within ? closing->elseBranch->body.front() : body.empty() ? nullptr : body.back();
+        const auto *left = NodeAs<ReturnStatementNode>(exit);
+        if (!branch || !left || !left->returnValues.empty() || left->originPc < 0 || (branch->elseBranch && !within) || !branch->thenBranch ||
+            branch->thenBranch->body.empty() || branch->thenBranch->body.front()->originPc <= left->originPc)
+            return;
+        if (!within)
+            body.pop_back();
+        branch->elseBranch.reset();
+        branch->condition = Fission::Conditions::SpelledTest(Fission::Conditions::Inverted(branch->condition));
+        const auto rest = std::exchange(branch->thenBranch, Fission::MakeShared<BlockStatementNode>());
+        branch->thenBranch->body.push_back(exit);
+        body.insert(body.end(), rest->body.begin(), rest->body.end());
+        OpenGuard(body);
+    }
+
     void FoldFunction(std::vector<std::shared_ptr<Statement>> &body) {
         Fold(body);
+        OpenGuard(body);
         if (!body.empty())
             if (auto ret = NodeCast<ReturnStatementNode>(body.back()); ret && ret->returnValues.empty())
                 body.pop_back();

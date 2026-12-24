@@ -241,6 +241,23 @@ static int32_t NameConstant(const DeserializedFunction *function, uint8_t opCode
     return static_cast<int32_t>(index);
 }
 
+static bool IsTest(LiftedOperation operation) {
+    switch (operation) {
+    case LiftedOperation::JUMPIF:
+    case LiftedOperation::JUMPIFNOT:
+    case LiftedOperation::JUMPIFEQ:
+    case LiftedOperation::JUMPIFNOTEQ:
+    case LiftedOperation::JUMPIFLE:
+    case LiftedOperation::JUMPIFNOTLE:
+    case LiftedOperation::JUMPIFLT:
+    case LiftedOperation::JUMPIFNOTLT:
+    case LiftedOperation::JUMPXEQK:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // A jump right behind a multret producer to the RETURN taking its results returns where it stands: sharing the RETURN ties it to one producer.
 static void ReturnBehindProducers(std::vector<LiftedInstruction> &code) {
     const auto size = static_cast<int64_t>(code.size());
@@ -864,13 +881,17 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
             instr.operands[1].type = LiftedOperandType::ImmediateInteger;
             instr.operands[1].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
-            // a jump to the function's end becomes a copy of its return, on the line of what runs before it; a written one has its own. The
-            // end itself is the last instruction
+            // a jump to the function's end becomes a copy of its return, on the line of what runs before it; a written one has its own, or
+            // stands right behind a test. The end itself is the last instruction
             if (const auto line = function->LineAt(static_cast<int32_t>(currentIndex)); line && instr.operands[1].value.imm.n == 1) {
+                size_t before = currentIndex;
+                while (before > 0 && liftedFunction.instructions[before - 1].operation == LiftedOperation::NOP)
+                    --before;
+                const bool behindTest = before > 0 && IsTest(liftedFunction.instructions[before - 1].operation);
                 instr.operands.resize(3);
                 instr.operands[2].type = LiftedOperandType::ImmediateBool;
                 instr.operands[2].value.imm.b =
-                    currentIndex + 1 == function->instructions.size() || line == function->LineAt(static_cast<int32_t>(currentIndex) - 1);
+                    currentIndex + 1 == function->instructions.size() || (!behindTest && line == function->LineAt(static_cast<int32_t>(currentIndex) - 1));
             }
             break;
         }
