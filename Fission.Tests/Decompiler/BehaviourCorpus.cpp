@@ -1980,6 +1980,22 @@ TEST_CASE("An argument folded into a power is worked back from it", "[Decompiler
     CheckSameTrace(source, code, 2, debug);
 }
 
+TEST_CASE("A constant local stays declared where it is read by name", "[Decompiler][Behaviour][Literals]") {
+    fuzz::EnableLuauFlags();
+    const std::string value = GENERATE(as<std::string>{}, "\"a\\0b c\"", "\"word\"", "7", "2.5", "true");
+    const bool text = value[0] == '"';
+    const std::string read = text ? "#held" : "held";
+    const std::string source = "local held = " + value + "\nlocal function f(n)\nlocal own = " + value + "\nprint(n, " + read + ", own)\nif own == n then\nprint(\"same\")\nend\nreturn own, " +
+                               read + "\nend\nprint(f(7))\nprint(f(\"word\"))\n";
+    const int debug = GENERATE(1, 2);
+    const auto code = Output(source, 0, debug);
+    INFO(source << "\n" << code);
+    CHECK(CountOf(code, "= " + (value == "\"a\\0b c\"" ? std::string{"\"a\\000b c\""} : value) + "\n") == 2);
+    if (debug == 2)
+        CHECK(CountOf(code, read) >= 2);
+    CheckSameTrace(source, code, 0, debug);
+}
+
 TEST_CASE("The literals of a choice are no sign of junk", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string arms = GENERATE(as<std::string>{}, "1 or 2", "\"p\" or \"q\"", "1 or f(2)");

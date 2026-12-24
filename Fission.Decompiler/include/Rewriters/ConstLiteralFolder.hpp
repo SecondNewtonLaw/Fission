@@ -10,6 +10,7 @@
 #include "Rewriters/ConstLocalMarker.hpp"
 #include "SafetyGuard.hpp"
 
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -21,11 +22,26 @@
 
 class ConstLiteralFolder : Fission::LiteralValues {
   public:
+    // `all` or only the counter each copy of an unrolled loop's body holds for the closures it makes
+    explicit ConstLiteralFolder(const bool all) : m_all(all) {}
+
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         const Fission::ScopeMap map{statements};
         ConstLocalMarker::Mark(map);
         m_map = &map;
         m_values.assign(map.Bindings().size(), std::nullopt);
+        m_counters.assign(map.Bindings().size(), m_all);
+        // the copies follow each other in one register
+        boost::unordered_flat_map<std::pair<uint32_t, int16_t>, uint32_t> counters;
+        for (uint32_t at = 0; at < map.Bindings().size(); ++at) {
+            const auto &binding = map.Bindings()[at];
+            if (!binding.captured || !binding.declaration || binding.declaration->nodeKind != ASTNodeKind::VariableDeclaration ||
+                !AsLiteral<NumberLiteralNode>(binding.value))
+                continue;
+            const auto declared = static_cast<const VariableDeclarationNode *>(binding.declaration)->declRegister;
+            if (const auto [first, fresh] = counters.try_emplace({binding.function, declared}, at); !fresh && declared >= 0)
+                m_counters[at] = m_counters[first->second] = true;
+        }
         TransformBlock(statements);
         m_map = nullptr;
     }
@@ -38,7 +54,9 @@ class ConstLiteralFolder : Fission::LiteralValues {
         bool names = false;
     };
 
+    const bool m_all;
     const Fission::ScopeMap *m_map = nullptr;
+    std::vector<bool> m_counters;
     // per variable never written again, the literal its declaration gives it
     std::vector<std::optional<Constant>> m_values;
 
@@ -195,7 +213,7 @@ class ConstLiteralFolder : Fission::LiteralValues {
             auto *declaration = static_cast<VariableDeclarationNode *>(statement.get());
             auto value = TransformValues(declaration->value, declaration->extraValues, declaration->extraIdentifiers.size() + 1);
             const uint32_t binding = m_map->Of(declaration->identifier);
-            if (binding != Fission::ScopeMap::kNone && declaration->bConst && value && !std::holds_alternative<std::monostate>(*value))
+            if (binding != Fission::ScopeMap::kNone && m_counters[binding] && declaration->bConst && value && !std::holds_alternative<std::monostate>(*value))
                 m_values[binding] = std::move(value);
             return;
         }

@@ -1945,7 +1945,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         timeRewriter("Bool Store Folder", [&] { BoolStoreFolder{}.Run(liftedAST.statements); });
     // junk loops and dispatchers go from an obfuscated program whether or not its unrolled loops are wanted back
     const bool allowLoopFolding = deepArms || (flags & DecompilerFlags::RerollLoops) == DecompilerFlags::RerollLoops;
-    timeRewriter("Const Literal Folder", [&] { if (allowLoopFolding) ConstLiteralFolder{}.Run(liftedAST.statements); });
+    timeRewriter("Const Literal Folder", [&] {
+        if (allowLoopFolding)
+            ConstLiteralFolder{deepArms}.Run(liftedAST.statements);
+    });
     // each takes away what keeps the others from telling junk
     if (deepArms)
         timeRewriter("Junk Removal", [&] {
