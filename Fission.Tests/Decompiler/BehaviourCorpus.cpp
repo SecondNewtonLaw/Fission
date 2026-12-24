@@ -1808,6 +1808,10 @@ TEST_CASE("With lines, branches come back the way they were written", "[Decompil
         "if x.a then\nf(1)\nelse\nif x.b then\nf(2)\nreturn\nend\nf(3)\nend\n", "if x.a then\nf(1)\nelseif x.b then\nf(2)\nelse\nf(3)\nend\n",
         "if x.a then\nif x.b and x.c then\nf(1)\nreturn\nend\nf(2)\nelse\nf(3)\nend\n", "if x.a then\nif x.b then\nf(1)\nelse\nf(2)\nend\nelse\nf(3)\nend\n",
         "local r\nif x.a then\nr = f(1)\nelseif x.b then\nr = f(2)\nend\nreturn r\n",
+        // guards that say something first, and a chain, with their arms on one line each
+        "if x.a then f(1) return end\nlocal n = f(x.k)\nif not n then f(2) return end\nf(n)\nf(3)\n",
+        "f(function(z)\nif x.a then f(1) return end\nif x.b then f(z) return end\nx.k = 2\nf(x.k)\nend)\n",
+        "if x.a then f(1)\nelseif x.b then f(2)\nelse f(3) end\n", "if x.a then f(1)\nelseif x.b then f(2)\nelseif x.c then\nx.k = 2\nf(x.k)\nend\n",
         // a break to a return of what the loop found, and a return of something else
         "local r = 0\nfor _, v in x.list do\nif v.a then\nr = v.k\nbreak\nend\nf(v.k)\nend\nreturn r\n", "for _, v in x.list do\nif v.a then\nreturn v.k\nend\nf(v.k)\nend\nreturn x.k\n",
         // the arm that comes first stays first, whatever its test negates
@@ -1817,7 +1821,7 @@ TEST_CASE("With lines, branches come back the way they were written", "[Decompil
     );
     const std::string source = "local function run(x, f)\n" + body +
                                "end\nfor bits = 0, 7 do\nlocal function make(b, k, list) return { a = b % 2 == 1 or nil, b = b // 2 % 2 == 1, c = b // 4 == 1, k = k, list = list } end\n"
-                               "print(run(make(bits, 9, { make(bits, 1), make(7 - bits, 2), make(bits // 2, 3) }), function(v) print(v) return v ~= 2 and v end))\nend\n";
+                               "print(run(make(bits, 9, { make(bits, 1), make(7 - bits, 2), make(bits // 2, 3) }), function(v)\nif type(v) == \"function\" then\nreturn v(4)\nend\nprint(v)\nreturn v ~= 2 and v\nend))\nend\n";
     const auto code = Output(source, 1, 1);
     INFO(source << "\n" << code);
     CHECK(Skeleton(code) == Skeleton(source));

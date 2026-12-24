@@ -1,10 +1,11 @@
 #include "BytecodeLifter.hpp"
 
 #include "Analysis/InstructionEffects.hpp"
+#include "ControlFlowAnalyzer.hpp"
 #include "Deserializer.hpp"
 #include "LuauIdentifiers.hpp"
-#include "SafetyGuard.hpp"
 #include "SSABuilder.hpp"
+#include "SafetyGuard.hpp"
 
 #include <algorithm>
 #include <array>
@@ -298,21 +299,77 @@ uint32_t BytecodeLifter::ReadAuxWord(const DeserializedFunction *function, size_
     return function->instructions[instructionIndex + 1].instruction;
 }
 
-// Where a jump to a return is still a jump, the compiler copied no return to an arm's end: each one is written there.
+// Tells the returns of nothing that were written from the copies of the function's last one that jumps to it become. A copy keeps the line
+// of what runs before it. Where such a jump is still a jump, nothing was copied.
 static void MarkWrittenReturns(const DeserializedFunction *function, std::vector<LiftedInstruction> &code) {
     const auto returnsNothing = [](const LiftedInstruction &instruction) {
-        return instruction.operation == LiftedOperation::RETURN && instruction.operands.size() == 2 && instruction.operands[1].value.imm.n == 1;
+        return instruction.operation == LiftedOperation::RETURN && instruction.operands[1].value.imm.n == 1;
     };
-    if (!function->lineinfo.empty() || std::ranges::none_of(code, [&](const LiftedInstruction &jump) {
-            return jump.operation == LiftedOperation::JUMP && code[jump.instructionIndex + jump.operands[0].value.imm.n].operation == LiftedOperation::RETURN;
-        }))
+    const auto mark = [](LiftedInstruction &instruction, const bool copied) {
+        instruction.operands.resize(3);
+        instruction.operands[2].type = LiftedOperandType::ImmediateBool;
+        instruction.operands[2].value.imm.b = copied;
+    };
+    const auto size = static_cast<int32_t>(code.size());
+    if (function->lineinfo.empty()) {
+        if (std::ranges::any_of(code, [&](const LiftedInstruction &jump) {
+                return jump.operation == LiftedOperation::JUMP &&
+                       code[jump.instructionIndex + jump.operands[0].value.imm.n].operation == LiftedOperation::RETURN;
+            }))
+            for (auto &instruction : code)
+                if (returnsNothing(instruction))
+                    mark(instruction, &instruction == &code.back());
         return;
-    for (auto &instruction : code)
-        if (returnsNothing(instruction)) {
-            instruction.operands.resize(3);
-            instruction.operands[2].type = LiftedOperandType::ImmediateBool;
-            instruction.operands[2].value.imm.b = &instruction == &code.back();
+    }
+    const auto lineOf = [&](int32_t at) { return function->LineAt(at).value_or(-1); };
+    const auto targetOf = [&](int32_t at) {
+        const auto operand = ControlFlowAnalyzer::JumpOperand(code[at].operation);
+        return operand && code[at].operands.size() > operand->first ? at + static_cast<int32_t>(code[at].operands[operand->first].value.imm.n) + operand->second
+                                                                    : at;
+    };
+    // the last test that passes over all code up to each place
+    std::vector<int32_t> testPast(code.size() + 1, -1);
+    for (int32_t at = 0; at < size; ++at)
+        if (const int32_t target = IsTest(code[at].operation) ? targetOf(at) : at; target > at && target <= size)
+            testPast[target] = at;
+    // `if c then ... <return> end` on one line
+    const auto closesLine = [&](int32_t at) {
+        return returnsNothing(code[at]) && testPast[at + 1] >= 0 && lineOf(testPast[at + 1]) == lineOf(at) && (at + 1 == size || lineOf(at + 1) > lineOf(at));
+    };
+    // behind arms on one line each a chain goes on with a test, or closes with one more line
+    const auto goesOn = [&](int32_t at) {
+        constexpr int32_t kLongestRest = 4096;
+        int32_t reach = at + 1;
+        bool more = false;
+        for (int32_t rest = at + 1; rest < size && rest - at < kLongestRest; ++rest) {
+            if (reach <= rest && returnsNothing(code[rest]))
+                return false;
+            reach = (std::max)(reach, targetOf(rest));
+            if (lineOf(rest) == lineOf(rest - 1))
+                continue;
+            int32_t last = rest;
+            while (last + 1 < size && lineOf(last + 1) == lineOf(rest))
+                ++last;
+            if (closesLine(last))
+                continue;
+            if (more)
+                return true;
+            for (int32_t inLine = rest; inLine <= last; ++inLine)
+                if (IsTest(code[inLine].operation))
+                    return false;
+            more = true;
         }
+        return false;
+    };
+    for (int32_t at = 0; at < size; ++at) {
+        if (!returnsNothing(code[at]) || lineOf(at) < 0)
+            continue;
+        int32_t before = at - 1;
+        while (before >= 0 && code[before].operation == LiftedOperation::NOP)
+            --before;
+        const bool written = (before >= 0 && IsTest(code[before].operation)) || lineOf(at) != lineOf(at - 1) || (closesLine(at) && goesOn(at));
+        mark(code[at], at + 1 == size || !written);
+    }
 }
 
 LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFunction *function, bool bIsMain) {
@@ -881,18 +938,6 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
             instr.operands[1].type = LiftedOperandType::ImmediateInteger;
             instr.operands[1].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
-            // a jump to the function's end becomes a copy of its return, on the line of what runs before it; a written one has its own, or
-            // stands right behind a test. The end itself is the last instruction
-            if (const auto line = function->LineAt(static_cast<int32_t>(currentIndex)); line && instr.operands[1].value.imm.n == 1) {
-                size_t before = currentIndex;
-                while (before > 0 && liftedFunction.instructions[before - 1].operation == LiftedOperation::NOP)
-                    --before;
-                const bool behindTest = before > 0 && IsTest(liftedFunction.instructions[before - 1].operation);
-                instr.operands.resize(3);
-                instr.operands[2].type = LiftedOperandType::ImmediateBool;
-                instr.operands[2].value.imm.b =
-                    currentIndex + 1 == function->instructions.size() || (!behindTest && line == function->LineAt(static_cast<int32_t>(currentIndex) - 1));
-            }
             break;
         }
         case LOP_JUMPX:
