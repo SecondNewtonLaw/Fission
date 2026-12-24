@@ -1127,6 +1127,8 @@ class ASTLifter : private ASTLifterFunctionState {
     // loop header: each iteration owns a fresh cell, so its declaration belongs at the definition
     // instead of being hoisted above the loop (where every iteration would share one binding).
     const std::tuple<int32_t, int32_t, int32_t> &LoopSpanOf(uint32_t loopIndex) const;
+    // whether the register holds a variable of a generic `for` around the block, and a value of it is read past a loop inside that one
+    bool HoldsLoopVariablePastInnerLoop(int32_t reg, int32_t here);
     int32_t PrunedJumpBack(int32_t last, int32_t exitHead) const;
     int32_t PassEndOf(uint32_t loopIndex) const;
     bool FillsFrameOf(const LiftedInstruction &reader, int32_t reg) const;

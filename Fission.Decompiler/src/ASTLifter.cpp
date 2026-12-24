@@ -2480,6 +2480,9 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         };
         boost::unordered_flat_map<uint8_t, int32_t> referenceCellClose;
         boost::unordered_flat_map<uint8_t, boost::unordered_flat_set<int32_t>> referenceCellVersions;
+        // per register, every version some by-reference capture found in its cell, and the name an unnamed cell gave it
+        boost::unordered_flat_map<uint8_t, boost::unordered_flat_set<int32_t>> cellMembers;
+        std::unordered_map<uint8_t, std::map<int32_t, std::string>> cellNames;
         // per register, the cell its last by-reference capture worked out, and which naming pass recorded all its versions under which name
         struct HeldCell {
             bool valid = false;
@@ -2582,8 +2585,12 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         // a close on a `break`/`continue` path between two captures ends the cell only on that path:
                         // a capture of a value the open cell already holds aliases it
                         auto &cellVersions = referenceCellVersions[reg];
+                        // so does one of a value written in another arm, where a merge joins the two with a value both arms had
+                        auto &members = cellMembers[reg];
+                        const bool joins = std::ranges::any_of(capturedVersions, [&](const int32_t version) { return members.contains(version); });
+                        members.insert(capturedVersions.begin(), capturedVersions.end());
                         if (currentCell != referenceCellClose.end() &&
-                            (currentCell->second == cellClose || cellVersions.contains(cap.operands[1].ssaVersion))) {
+                            (currentCell->second == cellClose || joins || cellVersions.contains(cap.operands[1].ssaVersion))) {
                             if (!held)
                                 cellVersions.insert(capturedVersions.begin(), capturedVersions.end());
                         } else {
@@ -2827,7 +2834,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                    readers != analyzedFunction.users.end() &&
                                    std::ranges::all_of(readers->second, [&](const LiftedInstruction *reader) { return FillsFrameOf(*reader, reg); });
                         });
-                        const std::string name =
+                        const std::string ownName =
                             className                         ? *className
                             : selfCapture && proto->debugName ? localName(*proto->debugName, reg)
                             : closureName                     ? localName(*closureName, reg)
@@ -2839,8 +2846,22 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                       reg
                                   )
                                 : analyzedFunction.GetVarName(reg, cap.operands[1].ssaVersion);
+                        // a version in two cells makes them one variable, under the name it had first
+                        auto &named = cellNames[reg];
+                        const auto first = std::ranges::find_if(named, [&](const auto &entry) { return capturedVersions.contains(entry.first); });
+                        const std::string name = first == named.end() ? ownName : first->second;
+                        boost::unordered_flat_set<std::string> joined;
+                        for (const auto &[version, other] : named)
+                            if (other != name && capturedVersions.contains(version))
+                                joined.insert(other);
+                        for (auto &[version, other] : named)
+                            if (joined.contains(other)) {
+                                other = name;
+                                analyzedFunction.ssaOverrides.Set(SSARef{reg, version}, name);
+                            }
                         for (const int32_t version : capturedVersions) {
                             const SSARef ref{reg, version};
+                            named.try_emplace(version, name);
                             analyzedFunction.ssaOverrides.Emplace(ref, name);
                             // `local t = {}` overwritten before any read is the same local's declaration
                             if (const SSARef previous{reg, version - 1};
@@ -7982,7 +8003,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     isDefined = true;
                     freshLocal = false;
                 }
-                if ((inst.operands[0].ssaVersion <= 1 && !isParameterWrite && !m_hoistedRegisters.contains(inst.operands[0].value.reg)) ||
+                if ((inst.operands[0].ssaVersion <= 1 && !isParameterWrite && !m_hoistedRegisters.contains(inst.operands[0].value.reg) &&
+                     !HoldsLoopVariablePastInnerLoop(inst.operands[0].value.reg, BlockOf(&inst))) ||
                     (!isDefined && (freshLocal || !AssignsCapturedOrphan(inst) || UnreadNilDeclaration(&inst))) || DeclaresLocal(inst, inst.operands[0])) {
                     const auto users = m_currentFunction->users.find({inst.operands[0].value.reg, inst.operands[0].ssaVersion});
                     const bool unreadNil = inst.operation == LiftedOperation::LOAD && inst.operands.size() > 1 &&

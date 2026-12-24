@@ -1925,6 +1925,35 @@ TEST_CASE("Results stored into a captured local the call reads keep what it read
     CheckSameTrace(source, Output(source, optimization, debug), optimization, debug);
 }
 
+TEST_CASE("A loop variable stored to in an inner loop keeps the store behind it", "[Decompiler][Behaviour][Loops]") {
+    fuzz::EnableLuauFlags();
+    const std::string inner = GENERATE(as<std::string>{}, "repeat\nv = x.a\nuntil x\n", "local n = 0\nrepeat\nn += 1\nv = f(n)\nuntil n > 2\n",
+                                       "while true do\nv, k = x.a, v\nif f(k) then break end\nend\n", "while true do\nk = f(v)\nif k ~= v then break end\nv = 9\nend\n",
+                                       // locals of the inner loop, whatever register they get
+                                       "repeat\nlocal z = f(v)\nprint(z)\nuntil z ~= 1\n", "for _, w in { v, k } do\nlocal z = f(w)\nprint(z)\nend\n");
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
+    const std::string source = "local function run(t, x, f)\nfor k, v in t do\n" + inner +
+                               "print(k, v)\nend\nend\nlocal calls = 0\nrun({ 1, 2, 5 }, { a = 7 }, function(v) calls += 1 return v ~= 2 and calls end)\n";
+    CheckSameTrace(source, Output(source, optimization, debug), optimization, debug);
+}
+
+TEST_CASE("A local captured in two arms is one local", "[Decompiler][Behaviour][Closures]") {
+    fuzz::EnableLuauFlags();
+    const std::string body = GENERATE(as<std::string>{},
+        "local c = f(2)\nif c == 1 then\nc = f(3, c)\nf(function() return c end)\nreturn 1\nelseif x.c then\nc = f(9)\nf(function() return c end)\nend\nreturn c\n",
+        "local b, c = f(1), f(2)\nif c == 1 then\nc, b = f(3, c)\nlocal function g() return c end\nreturn f(g)\nelseif x.c then\nb, c = c, b\nf(function() c = 4 return c end)\nend\n"
+        "if not (b and c) then return f(5) end\nreturn b, c\n",
+        "local c = f(2)\nif x.c then\nc = f(9)\nf(function() return c end)\nend\nif x.a then\nc = f(c)\nf(function() c = 3 return c end)\nend\nreturn c\n",
+        "for i = 1, 3 do\nlocal c = f(i)\nif x.a then\nc = f(9)\nf(function() c = i return c end)\nelseif x.c then\nc = f(8, c)\nf(function() return c end)\nend\nprint(c)\nend\n"
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
+    const std::string source = "local function run(x, f)\n" + body +
+                               "end\nfor bits = 0, 7 do\nlocal kept = {}\nlocal function call(v, w)\n"
+                               "if type(v) == \"function\" then table.insert(kept, v) return v(), 6 end\nprint(v, w)\nreturn (v * 3 + bits) % 4, v\nend\n"
+                               "print(run({ a = bits % 2 == 1, c = bits > 3 }, call))\nfor _, v in kept do print(v()) end\nend\n";
+    CheckSameTrace(source, Output(source, optimization, debug), optimization, debug);
+}
+
 TEST_CASE("A choice settled by an earlier test still gives one value", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string use = GENERATE(as<std::string>{}, "return if v then 1 else f(v)\n", "return f(1, if v then 1 else f(v))\n", "return { if v then 1 else f(v) }\n",

@@ -893,9 +893,30 @@ bool ASTLifter::IsTemporary(const SSARef &value) {
     return temporary;
 }
 
+bool ASTLifter::HoldsLoopVariablePastInnerLoop(int32_t reg, int32_t here) {
+    const auto &outlived = OlderValuesOf(static_cast<uint8_t>(reg)).outlived;
+    if (here < 0 || outlived.empty())
+        return false;
+    const auto &around = m_loopsOfBlock[here];
+    return std::ranges::any_of(around, [&](const uint32_t outer) {
+        const auto latch = m_loops[outer].latch;
+        const auto *tail = latch < m_currentFunction->basicBlocks.size() ? m_currentFunction->basicBlocks[latch].lpTail : nullptr;
+        if (!tail || tail->operation != LiftedOperation::FORGLOOP || tail->operands.size() < 3)
+            return false;
+        const int32_t first = tail->operands[0].value.reg + 3;
+        return reg >= first && reg < first + static_cast<int32_t>(tail->operands[2].value.imm.n & 0xff) &&
+               std::ranges::any_of(
+                   around,
+                   [&](const uint32_t inner) { return std::ranges::contains(outlived, inner) && m_loops[inner].members.size() < m_loops[outer].members.size(); }
+               );
+    });
+}
+
 bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
     // a parameter's register holds that parameter for the whole function
     if (m_hoistedRegisters.contains(current.regIndex) || current.regIndex < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams)
+        return true;
+    if (HoldsLoopVariablePastInnerLoop(current.regIndex, here))
         return true;
     // a value a read merge joins with others is one arm of a variable declared above the merge
     if (const auto read = m_currentFunction->users.find(current);
