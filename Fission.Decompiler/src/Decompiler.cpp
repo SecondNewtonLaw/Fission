@@ -36,7 +36,6 @@
 #include "Rewriters/IfExpressionToLogical.hpp"
 #include "Rewriters/ImpliedTestFolder.hpp"
 #include "Rewriters/InlineRegionMarker.hpp"
-#include "Rewriters/KindRenamer.hpp"
 #include "Rewriters/KnownLoopCleaner.hpp"
 #include "Rewriters/LeadingDeclarationSink.hpp"
 #include "Rewriters/LengthCountRenamer.hpp"
@@ -1909,6 +1908,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         // Assignment-based naming is weakest and runs after source-based naming; a field or global still names a
         // local better than its value's kind.
         passes.push_back({ReverseFieldRenamer::Detect});
+        passes.push_back({ReverseFieldRenamer::DetectParameters, true});
         passes.push_back({GlobalAssignmentRenamer::Detect});
         passes.push_back({ConstructorResultRenamer::DetectPlainValues});
         PatternRenamer::NameComparators(liftedAST.statements);
@@ -1967,9 +1967,6 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Write-Only Local Eliminator 2", [&] { WriteOnlyLocalEliminator{deepArms}.Run(liftedAST.statements); });
     timeRewriter("Dead Local Eliminator 2", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("While-True Repeat Rewriter 2", [&] { WhileTrueRepeatRewriter{}.Run(liftedAST.statements); });
-    // kind names collide across register-reused locals, which the name-keyed folders and pruner above would merge
-    if (vanillaEnvironment && (flags & DecompilerFlags::AutoNameVariables) == DecompilerFlags::AutoNameVariables)
-        timeRewriter("Kind Renamer", [&] { KindRenamer{}.Run(liftedAST.statements); });
 
     // Export folding reads the module's statements in their unwrapped shape, so it has to run before
     // scope blocks split them apart.
@@ -2054,7 +2051,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         RobloxTypeInferer{}.Infer(liftedAST, inferRobloxTypes, autoNameVariables);
     // Type annotations are attached above, so parameter types are readable here.
     rewriteStage = "Final Naming";
-    timeRewriter("Parameter Renamer", [&] { ParameterRenamer{}.Run(liftedAST.statements, vanillaEnvironment); });
+    timeRewriter("Parameter Renamer", [&] { ParameterRenamer{}.Run(liftedAST.statements); });
     // Parameter/local renames above can introduce a shadow of an enclosing binding; fix those last so
     // the emitted names are safe against hostile or heuristic collisions.
     timeRewriter("Shadow Renamer", [&] { ShadowRenamer{}.Run(liftedAST.statements); });

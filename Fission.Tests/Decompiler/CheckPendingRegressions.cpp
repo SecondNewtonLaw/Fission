@@ -858,13 +858,14 @@ TEST_CASE("Automatic names keep services PascalCase and camelCase looked-up inst
     CHECK(lifting_semantics_test::Contains(output, "const ui = workspace:FindFirstChild(\"UI\")"));
     CHECK(lifting_semantics_test::Contains(output, "const hudFrame = workspace:WaitForChild(\"HUDFrame\")"));
 }
-TEST_CASE("Automatic names number one placeholder per kind instead of guessing a meaning", "[Decompiler][CheckPending][Naming]") {
+TEST_CASE("A value nothing tells a name for keeps its register's on every host", "[Decompiler][CheckPending][Naming]") {
     const std::string source = "local function f(x, y)\n    local a = x > 1\n    local b = y < 2\n    local c = x * 2\n    local d = y * 3\n"
                                "    print(a, b, c, d)\n    return a, b, c, d\nend\nreturn f";
-    const auto output =
-        DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
+    const auto host = GENERATE(DecompilerFlags::VanillaEnvironment, DecompilerFlags::AutoNameVariables);
+    const auto output = DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | host | DecompilerFlags::OmitFissionComments);
     INFO(output);
-    CHECK(lifting_semantics_test::Contains(output, "print(flag, flag2, value, value2)"));
+    CHECK(lifting_semantics_test::Contains(output, "f(arg0, arg1)"));
+    CHECK(std::regex_search(output, std::regex(R"(print\(v\d+, v\d+, v\d+, v\d+\))")));
 }
 TEST_CASE("Automatic names see through and/or to the operand they yield", "[Decompiler][CheckPending][Naming]") {
     const std::string source = "local function f(c, x)\n    local a = c and c:FindFirstChildOfClass(\"Folder\")\n"
@@ -873,7 +874,7 @@ TEST_CASE("Automatic names see through and/or to the operand they yield", "[Deco
     const auto output =
         DecompileWith(source, 1, 1, DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments);
     INFO(output);
-    CHECK(std::regex_search(output, std::regex(R"(print\(folder, frame, value\d*, data\))")));
+    CHECK(std::regex_search(output, std::regex(R"(print\(folder, frame, v\d+, v\d+\))")));
 }
 TEST_CASE("Event handlers take the parameter names the engine API gives the event", "[Decompiler][CheckPending][Naming]") {
     const std::string source = "local Players = game:GetService(\"Players\")\nlocal RunService = game:GetService(\"RunService\")\n"
@@ -5953,7 +5954,7 @@ return f
     CheckTraceWith(source, 2, 1, flags);
     const auto output = DecompileWith(source, 2, 1, flags);
     INFO(output);
-    CHECK(output.find("scale(data.n, 1e-4)") != std::string::npos);
+    CHECK(output.find("scale(arg1.n, 1e-4)") != std::string::npos);
 }
 
 TEST_CASE("An inlined body re-creating a one-line closure is still its call", "[Decompiler][CheckPending][Inline]") {

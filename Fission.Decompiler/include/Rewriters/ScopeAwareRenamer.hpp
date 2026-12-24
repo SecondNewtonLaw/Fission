@@ -315,6 +315,12 @@ class ScopeAwareRenamer {
         return std::ranges::all_of(name.begin() + 1, name.end(), [](char c) { return c == '_' || std::isdigit(static_cast<unsigned char>(c)); });
     }
 
+    // the lifter's name for a parameter: `arg1`, `arg1_3`
+    static bool IsGeneratedArgument(const std::string &name) {
+        return name.size() > 3 && name.starts_with("arg") && std::isdigit(static_cast<unsigned char>(name[3])) &&
+               std::all_of(name.begin() + 4, name.end(), [](char c) { return c == '_' || std::isdigit(static_cast<unsigned char>(c)); });
+    }
+
     // any name made of registers, a split or unread variable's included
     static bool IsGeneratedName(const std::string &name) {
         constexpr std::string_view kUnread = "unused";

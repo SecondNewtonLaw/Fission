@@ -1,4 +1,4 @@
-// Names auto-generated locals from fields they feed.
+// Names auto-generated locals and parameters from the field they feed.
 
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
@@ -16,9 +16,20 @@ class ReverseFieldRenamer {
     void Run(std::vector<std::shared_ptr<Statement>> &statements) { ScopeAwareRenamer::Run(statements, Detect); }
 
     static std::vector<std::pair<std::string, std::string>> Detect(const std::vector<std::shared_ptr<Statement>> &scope) {
+        return Collect(scope, ScopeAwareRenamer::IsAutoName);
+    }
+
+    static std::vector<std::pair<std::string, std::string>> DetectParameters(const std::vector<std::shared_ptr<Statement>> &scope) {
+        return Collect(scope, ScopeAwareRenamer::IsGeneratedArgument);
+    }
+
+  private:
+    using Wanted = bool (*)(const std::string &);
+
+    static std::vector<std::pair<std::string, std::string>> Collect(const std::vector<std::shared_ptr<Statement>> &scope, Wanted wanted) {
         std::vector<std::pair<std::string, std::string>> candidates;
         for (const auto &s : scope)
-            CollectCandidate(s, candidates);
+            CollectCandidate(s, candidates, wanted);
         // stored in fields of different names, a local is none of them
         std::unordered_map<std::string, const std::string *> leaves;
         std::unordered_set<std::string> several;
@@ -29,7 +40,6 @@ class ReverseFieldRenamer {
         return candidates;
     }
 
-  private:
     // The field name written to: `obj.field` / `obj["field"]`.
     static std::string FieldKey(const std::shared_ptr<Expression> &lhs) {
         if (auto mem = NodeCast<MemberExpressionNode>(lhs)) {
@@ -44,30 +54,30 @@ class ReverseFieldRenamer {
     }
 
     // `{ key = v3 }`: a constructor field names the local it stores
-    static void CollectTableFields(const std::shared_ptr<Expression> &expression, std::vector<std::pair<std::string, std::string>> &candidates) {
+    static void CollectTableFields(const std::shared_ptr<Expression> &expression, std::vector<std::pair<std::string, std::string>> &candidates, Wanted wanted) {
         if (const auto table = AsLiteral<TableLiteralNode>(expression))
             for (const auto &entry : table->expressions)
                 if (const auto field = NodeCast<BinaryExpressionNode>(entry); field && field->op == "=")
                     if (const auto key = NodeCast<IdentifierExpressionNode>(field->left); key && key->identifier)
-                        if (const auto value = NodeCast<IdentifierExpressionNode>(field->right);
-                            value && value->identifier && ScopeAwareRenamer::IsAutoName(value->identifier->name) &&
-                            ScopeAwareRenamer::IsBareIdentifier(key->identifier->name) && !key->identifier->name.starts_with("__"))
+                        if (const auto value = NodeCast<IdentifierExpressionNode>(ScopeAwareRenamer::Held(field->right));
+                            value && value->identifier && wanted(value->identifier->name) && ScopeAwareRenamer::IsBareIdentifier(key->identifier->name) &&
+                            !key->identifier->name.starts_with("__"))
                             candidates.emplace_back(value->identifier->name, ScopeAwareRenamer::LowerFirst(key->identifier->name));
-        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectTableFields(child, candidates); });
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { CollectTableFields(child, candidates, wanted); });
     }
 
-    static void CollectCandidate(const std::shared_ptr<Statement> &stmt, std::vector<std::pair<std::string, std::string>> &candidates) {
-        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expression) { CollectTableFields(expression, candidates); });
+    static void CollectCandidate(const std::shared_ptr<Statement> &stmt, std::vector<std::pair<std::string, std::string>> &candidates, Wanted wanted) {
+        ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expression) { CollectTableFields(expression, candidates, wanted); });
         auto asn = NodeCast<AssignmentStatementNode>(stmt);
         if (!asn) {
             ForEachChildBlock(stmt, [&](const std::vector<std::shared_ptr<Statement>> &body) {
                 for (const auto &inner : body)
-                    CollectCandidate(inner, candidates);
+                    CollectCandidate(inner, candidates, wanted);
             });
             return;
         }
-        auto rhs = NodeCast<IdentifierExpressionNode>(asn->right);
-        if (!rhs || !rhs->identifier || !ScopeAwareRenamer::IsAutoName(rhs->identifier->name))
+        auto rhs = NodeCast<IdentifierExpressionNode>(ScopeAwareRenamer::Held(asn->right));
+        if (!rhs || !rhs->identifier || !wanted(rhs->identifier->name))
             return;
         const std::string key = FieldKey(asn->left);
         // a metamethod's name says nothing of what serves it

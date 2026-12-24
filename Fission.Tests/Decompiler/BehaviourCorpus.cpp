@@ -1865,6 +1865,22 @@ TEST_CASE("Without lines, a call given constants or giving one back is rebuilt",
     CHECK(CountOf(code, "anon_") == (calls ? calls + 2 : 0));
 }
 
+TEST_CASE("A parameter kept in one field is named after it", "[Decompiler][Naming]") {
+    fuzz::EnableLuauFlags();
+    const auto [source, head] = GENERATE(
+        std::pair{"local M = {}\nfunction M.new(store, now)\nlocal o = make()\no.store = store\no.clock = now or 5\nreturn o\nend\nreturn M\n", "module.new(store, clock)"},
+        std::pair{"return function(id, size)\nreturn { id = id, Size = size, 5 }\nend\n", "function(id, size)"},
+        // two fields, a metamethod's or an indexed store tell nothing
+        std::pair{"return function(a, b, c)\nx.first = a\nx.second = a\nx.__index = b\nx[b] = c\nend\n", "function(arg0, arg1, arg2)"},
+        // a name the function already uses is not taken over
+        std::pair{"return function(a)\nx.print = a\nprint(a)\nend\n", "function(arg0)"}
+    );
+    Decompiler decompiler;
+    const auto code = decompiler.DecompileTestCode(source, DecompilerFlags::AutoNameVariables, {1, 1}).decompilationOutput;
+    INFO(code);
+    CHECK(code.find(head) != std::string::npos);
+}
+
 TEST_CASE("A captured local without a name reads like the other locals", "[Decompiler][Behaviour]") {
     fuzz::EnableLuauFlags();
     const auto code = Output("local a = f(g(1), 2)\nf(function() return a end, a)\nreturn function(x)\nlocal b = f(x, 1)\nf(function() return b end)\nreturn b\nend\n", 1, 0);

@@ -9,7 +9,6 @@
 #include "Rewriters/DeclarationHoister.hpp"
 #include "Rewriters/DeepChainSplitter.hpp"
 #include "Rewriters/LongConditionSplitter.hpp"
-#include "Rewriters/KindRenamer.hpp"
 #include "SourceGenerator/Generator.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <regex>
@@ -483,40 +482,4 @@ TEST_CASE("A condition deeper than the parser recursion limit is split into flat
     const auto bytecode = Luau::compile(output);
     REQUIRE_FALSE(bytecode.empty());
     CHECK(bytecode.front() != '\0');
-}
-
-TEST_CASE("A renamer leaves a write to an outer local alone beside a nested local of the same name", "[Decompiler][KindRenamer]") {
-    const auto name = [](const std::string &text, bool global = false) {
-        auto identifier = Fission::MakeShared<Identifier>(text);
-        identifier->bIsGlobal = global;
-        return Fission::MakeShared<IdentifierExpressionNode>(identifier);
-    };
-    const auto number = [](double value) { return Fission::MakeShared<NumberLiteralNode>(value); };
-    auto shadow = Fission::MakeShared<BlockStatementNode>();
-    shadow->body.push_back(Fission::MakeShared<VariableDeclarationNode>(name("v5"), number(3)));
-    shadow->body.push_back(Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{name("v5")}));
-    auto write = Fission::MakeShared<BlockStatementNode>();
-    write->body.push_back(Fission::MakeShared<AssignmentStatementNode>(name("v5"), number(2)));
-    auto inner = Fission::MakeShared<IfStatementNode>();
-    inner->condition = name("h", true);
-    inner->thenBranch = write;
-    inner->elseBranch = shadow;
-    auto outer = Fission::MakeShared<IfStatementNode>();
-    outer->condition = name("g", true);
-    outer->thenBranch = Fission::MakeShared<BlockStatementNode>();
-    outer->thenBranch->body.push_back(inner);
-    std::vector<std::shared_ptr<Statement>> statements{
-        Fission::MakeShared<VariableDeclarationNode>(name("v5"), number(1)), outer,
-        Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{name("v5")})
-    };
-    KindRenamer{}.Run(statements);
-    RootNode root{statements};
-    const auto output = SourceGenerator{}.GenerateSource(&root);
-    INFO(output);
-    const auto assignment = NodeCast<AssignmentStatementNode>(write->body.front());
-    const auto declaration = NodeCast<VariableDeclarationNode>(statements.front());
-    REQUIRE(assignment);
-    REQUIRE(declaration);
-    CHECK(NodeCast<IdentifierExpressionNode>(assignment->left)->identifier->name ==
-          NodeCast<IdentifierExpressionNode>(declaration->identifier)->identifier->name);
 }

@@ -184,7 +184,7 @@ class PatternRenamer {
         std::vector<std::pair<const FunctionDeclarationNode *, ScopeUses *>> functions{{nullptr, &scopes[&root]}};
         const auto use = [&](const std::shared_ptr<Expression> &node) -> NameUse * {
             const auto id = NodeCast<IdentifierExpressionNode>(node);
-            if (!id || !id->identifier || (!IsAutoName(id->identifier->name) && !IsArgName(id->identifier->name)))
+            if (!id || !id->identifier || (!IsAutoName(id->identifier->name) && !ScopeAwareRenamer::IsGeneratedArgument(id->identifier->name)))
                 return nullptr;
             const std::string &name = id->identifier->name;
             size_t binder = functions.size() - 1;
@@ -219,7 +219,8 @@ class PatternRenamer {
                 if (const auto name = NodeCast<IdentifierExpressionNode>(method->callWhat); name && name->identifier && name->identifier->name == "Disconnect")
                     tell(method->calledOn, "connection");
             } else if (const auto call = NodeCast<CallExpressionNode>(node)) {
-                if (const auto id = NodeCast<IdentifierExpressionNode>(call->callee); id && id->identifier && IsArgName(id->identifier->name))
+                if (const auto id = NodeCast<IdentifierExpressionNode>(call->callee);
+                    id && id->identifier && ScopeAwareRenamer::IsGeneratedArgument(id->identifier->name))
                     tell(call->callee, "callback");
                 else if (const std::string function = LibraryFunction(call->callee); !function.empty())
                     for (const auto &[library, at, count, leaf] : kArgumentNames)
@@ -429,7 +430,8 @@ class PatternRenamer {
         if (!id || !id->identifier)
             return "";
         const std::string &name = id->identifier->name;
-        if (!ScopeAwareRenamer::IsBareIdentifier(name) || IsAutoName(name) || IsArgName(name) || name == "self" || name == "_" || ScopeAwareRenamer::IsBuiltinGlobal(name))
+        if (!ScopeAwareRenamer::IsBareIdentifier(name) || IsAutoName(name) || ScopeAwareRenamer::IsGeneratedArgument(name) || name == "self" || name == "_" ||
+            ScopeAwareRenamer::IsBuiltinGlobal(name))
             return "";
         return name;
     }
@@ -462,13 +464,14 @@ class PatternRenamer {
             else if (const auto member = NodeCast<MemberExpressionNode>(argument))
                 if (const std::string *key = KeyOf(member->key))
                     name = ScopeAwareRenamer::LowerFirst(*key);
-            if (!ScopeAwareRenamer::IsBareIdentifier(name) || IsAutoName(name) || IsArgName(name) || name == "self" || ScopeAwareRenamer::IsBuiltinGlobal(name))
+            if (!ScopeAwareRenamer::IsBareIdentifier(name) || IsAutoName(name) || ScopeAwareRenamer::IsGeneratedArgument(name) || name == "self" ||
+                ScopeAwareRenamer::IsBuiltinGlobal(name))
                 return "";
             return name;
         };
         const auto use = [&](const std::shared_ptr<Expression> &node) -> PassedUse * {
             const auto id = NodeCast<IdentifierExpressionNode>(node);
-            if (!id || !id->identifier || (!IsAutoName(id->identifier->name) && !IsArgName(id->identifier->name)))
+            if (!id || !id->identifier || (!IsAutoName(id->identifier->name) && !ScopeAwareRenamer::IsGeneratedArgument(id->identifier->name)))
                 return nullptr;
             const std::string &name = id->identifier->name;
             size_t binder = functions.size() - 1;
@@ -574,7 +577,7 @@ class PatternRenamer {
         for (const auto &[scope, body] : bodies)
             for (const auto &name : body.order) {
                 const PassedUse &use = body.uses.at(name);
-                const bool parameter = IsArgName(name);
+                const bool parameter = ScopeAwareRenamer::IsGeneratedArgument(name);
                 // a local's one other mention is its declaration; a parameter's is outside the body
                 if (use.passedTo.empty() || use.mentions != static_cast<int>(use.passedTo.size()) + (parameter ? 0 : 1))
                     continue;
@@ -610,16 +613,6 @@ class PatternRenamer {
 
     static bool IsAutoName(const std::string &name) {
         return ScopeAwareRenamer::IsCapturedPlaceholder(name) || (name.size() >= 2 && name[0] == 'v' && std::isdigit(static_cast<unsigned char>(name[1])));
-    }
-
-    // a parameter the lifter named by position (`arg<n>`, `arg<n>_<m>`)
-    static bool IsArgName(const std::string &name) {
-        if (name.size() < 4 || !name.starts_with("arg") || !std::isdigit(static_cast<unsigned char>(name[3])))
-            return false;
-        for (size_t at = 3; at < name.size(); ++at)
-            if (!std::isdigit(static_cast<unsigned char>(name[at])) && name[at] != '_')
-                return false;
-        return true;
     }
 
     static void Bump(Sources &sources, const std::string &name, const std::shared_ptr<Expression> &value) {
@@ -708,7 +701,9 @@ class PatternRenamer {
     // a copy of a field or child is called what that is, a copy of a local after the local
     static std::string CopyName(const std::shared_ptr<Expression> &original) {
         if (const auto id = NodeCast<IdentifierExpressionNode>(original))
-            return id->identifier && !IsAutoName(id->identifier->name) && !IsArgName(id->identifier->name) ? id->identifier->name + "Clone" : "";
+            return id->identifier && !IsAutoName(id->identifier->name) && !ScopeAwareRenamer::IsGeneratedArgument(id->identifier->name)
+                       ? id->identifier->name + "Clone"
+                       : "";
         const std::string child = ChildLookupRenamer::ChildName(original);
         return child.empty() ? PropertyRenamer::Leaf(original) : child;
     }
@@ -820,7 +815,7 @@ class PatternRenamer {
         struct Mentions {
             std::unordered_map<std::string, int> counts;
             void insert(const std::string &name) {
-                if (IsArgName(name))
+                if (ScopeAwareRenamer::IsGeneratedArgument(name))
                     ++counts[name];
             }
         } mentioned;
@@ -958,7 +953,8 @@ class PatternRenamer {
         for (size_t at = 0; at < names->size() && at < parameters.size(); ++at) {
             const std::string to{(*names)[at]};
             const uint32_t parameter = map.Of(parameters[at]);
-            if (to.empty() || parameter == Fission::ScopeMap::kNone || !IsArgName(map.Bindings()[parameter].name) || map.Spells(to, whole))
+            if (to.empty() || parameter == Fission::ScopeMap::kNone || !ScopeAwareRenamer::IsGeneratedArgument(map.Bindings()[parameter].name) ||
+                map.Spells(to, whole))
                 continue;
             named |= map.Rename(parameter, to);
         }
@@ -986,8 +982,8 @@ class PatternRenamer {
         constexpr const char *kSides[] = {"a", "b"};
         for (size_t side = 0; side < 2; ++side) {
             const uint32_t parameter = map.Of(parameters[side]);
-            if (parameter == Fission::ScopeMap::kNone || !IsArgName(map.Bindings()[parameter].name) || map.Spells(kSides[side], whole) ||
-                !map.CanRename(parameter, kSides[side]))
+            if (parameter == Fission::ScopeMap::kNone || !ScopeAwareRenamer::IsGeneratedArgument(map.Bindings()[parameter].name) ||
+                map.Spells(kSides[side], whole) || !map.CanRename(parameter, kSides[side]))
                 return;
         }
         for (size_t side = 0; side < 2; ++side)
