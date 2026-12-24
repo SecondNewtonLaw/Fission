@@ -218,6 +218,8 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
     }
 
   private:
+    friend class BranchShaper;
+
     // rendered text is only an equality key; the pinned key keeps a rewritten-away node's address from answering for
     // a new one, and every phase that edits the list drops its entries first
     std::unordered_map<const Statement *, std::pair<std::shared_ptr<Statement>, std::string>> m_rendered;
@@ -547,7 +549,7 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
     // whether the arm's return is the one the code runs on into: the compiler copies nothing but a lone RETURN to where a jump led to it
     static bool SameReturn(const std::shared_ptr<Statement> &own, const std::shared_ptr<Statement> &shared) {
         const auto *returned = NodeAs<ReturnStatementNode>(own);
-        return returned && (NamesOneLocal(own) || own->originPc < 0 || shared->originPc < 0 || own->originPc == shared->originPc);
+        return returned && ((NamesOneLocal(own) && !returned->ownLine) || own->originPc < 0 || shared->originPc < 0 || own->originPc == shared->originPc);
     }
 
     static std::shared_ptr<IfStatementNode> ClosingIfElse(const std::shared_ptr<BlockStatementNode> &arm) {
@@ -636,20 +638,36 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         return (ReachesEnd(then) && (ReachesEnd(otherwise) || AlwaysExits(otherwise))) || (ReachesEnd(otherwise) && AlwaysExits(then));
     }
 
+    static bool IsEnd(const std::vector<std::shared_ptr<Statement>> &body) {
+        const auto *returned = body.size() == 1 ? NodeAs<ReturnStatementNode>(body.front()) : nullptr;
+        return returned && returned->isEnd;
+    }
+
     // `if c then ...; <end> end; rest` closing a function is `if c then ... else rest end`
     void RunToEnd(std::vector<std::shared_ptr<Statement>> &stmts) {
-        if (stmts.size() > 1 && NodeAs<ReturnStatementNode>(stmts.back()) && ReachesEnd(stmts))
+        if ((stmts.size() > 1 || IsEnd(stmts)) && NodeAs<ReturnStatementNode>(stmts.back()) && ReachesEnd(stmts))
             stmts.pop_back();
         for (size_t i = 0; i < stmts.size(); ++i) {
             const auto branch = NodeCast<IfStatementNode>(stmts[i]);
             if (!branch || !branch->thenBranch)
                 continue;
             if (i + 1 != stmts.size()) {
-                const auto &arm = branch->thenBranch->body;
-                if (branch->elseBranch || !ReachesEnd(arm) || (arm.size() == 1 && NodeAs<ReturnStatementNode>(arm.front())))
+                const auto runsOn = [](const IfStatementNode &link) {
+                    const auto &arm = link.thenBranch->body;
+                    return ReachesEnd(arm) && (arm.size() != 1 || !NodeAs<ReturnStatementNode>(arm.front()) || IsEnd(arm));
+                };
+                // the rest is the else of a chain whose every arm runs on past it
+                auto link = branch;
+                while (runsOn(*link) && link->elseBranch && link->elseBranch->body.size() == 1) {
+                    const auto next = NodeCast<IfStatementNode>(link->elseBranch->body.front());
+                    if (!next || !next->thenBranch)
+                        break;
+                    link = next;
+                }
+                if (link->elseBranch || !runsOn(*link))
                     continue;
-                branch->elseBranch = Fission::MakeShared<BlockStatementNode>();
-                branch->elseBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
+                link->elseBranch = Fission::MakeShared<BlockStatementNode>();
+                link->elseBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
                 stmts.resize(i + 1);
             }
             for (const auto &arm : {branch->thenBranch, branch->elseBranch})
@@ -799,8 +817,9 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
             const bool thenLeadsWithIf = NodeCast<IfStatementNode>(ifS->thenBranch->body.front()) != nullptr;
             const bool elseLeadsWithIf = NodeCast<IfStatementNode>(ifS->elseBranch->body.front()) != nullptr;
             // a relational test cannot invert, so it arrives as `not (a < b)` with the arms swapped
-            const auto notTest = NodeCast<UnaryExpressionNode>(ifS->condition);
-            if ((condNegated && thenLeadsWithIf && !elseLeadsWithIf) || (!lifterOrder && notTest && notTest->op == "not " && !elseLeadsWithIf)) {
+            const auto negated = Fission::Conditions::NotOperand(ifS->condition);
+            const bool group = Fission::Conditions::AsLogical(negated, "and") || Fission::Conditions::AsLogical(negated, "or");
+            if ((condNegated && thenLeadsWithIf && !elseLeadsWithIf) || (!lifterOrder && negated && !group && !elseLeadsWithIf)) {
                 ifS->condition = Fission::Conditions::Inverted(ifS->condition);
                 std::swap(ifS->thenBranch, ifS->elseBranch);
             }
@@ -944,59 +963,205 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
     }
 };
 
-// The compiler turns the jump of a `break` to a return after the loop into that return. A return in the loop of a value the loop sets or
-// uses was a `break`; one of a value it never names is as likely written there, and stays.
-class LoopExitRestorer : public ASTRewriter {
+// Lays branches out as they were written. Where shapes compile alike, source lines tell a guard from the `if` around the rest, two tests
+// from one, and an `elseif` from an `if` behind an arm that leaves.
+class BranchShaper : public ASTRewriter {
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
-        if (!m_enclosingStatement)
-            RestoreBreaks(stmts, nullptr);
+        const auto *around = m_enclosingStatement && m_enclosingStatement->nodeKind == ASTNodeKind::IfStatement
+                                 ? static_cast<const IfStatementNode *>(m_enclosingStatement)
+                                 : nullptr;
+        m_link = around && around->elseBranch && &around->elseBranch->body == &stmts && stmts.size() == 1;
+        for (size_t at = 0; at < stmts.size(); ++at) {
+            SplitSkips(stmts, at);
+            NestTests(stmts[at]);
+            if (stmts.size() == at + 1)
+                LeaveElse(stmts);
+            if (!m_link)
+                ShapeChain(stmts, at);
+        }
     }
+
+    void RewriteLoopStatements(std::vector<std::shared_ptr<Statement>> &stmts) override { ShapeLoopEnd(stmts, m_tailScopeExpr); }
 
   private:
-    using Slots = std::vector<std::shared_ptr<Statement> *>;
+    using Body = std::vector<std::shared_ptr<Statement>>;
+    using Tests = std::vector<std::shared_ptr<Expression>>;
 
-    static const std::string *ReturnedLocal(const std::shared_ptr<Statement> &statement) {
-        const auto *returned = NodeAs<ReturnStatementNode>(statement);
-        const auto *name = returned && returned->valueRegister >= 0 && returned->returnValues.size() == 1
-                               ? NodeAs<IdentifierExpressionNode>(returned->returnValues.front())
-                               : nullptr;
-        return name && name->identifier && !name->identifier->bIsGlobal ? &name->identifier->name : nullptr;
+    // the statement is the `elseif` of another
+    bool m_link = false;
+
+    // the lines a guard's own exit and `end` take
+    static constexpr int32_t kGuardLines = 3;
+
+    static int32_t LinesBehindTest(std::shared_ptr<Expression> test) {
+        while (true)
+            if (const auto *group = NodeAs<BinaryExpressionNode>(test); group && (group->op == "and" || group->op == "or"))
+                test = group->right;
+            else if (const auto operand = Fission::Conditions::NotOperand(test); operand && test->linesBehind < 0)
+                test = operand;
+            else
+                return test->linesBehind;
     }
 
-    // the returns of `name` that leave the loop `body` belongs to and no loop within it
-    static void CollectReturns(std::vector<std::shared_ptr<Statement>> &body, const std::string &name, Slots &returns) {
-        for (auto &statement : body) {
-            if (const auto *returned = ReturnedLocal(statement); returned && *returned == name)
-                returns.push_back(&statement);
-            else if (!IsLoopStatement(statement) && !NodeAs<FunctionDeclarationNode>(statement))
-                ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &inner) { CollectReturns(inner, name, returns); });
+    static std::shared_ptr<IfStatementNode>
+    Guard(const std::shared_ptr<Statement> &from, const std::shared_ptr<Expression> &test, const std::shared_ptr<Statement> &exit) {
+        auto guard = StandingFor(from, Fission::MakeShared<IfStatementNode>());
+        guard->condition = test;
+        guard->thenBranch = Fission::MakeShared<BlockStatementNode>();
+        guard->thenBranch->body.push_back(exit);
+        return guard;
+    }
+
+    // `if a or b then continue end` whose tests stand apart as two guards do
+    static void SplitSkips(Body &stmts, size_t at) {
+        const auto branch = NodeCast<IfStatementNode>(stmts[at]);
+        if (!branch || branch->elseBranch || !branch->thenBranch || branch->thenBranch->body.size() != 1)
+            return;
+        const auto &exit = branch->thenBranch->body.front();
+        const bool skips = NodeAs<ContinueStatementNode>(exit) != nullptr;
+        if (!skips && !NodeAs<BreakStatementNode>(exit))
+            return;
+        Tests terms, group;
+        Fission::Conditions::Terms(branch->condition, "or", terms);
+        Body guards;
+        for (size_t i = 0; i < terms.size(); ++i) {
+            group.push_back(terms[i]);
+            if (i + 1 < terms.size() && LinesBehindTest(terms[i]) < kGuardLines)
+                continue;
+            guards.push_back(Guard(
+                stmts[at], Fission::Conditions::Chain("or", group),
+                skips ? std::shared_ptr<Statement>(Fission::MakeShared<ContinueStatementNode>()) : Fission::MakeShared<BreakStatementNode>()
+            ));
+            group.clear();
         }
+        if (guards.size() < 2)
+            return;
+        stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(at));
+        stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(at), guards.begin(), guards.end());
     }
 
-    // `next`: what runs after the last statement of the list, where that is known
-    void RestoreBreaks(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Statement> &next) {
-        for (size_t at = 0; at < stmts.size(); ++at) {
-            const std::shared_ptr<Statement> after = at + 1 < stmts.size() ? stmts[at + 1] : next;
-            const bool loop = IsLoopStatement(stmts[at]);
-            if (NodeAs<FunctionDeclarationNode>(stmts[at]))
+    // `if a and b then ... end` as `if a then if b then ... end end`, where each test sits on the line above what it guards
+    static void NestTests(const std::shared_ptr<Statement> &statement) {
+        const auto branch = NodeCast<IfStatementNode>(statement);
+        if (!branch || branch->elseBranch || !branch->thenBranch || branch->thenBranch->body.empty() || LinesBehindTest(branch->condition) != 1 ||
+            LinesBehindArm(*branch->thenBranch) == 2)
+            return;
+        Tests terms, group, tests;
+        Fission::Conditions::Terms(branch->condition, "and", terms);
+        // one test over several lines has more to say than two
+        constexpr size_t kMostNested = 4;
+        if (terms.size() > kMostNested)
+            return;
+        for (size_t i = 0; i < terms.size(); ++i) {
+            group.push_back(terms[i]);
+            if (i + 1 < terms.size() && LinesBehindTest(terms[i]) != 1)
                 continue;
-            ForEachChildBlock(stmts[at], [&](std::vector<std::shared_ptr<Statement>> &inner) { RestoreBreaks(inner, loop ? nullptr : after); });
-            const auto *name = loop ? ReturnedLocal(after) : nullptr;
-            if (!name)
-                continue;
-            ForEachChildBlock(stmts[at], [&](std::vector<std::shared_ptr<Statement>> &body) {
-                Slots returns;
-                CollectReturns(body, *name, returns);
-                if (returns.empty())
+            tests.push_back(Fission::Conditions::Chain("and", group));
+            group.clear();
+        }
+        for (size_t i = tests.size(); i-- > 1;) {
+            const auto inner = StandingFor(statement, Fission::MakeShared<IfStatementNode>());
+            inner->condition = tests[i];
+            inner->thenBranch = branch->thenBranch;
+            branch->thenBranch = Fission::MakeShared<BlockStatementNode>();
+            branch->thenBranch->body.push_back(inner);
+        }
+        branch->condition = tests.front();
+    }
+
+    // `if a then ... return x else rest end` closing a block is mostly written with the rest behind its `end`
+    void LeaveElse(Body &stmts) const {
+        const auto last = NodeCast<IfStatementNode>(stmts.back());
+        if (m_link || !last || !last->thenBranch || !last->elseBranch || !Leaves(last->thenBranch->body))
+            return;
+        auto &rest = last->elseBranch->body;
+        if (rest.empty() || (rest.size() == 1 && NodeAs<IfStatementNode>(rest.front())) || IfChainSimplifier::DeclaresTailRead(rest, m_tailScopeExpr))
+            return;
+        const auto moved = std::move(rest);
+        last->elseBranch.reset();
+        stmts.insert(stmts.end(), moved.begin(), moved.end());
+    }
+
+    static bool Leaves(const Body &body) { return !body.empty() && (NodeAs<BreakStatementNode>(body.back()) || IfChainSimplifier::AlwaysExits(body)); }
+
+    // behind arms that all leave, `elseif` and a new `if` run alike
+    static void ShapeChain(Body &stmts, size_t at) {
+        auto link = NodeCast<IfStatementNode>(stmts[at]);
+        while (link && link->thenBranch && Leaves(link->thenBranch->body)) {
+            // a guard on one line ends there
+            const bool oneLine = LinesBehindTest(link->condition) == 0;
+            const int32_t lines = LinesBehindArm(*link->thenBranch) + (oneLine && link->thenBranch->linesBehind > 0);
+            if (link->elseBranch && !link->elseBranch->body.empty()) {
+                const auto next = link->elseBranch->body.size() == 1 ? NodeCast<IfStatementNode>(link->elseBranch->body.front()) : nullptr;
+                if (next && lines >= 2) {
+                    link->elseBranch.reset();
+                    stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(at) + 1, next);
                     return;
-                std::vector<std::shared_ptr<Statement>> written;
-                for (auto *slot : returns)
-                    written.push_back(std::exchange(*slot, Fission::MakeShared<BreakStatementNode>()));
-                if (std::ranges::none_of(body, [&](const std::shared_ptr<Statement> &statement) { return DeclarationHoister::Mentions(statement, *name); }))
-                    for (size_t index = 0; index < returns.size(); ++index)
-                        *returns[index] = std::move(written[index]);
-            });
+                }
+                link = next;
+            } else {
+                const auto next = at + 1 < stmts.size() ? NodeCast<IfStatementNode>(stmts[at + 1]) : nullptr;
+                if (!next || lines != 1)
+                    return;
+                link->elseBranch = Fission::MakeShared<BlockStatementNode>();
+                link->elseBranch->body.push_back(next);
+                stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(at) + 1);
+                link = next;
+            }
         }
+    }
+
+    // a list that falls to the latch of its loop: `if a then ... end` closing it is `if not a then continue end ...` with the lines of a guard
+    static void ShapeLoopEnd(Body &stmts, const std::shared_ptr<Expression> &tail, bool link = false) {
+        while (true) {
+            const auto branch = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back());
+            if (!branch || !branch->thenBranch)
+                return;
+            if (branch->elseBranch) {
+                if (branch->elseBranch->bWroteJump) {
+                    branch->condition = Fission::Conditions::SpelledTest(Fission::Conditions::Inverted(branch->condition));
+                    std::swap(branch->thenBranch, branch->elseBranch);
+                }
+                auto &skip = branch->thenBranch->body;
+                auto &rest = branch->elseBranch->body;
+                if (!branch->thenBranch->bWroteJump || skip.empty() || IfChainSimplifier::AlwaysExits(skip) || IfChainSimplifier::DeclaresTailRead(rest, tail))
+                    break;
+                skip.push_back(Fission::MakeShared<ContinueStatementNode>());
+                const auto moved = std::move(rest);
+                branch->elseBranch.reset();
+                stmts.insert(stmts.end(), moved.begin(), moved.end());
+                continue;
+            }
+            // an `elseif` holds no guard
+            if (link)
+                break;
+            Tests terms;
+            Fission::Conditions::Terms(branch->condition, "and", terms);
+            size_t first = 0;
+            while (first < terms.size() && LinesBehindTest(terms[first]) < kGuardLines)
+                ++first;
+            if (first == terms.size() || IfChainSimplifier::DeclaresTailRead(branch->thenBranch->body, tail))
+                break;
+            const auto split = terms.begin() + static_cast<std::ptrdiff_t>(first) + 1;
+            const auto held = Fission::Conditions::Chain("and", Tests(terms.begin(), split));
+            // a comparison that skips is compiled as it is written
+            if (Fission::Conditions::HoldsOrder(held))
+                break;
+            const auto guard =
+                Guard(stmts.back(), Fission::Conditions::SpelledTest(Fission::Conditions::Inverted(held)), Fission::MakeShared<ContinueStatementNode>());
+            stmts.back() = guard;
+            if (split == terms.end()) {
+                const auto &rest = branch->thenBranch->body;
+                stmts.insert(stmts.end(), rest.begin(), rest.end());
+            } else {
+                branch->condition = Fission::Conditions::Chain("and", Tests(split, terms.end()));
+                stmts.push_back(branch);
+            }
+        }
+        const auto closing = NodeCast<IfStatementNode>(stmts.back());
+        for (const auto &arm : {closing->thenBranch, closing->elseBranch})
+            if (arm)
+                ShapeLoopEnd(arm->body, nullptr, arm == closing->elseBranch && arm->body.size() == 1);
     }
 };

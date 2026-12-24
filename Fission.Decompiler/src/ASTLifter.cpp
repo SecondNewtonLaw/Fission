@@ -12,6 +12,7 @@
 #include "AbstractSyntaxTree/Clone.hpp"
 #include "AbstractSyntaxTree/Nodes/CommentNode.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
+#include "Rewriters/Conditions.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 #include "SSABuilder.hpp"
 #include "SafetyGuard.hpp"
@@ -551,9 +552,8 @@ static bool ReadAfterEnclosingLoop(const AnalyzedFunction &function, const Lifte
 }
 
 std::shared_ptr<Expression> ASTLifter::InvertCondition(const std::shared_ptr<Expression> &cond) {
-    if (auto unary = NodeCast<UnaryExpressionNode>(cond); unary && unary->op == "not ") {
-        return unary->operand;
-    }
+    if (auto unary = NodeCast<UnaryExpressionNode>(cond); unary && unary->op == "not ")
+        return Fission::Conditions::OnLinesOf(cond, unary->operand);
 
     if (auto binary = NodeCast<BinaryExpressionNode>(cond)) {
         // `==` / `~=` are exact negations of each other with the same operands, so flipping is sound.
@@ -573,7 +573,7 @@ std::shared_ptr<Expression> ASTLifter::InvertCondition(const std::shared_ptr<Exp
         // branch, preserving operand order and the raised error.)
     }
 
-    return Fission::MakeShared<UnaryExpressionNode>("not ", cond);
+    return Fission::Conditions::OnLinesOf(cond, Fission::MakeShared<UnaryExpressionNode>("not ", cond));
 }
 
 ASTLifter::ASTLifter() {}
@@ -3715,9 +3715,60 @@ void ASTLifter::ExplainKeep(
     Explain(m_currentFunction->basicBlocks[blockId], "{}", message);
 }
 
+// Lines from the code ending with the instruction at `last` to the code behind it; -1 when unknown.
+int32_t ASTLifter::LinesBehind(int32_t last) const {
+    const auto &lifted = *m_currentFunction->lpLiftedFunction;
+    const auto &code = lifted.instructions;
+    const auto count = static_cast<int32_t>(code.size());
+    const auto lineOf = [&](int32_t pc) { return lifted.lpDeserialized->LineAt(pc).value_or(-1); };
+    int32_t next = last + 1;
+    while (next < count && code[next].operation == LiftedOperation::NOP && lineOf(next) == lineOf(last))
+        ++next;
+    if (last < 0 || next >= count)
+        return -1;
+    const auto origin = [&](int32_t pc) { return static_cast<size_t>(pc) < lifted.inlineOrigin.size() ? lifted.inlineOrigin[pc] : -1; };
+    if (origin(last) != origin(next))
+        return -1;
+    // the end of a statement over several lines can carry its first line
+    const int32_t closing = lineOf(last);
+    int32_t line = closing;
+    for (int32_t pc = last; pc >= 0 && last - pc < 64 && lineOf(pc) >= closing; --pc) {
+        if (code[pc].operation == LiftedOperation::NEWCLOSURE || code[pc].operation == LiftedOperation::DUPCLOSURE)
+            return -1;
+        line = (std::max)(line, lineOf(pc));
+    }
+    const int32_t behind = lineOf(next);
+    return closing >= 0 && behind >= line ? behind - line : -1;
+}
+
+// `arm`: lifted from the block `armId`, and laid out ahead of the block `nextId`
+void ASTLifter::StampArm(const std::shared_ptr<BlockStatementNode> &arm, uint32_t armId, uint32_t nextId) const {
+    const auto &blocks = m_currentFunction->basicBlocks;
+    if (!arm || armId >= blocks.size() || nextId >= blocks.size() || !blocks[armId].lpHead || !blocks[nextId].lpHead)
+        return;
+    const auto &lifted = *m_currentFunction->lpLiftedFunction;
+    const int32_t head = blocks[armId].lpHead->instructionIndex, next = blocks[nextId].lpHead->instructionIndex;
+    // threading may have emptied the jump, which keeps its line
+    const int32_t last = next - 1;
+    if (last < head)
+        return;
+    arm->linesBehind = LinesBehind(last);
+    const auto operation = lifted.instructions[last].operation;
+    arm->bWroteJump = (operation == LiftedOperation::JUMP || operation == LiftedOperation::NOP) && last > head && arm->linesBehind > 0 &&
+                      lifted.lpDeserialized->LineAt(last).value_or(-1) > lifted.lpDeserialized->LineAt(last - 1).value_or(-1);
+}
+
 std::shared_ptr<Expression> ASTLifter::LiftCondition(const LiftedInstruction *inst) {
     if (!inst)
         throw Fission::DecompilerError("a branch without a test has no condition");
+    auto test = LiftTest(inst);
+    test->linesBehind = LinesBehind(inst->instructionIndex);
+    if (const auto operand = Fission::Conditions::NotOperand(test))
+        operand->linesBehind = test->linesBehind;
+    return test;
+}
+
+std::shared_ptr<Expression> ASTLifter::LiftTest(const LiftedInstruction *inst) {
 
     // The compiler canonicalizes `a > b` to LT(b, a), losing source operand order. When both
     // operands inline effectful defs, emitting them re-swapped changes evaluation (and first-error)
@@ -5409,6 +5460,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         arm.clear();
                     }
                     ifStmt->thenBranch = CreateBlock(arm);
+                    StampArm(ifStmt->elseBranch ? ifStmt->elseBranch : ifStmt->thenBranch, trueIdx, falseIdx);
                 } else if (mergeIdx == trueIdx) {
                     ifStmt->condition = InvertCondition(trueCond);
 
@@ -5517,6 +5569,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         } else {
                             ifStmt->thenBranch = CreateBlock(arm);
                         }
+                        StampArm(ifStmt->elseBranch ? ifStmt->elseBranch : ifStmt->thenBranch, falseIdx, trueIdx);
                     }
                 } else {
                     const auto dispatchLink = [&](uint32_t id) {
@@ -5586,6 +5639,11 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     }
                     if (!elseStmts.empty()) {
                         ifStmt->elseBranch = CreateBlock(elseStmts);
+                    }
+                    if (chainLength != 24) {
+                        const auto &blocks = m_currentFunction->basicBlocks;
+                        const bool trueFirst = blocks[trueIdx].lpHead && blocks[falseIdx].lpHead && blocks[trueIdx].lpHead < blocks[falseIdx].lpHead;
+                        StampArm(trueFirst ? ifStmt->thenBranch : ifStmt->elseBranch, trueFirst ? trueIdx : falseIdx, trueFirst ? falseIdx : trueIdx);
                     }
 
                     // only swap when there's an else to swap in; else-less empty-then would
@@ -7142,11 +7200,17 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             }
 
             statements.push_back(Fission::MakeShared<ReturnStatementNode>(rets));
-            if (inst.operands.size() > 2)
+            if (inst.operands.size() > 2) {
                 std::static_pointer_cast<ReturnStatementNode>(statements.back())->reachesEnd = inst.operands[2].value.imm.b;
+                std::static_pointer_cast<ReturnStatementNode>(statements.back())->isEnd =
+                    static_cast<size_t>(inst.instructionIndex) + 1 == m_currentFunction->lpLiftedFunction->instructions.size();
+            }
             if (rets.size() == 1 && inst.operands.size() > 1 && inst.operands[1].value.imm.n == 2) {
                 std::static_pointer_cast<ReturnStatementNode>(statements.back())->valueRegister = inst.operands[0].value.reg;
                 std::static_pointer_cast<ReturnStatementNode>(statements.back())->copiesLocal = copiesLocal;
+                const auto &source = *m_currentFunction->lpLiftedFunction->lpDeserialized;
+                std::static_pointer_cast<ReturnStatementNode>(statements.back())->ownLine =
+                    source.LineAt(inst.instructionIndex).value_or(-1) > source.LineAt(inst.instructionIndex - 1).value_or(-1);
             }
             break;
         }

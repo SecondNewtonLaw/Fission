@@ -709,6 +709,17 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
         return loopJumpsExit && from.lpTail && from.lpTail->operation == LiftedOperation::JUMP && sharedReturn(to);
     };
 
+    // statement arms jump to a shared exit; value arms fall into their return
+    const auto enteredByJump = [&](uint32_t id) {
+        const auto &block = blocks[id];
+        auto &entered = m_returnEnteredByJump[id];
+        if (entered.first != block.predecessors.size() + 1)
+            entered = {block.predecessors.size() + 1, std::ranges::any_of(block.predecessors, [&](uint32_t pred) {
+                           return blocks[pred].lpTail && blocks[pred].lpTail->operation == LiftedOperation::JUMP;
+                       })};
+        return entered.second;
+    };
+
     const auto witnessFails = [&](uint32_t m, uint32_t x) {
         if (m == x || x == loopExit)
             return false;
@@ -755,6 +766,7 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
         bool reached = false;
         bool leftRegion = false;
         ForwardReach *mergeReach = nullptr;
+        const bool valueReturn = m < blocks.size() && blocks[m].bType == BlockType::Return && !(sharedReturn(m) && enteredByJump(m));
         const auto mergeReaches = [&](uint32_t target) {
             if (!mergeReach)
                 mergeReach = &m_forwardReach.try_emplace(m, m).first->second;
@@ -823,8 +835,7 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             }
             CfMergeWalk::Summary summary;
             summary.deadEnd = block.successors.empty() && block.bType != BlockType::Return;
-            summary.endJoins = block.successors.empty() && !inLoop && m < blocks.size() &&
-                               (blocks[m].bType == BlockType::Return || mergeReaches(id));
+            summary.endJoins = block.successors.empty() && !inLoop && m < blocks.size() && (valueReturn || mergeReaches(id));
             for (const uint32_t succ : block.successors) {
                 if (startsNextPass(block, succ))
                     summary.leaves = true;
@@ -891,7 +902,7 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             // Not when M returns too (arms ending in copies of one `return` are value arms) or M reaches that return (a join).
             if (block.successors.empty() && block.bType != BlockType::Return)
                 return failWithWitness(cur);
-            if (block.successors.empty() && !inLoop && m < blocks.size() && (blocks[m].bType == BlockType::Return || mergeReaches(cur)))
+            if (block.successors.empty() && !inLoop && m < blocks.size() && (valueReturn || mergeReaches(cur)))
                 return finish(false);
         }
         // an arm that only leaves the region imposes no merge of its own
@@ -903,13 +914,7 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
         const auto &block = blocks.at(id);
         if (block.bType != BlockType::Return)
             return false;
-        // statement arms jump to a shared exit; value arms fall into their return
-        auto &enteredByJump = m_returnEnteredByJump[id];
-        if (enteredByJump.first != block.predecessors.size() + 1)
-            enteredByJump = {block.predecessors.size() + 1, std::ranges::any_of(block.predecessors, [&](uint32_t pred) {
-                                 return blocks[pred].lpTail && blocks[pred].lpTail->operation == LiftedOperation::JUMP;
-                             })};
-        if (enteredByJump.second)
+        if (enteredByJump(id))
             return false;
         // only a short-circuit value, whose merged register is tested on the way here, is consumed before the bare `return`
         const auto testsMergedValue = [&](const LiftedInstruction &phi) {

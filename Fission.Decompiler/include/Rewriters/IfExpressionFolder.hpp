@@ -58,7 +58,8 @@ class IfExpressionFolder {
                 continue;
             if (arm->body.size() > 1 && EndsInBareReturn(arm))
                 arm->body.pop_back();
-            DropTailReturns(arm->body, arm == branch->elseBranch && arm->body.size() == 1);
+            // a line fits an `else` between the arms: no `elseif`
+            DropTailReturns(arm->body, arm == branch->elseBranch && arm->body.size() == 1 && LinesBehindArm(*branch->thenBranch) < 2);
             MergeTailGuards(arm->body);
         }
     }
@@ -333,6 +334,15 @@ class IfExpressionFolder {
         return value;
     }
 
+    // whether a line fits between two arms, the `else` of a statement
+    static bool WrittenApart(const IfStatementNode &branch) {
+        const auto apart = [](const std::shared_ptr<BlockStatementNode> &arm) { return arm && arm->linesBehind >= 2; };
+        if (apart(branch.thenBranch) || apart(branch.elseBranch))
+            return true;
+        const auto next = branch.elseBranch && branch.elseBranch->body.size() == 1 ? NodeCast<IfStatementNode>(branch.elseBranch->body.front()) : nullptr;
+        return next && WrittenApart(*next);
+    }
+
     void FoldLevel(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t i = 0; i < stmts.size(); ++i) {
             Fission::CheckDecompileDeadline();
@@ -368,7 +378,7 @@ class IfExpressionFolder {
             }
             // Standalone diamond -> `<name> = <ifexpr>` (a reassignment expressed as an if-expression); arms that call
             // stay statements, as a chain assigning an existing local reads; a duplicated arm collapsing into and/or was one expression
-            if (held || (NodeCast<IfExpressionNode>(value) && Calls(value)))
+            if (held || (NodeCast<IfExpressionNode>(value) && Calls(value)) || WrittenApart(*ifStmt))
                 continue;
             stmts[i] = StandingFor(ifStmt, Fission::MakeShared<AssignmentStatementNode>(choice->target, value));
         }

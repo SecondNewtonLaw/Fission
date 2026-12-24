@@ -281,6 +281,23 @@ uint32_t BytecodeLifter::ReadAuxWord(const DeserializedFunction *function, size_
     return function->instructions[instructionIndex + 1].instruction;
 }
 
+// Where a jump to a return is still a jump, the compiler copied no return to an arm's end: each one is written there.
+static void MarkWrittenReturns(const DeserializedFunction *function, std::vector<LiftedInstruction> &code) {
+    const auto returnsNothing = [](const LiftedInstruction &instruction) {
+        return instruction.operation == LiftedOperation::RETURN && instruction.operands.size() == 2 && instruction.operands[1].value.imm.n == 1;
+    };
+    if (!function->lineinfo.empty() || std::ranges::none_of(code, [&](const LiftedInstruction &jump) {
+            return jump.operation == LiftedOperation::JUMP && code[jump.instructionIndex + jump.operands[0].value.imm.n].operation == LiftedOperation::RETURN;
+        }))
+        return;
+    for (auto &instruction : code)
+        if (returnsNothing(instruction)) {
+            instruction.operands.resize(3);
+            instruction.operands[2].type = LiftedOperandType::ImmediateBool;
+            instruction.operands[2].value.imm.b = &instruction == &code.back();
+        }
+}
+
 LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFunction *function, bool bIsMain) {
     DEBUG_ASSERT(function != nullptr);
     LiftedFunction liftedFunction{};
@@ -847,11 +864,13 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             instr.operands[0].value.reg = instruction.GetABCOperand(LuauInstruction::LuauOperand::A);
             instr.operands[1].type = LiftedOperandType::ImmediateInteger;
             instr.operands[1].value.imm.n = instruction.GetABCOperand(LuauInstruction::LuauOperand::B);
-            // a jump to the function's end becomes a copy of its return, on the line of what runs before it; a written one has its own
+            // a jump to the function's end becomes a copy of its return, on the line of what runs before it; a written one has its own. The
+            // end itself is the last instruction
             if (const auto line = function->LineAt(static_cast<int32_t>(currentIndex)); line && instr.operands[1].value.imm.n == 1) {
                 instr.operands.resize(3);
                 instr.operands[2].type = LiftedOperandType::ImmediateBool;
-                instr.operands[2].value.imm.b = line == function->LineAt(static_cast<int32_t>(currentIndex) - 1);
+                instr.operands[2].value.imm.b =
+                    currentIndex + 1 == function->instructions.size() || line == function->LineAt(static_cast<int32_t>(currentIndex) - 1);
             }
             break;
         }
@@ -1800,6 +1819,7 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
         liftedFunction.instructions.at(currentIndex).instructionIndex = (int32_t)currentIndex;
     }
 
+    MarkWrittenReturns(function, liftedFunction.instructions);
     DemoteFrozenReferenceCaptures(function, liftedFunction);
     return liftedFunction;
 }

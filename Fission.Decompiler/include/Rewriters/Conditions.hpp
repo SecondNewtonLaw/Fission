@@ -50,19 +50,26 @@ inline bool IsTrueWhenTruthy(const std::shared_ptr<Expression> &expression) {
     return IsBoolean(expression);
 }
 
+// `made` tests what `test` did, on the same lines
+inline std::shared_ptr<Expression> OnLinesOf(const std::shared_ptr<Expression> &test, const std::shared_ptr<Expression> &made) {
+    if (made->linesBehind < 0)
+        made->linesBehind = test->linesBehind;
+    return made;
+}
+
 // The value of `not expression`.
 inline std::shared_ptr<Expression> Negated(const std::shared_ptr<Expression> &expression) {
     if (const auto operand = NotOperand(expression); operand && IsBoolean(operand))
-        return operand;
+        return OnLinesOf(expression, operand);
     if (const auto *compare = NodeAs<BinaryExpressionNode>(expression); compare && (compare->op == "==" || compare->op == "~="))
-        return MakeShared<BinaryExpressionNode>(compare->op == "==" ? "~=" : "==", compare->left, compare->right);
-    return MakeShared<UnaryExpressionNode>("not ", expression);
+        return OnLinesOf(expression, MakeShared<BinaryExpressionNode>(compare->op == "==" ? "~=" : "==", compare->left, compare->right));
+    return OnLinesOf(expression, MakeShared<UnaryExpressionNode>("not ", expression));
 }
 
 // As Negated, for a place that only tests the value.
 inline std::shared_ptr<Expression> Inverted(const std::shared_ptr<Expression> &condition) {
     const auto operand = NotOperand(condition);
-    return operand ? operand : Negated(condition);
+    return operand ? OnLinesOf(condition, operand) : Negated(condition);
 }
 
 inline bool IsOrder(const std::string &op) { return op == "<" || op == "<=" || op == ">" || op == ">="; }
@@ -99,11 +106,7 @@ inline std::shared_ptr<Expression> NegatedGroup(const std::shared_ptr<Expression
 inline std::shared_ptr<Expression> NegatedTerm(const std::shared_ptr<Expression> &term) {
     if (AsLogical(term, "and") || AsLogical(term, "or"))
         return NegatedGroup(term);
-    if (const auto operand = NotOperand(term))
-        return operand;
-    if (const auto *compare = NodeAs<BinaryExpressionNode>(term); compare && (compare->op == "==" || compare->op == "~="))
-        return MakeShared<BinaryExpressionNode>(compare->op == "==" ? "~=" : "==", compare->left, compare->right);
-    return MakeShared<UnaryExpressionNode>("not ", term);
+    return Inverted(term);
 }
 
 // `not (t1 and t2 ...)` as `not t1 or not t2 ...`, and `not (t1 or t2 ...)` as `not t1 and not t2 ...`.

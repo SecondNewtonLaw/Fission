@@ -142,7 +142,7 @@ TEST_CASE("Roundtrip: if statement", "[Decompiler][Roundtrip]") {
     CHECK(ContainsRegex(out, std::regex(R"((local|const)\s+x\s*=\s*math\.random\(\)\s+if\s+x\s*>\s*0\.5\s+then\s+return\s+1\s+end\s+return\s+0)")));
 }
 
-TEST_CASE("Roundtrip: nested guards closing with returns read as one guard", "[Decompiler][Roundtrip]") {
+TEST_CASE("Roundtrip: ifs nested line by line ahead of a return stay nested", "[Decompiler][Roundtrip]") {
     const auto out = DecompileOrFail(R"(
         local function can(state, chest)
             if state.alive then
@@ -158,7 +158,7 @@ TEST_CASE("Roundtrip: nested guards closing with returns read as one guard", "[D
     )");
 
     INFO("decompile:\n" << out);
-    CHECK(ContainsRegex(out, std::regex(R"(then\s+return\s+true\s+end\s+return\s+false)")));
+    CHECK(ContainsRegex(out, std::regex(R"(alive then\s+if not \w+\.locked then\s+if not \w+\.inCombat then\s+return true\s+end\s+end\s+end\s+return false)")));
     CHECK(out.find("else") == std::string::npos);
 }
 

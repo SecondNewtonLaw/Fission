@@ -5682,7 +5682,7 @@ return V
     CHECK(output.find("__add = function") == std::string::npos);
 }
 
-TEST_CASE("A run of free skip guards before a loop's last statement wraps the rest", "[Decompiler][CheckPending][Loops]") {
+TEST_CASE("Skip guards on lines of their own stay guards; without lines the rest is wrapped", "[Decompiler][CheckPending][Loops]") {
     const auto source = R"LUA(local function process(items)
     local count = 0
     for index = 1, #items do
@@ -5700,11 +5700,13 @@ end
 print(process({ { skip = true }, {}, {} }))
 )LUA";
     const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
-    CheckTraceWith(source, 1, 1, flags);
-    const auto output = DecompileWith(source, 1, 1, flags);
+    const int debug = GENERATE(0, 1);
+    CheckTraceWith(source, 1, debug, flags);
+    const auto output = DecompileWith(source, 1, debug, flags);
     INFO(output);
-    CHECK(output.find("continue") == std::string::npos);
-    CHECK(output.find("if value2 ~= nil and not value2.skip then") != std::string::npos);
+    CHECK(lifting_semantics_test::CountOccurrences(output, "continue") == (debug == 1 ? 2 : 0));
+    CHECK(std::regex_search(output, std::regex(debug == 1 ? R"(if \w+ == nil then\s+continue\s+end\s+if \w+\.skip then\s+continue\s+end)"
+                                                         : R"(if \w+ ~= nil and not \w+\.skip then)")));
 }
 
 TEST_CASE("An inlined iterator factory a for loop reads three values from is its call", "[Decompiler][CheckPending][Inline]") {
@@ -7467,7 +7469,7 @@ print(all(true, true), all(true, false), all(false, true), veto(true, false), ve
     const int optimization = GENERATE(0, 1);
     const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
     INFO(output);
-    CHECK(std::regex_search(output, std::regex(R"(if test\("a", \w+\) then\s+if test\("b", \w+\) then\s+return true, 1\s+else\s+return false, "denied"\s+end\s+else\s+return false, "denied"\s+end)")));
+    CHECK(std::regex_search(output, std::regex(R"(if test\("a", \w+\) then\s+if test\("b", \w+\) then\s+return true, 1\s+end\s+return false, "denied"\s+end\s+return false, "denied")")));
     CHECK(std::regex_search(output, std::regex(R"(if test\("a", \w+\) and test\("b", \w+\) then)")));
     CHECK(std::regex_search(output, std::regex(R"(if test\("b", \w+\) or not test\("a", \w+\) then)")));
     CHECK(lifting_semantics_test::CountOccurrences(output, "return \"skip\"") == 3);

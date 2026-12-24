@@ -558,15 +558,20 @@ bool ASTLifter::ReadOnLaterLine(const SSARef &value, const LiftedInstruction &re
         return false;
     int32_t last = -1;
     if (made->operation == LiftedOperation::PHI) {
-        std::vector<const LiftedInstruction *> joins{made};
-        for (size_t k = 0; k < joins.size() && k < 32; ++k)
-            for (const auto &input : joins[k]->operands | std::views::drop(1))
-                if (const auto *arm = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr; !arm)
-                    continue;
-                else if (arm->operation != LiftedOperation::PHI)
-                    last = (std::max)(last, arm->instructionIndex);
-                else if (!std::ranges::contains(joins, arm))
-                    joins.push_back(arm);
+        const auto [known, fresh] = m_lastMerged.try_emplace(made, -1);
+        if (fresh) {
+            constexpr size_t kMostJoins = 32;
+            std::vector<const LiftedInstruction *> joins{made};
+            for (size_t k = 0; k < joins.size(); ++k)
+                for (const auto &input : joins[k]->operands | std::views::drop(1))
+                    if (const auto *arm = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr; !arm)
+                        continue;
+                    else if (arm->operation != LiftedOperation::PHI)
+                        known->second = (std::max)(known->second, arm->instructionIndex);
+                    else if (joins.size() < kMostJoins && !std::ranges::contains(joins, arm))
+                        joins.push_back(arm);
+        }
+        last = known->second;
     } else {
         last = made->operation == LiftedOperation::NAMECALL ? made->instructionIndex + 2 : made->instructionIndex;
         if (const auto users = BuildsTable(*made) ? m_currentFunction->users.find(value) : m_currentFunction->users.end();

@@ -764,6 +764,12 @@ struct ASTLifterFunctionState {
     std::unordered_map<SSARef, SSARef> m_variableParent;
     // merges whose value something other than another dead merge reads
     boost::unordered_flat_set<const LiftedInstruction *> m_livePhis;
+    // per merge, its last input
+    boost::unordered_flat_map<const LiftedInstruction *, int32_t> m_lastMerged;
+    boost::unordered_flat_map<SSARef, bool, std::hash<SSARef>> m_frameValues;
+    const AnalyzedFunction *m_frameValuesOf = nullptr;
+    // per register, where a recorded local holds it
+    std::array<std::vector<std::pair<int32_t, int32_t>>, 256> m_debugLocalRanges;
     // values a correlated read reaches outside their definition's dominance: each is a variable of its own
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_splitBindings;
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_pinnedBindings;
@@ -819,6 +825,9 @@ class ASTLifter : private ASTLifterFunctionState {
     // child protos no closure instruction creates: the compiler kept a function defined in dead code
     void FlushChildLifts(AnalyzedFunction &target);
     std::shared_ptr<Expression> LiftCondition(const LiftedInstruction *inst);
+    std::shared_ptr<Expression> LiftTest(const LiftedInstruction *inst);
+    int32_t LinesBehind(int32_t last) const;
+    void StampArm(const std::shared_ptr<BlockStatementNode> &arm, uint32_t armId, uint32_t nextId) const;
     void SetDebugNotes(FissionDebugNotes *debugNotes) { m_debugNotes = debugNotes; }
     void SetInlineSources(std::shared_ptr<const InlineSourceMap> sources);
     // off once the graph was rewritten: a store whose reader was folded away is no source `local`
@@ -1129,10 +1138,6 @@ class ASTLifter : private ASTLifterFunctionState {
     bool FillsLoopSlot(SSARef value);
     bool TestsClosureCall(const LiftedInstruction &call, const LiftedInstruction &test) const;
     bool ComputedAbove(const LiftedInstruction &reader, int32_t reg);
-    boost::unordered_flat_map<SSARef, bool, std::hash<SSARef>> m_frameValues;
-    const AnalyzedFunction *m_frameValuesOf = nullptr;
-    // per register, where a recorded local holds it
-    std::array<std::vector<std::pair<int32_t, int32_t>>, 256> m_debugLocalRanges;
     bool DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const;
     // a CLOSEUPVALS that only precedes a return out of a loop ends no cell for the paths that continue
     bool ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) const;

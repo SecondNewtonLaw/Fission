@@ -292,6 +292,22 @@ class ScopeAwareRenamer {
         return s.size() > 8 && s.starts_with("captured") && std::isdigit(static_cast<unsigned char>(s[8]));
     }
 
+    // a captured local no pass named is spelled like the other locals of its function: `captured1_3_17` is `v1_17`, `v1` in the main chunk
+    static void SpellPlaceholdersAsRegisters(Fission::ScopeMap &map) {
+        for (uint32_t binding = 0; binding < map.Bindings().size(); ++binding) {
+            const auto &variable = map.Bindings()[binding];
+            if (!IsCapturedPlaceholder(variable.name))
+                continue;
+            const auto number = variable.name.find('_'), owner = variable.name.rfind('_');
+            std::string base = "v" + variable.name.substr(8, number == std::string::npos ? number : number - 8);
+            if (variable.function != 0 && owner != number)
+                base += variable.name.substr(owner);
+            std::string name = base;
+            for (int next = 2; !map.Rename(binding, name) && next <= kNumberedNames; ++next)
+                name = base + "_" + std::to_string(next);
+        }
+    }
+
     // a name spelled from registers alone (`v12`, `v7_2`, `v7_2_1`)
     static bool IsRegisterName(const std::string &name) {
         if (name.size() < 2 || name[0] != 'v' || !std::isdigit(static_cast<unsigned char>(name[1])))

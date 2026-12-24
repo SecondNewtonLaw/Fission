@@ -1863,8 +1863,6 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Conditions feed the loop and branch shape decisions below, so normalize them first.
     timeRewriter("Condition Folder", [&] { ConditionFolder{}.Run(liftedAST.statements); });
     // unoptimized code keeps its jumps
-    if (inlineSources->constantOperands)
-        timeRewriter("Loop Exit Restorer", [&] { LoopExitRestorer{}.Run(liftedAST.statements); });
     timeRewriter("While-True Repeat Rewriter", [&] { WhileTrueRepeatRewriter{}.Run(liftedAST.statements); });
     // Method reconstruction must precede dead-local elimination.
     timeRewriter("Class Method Rewriter", [&] { ClassMethodRewriter{}.Run(liftedAST.statements); });
@@ -2026,6 +2024,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     if (deepArms)
         timeRewriter("Known Loop Cleaner 4", [&] { KnownLoopCleaner{}.Run(liftedAST.statements); });
     timeRewriter("If-Expression To Logical 2", [&] { if (allowLoopFolding) IfExpressionToLogical{}.Run(liftedAST.statements, true); });
+    timeRewriter("Branch Shaper", [&] { BranchShaper{}.Run(liftedAST.statements); });
     timeRewriter("Conjunction Speller", [&] { ConjunctionSpeller{}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
@@ -2080,7 +2079,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     if (inlineSources)
         InlineRegionMarker{inlineSources}.NoteRecovered(liftedAST.statements);
 
-    const Fission::ScopeMap names{liftedAST.statements};
+    Fission::ScopeMap names{liftedAST.statements};
+    ScopeAwareRenamer::SpellPlaceholdersAsRegisters(names);
     SingleResultCalls{names}.Run(liftedAST.statements);
     LocalLimiter{names}.Run(liftedAST.statements);
     RootNode root{liftedAST.statements};

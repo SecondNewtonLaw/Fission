@@ -1645,6 +1645,116 @@ static bool DropJumpTrampolines(AnalyzedFunction &func) {
     return edit.Holds();
 }
 
+// From O1 up, the jump that ends an arm becomes a copy of the return it led to, and keeps the line of the code before it: a return that
+// was written there has a line of its own. Puts the jump back.
+static bool RestoreReturnJumps(AnalyzedFunction &func) {
+    auto &code = func.lpLiftedFunction->instructions;
+    const auto &source = *func.lpLiftedFunction->lpDeserialized;
+    const auto size = static_cast<int32_t>(code.size());
+    const auto lineOf = [&](int32_t at) { return source.LineAt(at).value_or(-1); };
+    const auto targetOf = [&](int32_t at) {
+        const auto operand = ControlFlowAnalyzer::JumpOperand(code[at].operation);
+        return operand && code[at].operands.size() > operand->first ? at + static_cast<int32_t>(code[at].operands[operand->first].value.imm.n) + operand->second
+                                                                    : at;
+    };
+    const auto same = [](const LiftedInstruction &a, const LiftedInstruction &b) {
+        return a.operands.size() == b.operands.size() &&
+               std::equal(a.operands.begin(), a.operands.end(), b.operands.begin(), [](const LiftedOperand &x, const LiftedOperand &y) {
+                   return x.Matches(y);
+               });
+    };
+    constexpr int32_t kLongestArm = 4096;
+    // the last test that passes over all code up to each place
+    std::vector<int32_t> testPast(static_cast<size_t>(size) + 1, -1);
+    for (int32_t at = 0; at < size; ++at)
+        if (const int32_t target = targetOf(at); target > at && target <= size && code[at].operation != LiftedOperation::JUMP &&
+                                                 !Fission::LoopForest::Prepares(code[at].operation) && !Fission::LoopForest::EndsPass(code[at].operation))
+            testPast[target] = at;
+    // whether `reg` holds a local where the test at `test` runs: a temporary is read on the line that makes it
+    const auto holdsLocal = [&](int32_t reg, int32_t test) {
+        for (int32_t at = test - 1; at >= 0 && test - at < kLongestArm; --at) {
+            if (!Fission::RegistersChanged(code[at]).test(reg))
+                continue;
+            if (code[at].operation == LiftedOperation::CALL || code[at].operation == LiftedOperation::CALLFB) {
+                const int64_t results = code[at].operands[2].value.imm.n - 1;
+                if (results >= 0 && reg >= code[at].operands[0].value.reg + results)
+                    return false;
+            }
+            for (int32_t reader = at + 1; reader <= test && lineOf(reader) == lineOf(at); ++reader)
+                if (Fission::RegistersRead(code[reader]).test(reg))
+                    return false;
+            return true;
+        }
+        return reg < source.numparams;
+    };
+    const auto endsArm = [&](int32_t at) {
+        if (at == 0 || lineOf(at) < 0 || lineOf(at) != lineOf(at - 1) || testPast[at + 1] < 0 || code[at].operands.size() < 2)
+            return false;
+        int32_t work = at - 1;
+        while (work > testPast[at + 1] && code[work].operation == LiftedOperation::NOP)
+            --work;
+        if (work <= testPast[at + 1])
+            return false;
+        const int64_t values = code[at].operands[1].value.imm.n - 1;
+        return (values == 0 && lineOf(testPast[at + 1]) != lineOf(at)) || (values == 1 && holdsLocal(code[at].operands[0].value.reg, testPast[at + 1]));
+    };
+    // unfolded, a `break` still jumps
+    const bool keepsJumps = std::ranges::any_of(std::views::iota(0, size), [&](int32_t at) {
+        const int32_t to = targetOf(at);
+        return code[at].operation == LiftedOperation::JUMP && to > at && to < size && code[to].operation == LiftedOperation::RETURN;
+    });
+    ProvenEdit edit(func);
+    const auto jumpTo = [&](int32_t at, int32_t to) {
+        edit.Begin();
+        LiftedOperand offset{};
+        offset.type = LiftedOperandType::ImmediateInteger;
+        code[at].operation = LiftedOperation::JUMP;
+        code[at].operands = {offset};
+        Fission::PointJumpAt(code[at], at, to);
+    };
+    for (int32_t at = 0; at < size; ++at) {
+        if (code[at].operation != LiftedOperation::RETURN || !endsArm(at))
+            continue;
+        int32_t reach = at + 1;
+        for (int32_t to = at + 1; to < size && to - at < kLongestArm; ++to) {
+            if (code[to].operation == LiftedOperation::RETURN && reach <= to && lineOf(to) > lineOf(to - 1) && same(code[at], code[to])) {
+                jumpTo(at, to);
+                break;
+            }
+            const int32_t target = targetOf(to);
+            if (target <= at && target != to)
+                break;
+            reach = (std::max)(reach, target);
+        }
+    }
+    // A `break` whose loop is followed by a return is such a jump too. In the loop, a return of the same local is one where the loop sets
+    // or uses the local; one of a value it never names is as likely written there.
+    for (int32_t latch = 0; latch < size && !keepsJumps; ++latch) {
+        const int32_t header = targetOf(latch);
+        int32_t exit = latch + 1;
+        while (exit < size && code[exit].operation == LiftedOperation::NOP)
+            ++exit;
+        if (header >= latch || exit >= size || code[exit].operation != LiftedOperation::RETURN || code[exit].operands[1].value.imm.n != 2)
+            continue;
+        const int32_t reg = code[exit].operands[0].value.reg;
+        std::vector<int32_t> returns;
+        bool named = false;
+        for (int32_t at = header; at < latch; ++at)
+            if (code[at].operation == LiftedOperation::RETURN && same(code[at], code[exit]))
+                returns.push_back(at);
+            else
+                named = named || Fission::RegistersChanged(code[at]).test(reg) || Fission::RegistersRead(code[at]).test(reg);
+        // an inner loop's `break` stays in this one
+        for (int32_t inner = header + 1; inner < latch && named && !returns.empty(); ++inner)
+            if (const int32_t start = targetOf(inner); start < inner && start >= header)
+                std::erase_if(returns, [&](int32_t at) { return at >= start && at < inner; });
+        if (named)
+            for (const int32_t at : returns)
+                jumpTo(at, exit);
+    }
+    return edit.Holds();
+}
+
 // A test that cannot run a metamethod, choosing between two copies of the same straight-line code that
 // meet again, decides nothing: run the fallthrough copy.
 static bool FoldTwinArms(AnalyzedFunction &func) {
@@ -2397,7 +2507,8 @@ static bool SplitOpenReads(AnalyzedFunction &func);
 
 void ControlFlowAnalyzer::DetermineBasicBlocksInternalAdvanced(AnalyzedFunction &func) {
     SetDebugFunction(func.lpLiftedFunction);
-    if (const bool trampolines = DropJumpTrampolines(func); DropNopSkips(*func.lpLiftedFunction) || trampolines)
+    const bool restored = RestoreReturnJumps(func);
+    if (const bool trampolines = DropJumpTrampolines(func); DropNopSkips(*func.lpLiftedFunction) || trampolines || restored)
         func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
     this->LinkBasicBlocks(func.basicBlocks);
     const auto passes = [&] {

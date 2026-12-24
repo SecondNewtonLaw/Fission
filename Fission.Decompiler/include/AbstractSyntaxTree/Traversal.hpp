@@ -5,6 +5,8 @@
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -272,3 +274,44 @@ inline bool IsLoopStatement(const Statement *statement) {
                          statement->nodeKind == ASTNodeKind::ForNumeric || statement->nodeKind == ASTNodeKind::ForGeneral);
 }
 inline bool IsLoopStatement(const std::shared_ptr<Statement> &statement) { return IsLoopStatement(statement.get()); }
+
+// how many lines after the last code of `body` only close blocks in it; -1 when unknown
+inline int32_t ClosingLines(const std::vector<std::shared_ptr<Statement>> &body) {
+    if (body.empty())
+        return -1;
+    const auto &last = body.back();
+    const auto within = [](const std::shared_ptr<BlockStatementNode> &block) {
+        const int32_t lines = block ? ClosingLines(block->body) : -1;
+        return lines < 0 ? -1 : lines + 1;
+    };
+    switch (last->nodeKind) {
+    case ASTNodeKind::IfStatement: {
+        const auto *branch = static_cast<const IfStatementNode *>(last.get());
+        return within(branch->elseBranch && !branch->elseBranch->body.empty() ? branch->elseBranch : branch->thenBranch);
+    }
+    case ASTNodeKind::WhileStatement:
+        return within(static_cast<const WhileStatementNode *>(last.get())->body);
+    case ASTNodeKind::ForNumeric:
+        return within(static_cast<const ForNumericNode *>(last.get())->lpLoopBody);
+    case ASTNodeKind::ForGeneral:
+        return within(static_cast<const ForGeneralNode *>(last.get())->body);
+    case ASTNodeKind::FunctionDeclarationNode:
+        return -1;
+    case ASTNodeKind::ReturnExpression: {
+        const auto &values = static_cast<const ReturnStatementNode *>(last.get())->returnValues;
+        return std::ranges::any_of(
+                   values, [](const auto &value) { return AsLiteral<TableLiteralNode>(value) || value->nodeKind == ASTNodeKind::FunctionExpression; }
+               )
+                   ? -1
+                   : 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+// lines from the last line of `arm`, the ends of its own blocks counted in, to the code behind it; -1 when unknown
+inline int32_t LinesBehindArm(const BlockStatementNode &arm) {
+    const int32_t closing = arm.linesBehind < 0 ? -1 : ClosingLines(arm.body);
+    return closing < 0 ? -1 : arm.linesBehind - closing;
+}

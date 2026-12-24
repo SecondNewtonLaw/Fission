@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/generators/catch_generators_range.hpp>
@@ -1778,4 +1779,126 @@ TEST_CASE("Negated comparisons beside other terms of a test or a value keep thei
     CHECK(std::regex_search(code, std::regex(R"(if not \w+ or not \w+ then\n)")));
     CHECK(std::regex_search(code, std::regex(R"(= not \(\w+ and \w+ < \w+\)\n)")));
     CheckSameTrace(source, code, 1, debug);
+}
+
+// The words that shape the control flow, in order.
+static std::string Skeleton(const std::string &code) {
+    static const std::regex words(R"(\b(if|elseif|else|end|for|while|repeat|until|break|continue|return|function)\b)");
+    std::string skeleton;
+    for (std::sregex_iterator at(code.begin(), code.end(), words), none; at != none; ++at)
+        skeleton += at->str() + ' ';
+    return skeleton;
+}
+
+TEST_CASE("With lines, branches come back the way they were written", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string body = GENERATE(as<std::string>{},
+        // nested tests, and one test over several lines
+        "if x.a then\nif x.b then\nf(1)\nend\nend\nf(2)\n", "if\nx.a\nand x.b\nthen\nf(1)\nend\nf(2)\n", "if x.a\nand x.b then\nf(1)\nend\nf(2)\n",
+        // skip guards on lines of their own, and on one
+        "for _, v in x.list do\nif v.a then\ncontinue\nend\nif not v.b then\ncontinue\nend\nf(v.k)\nend\n",
+        "for _, v in x.list do\nif v.a or v.b\nor v.c then\ncontinue\nend\nf(v.k)\nf(1)\nend\n",
+        "for _, v in x.list do\nif v.a then\nf(v.k)\ncontinue\nend\nlocal n = f(v.k)\nif not n then\ncontinue\nend\nf(n)\nend\n",
+        "for _, v in x.list do\nif v.a then\nf(v.k)\nelse\nlocal n = f(v.k)\nif n then\nf(n)\nend\nend\nend\n",
+        // a chain and separate guards, with arms that leave
+        "if x.a then\nreturn f(1)\nend\nif x.b then\nreturn f(2)\nend\nreturn f(3)\n", "if x.a then\nreturn f(1)\nelseif x.b then\nreturn f(2)\nend\nreturn f(3)\n",
+        "if x.a then return f(1) end\nif x.b then return f(2) end\nreturn f(3)\n",
+        "if x.a then\nif f(x.k) then\nreturn 1\nend\nreturn 2\nelseif x.b then\nreturn 3\nend\nif x.c then\nf(2)\nend\nreturn 4\n",
+        // a return that is written, and none where an arm only runs on to the end
+        "if x.a then\nf(1)\nelse\nif x.b then\nf(2)\nreturn\nend\nf(3)\nend\n", "if x.a then\nf(1)\nelseif x.b then\nf(2)\nelse\nf(3)\nend\n",
+        "if x.a then\nif x.b and x.c then\nf(1)\nreturn\nend\nf(2)\nelse\nf(3)\nend\n", "if x.a then\nif x.b then\nf(1)\nelse\nf(2)\nend\nelse\nf(3)\nend\n",
+        "local r\nif x.a then\nr = f(1)\nelseif x.b then\nr = f(2)\nend\nreturn r\n",
+        // a break to a return of what the loop found, and a return of something else
+        "local r = 0\nfor _, v in x.list do\nif v.a then\nr = v.k\nbreak\nend\nf(v.k)\nend\nreturn r\n", "for _, v in x.list do\nif v.a then\nreturn v.k\nend\nf(v.k)\nend\nreturn x.k\n",
+        // the arm that comes first stays first, whatever its test negates
+        "if f(x.k) and not (x.a and x.b) and x.c then\nf(1)\nelse\nf(2)\nend\nreturn x.k\n",
+        // two arms that do the same are the author's
+        "if x.a then\nf(1)\nelse\nf(1)\nend\nreturn x.k\n"
+    );
+    const std::string source = "local function run(x, f)\n" + body +
+                               "end\nfor bits = 0, 7 do\nlocal function make(b, k, list) return { a = b % 2 == 1 or nil, b = b // 2 % 2 == 1, c = b // 4 == 1, k = k, list = list } end\n"
+                               "print(run(make(bits, 9, { make(bits, 1), make(7 - bits, 2), make(bits // 2, 3) }), function(v) print(v) return v ~= 2 and v end))\nend\n";
+    const auto code = Output(source, 1, 1);
+    INFO(source << "\n" << code);
+    CHECK(Skeleton(code) == Skeleton(source));
+    for (const auto &[optimization, debug] : {std::pair{0, 0}, {0, 1}, {1, 0}, {1, 1}, {2, 1}})
+        CheckSameTrace(source, Output(source, optimization, debug), optimization, debug);
+}
+
+TEST_CASE("An early return in an arm leaves the join of a closing if where it is", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string test = GENERATE(as<std::string>{}, "x.b", "x.b and x.c", "x.b or x.c", "x.b and x.k == 9 and not x.c");
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{0, 1}, std::pair{1, 1}, std::pair{2, 1});
+    const std::string source = "local function run(x)\nif x.a then\nif " + test + " then\nprint(1)\nreturn\nend\nprint(2)\nelse\nprint(3)\nend\nend\n"
+                               "for bits = 0, 7 do\nrun({ a = bits % 2 == 1, b = bits // 2 % 2 == 1, c = bits // 4 == 1, k = 9 })\nend\n";
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CHECK(Skeleton(code) == Skeleton(source));
+    CheckSameTrace(source, code, optimization, debug);
+}
+
+TEST_CASE("Without lines, two functions written alike are not one calling the other", "[Decompiler][Behaviour][Inline]") {
+    fuzz::EnableLuauFlags();
+    const std::string twins = "local function a(x, f)\nif x then\nf(1)\nend\nf(2)\nend\nlocal function b(x, f)\nif x then\nf(1)\nend\nf(2)\nend\n";
+    const int optimization = GENERATE(1, 2);
+    const auto code = Output(twins + "return { a, b }\n", optimization, 0);
+    INFO(code);
+    CHECK(CountOf(code, "(1)") == 2);
+    CHECK(CountOf(code, "(2)") == 2);
+}
+
+TEST_CASE("Without lines, a call given constants or giving one back is rebuilt", "[Decompiler][Behaviour][Inline]") {
+    fuzz::EnableLuauFlags();
+    const auto [source, calls, body] = GENERATE(
+        // a constant argument that ends up in a builtin's own operand
+        std::tuple{"local t = {}\nlocal function f(k)\ntable.insert(t, k)\nreturn #t\nend\nprint(f(\"b\"))\nreturn f\n", 1, "table.insert("},
+        std::tuple{"local t = {}\nlocal function f(k)\nprint(math.max(#t, k))\nprint(#t)\nend\nf(3)\nf(4)\nreturn f\n", 2, "math.max("},
+        std::tuple{"local t = {}\nlocal function f(k)\ntable.insert(t, k)\nnote(t)\nreturn false\nend\n"
+                   "return function(a)\nlocal b = if a then g(a) else f(\"b\")\nlocal c = if t.a then g(b) else f(\"c\")\nreturn b, c\nend, f\n", 2, "table.insert("},
+        // a helper that is set again is no constant: what stands in its place is the caller's own
+        std::tuple{"local t = {}\nlocal f = function(k)\nnote(t, k)\nprint(k, #t)\nend\nif mode then\nf = other\nend\nnote(t, 1)\nprint(1, #t)\nreturn f\n", 0,
+                   "note("}
+    );
+    const auto code = Output(source, 2, 0);
+    INFO(code);
+    CHECK(CountOf(code, body) == (calls ? 1 : 2));
+    CHECK(CountOf(code, "anon_") == (calls ? calls + 2 : 0));
+}
+
+TEST_CASE("A captured local without a name reads like the other locals", "[Decompiler][Behaviour]") {
+    fuzz::EnableLuauFlags();
+    const auto code = Output("local a = f(g(1), 2)\nf(function() return a end, a)\nreturn function(x)\nlocal b = f(x, 1)\nf(function() return b end)\nreturn b\nend\n", 1, 0);
+    INFO(code);
+    CHECK(code.find("captured") == std::string::npos);
+    CHECK(CountOf(code, "return v") == 3);
+}
+
+TEST_CASE("Without lines, many helpers of one shape are told apart quickly", "[Decompiler][Behaviour][Inline][Performance]") {
+    fuzz::EnableLuauFlags();
+    const auto [ahead, fresh] = GENERATE(std::pair{true, false}, std::pair{false, false}, std::pair{false, true});
+    std::string source;
+    constexpr int kHelpers = 120, kSteps = 18;
+    if (ahead)
+        for (int each = 0; each < kHelpers; ++each)
+            source += std::format("local h{}\n", each);
+    for (int each = 0; each < kHelpers; ++each) {
+        source += std::format("{} h{}(x, depth)\nif depth <= 0 then\nreturn x\nend\n", ahead ? "function" : "local function", each);
+        std::string last = "x";
+        for (int step = 0; step < kSteps; ++step) {
+            const std::string next = fresh ? std::format("y{}", step) : "x";
+            source += std::format("{}{} = ({} * {} + {}) % 65521\n", fresh ? "local " : "", next, last, (each * 7 + step * 5) % 7 + 3, (each * 31 + step * 17) % 990 + 10);
+            last = next;
+        }
+        if (each > 0)
+            source += std::format("return h{}({}, depth - 1)\nend\n", each * 13 % each, last);
+        else
+            source += std::format("return {}\nend\n", last);
+    }
+    source += std::format("print(h{}(7, 3))\n", kHelpers - 1);
+    Decompiler decompiler{};
+    decompiler.SetDecompileBudget(std::chrono::seconds(12));
+    const auto result = decompiler.DecompileTestCode(
+        source, DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops, Luau::CompileOptions{1, 0}
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
 }

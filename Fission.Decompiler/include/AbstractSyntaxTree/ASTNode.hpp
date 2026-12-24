@@ -188,6 +188,8 @@ class Statement : public ASTNode {
     int32_t inlineSource = -2;
     // source line of originPc, or -1
     int32_t sourceLine = -1;
+    // for the test of a branch and the first arm of an `if`: lines from the last line of its code to the code compiled right behind it, or -1
+    int32_t linesBehind = -1;
 };
 class Expression : public Statement {
   public:
@@ -232,6 +234,8 @@ class BlockStatementNode : public Statement {
     bool bEmitAsDoBlock = false;
     // the body of a function whose bytecode creates no closure
     bool bHoldsNoFunction = false;
+    // the arm of an `if` ends in a jump with a line of its own, as `continue` has
+    bool bWroteJump = false;
     BlockStatementNode() { this->nodeKind = ASTNodeKind::BlockStatement; }
     void Accept(Visitor *visitor) override { visitor->Visit(this); }
 };
@@ -721,8 +725,12 @@ class ReturnStatementNode : public Statement {
     int32_t valueRegister = -1;
     // the value is a local copied into a temporary first, as only the arm of a choice is: `return x` leaves from x's own register
     bool copiesLocal = false;
+    // it stands on a line of its own, where no jump the compiler turned into a return does
+    bool ownLine = false;
     // whether the arm it closes ran on to the end of the function, no `return` being written there; none where nothing tells
     std::optional<bool> reachesEnd;
+    // the instruction that ends the function, which every path running on shares
+    bool isEnd = false;
     ReturnStatementNode(std::vector<std::shared_ptr<Expression>> values) : returnValues(std::move(values)) { this->nodeKind = ASTNodeKind::ReturnExpression; }
 
     void Accept(Visitor *visitor) override { visitor->Visit(this); }

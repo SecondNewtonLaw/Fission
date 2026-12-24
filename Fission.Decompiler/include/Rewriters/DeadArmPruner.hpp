@@ -3377,7 +3377,7 @@ class DeadArmPruner : Fission::LiteralValues {
                 walkArm(branch->thenBranch, holds);
                 walkArm(branch->elseBranch, !holds);
                 // both arms do the same: only evaluating the test is left
-                if (branch->thenBranch && branch->elseBranch && !branch->thenBranch->body.empty() &&
+                if (m_deep && branch->thenBranch && branch->elseBranch && !branch->thenBranch->body.empty() &&
                     SameShape(branch->thenBranch->body, branch->elseBranch->body) && Render(branch->thenBranch->body) == Render(branch->elseBranch->body)) {
                     if (!Pure(branch->condition))
                         kept.push_back(residueOf(branch->condition));
