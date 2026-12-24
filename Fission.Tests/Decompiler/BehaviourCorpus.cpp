@@ -1959,6 +1959,27 @@ TEST_CASE("What the caller does with an inlined call's value is no part of the c
     CheckSameTrace(source, code, 2, debug);
 }
 
+TEST_CASE("An argument folded into a power is worked back from it", "[Decompiler][Behaviour][InlineCalls]") {
+    fuzz::EnableLuauFlags();
+    const auto [body, call] = GENERATE(table<std::string, std::string>({
+        {"local m = 10 ^ (d or 1)\nreturn math.floor(n * m + 0.5) / m", "round(k, 2)"},
+        {"local m = 10 ^ d\nreturn math.floor(n * m + 0.5) / m", "round(k, 3)"},
+        {"local m = 10\nm = m ^ -d\nreturn math.floor(n / m) * m", "round(k, 2)"},
+        {"return n * d ^ 2", "round(k, 7)"},
+        {"return n * d * 2", "round(k, 50)"},
+    }));
+    const int debug = GENERATE(1, 2);
+    const std::string source = "local function round(n, d)\n" + body + "\nend\nlocal function run(k)\nk = k / 7\nprint(" + call + ")\nreturn math.floor(k * 100 + 0.5) / 100\nend\n" +
+                               "for i = 1, 9 do\nprint(run(i))\nend\n";
+    auto code = Output(source, 2, debug);
+    INFO(source << "\n" << code);
+    const auto argument = call.substr(call.find(','));
+    CHECK(CountOf(code, argument) == 1);
+    // the same sum written out by hand is no call
+    CHECK(CountOf(code, "* 100 + 0.5) / 100") == 1);
+    CheckSameTrace(source, code, 2, debug);
+}
+
 TEST_CASE("The literals of a choice are no sign of junk", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string arms = GENERATE(as<std::string>{}, "1 or 2", "\"p\" or \"q\"", "1 or f(2)");

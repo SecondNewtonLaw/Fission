@@ -4209,7 +4209,8 @@ static void WorkBack(
     case LiftedOperation::ADD:
     case LiftedOperation::SUB:
     case LiftedOperation::MUL:
-    case LiftedOperation::DIV: {
+    case LiftedOperation::DIV:
+    case LiftedOperation::POW: {
         const auto forward = [&](double x, double y) -> std::optional<double> {
             const auto made = FoldBinary(operation, x, y);
             return made ? std::optional{std::get<double>(*made)} : std::nullopt;
@@ -4219,13 +4220,15 @@ static void WorkBack(
             const double x = operation == LiftedOperation::ADD   ? value - *right
                              : operation == LiftedOperation::SUB ? value + *right
                              : operation == LiftedOperation::MUL ? value / *right
-                                                                 : value * *right;
+                             : operation == LiftedOperation::DIV ? value * *right
+                                                                 : std::pow(value, 1 / *right);
             give(operands[1], Spelled(x, value, [&](double each) { return forward(each, *right); }));
         } else if (left) {
             const double x = operation == LiftedOperation::ADD   ? value - *left
                              : operation == LiftedOperation::SUB ? *left - value
                              : operation == LiftedOperation::MUL ? value / *left
-                                                                 : *left / value;
+                             : operation == LiftedOperation::DIV ? *left / value
+                                                                 : std::log(value) / std::log(*left);
             give(operands[2], Spelled(x, value, [&](double each) { return forward(*left, each); }));
         } else if (
             operands[1].type == LiftedOperandType::Register && operands[2].type == LiftedOperandType::Register && operands[1].value.reg == operands[2].value.reg
