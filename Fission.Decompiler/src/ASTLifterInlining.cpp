@@ -550,6 +550,34 @@ bool ASTLifter::ReadLater(int32_t written, const LiftedInstruction &reader) cons
     return !fromHelper();
 }
 
+// ReadLater, from where the value was made whole: a merge by the last of its inputs, a table by its last field
+bool ASTLifter::ReadOnLaterLine(const SSARef &value, const LiftedInstruction &reader) {
+    const auto *function = m_currentFunction->lpLiftedFunction->lpDeserialized;
+    const auto *made = m_currentFunction->GetDefinition({LiftedOperandType::Register, {value.regIndex}, value.version});
+    if (!made || !function->locvars.empty() || function->lineinfo.empty())
+        return false;
+    int32_t last = -1;
+    if (made->operation == LiftedOperation::PHI) {
+        std::vector<const LiftedInstruction *> joins{made};
+        for (size_t k = 0; k < joins.size() && k < 32; ++k)
+            for (const auto &input : joins[k]->operands | std::views::drop(1))
+                if (const auto *arm = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr; !arm)
+                    continue;
+                else if (arm->operation != LiftedOperation::PHI)
+                    last = (std::max)(last, arm->instructionIndex);
+                else if (!std::ranges::contains(joins, arm))
+                    joins.push_back(arm);
+    } else {
+        last = made->operation == LiftedOperation::NAMECALL ? made->instructionIndex + 2 : made->instructionIndex;
+        if (const auto users = BuildsTable(*made) ? m_currentFunction->users.find(value) : m_currentFunction->users.end();
+            users != m_currentFunction->users.end())
+            for (const auto *user : users->second)
+                if (IsTableStore(*user) && SameRegisterValue(StoredTable(*user), made->operands[0]) && user->instructionIndex < reader.instructionIndex)
+                    last = (std::max)(last, user->instructionIndex);
+    }
+    return last >= 0 && !MayBeInlined(&m_currentFunction->lpLiftedFunction->instructions[last]) && ReadLater(last, reader);
+}
+
 // whether a value, or one it merges into, is read the way only a local is: copied up into a call's frame, taken by an operation that
 // writes above it, or a boolean made only to be tested. A temporary is made in the slot that needs it.
 bool ASTLifter::KeptInLocal(const SSARef &value) {
@@ -589,19 +617,6 @@ bool ASTLifter::KeptInLocal(const SSARef &value) {
         }
         return plain == 0 || (plain == 1 && skips);
     };
-    const auto lastWritten = [&](const LiftedInstruction *merge) {
-        std::vector<const LiftedInstruction *> joins{merge};
-        int32_t last = -1;
-        for (size_t k = 0; k < joins.size() && k < 32; ++k)
-            for (const auto &input : joins[k]->operands | std::views::drop(1))
-                if (const auto *made = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr; !made)
-                    continue;
-                else if (made->operation != LiftedOperation::PHI)
-                    last = (std::max)(last, made->instructionIndex);
-                else if (!std::ranges::contains(joins, made))
-                    joins.push_back(made);
-        return last;
-    };
     std::vector<SSARef> merged{value};
     for (size_t k = 0; k < merged.size() && k < 32; ++k) {
         const auto readers = m_currentFunction->users.find(merged[k]);
@@ -619,10 +634,8 @@ bool ASTLifter::KeptInLocal(const SSARef &value) {
             if (at < rebuilt.size() && rebuilt[at] >= 0)
                 continue;
             const auto *joined = m_currentFunction->GetDefinition({LiftedOperandType::Register, {merged[k].regIndex}, merged[k].version});
-            if (joined && joined->operation == LiftedOperation::PHI)
-                if (const int32_t last = lastWritten(joined);
-                    last >= 0 && !MayBeInlined(&m_currentFunction->lpLiftedFunction->instructions[last]) && ReadLater(last, *reader))
-                    return true;
+            if (joined && joined->operation == LiftedOperation::PHI && ReadOnLaterLine(merged[k], *reader))
+                return true;
             if (reader->operation == LiftedOperation::JUMPIF || reader->operation == LiftedOperation::JUMPIFNOT) {
                 const auto *made = m_currentFunction->GetDefinition(operands[0]);
                 if (readers->second.size() == 1 && made && made->operation == LiftedOperation::PHI && spellsTest(made))
@@ -840,8 +853,8 @@ bool ASTLifter::IsTemporary(const SSARef &value) {
             } else if (
                 recorded ? !held(*reader)
                          : FillsFrameOf(*reader, value.regIndex) ||
-                               (readers->second.size() == 1 && (FreedByStore(*reader, value.regIndex) || FreedByRebuiltCall(*reader, value.regIndex) ||
-                                                                ComputedAbove(*reader, value.regIndex)))
+                               (readers->second.size() == 1 && ((FreedByStore(*reader, value.regIndex) && !ReadOnLaterLine(at, *reader)) ||
+                                                                FreedByRebuiltCall(*reader, value.regIndex) || ComputedAbove(*reader, value.regIndex)))
             ) {
                 filled = true;
             } else if (reader->operation != LiftedOperation::JUMPIF && reader->operation != LiftedOperation::JUMPIFNOT) {
@@ -1980,12 +1993,14 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
             return true;
         }
 
-    if (inst->operation != LiftedOperation::NEWTABLE && inst->operation != LiftedOperation::DUPTABLE && inst->operation != LiftedOperation::NEWCLOSURE &&
-        inst->operation != LiftedOperation::DUPCLOSURE && makesValue && !knownInlined(inst))
+    if (inst->operation != LiftedOperation::NEWCLOSURE && inst->operation != LiftedOperation::DUPCLOSURE && makesValue && !knownInlined(inst))
         if (const auto readers = m_currentFunction->users.find(ownDef); readers != m_currentFunction->users.end())
             for (const auto *reader : readers->second)
                 if (reader->operation != LiftedOperation::PHI &&
-                    ReadLater(inst->operation == LiftedOperation::NAMECALL ? inst->instructionIndex + 2 : inst->instructionIndex, *reader)) {
+                    !(BuildsTable(*inst) && IsTableStore(*reader) && SameRegisterValue(StoredTable(*reader), inst->operands[0])) &&
+                    (BuildsTable(*inst)
+                         ? !MayBeInlined(inst) && ReadOnLaterLine(ownDef, *reader)
+                         : ReadLater(inst->operation == LiftedOperation::NAMECALL ? inst->instructionIndex + 2 : inst->instructionIndex, *reader))) {
                     ExplainKeep(inst, "a statement on a later line reads it", reader);
                     m_heldRegisterDefs.insert(inst);
                     return true;
@@ -3076,78 +3091,66 @@ const ASTLifter::PhiIndex &ASTLifter::Phis() {
     return m_phiIndex;
 }
 
-bool ASTLifter::MergeSpansWrite(uint8_t reg, int32_t here, int32_t version) {
-    // version 0 is the value a parameter enters with, and nothing in any other register
-    const auto holdsValue = [&](const LiftedOperand &input) {
-        return input.type == LiftedOperandType::Register && (input.ssaVersion != 0 || IsParameterRegister(reg));
-    };
+bool ASTLifter::MergeSpansWrite(uint8_t reg, int32_t here) {
     if (m_mergeSpansOf != m_currentFunction) {
         m_mergeSpans.clear();
         m_mergeSpansOf = m_currentFunction;
     }
+    EnsureDominatorIntervals();
+    constexpr std::pair none{INT32_MAX, INT32_MIN};
+    const auto widen = [](std::pair<int32_t, int32_t> &to, const std::pair<int32_t, int32_t> &by) {
+        to = {(std::min)(to.first, by.first), (std::max)(to.second, by.second)};
+    };
     const auto [found, fresh] = m_mergeSpans.try_emplace(reg);
     auto &spans = found->second;
     if (fresh) {
-        struct Merge {
-            int32_t oldest, newest;
-            const LiftedInstruction *phi;
+        std::vector<std::pair<int32_t, int32_t>> joins;
+        const auto placeOf = [&](int32_t block) {
+            return block >= 0 && static_cast<size_t>(block) < m_dominatorIntervals.size() ? m_dominatorIntervals[block].first : -1;
         };
-        std::vector<Merge> live;
         if (const auto merges = Phis().byOutput.find(reg); merges != Phis().byOutput.end())
             for (const auto &[_, phi] : merges->second) {
                 if (!m_livePhis.contains(phi))
                     continue;
-                std::optional<Merge> range;
+                // version 0 is the value a parameter enters with, and nothing in any other register
+                std::vector<int32_t> values;
                 for (size_t k = 1; k < phi->operands.size(); ++k)
-                    if (const auto &input = phi->operands[k]; holdsValue(input))
-                        range = range ? Merge{(std::min)(range->oldest, input.ssaVersion), (std::max)(range->newest, input.ssaVersion), phi}
-                                      : Merge{input.ssaVersion, input.ssaVersion, phi};
-                if (range)
-                    live.push_back(*range);
+                    if (const auto &input = phi->operands[k]; input.type == LiftedOperandType::Register && (input.ssaVersion != 0 || IsParameterRegister(reg)))
+                        values.push_back(input.ssaVersion);
+                std::ranges::sort(values);
+                values.erase(std::ranges::unique(values).begin(), values.end());
+                if (values.size() < 2)
+                    continue;
+                for (const int32_t version : values)
+                    if (const auto *definition = m_currentFunction->GetDefinition({LiftedOperandType::Register, {reg}, version}))
+                        joins.emplace_back(placeOf(DefinitionBlock(definition)), placeOf(DefinitionBlock(phi)));
             }
-        std::ranges::sort(live, {}, &Merge::oldest);
-        const size_t size = std::bit_ceil((std::max)(live.size(), size_t{1}));
-        spans.newest.assign(2 * size, INT32_MIN);
-        for (size_t at = 0; at < live.size(); ++at) {
-            spans.oldest.push_back(live[at].oldest);
-            spans.merges.push_back(live[at].phi);
-            spans.newest[size + at] = live[at].newest;
+        std::ranges::sort(joins);
+        const size_t size = std::bit_ceil((std::max)(joins.size(), size_t{1}));
+        spans.joined.assign(2 * size, none);
+        for (size_t at = 0; at < joins.size(); ++at) {
+            spans.made.push_back(joins[at].first);
+            spans.joined[size + at] = {joins[at].second, joins[at].second};
         }
-        for (size_t node = size - 1; node > 0; --node)
-            spans.newest[node] = (std::max)(spans.newest[2 * node], spans.newest[2 * node + 1]);
+        for (size_t node = size - 1; node > 0; --node) {
+            spans.joined[node] = spans.joined[2 * node];
+            widen(spans.joined[node], spans.joined[2 * node + 1]);
+        }
     }
-    const auto joins = [&](const LiftedInstruction &phi) {
-        bool older = false, below = false;
-        for (size_t k = 1; k < phi.operands.size(); ++k) {
-            const auto &input = phi.operands[k];
-            if (!holdsValue(input))
-                continue;
-            if (input.ssaVersion < version)
-                older = true;
-            else if (const auto *definition = m_currentFunction->GetDefinition(input))
-                below = below || BlockDominates(here, DefinitionBlock(definition));
-        }
-        return older && below;
-    };
-    // only a merge with an input older than the write and one at least as new can join across it
-    const auto prefix = static_cast<size_t>(std::ranges::lower_bound(spans.oldest, version) - spans.oldest.begin());
-    const size_t size = spans.newest.size() / 2;
-    std::vector<std::tuple<size_t, size_t, size_t>> pending{{1, 0, size}};
-    while (!pending.empty()) {
-        const auto [node, low, high] = pending.back();
-        pending.pop_back();
-        if (low >= prefix || spans.newest[node] < version)
-            continue;
-        if (node >= size) {
-            if (joins(*spans.merges[node - size]))
-                return true;
-            continue;
-        }
-        const size_t middle = (low + high) / 2;
-        pending.emplace_back(2 * node + 1, middle, high);
-        pending.emplace_back(2 * node, low, middle);
+    if (here < 0 || static_cast<size_t>(here) >= m_dominatorIntervals.size())
+        return false;
+    const auto [enter, leave] = m_dominatorIntervals[here];
+    const size_t size = spans.joined.size() / 2;
+    auto joined = none;
+    for (size_t low = size + (std::ranges::lower_bound(spans.made, enter) - spans.made.begin()),
+                high = size + (std::ranges::upper_bound(spans.made, leave) - spans.made.begin());
+         low < high; low /= 2, high /= 2) {
+        if (low % 2)
+            widen(joined, spans.joined[low++]);
+        if (high % 2)
+            widen(joined, spans.joined[--high]);
     }
-    return false;
+    return joined.first <= joined.second && (joined.first <= enter || joined.second > leave);
 }
 
 bool ASTLifter::DominatesMerges(const LiftedInstruction &def, const LiftedOperand &value) {

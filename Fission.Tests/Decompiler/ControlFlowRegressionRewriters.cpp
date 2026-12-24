@@ -113,8 +113,8 @@ TEST_CASE("Regress: adjacent return guards preserve condition effects", "[Decomp
     const auto out = DecompileOrFail(source);
     INFO(out);
     REQUIRE(Recompiles(out));
-    // guards returning the same values are one `or` test, which runs the probes in the same order
-    CHECK(Contains(out, " or "));
+    CHECK_FALSE(Contains(out, " or "));
+    CHECK(CountOccurrences(out, "return false") == 2);
     const auto verdict = fuzz::CompareSemantics(Luau::compile(source), Luau::compile(out), {Luau::compile("")});
     CHECK(verdict.kind == fuzz::SemVerdict::Kind::Match);
 }

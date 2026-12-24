@@ -65,6 +65,71 @@ inline std::shared_ptr<Expression> Inverted(const std::shared_ptr<Expression> &c
     return operand ? operand : Negated(condition);
 }
 
+inline bool IsOrder(const std::string &op) { return op == "<" || op == "<=" || op == ">" || op == ">="; }
+
+// Whether an order comparison sits in an and/or tree, where its negation is not exact.
+inline bool HoldsOrder(const std::shared_ptr<Expression> &expression) {
+    const auto *binary = NodeAs<BinaryExpressionNode>(expression);
+    if (!binary)
+        return false;
+    if (binary->op == "and" || binary->op == "or")
+        return HoldsOrder(binary->left) || HoldsOrder(binary->right);
+    return IsOrder(binary->op);
+}
+
+inline void Terms(const std::shared_ptr<Expression> &expression, const char *op, std::vector<std::shared_ptr<Expression>> &terms) {
+    if (const auto group = AsLogical(expression, op)) {
+        Terms(group->left, op, terms);
+        Terms(group->right, op, terms);
+    } else {
+        terms.push_back(expression);
+    }
+}
+
+inline std::shared_ptr<Expression> Chain(const char *op, const std::vector<std::shared_ptr<Expression>> &terms) {
+    auto chain = terms.front();
+    for (size_t i = 1; i < terms.size(); ++i)
+        chain = MakeShared<BinaryExpressionNode>(op, chain, terms[i]);
+    return chain;
+}
+
+inline std::shared_ptr<Expression> NegatedGroup(const std::shared_ptr<Expression> &group);
+
+// The truth of `not term`; only truth matters in a test.
+inline std::shared_ptr<Expression> NegatedTerm(const std::shared_ptr<Expression> &term) {
+    if (AsLogical(term, "and") || AsLogical(term, "or"))
+        return NegatedGroup(term);
+    if (const auto operand = NotOperand(term))
+        return operand;
+    if (const auto *compare = NodeAs<BinaryExpressionNode>(term); compare && (compare->op == "==" || compare->op == "~="))
+        return MakeShared<BinaryExpressionNode>(compare->op == "==" ? "~=" : "==", compare->left, compare->right);
+    return MakeShared<UnaryExpressionNode>("not ", term);
+}
+
+// `not (t1 and t2 ...)` as `not t1 or not t2 ...`, and `not (t1 or t2 ...)` as `not t1 and not t2 ...`.
+inline std::shared_ptr<Expression> NegatedGroup(const std::shared_ptr<Expression> &group) {
+    const bool conjunction = AsLogical(group, "and") != nullptr;
+    std::vector<std::shared_ptr<Expression>> terms;
+    Terms(group, conjunction ? "and" : "or", terms);
+    for (auto &term : terms)
+        term = NegatedTerm(term);
+    return Chain(conjunction ? "or" : "and", terms);
+}
+
+// Spells `not (and/or group)` in a test, and the same within its and/or terms, as the negated terms.
+inline std::shared_ptr<Expression> SpelledTest(const std::shared_ptr<Expression> &test) {
+    if (const auto operand = NotOperand(test); operand && (AsLogical(operand, "and") || AsLogical(operand, "or")) && !HoldsOrder(operand))
+        return NegatedGroup(operand);
+    const auto *binary = NodeAs<BinaryExpressionNode>(test);
+    if (!binary || (binary->op != "and" && binary->op != "or"))
+        return test;
+    const auto left = SpelledTest(binary->left);
+    const auto right = SpelledTest(binary->right);
+    if (left == binary->left && right == binary->right)
+        return test;
+    return MakeShared<BinaryExpressionNode>(binary->op, left, right);
+}
+
 inline std::string Rendered(const std::shared_ptr<Expression> &expression) {
     SourceGenerator generator;
     // the banner over a closure tells apart copies of one

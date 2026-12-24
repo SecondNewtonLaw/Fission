@@ -564,6 +564,12 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
                NodeCast<IdentifierExpressionNode>(returned->returnValues.front());
     }
 
+    // whether the arm's return is the one the code runs on into: the compiler copies nothing but a lone RETURN to where a jump led to it
+    static bool SameReturn(const std::shared_ptr<Statement> &own, const std::shared_ptr<Statement> &shared) {
+        const auto *returned = NodeAs<ReturnStatementNode>(own);
+        return returned && (NamesOneLocal(own) || own->originPc < 0 || shared->originPc < 0 || own->originPc == shared->originPc);
+    }
+
     static std::shared_ptr<IfStatementNode> ClosingIfElse(const std::shared_ptr<BlockStatementNode> &arm) {
         const auto closing = arm && !arm->body.empty() ? NodeCast<IfStatementNode>(arm->body.back()) : nullptr;
         return closing && closing->elseBranch ? closing : nullptr;
@@ -625,14 +631,14 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         const std::string returned = Rendered(hoisted);
         const auto split = closes || std::ranges::any_of(body, [&](const std::shared_ptr<Statement> &stmt) {
                                const auto guard = workingGuard(stmt);
-                               return guard && Rendered(guard->thenBranch->body.back()) == returned;
+                               return guard && SameReturn(guard->thenBranch->body.back(), hoisted) && Rendered(guard->thenBranch->body.back()) == returned;
                            });
         // statements from the first if on may move into an arm, scoping their locals to it; the hoisted return may not read one
         const auto moved =
             std::ranges::find_if(body, [](const std::shared_ptr<Statement> &stmt) { return NodeCast<IfStatementNode>(stmt) != nullptr; });
         if (!split || DeclaresNameOf({moved, body.end()}, {&hoisted, 1}))
             return;
-        FoldIntoReturn(body, returned);
+        FoldIntoReturn(body, hoisted, returned);
         body.push_back(hoisted);
         stmts = std::move(body);
     }
@@ -685,8 +691,8 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         return branch->elseBranch && arm(branch->thenBranch) && arm(branch->elseBranch);
     }
 
-    void FoldIntoReturn(std::vector<std::shared_ptr<Statement>> &block, const std::string &returned) {
-        if (!block.empty() && NodeCast<ReturnStatementNode>(block.back()) && Rendered(block.back()) == returned)
+    void FoldIntoReturn(std::vector<std::shared_ptr<Statement>> &block, const std::shared_ptr<Statement> &hoisted, const std::string &returned) {
+        if (!block.empty() && SameReturn(block.back(), hoisted) && Rendered(block.back()) == returned)
             block.pop_back();
         for (size_t k = 0; k < block.size(); ++k) {
             const auto branch = NodeCast<IfStatementNode>(block[k]);
@@ -694,7 +700,8 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
                 continue;
             // a closing if flows into the return from both arms
             if (k + 1 != block.size()) {
-                if (branch->elseBranch || branch->thenBranch->body.empty() || Rendered(branch->thenBranch->body.back()) != returned)
+                if (branch->elseBranch || branch->thenBranch->body.empty() || !SameReturn(branch->thenBranch->body.back(), hoisted) ||
+                    Rendered(branch->thenBranch->body.back()) != returned)
                     continue;
                 auto rest = Fission::MakeShared<BlockStatementNode>();
                 rest->body.assign(block.begin() + static_cast<std::ptrdiff_t>(k + 1), block.end());
@@ -703,7 +710,7 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
             }
             for (const auto &arm : {branch->thenBranch, branch->elseBranch})
                 if (arm) {
-                    FoldIntoReturn(arm->body, returned);
+                    FoldIntoReturn(arm->body, hoisted, returned);
                     Simplify(arm->body);
                 }
             return;
@@ -721,6 +728,19 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         return (&then == &stmts && !otherwise.empty()) || (&otherwise == &stmts && !then.empty());
     }
 
+    // whether an else that leads with an `if` is an elseif of the returning arm ahead of it. A pass of a loop tests for one reason to
+    // return after another; only a chain that ends in an else is one there
+    bool GoesOnChain(const std::vector<std::shared_ptr<Statement>> &otherwise) const {
+        auto next = NodeCast<IfStatementNode>(otherwise.front());
+        if (!next || !IsLoopStatement(m_enclosingStatement))
+            return next != nullptr;
+        if (otherwise.size() != 1)
+            return false;
+        while (next->elseBranch && next->elseBranch->body.size() == 1 && NodeCast<IfStatementNode>(next->elseBranch->body.front()))
+            next = NodeCast<IfStatementNode>(next->elseBranch->body.front());
+        return next->elseBranch != nullptr;
+    }
+
     // `link`: the one `if` keeps its else, which goes on the chain
     void Simplify(std::vector<std::shared_ptr<Statement>> &stmts, const bool link = false) {
         ForgetRendered();
@@ -733,11 +753,12 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
             // a returning guard compiles the same with or without the else; an else leading with an `if` is an elseif chain
             const auto returned = NodeCast<ReturnStatementNode>(exit);
             const auto &last = branch->elseBranch->body.back();
-            const bool returns = returned && !returned->returnValues.empty() && !branch->bFallthroughInElse &&
-                                 !NodeCast<IfStatementNode>(branch->elseBranch->body.front()) &&
-                                 !NodeCast<ReturnStatementNode>(last) && !NodeCast<BreakStatementNode>(last) &&
-                                 !NodeCast<ContinueStatementNode>(last);
+            const bool returns = returned && !returned->returnValues.empty() && !branch->bFallthroughInElse && !GoesOnChain(branch->elseBranch->body) &&
+                                 !NodeCast<ReturnStatementNode>(last) && !NodeCast<BreakStatementNode>(last) && !NodeCast<ContinueStatementNode>(last);
             if (!NodeCast<ContinueStatementNode>(exit) && !NodeCast<BreakStatementNode>(exit) && !returns)
+                continue;
+            // of two arms that leave, the one the test falls into is the guard
+            if (branch->bFallthroughInElse && (AlwaysExits(branch->elseBranch->body) || NodeCast<BreakStatementNode>(last)))
                 continue;
             // a lone `break`/`continue` without an else compiles to the test's own jump; this one had a jump of its own
             if (branch->bArmJumped && branch->thenBranch->body.size() == 1 && !returned)
@@ -776,10 +797,8 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
                 const auto returned = NodeCast<ReturnStatementNode>(exit);
                 const auto &last = ifS->elseBranch->body.back();
                 const bool leaves = NodeCast<BreakStatementNode>(exit) || NodeCast<ContinueStatementNode>(exit) ||
-                                    (returned && !returned->returnValues.empty() &&
-                                     !NodeCast<IfStatementNode>(ifS->elseBranch->body.front()) &&
-                                     !NodeCast<ReturnStatementNode>(last) && !NodeCast<BreakStatementNode>(last) &&
-                                     !NodeCast<ContinueStatementNode>(last));
+                                    (returned && !returned->returnValues.empty() && !GoesOnChain(ifS->elseBranch->body) &&
+                                     !NodeCast<ReturnStatementNode>(last) && !NodeCast<BreakStatementNode>(last) && !NodeCast<ContinueStatementNode>(last));
                 bool declares = false;
                 for (const auto &inner : ifS->elseBranch->body)
                     Fission::ForEachDeclaredName(inner, [&](const std::string &) { declares = true; });
@@ -898,11 +917,10 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         }
     }
 
-    // whether the two are copies the compiler made of one line, as unrolling a loop does; one body two tests lead to is the same
-    // instructions at both
+    // whether the two are different instructions, written twice or copied as unrolling a loop does; one body two tests lead to is the
+    // same instructions at both
     static bool Apart(const std::shared_ptr<Statement> &lhs, const std::shared_ptr<Statement> &rhs) {
-        return lhs && rhs && lhs->originPc >= 0 && rhs->originPc >= 0 && lhs->originPc != rhs->originPc && lhs->sourceLine >= 0 &&
-               lhs->sourceLine == rhs->sourceLine;
+        return lhs && rhs && lhs->originPc >= 0 && rhs->originPc >= 0 && lhs->originPc != rhs->originPc;
     }
 
     bool OneBody(const std::shared_ptr<BlockStatementNode> &lhs, const std::shared_ptr<BlockStatementNode> &rhs) {
@@ -943,5 +961,62 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
             return false;
         }
         return sameArm(left->thenBranch, right->thenBranch) && sameArm(left->elseBranch, right->elseBranch);
+    }
+};
+
+// The compiler turns the jump of a `break` to a return after the loop into that return. A return in the loop of a value the loop sets or
+// uses was a `break`; one of a value it never names is as likely written there, and stays.
+class LoopExitRestorer : public ASTRewriter {
+  protected:
+    void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        if (!m_enclosingStatement)
+            RestoreBreaks(stmts, nullptr);
+    }
+
+  private:
+    using Slots = std::vector<std::shared_ptr<Statement> *>;
+
+    static const std::string *ReturnedLocal(const std::shared_ptr<Statement> &statement) {
+        const auto *returned = NodeAs<ReturnStatementNode>(statement);
+        const auto *name = returned && returned->valueRegister >= 0 && returned->returnValues.size() == 1
+                               ? NodeAs<IdentifierExpressionNode>(returned->returnValues.front())
+                               : nullptr;
+        return name && name->identifier && !name->identifier->bIsGlobal ? &name->identifier->name : nullptr;
+    }
+
+    // the returns of `name` that leave the loop `body` belongs to and no loop within it
+    static void CollectReturns(std::vector<std::shared_ptr<Statement>> &body, const std::string &name, Slots &returns) {
+        for (auto &statement : body) {
+            if (const auto *returned = ReturnedLocal(statement); returned && *returned == name)
+                returns.push_back(&statement);
+            else if (!IsLoopStatement(statement) && !NodeAs<FunctionDeclarationNode>(statement))
+                ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &inner) { CollectReturns(inner, name, returns); });
+        }
+    }
+
+    // `next`: what runs after the last statement of the list, where that is known
+    void RestoreBreaks(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Statement> &next) {
+        for (size_t at = 0; at < stmts.size(); ++at) {
+            const std::shared_ptr<Statement> after = at + 1 < stmts.size() ? stmts[at + 1] : next;
+            const bool loop = IsLoopStatement(stmts[at]);
+            if (NodeAs<FunctionDeclarationNode>(stmts[at]))
+                continue;
+            ForEachChildBlock(stmts[at], [&](std::vector<std::shared_ptr<Statement>> &inner) { RestoreBreaks(inner, loop ? nullptr : after); });
+            const auto *name = loop ? ReturnedLocal(after) : nullptr;
+            if (!name)
+                continue;
+            ForEachChildBlock(stmts[at], [&](std::vector<std::shared_ptr<Statement>> &body) {
+                Slots returns;
+                CollectReturns(body, *name, returns);
+                if (returns.empty())
+                    return;
+                std::vector<std::shared_ptr<Statement>> written;
+                for (auto *slot : returns)
+                    written.push_back(std::exchange(*slot, Fission::MakeShared<BreakStatementNode>()));
+                if (std::ranges::none_of(body, [&](const std::shared_ptr<Statement> &statement) { return DeclarationHoister::Mentions(statement, *name); }))
+                    for (size_t index = 0; index < returns.size(); ++index)
+                        *returns[index] = std::move(written[index]);
+            });
+        }
     }
 };

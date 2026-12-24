@@ -3763,6 +3763,41 @@ std::shared_ptr<Expression> ASTLifter::LiftCondition(const LiftedInstruction *in
         auto right = LiftExpression(b);
         // `x > 3` lowers to LT(3, x); a literal has no evaluation order, so read it back variable-first
         const bool pureLiteral = NodeCast<LiteralNode>(left) && !AsLiteral<TableLiteralNode>(left) && !AsLiteral<VectorNode>(left);
+        // `x > t.k` lowers to LT(t.k, x) as `t.k < x` does; a program names the variable first and what it is measured against second
+        const auto reads = [&](const LiftedOperand &operand) {
+            const auto *definition = operand.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(operand) : nullptr;
+            return definition && definition->operation != LiftedOperation::PHI && ShouldInline(definition) ? definition : nullptr;
+        };
+        if (const auto *measure = std::string_view(op) != mirrored ? reads(a) : nullptr; measure && !reads(b) && NodeCast<IdentifierExpressionNode>(right))
+            switch (measure->operation) {
+            case LiftedOperation::GETUPVAL:
+            case LiftedOperation::GETGLOBAL:
+            case LiftedOperation::GETIMPORT:
+            case LiftedOperation::GETTABLE:
+            case LiftedOperation::GETTABLEKS:
+            case LiftedOperation::GETTABLEN:
+            case LiftedOperation::LENGTH:
+            case LiftedOperation::MINUS:
+            case LiftedOperation::ADD:
+            case LiftedOperation::SUB:
+            case LiftedOperation::MUL:
+            case LiftedOperation::DIV:
+            case LiftedOperation::MOD:
+            case LiftedOperation::POW:
+            case LiftedOperation::IDIV:
+            case LiftedOperation::ADDK:
+            case LiftedOperation::SUBK:
+            case LiftedOperation::MULK:
+            case LiftedOperation::DIVK:
+            case LiftedOperation::MODK:
+            case LiftedOperation::POWK:
+            case LiftedOperation::IDIVK:
+            case LiftedOperation::SUBRK:
+            case LiftedOperation::DIVRK:
+                return Fission::MakeShared<BinaryExpressionNode>(mirrored, right, left);
+            default:
+                break;
+            }
         if (std::string_view(op) != mirrored && pureLiteral && !NodeCast<LiteralNode>(right))
             return Fission::MakeShared<BinaryExpressionNode>(mirrored, right, left);
         return Fission::MakeShared<BinaryExpressionNode>(op, left, right);
@@ -7974,7 +8009,7 @@ bool ASTLifter::FreedForNewLocal(const SSARef &value, int32_t here) {
     std::optional<bool> spans;
     const auto mergesAcross = [&] {
         if (!spans)
-            spans = MergeSpansWrite(value.regIndex, here, value.version);
+            spans = MergeSpansWrite(value.regIndex, here);
         return *spans;
     };
     const auto &nest = m_loopsOfBlock[here];
@@ -8131,22 +8166,23 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         std::optional<bool> spans;
         const auto mergesAcross = [&] {
             if (!spans)
-                spans = MergeSpansWrite(current.regIndex, here, current.version);
+                spans = MergeSpansWrite(current.regIndex, here);
             return *spans;
         };
         // a new local that copies a value for nobody, and takes no other, compiles to nothing: the store reassigns the variable that is there
-        const auto readers = m_currentFunction->users.find(current);
-        const bool unread =
-            (inst.operation == LiftedOperation::MOVE || inst.operation == LiftedOperation::LOAD) && !m_registersShuffled &&
-            (readers == m_currentFunction->users.end() ||
-             std::ranges::all_of(
-                 readers->second, [&](const LiftedInstruction *user) { return user->operation == LiftedOperation::PHI && !m_livePhis.contains(user); }
-             )) &&
-            std::ranges::none_of(OlderValuesOf(current.regIndex).versions, [&](const int32_t version) {
-                const auto *later =
-                    version > current.version ? m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, version}) : nullptr;
-                return later && BlockDominates(here, DefinitionBlock(later));
-            });
+        const auto unreadValue = [&](const SSARef &value) {
+            const auto readers = m_currentFunction->users.find(value);
+            return readers == m_currentFunction->users.end() || std::ranges::all_of(readers->second, [&](const LiftedInstruction *user) {
+                       return user->operation == LiftedOperation::PHI && !m_livePhis.contains(user);
+                   });
+        };
+        const bool unread = (inst.operation == LiftedOperation::MOVE || inst.operation == LiftedOperation::LOAD) && !m_registersShuffled &&
+                            unreadValue(current) && std::ranges::none_of(OlderValuesOf(current.regIndex).versions, [&](const int32_t version) {
+                                const auto *later = version > current.version
+                                                        ? m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, version})
+                                                        : nullptr;
+                                return later && !unreadValue({current.regIndex, version}) && BlockDominates(here, DefinitionBlock(later));
+                            });
         bool reusedDeadLocal = !constructor && !unread && here >= 0 && (!readsOld || shuffledReuse) && FreedForNewLocal(current, here);
         if (startsNewBinding && olderCount > 0) {
             const auto &summary = history.prefix[olderCount - 1];
@@ -8243,7 +8279,7 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
                 });
         // a merge joining an older value with one written here or below spans this write: the constructor
         // assigns that variable (e.g. a loop accumulator) rather than declaring a new one
-        if (startsNewBinding && constructor && here >= 0 && MergeSpansWrite(current.regIndex, here, current.version))
+        if (startsNewBinding && constructor && here >= 0 && MergeSpansWrite(current.regIndex, here))
             startsNewBinding = false;
         // a loop body's local ends with the body: while a value of the register is read past the loop, the enclosing local holds it
         if (startsNewBinding && !shuffledReuse && here >= 0 && !history.outlived.empty() &&

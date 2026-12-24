@@ -833,6 +833,8 @@ class ControlFlowAnalyzer {
     bool m_flattened = false;
     // a constant select inside an inlined body keeps its branch until inline recovery has aligned it with the callee
     bool m_deferInlineSelects = false, m_deferredInlineSelect = false;
+    // the caller asked for more than the program's own shape
+    bool m_optimizing = false;
 
     // Lays shuffled code back out in compiler order; true when the instruction stream was rewritten.
     bool NormalizeLayout(AnalyzedFunction &func, bool force = false);
@@ -879,6 +881,7 @@ class ControlFlowAnalyzer {
 
     // the program carries a flattened state machine: junk around it is the obfuscator's, not the source's
     [[nodiscard]] bool Flattened() const { return m_flattened; }
+    void SetOptimizing(bool optimizing) { m_optimizing = optimizing; }
     void DeferInlineSelects(bool defer) { m_deferInlineSelects = defer; }
     [[nodiscard]] bool TakeDeferredInlineSelect() { return std::exchange(m_deferredInlineSelect, false); }
 

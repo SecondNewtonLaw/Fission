@@ -259,7 +259,8 @@ namespace Fission {
 
 } // namespace Fission
 
-inline bool IsLoopStatement(const std::shared_ptr<Statement> &statement) {
+inline bool IsLoopStatement(const Statement *statement) {
     return statement && (statement->nodeKind == ASTNodeKind::WhileStatement || statement->nodeKind == ASTNodeKind::RepeatStatement ||
                          statement->nodeKind == ASTNodeKind::ForNumeric || statement->nodeKind == ASTNodeKind::ForGeneral);
 }
+inline bool IsLoopStatement(const std::shared_ptr<Statement> &statement) { return IsLoopStatement(statement.get()); }

@@ -477,3 +477,32 @@ class ConditionFolder : public ASTRewriter {
         NormalizeExpression(loop->condition, true);
     }
 };
+
+class ConjunctionSpeller : public ASTRewriter {
+  protected:
+    void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        for (auto &stmt : stmts) {
+            if (!stmt)
+                continue;
+            switch (stmt->nodeKind) {
+            case ASTNodeKind::IfStatement: {
+                const auto branch = std::static_pointer_cast<IfStatementNode>(stmt);
+                branch->condition = Fission::Conditions::SpelledTest(branch->condition);
+                break;
+            }
+            case ASTNodeKind::WhileStatement: {
+                const auto loop = std::static_pointer_cast<WhileStatementNode>(stmt);
+                loop->condition = Fission::Conditions::SpelledTest(loop->condition);
+                break;
+            }
+            case ASTNodeKind::RepeatStatement: {
+                const auto loop = std::static_pointer_cast<RepeatStatementNode>(stmt);
+                loop->condition = Fission::Conditions::SpelledTest(loop->condition);
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
+};

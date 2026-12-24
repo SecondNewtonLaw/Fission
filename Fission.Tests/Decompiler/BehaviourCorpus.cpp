@@ -1411,3 +1411,248 @@ TEST_CASE("A return each arm works towards is written once, a guard's stays", "[
     INFO(plain);
     CHECK(std::regex_search(plain, std::regex(R"(print\(\w+\)\n\s*return 2\n)")));
 }
+
+static size_t CountOf(const std::string &haystack, const std::string &needle) {
+    size_t found = 0;
+    for (size_t at = haystack.find(needle); at != std::string::npos; at = haystack.find(needle, at + 1))
+        ++found;
+    return found;
+}
+
+static void CheckSameTrace(const std::string &source, const std::string &code, int optimization, int debug) {
+    const Luau::CompileOptions options{optimization, debug};
+    const auto prelude = Luau::compile("");
+    const auto expected = fuzz::RunLuauTrace(Luau::compile(source, options), prelude);
+    const auto actual = fuzz::RunLuauTrace(Luau::compile(code, options), prelude);
+    CHECK(actual.status == expected.status);
+    CHECK(actual.trace == expected.trace);
+}
+
+TEST_CASE("A flag set in arms and tested later by two guards stays a variable; the later code is printed once", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string head = "local function f(v) print(\"f\", v) return v > 1 end\nlocal function run(a, b, n)\n";
+    const std::string arms = head + "local done = false\nif a == 1 then\ndone = f(n)\nelseif b == 2 then\ndone = f(n + 1)\nend\n"
+                                    "if not done then print(\"one\") end\nif not done then print(\"two\") end\nprint(\"end\")\nend\n"
+                                    "run(1, 0, 1) run(0, 2, 1) run(0, 0, 3)\n";
+    const std::string loop = head + "local found = false\nfor i = 1, n do\nif f(i) then\nfound = true\nbreak\nend\nend\n"
+                                    "if not found then print(\"none\") end\nif not found then print(\"again\") end\nprint(\"end\")\nend\n"
+                                    "run(0, 0, 0) run(0, 0, 2) run(0, 0, 5)\n";
+    const std::string reset = head + "local done = false\nif a == 1 then\ndone = f(n)\nend\nif not done then print(\"one\") end\n"
+                                     "done = f(n + 1)\nif not done then print(\"two\") end\nprint(\"end\")\nend\n"
+                                     "run(1, 0, 1) run(0, 2, 1) run(0, 0, 3)\n";
+    for (const int debug : {1, 2}) {
+        const std::string code = Output(arms, 1, debug);
+        INFO(code);
+        CHECK(std::regex_search(code, std::regex(R"((\w+)(: boolean)? = false\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if not (\w+) then\n\s*print\("one"\)\n\s*end\n\n\s*if not \1 then\n\s*print\("two"\)\n\s*end\n\n\s*print\("end"\))")));
+        CHECK(CountOf(code, "print(\"end\")") == 1);
+        CheckSameTrace(arms, code, 1, debug);
+
+        const std::string looped = Output(loop, 1, debug);
+        INFO(looped);
+        CHECK(std::regex_search(looped, std::regex(R"((\w+)(: boolean)? = false\n\n\s*for \w+ = 1, \w+ do\n)")));
+        CHECK(std::regex_search(looped, std::regex(R"(break\n\s*end\n\s*end\n\n\s*if not (\w+) then\n\s*print\("none"\)\n\s*end\n\n\s*if not \1 then\n\s*print\("again"\))")));
+        CHECK(CountOf(looped, "print(\"end\")") == 1);
+        CheckSameTrace(loop, looped, 1, debug);
+
+        const std::string moved = Output(reset, 1, debug);
+        INFO(moved);
+        CHECK(std::regex_search(moved, std::regex(R"((\w+) = f\(\w+ \+ 1\)\n\s*if not \1 then\n)")));
+        CheckSameTrace(reset, moved, 1, debug);
+    }
+}
+
+TEST_CASE("A local compared with four strings beside a config table keeps its config tests", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string source =
+        "local function run(kind, config, use)\nif kind == \"alpha\" then use(1)\nelseif kind == \"beta\" then use(2)\n"
+        "elseif kind == \"gamma\" then use(3)\nelseif kind == \"delta\" then use(4)\nend\nif config.debug then use(5) end\n"
+        "if config.cache then use(6) end\nif config.log then use(7) end\nend\n"
+        "run(\"alpha\", { debug = true, cache = false, log = true }, print)\nrun(\"gamma\", { debug = false, cache = true, log = false }, print)\n"
+        "run(\"x\", { debug = true, cache = true, log = true }, print)\n";
+    const std::string other =
+        "local function run(config, kind, use)\nif config.debug then use(5) end\nif kind == \"alpha\" then use(1)\nelseif kind == \"beta\" then use(2)\n"
+        "elseif kind == \"gamma\" then use(3)\nelseif kind == \"delta\" then use(4)\nend\nif config.cache then use(6) end\n"
+        "if config.log then use(7) end\nend\nrun({ debug = true, cache = false, log = true }, \"delta\", print)\n"
+        "run({ debug = false, cache = true, log = false }, \"beta\", print)\n";
+    for (const auto &[optimization, debug] : {std::pair{1, 0}, std::pair{2, 1}}) {
+        const std::string code = Output(source, optimization, debug);
+        INFO(code);
+        CHECK(std::regex_search(code, std::regex(R"(if \w+ == "alpha" then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if \w+\.debug then\n\s*\w+\(5\)\n\s*end\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if \w+\.cache then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if \w+\.log then\n)")));
+        CHECK_FALSE(std::regex_search(code, std::regex(R"(while )")));
+        CheckSameTrace(source, code, optimization, debug);
+
+        const std::string shuffled = Output(other, optimization, debug);
+        INFO(shuffled);
+        CHECK(std::regex_search(shuffled, std::regex(R"(if \w+\.debug then\n)")));
+        CHECK(std::regex_search(shuffled, std::regex(R"(if \w+ == "alpha" then\n)")));
+        CHECK(std::regex_search(shuffled, std::regex(R"(if \w+\.cache then\n)")));
+        CHECK_FALSE(std::regex_search(shuffled, std::regex(R"(while )")));
+        CheckSameTrace(other, shuffled, optimization, debug);
+    }
+}
+
+TEST_CASE("Returns of nil and true written in several arms stay in each arm; a local returned after an if is written once", "[Decompiler][Behaviour][ControlFlow]") {
+    fuzz::EnableLuauFlags();
+    const std::string arms =
+        "local function pick(a)\nif a == 1 then\nprint(1)\nreturn nil\nelseif a == 2 then\nprint(2)\nreturn true\n"
+        "elseif a == 3 then\nprint(3)\nreturn nil\nend\nreturn false\nend\nprint(pick(1), pick(2), pick(3), pick(4))\n";
+    const std::string local_return =
+        "local function pick(a, f)\nlocal x\nif a then x = f(1) else x = f(2) end\nprint(\"after\")\nreturn x\nend\n"
+        "print(pick(true, function(v) return v + 1 end), pick(false, function(v) return v * 2 end))\n";
+    const std::string each_arm =
+        "local function pick(a, f)\nif a then return f(1) else return f(2) end\nend\n"
+        "print(pick(true, function(v) return v + 1 end), pick(false, function(v) return v * 2 end))\n";
+    for (const int debug : {0, 1}) {
+        const std::string code = Output(arms, 1, debug);
+        INFO(code);
+        CHECK(std::regex_search(code, std::regex(R"(print\(1\)\n\s*return nil\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(print\(2\)\n\s*return true\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(print\(3\)\n\s*return nil\n)")));
+        CHECK(CountOf(code, "return nil") == 2);
+        CheckSameTrace(arms, code, 1, debug);
+
+        const std::string once = Output(local_return, 1, debug);
+        INFO(once);
+        CHECK(std::regex_search(once, std::regex(R"(print\("after"\)\n\s*return \w+\n\s*end)")));
+        CHECK(CountOf(once, "return ") == 3);
+        CheckSameTrace(local_return, once, 1, debug);
+
+        const std::string kept = Output(each_arm, 1, debug);
+        INFO(kept);
+        CHECK(std::regex_search(kept, std::regex(R"(if \w+ then\n\s*return \w+\(1\)\n\s*end\n\n\s*return \w+\(2\)\n)")));
+        CheckSameTrace(each_arm, kept, 1, debug);
+    }
+}
+
+TEST_CASE("Guards returning different values in a loop stay separate guards", "[Decompiler][Behaviour][ControlFlow]") {
+    fuzz::EnableLuauFlags();
+    const std::string loop =
+        "local function run(list)\nfor i = 1, #list do\nlocal a, b = list[i].a, list[i].b\nif a then return 1 end\nif b then return 2 end\nend\nreturn 0\nend\n"
+        "print(run({ { a = true }, { b = true } }), run({ { b = true } }), run({ {} }))\n";
+    const std::string plain =
+        "local function run(a, b)\nprint(\"start\")\nif a then return 1 end\nprint(\"middle\")\nif b then return 2 end\nreturn 0\nend\n"
+        "print(run(true, true), run(false, true), run(false, false))\n";
+    for (const int debug : {0, 1}) {
+        const std::string code = Output(loop, 1, debug);
+        INFO(code);
+        CHECK_FALSE(std::regex_search(code, std::regex(R"( or | and )")));
+        CHECK(std::regex_search(code, std::regex(R"(if \w+ then\n\s*return 1\n\s*(end|elseif \w+ then))")));
+        CHECK(std::regex_search(code, std::regex(R"(return 2\n)")));
+        CheckSameTrace(loop, code, 1, debug);
+
+        const std::string apart = Output(plain, 1, debug);
+        INFO(apart);
+        CHECK(std::regex_search(apart, std::regex(R"(if \w+ then\n\s*return 1\n\s*end\n)")));
+        CHECK(std::regex_search(apart, std::regex(R"(if \w+ then\n\s*return 2\n\s*end\n)")));
+        CheckSameTrace(plain, apart, 1, debug);
+    }
+}
+
+TEST_CASE("Comparisons print the local first unless the program wrote the other side first", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string source =
+        "local limit = 4\nlocal function set(v) limit = v end\nlocal function run(x, t, a, u, f)\nif x > t.k then print(1) end\n"
+        "if x > #t then print(2) end\nif x >= a + 1 then print(3) end\nif x > limit then print(4) end\n"
+        "if t.k < u.k then print(5) end\nif f() < x then print(6) end\nend\nset(4)\n"
+        "run(3, { k = 1, 2 }, 1, { k = 5 }, function() return 2 end)\n";
+    const std::string other =
+        "local function run(n, list, f)\nif n > list.count then print(1) end\nif n > #list then print(2) end\n"
+        "if f(n) < n then print(3) end\nend\nrun(2, { count = 1, 4 }, function(v) return v - 1 end)\n";
+    for (const int debug : {1, 2}) {
+        const std::string code = Output(source, 1, debug);
+        INFO(code);
+        CHECK(std::regex_search(code, std::regex(R"(if \w+ > \w+\.k then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if \w+ > #\w+ then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if \w+ >= \w+ \+ 1 then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if \w+ > (limit|v\d+) then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if \w+\.k < \w+\.k then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if \w+\(\) < \w+ then\n)")));
+        CheckSameTrace(source, code, 1, debug);
+
+        const std::string shaped = Output(other, 1, debug);
+        INFO(shaped);
+        CHECK(std::regex_search(shaped, std::regex(R"(if \w+ > \w+\.count then\n)")));
+        CHECK(std::regex_search(shaped, std::regex(R"(if \w+ > #\w+ then\n)")));
+        CHECK(std::regex_search(shaped, std::regex(R"(if \w+\(\w+\) < \w+ then\n)")));
+        CheckSameTrace(other, shaped, 1, debug);
+    }
+}
+
+TEST_CASE("A value or-ed into a local stays a local for a later field store; a field store of or stays folded", "[Decompiler][Behaviour][Lifting]") {
+    fuzz::EnableLuauFlags();
+    const std::string source =
+        "local M = {}\nlocal function run(a, b, f)\nlocal v = a or b\nf(v)\nM.x = v\nM.y = a or b\nM.z = {\n    p = a,\n    q = b,\n}\n"
+        "print(M.x, M.y, M.z.p, M.z.q)\nend\nrun(1, 2, print)\nrun(nil, 3, print)\n";
+    const std::string twice =
+        "local M = {}\nlocal function run(a, b, f)\nlocal v = a or b\nf(v)\nM.x = v\nM.w = v\nM.y = a or b\n"
+        "print(M.x, M.w, M.y)\nend\nrun(1, 2, print)\nrun(false, 3, print)\n";
+    const std::string code = Output(source, 1, 1);
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"(const (\w+) = \w+ or \w+\n\s*\w+\(\1\)\n\s*\w+\.x = \1\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(\w+\.y = \w+ or \w+\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(\w+\.z = \{ p = \w+, q = \w+ \}\n)")));
+    CheckSameTrace(source, code, 1, 1);
+
+    const std::string shared = Output(twice, 1, 1);
+    INFO(shared);
+    CHECK(std::regex_search(shared, std::regex(R"(const (\w+) = \w+ or \w+\n[\s\S]*\w+\.w = \1\n)")));
+    CHECK(std::regex_search(shared, std::regex(R"(\w+\.y = \w+ or \w+\n)")));
+    CheckSameTrace(twice, shared, 1, 1);
+}
+
+TEST_CASE("A loop that sets x and breaks out returns x once; a loop arm returning another value keeps it", "[Decompiler][Behaviour][Loops]") {
+    fuzz::EnableLuauFlags();
+    const std::string source =
+        "local function scan(list, f)\nlocal x = 0\nfor i = 1, #list do\nx = list[i]\nif f(i) then break end\nend\nreturn x\nend\n"
+        "local function scan2(list, f)\nlocal x = 0\nfor i = 1, #list do\nx = list[i]\nif f(i) then return 9 end\nend\nreturn x\nend\n"
+        "local function scan3(list, f)\nlocal x = 0\nlocal i = 1\nwhile i <= #list do\nx = list[i]\nif f(i) then break end\ni += 1\nend\nreturn x\nend\n"
+        "local hit = function(i) return i == 2 end\nprint(scan({ 5, 6, 7 }, hit), scan2({ 5, 6, 7 }, hit), scan3({ 5, 6, 7 }, hit))\n";
+    const std::string code = Output(source, 1, 1);
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"(if \w+\(\w+\) then\n\s*break\n\s*end\n\s*end\n\n\s*return \w+\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(if \w+\(\w+\) then\n\s*return 9\n\s*end\n\s*end\n\n\s*return \w+\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(while \w+ <= #\w+ do\n[\s\S]*break\n[\s\S]*end\n\n\s*return \w+\n)")));
+    CHECK(CountOf(code, "return 9") == 1);
+    CheckSameTrace(source, code, 1, 1);
+}
+
+TEST_CASE("A negated and/or test is spelled as the negated terms; order comparisons and values keep their spelling", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string source =
+        "local function run(a, b, x, f)\nlocal c = 0\nif not (a == x and b) then f(1) end\nif not (a or b) then f(2) end\n"
+        "while not (c ~= x and not b) and c < 3 do c += 1 end\nlocal v = not (a and b)\nf(v)\nend\n"
+        "local function order(p, q, r, f)\nif not (p < q and r) then f(3) end\nend\n"
+        "run(1, true, 1, print)\nrun(2, false, 2, print)\norder(1, 2, true, print)\n";
+    for (const int debug : {1, 2}) {
+        const std::string code = Output(source, 1, debug);
+        INFO(code);
+        CHECK(std::regex_search(code, std::regex(R"(if \w+ ~= \w+ or not \w+ then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if not \w+ and not \w+ then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(while \(\w+ == \w+ or \w+\) and \w+ < 3 do\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(= not \(\w+ and \w+\)\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if not \(\w+ < \w+\) or not \w+ then\n)")));
+        CheckSameTrace(source, code, 1, debug);
+    }
+}
+
+TEST_CASE("A parallel assignment of choices is one statement; separate stores of choices stay apart", "[Decompiler][Behaviour][MultipleAssignment]") {
+    fuzz::EnableLuauFlags();
+    const std::string source =
+        "local function fill(c, r, g, b, fb)\nc[1], c[2], c[3] = r or fb[1], g or fb[2], b or fb[3]\nreturn c\nend\n"
+        "local function field(t, p, q)\nt.x, t.y = p or 1, q or 2\nreturn t\nend\n"
+        "local function split(c, r, g, fb)\nc[1] = r or fb[1]\nc[2] = g or fb[2]\nreturn c\nend\n"
+        "local fb = { 7, 8, 9 }\nprint(fill({}, nil, 2, nil, fb)[2], field({}, nil, 5).x, field({}, 1).y, split({}, nil, false, fb)[1])\n";
+    for (const int debug : {1, 2}) {
+        const std::string code = Output(source, 1, debug);
+        INFO(code);
+        CHECK(std::regex_search(code, std::regex(R"((\w+)\[1\], \1\[2\], \1\[3\] = \w+ or \w+\[1\], \w+ or \w+\[2\], \w+ or \w+\[3\]\n)")));
+        CHECK(std::regex_search(code, std::regex(R"((\w+)\.x, \1\.y = \w+ or 1, \w+ or 2\n)")));
+        CHECK_FALSE(std::regex_search(code, std::regex(R"(\w+\[1\], \w+\[2\] = )")));
+        CHECK(std::regex_search(code, std::regex(R"((\w+)\[1\] = \w+ or \w+\[1\]\n\s*\1\[2\] = \w+ or \w+\[2\]\n)")));
+        CheckSameTrace(source, code, 1, debug);
+    }
+}

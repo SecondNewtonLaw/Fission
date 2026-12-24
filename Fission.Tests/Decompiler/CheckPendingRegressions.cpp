@@ -3259,7 +3259,7 @@ while state ~= 0 do
 end
 print(hash))LUA";
     for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 0}}) {
-        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR);
         INFO(output);
         CHECK(output.find("dead-") == std::string::npos);
         CHECK(lifting_semantics_test::Contains(output, "live-escape"));
@@ -4908,7 +4908,7 @@ TEST_CASE("An operator chain the registers hold stays one expression", "[Decompi
     CHECK(output.find("chain") == std::string::npos);
 }
 
-TEST_CASE("Guards returning the same values fold into one or-test", "[Decompiler][CheckPending][Conditions]") {
+TEST_CASE("Guards written apart stay apart; a guard written with or keeps its or", "[Decompiler][CheckPending][Conditions]") {
     const auto source = R"LUA(local function full(b)
     if b[1] == "" then return false end
     if b[2] == "" then return false end
@@ -4925,7 +4925,8 @@ print(full({ 1, 2 }), full({ 1, "" }), shared(1, 0), shared(0, 2), shared(false,
     const int optimization = GENERATE(0, 1, 2);
     const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
     INFO(output);
-    CHECK(std::regex_search(output, std::regex(R"(if \w+\[1\] == "" or \w+\[2\] == "" then)")));
+    CHECK(std::regex_search(output, std::regex(R"(if \w+\[1\] == "" then\s+return false\s+end\s+if \w+\[2\] == "" then)")));
+    CHECK(std::regex_search(output, std::regex(R"(if \w+ == 1 or \w+ == 2 then)")));
     CheckTraceWith(source, optimization, debug);
 }
 
@@ -7423,7 +7424,7 @@ print(f(1), f(2))
     CheckTraceWith(source, optimization, 1, DecompilerFlags::OptimizeIR);
 }
 
-TEST_CASE("Nested guards sharing their else fold into and; a veto guard ahead of its own tail folds into or not", "[Decompiler][CheckPending][Conditions]") {
+TEST_CASE("Returns written twice stay twice; guards written with and or or not keep their operator", "[Decompiler][CheckPending][Conditions]") {
     const auto source = R"LUA(local log = {}
 local function test(tag, v)
     log[#log + 1] = tag
@@ -7449,13 +7450,27 @@ local function veto(a, b)
         return "skip"
     end
 end
-print(all(true, true), all(true, false), all(false, true), veto(true, false), veto(false, true), veto(false, false), table.concat(log))
+local function pair(a, b)
+    if test("a", a) and test("b", b) then
+        return "both"
+    end
+    return "none"
+end
+local function veto2(a, b)
+    if test("b", b) or not test("a", a) then
+        return "skip"
+    end
+    return "ok"
+end
+print(all(true, true), all(true, false), all(false, true), veto(true, false), veto(false, true), veto(false, false), pair(true, false), veto2(false, true), table.concat(log))
 )LUA";
     const int optimization = GENERATE(0, 1);
     const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
     INFO(output);
+    CHECK(std::regex_search(output, std::regex(R"(if test\("a", \w+\) then\s+if test\("b", \w+\) then\s+return true, 1\s+else\s+return false, "denied"\s+end\s+else\s+return false, "denied"\s+end)")));
     CHECK(std::regex_search(output, std::regex(R"(if test\("a", \w+\) and test\("b", \w+\) then)")));
     CHECK(std::regex_search(output, std::regex(R"(if test\("b", \w+\) or not test\("a", \w+\) then)")));
+    CHECK(lifting_semantics_test::CountOccurrences(output, "return \"skip\"") == 3);
     CheckTraceWith(source, optimization, 1);
 }
 

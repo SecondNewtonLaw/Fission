@@ -208,7 +208,7 @@ TEST_CASE("Lift: type inference omits bare nil annotations", "[Decompiler][TypeI
     CHECK_FALSE(std::regex_search(out, std::regex(R"(:\s*nil\b)")));
 }
 
-TEST_CASE("Lift: identical elseif bodies merge with ordered or", "[Decompiler][ShortCircuit]") {
+TEST_CASE("Lift: identical elseif bodies stay as written", "[Decompiler][ShortCircuit]") {
     const auto out = DecompileOrFail(R"(
         local function f(x)
             if x == 1 then
@@ -222,8 +222,8 @@ TEST_CASE("Lift: identical elseif bodies merge with ordered or", "[Decompiler][S
         return f
     )");
     INFO(out);
-    CHECK(CountOccurrences(out, "print(\"hit\")") == 1);
-    CHECK(Contains(out, " or "));
+    CHECK(CountOccurrences(out, "print(\"hit\")") == 2);
+    CHECK_FALSE(Contains(out, " or "));
 }
 
 TEST_CASE("Lift: InferTypes annotates function parameters from same-file call sites", "[Decompiler][TypeInference]") {

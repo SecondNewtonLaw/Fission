@@ -1720,6 +1720,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto optimizeGraphStart = std::chrono::steady_clock::now();
     const bool recoverInline = (flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline;
     controlFlowAnalyzer.DeferInlineSelects(recoverInline);
+    controlFlowAnalyzer.SetOptimizing(settings.deepDeadArms.value_or((flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR));
     if (!attempt.plain)
         controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
     const auto optimizeGraphEnd = std::chrono::steady_clock::now();
@@ -1861,6 +1862,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     nestConstructors();
     // Conditions feed the loop and branch shape decisions below, so normalize them first.
     timeRewriter("Condition Folder", [&] { ConditionFolder{}.Run(liftedAST.statements); });
+    // unoptimized code keeps its jumps
+    if (inlineSources->constantOperands)
+        timeRewriter("Loop Exit Restorer", [&] { LoopExitRestorer{}.Run(liftedAST.statements); });
     timeRewriter("While-True Repeat Rewriter", [&] { WhileTrueRepeatRewriter{}.Run(liftedAST.statements); });
     // Method reconstruction must precede dead-local elimination.
     timeRewriter("Class Method Rewriter", [&] { ClassMethodRewriter{}.Run(liftedAST.statements); });
@@ -2022,6 +2026,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     if (deepArms)
         timeRewriter("Known Loop Cleaner 4", [&] { KnownLoopCleaner{}.Run(liftedAST.statements); });
     timeRewriter("If-Expression To Logical 2", [&] { if (allowLoopFolding) IfExpressionToLogical{}.Run(liftedAST.statements, true); });
+    timeRewriter("Conjunction Speller", [&] { ConjunctionSpeller{}.Run(liftedAST.statements); });
     const auto astRewriteEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "AST rewrites changed root statement count from {} to {}", statementsBeforeRewrite, liftedAST.statements.size()
