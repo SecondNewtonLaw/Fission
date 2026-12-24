@@ -692,6 +692,17 @@ bool ASTLifter::FillsFrameOf(const LiftedInstruction &reader, int32_t reg) const
         return base <= reg && reg < base + 3;
     case LiftedOperation::SETLIST:
         return base < reg;
+    case LiftedOperation::RETURN: {
+        // locals on top of the stack are returned where they are; past a copied one the list has slots of its own
+        const auto returned = m_currentFunction->implicitUses.find(&reader);
+        if (reg <= base || returned == m_currentFunction->implicitUses.end())
+            return false;
+        const auto count = (std::min)(static_cast<size_t>(reg - base), returned->second.size());
+        return std::ranges::any_of(std::views::iota(size_t{0}, count), [&](const size_t k) {
+            const auto *made = m_currentFunction->GetDefinition({LiftedOperandType::Register, {static_cast<uint8_t>(base + k)}, returned->second[k]});
+            return made && made->operation == LiftedOperation::MOVE;
+        });
+    }
     case LiftedOperation::NAMECALL:
     case LiftedOperation::NAMECALLUDATA:
         return base == reg && reader.operands.size() > 1 && reader.operands[1].type == LiftedOperandType::Register && reader.operands[1].value.reg == reg;
@@ -1546,7 +1557,7 @@ void ASTLifter::CollectCompoundAssignments() {
             return true;
         };
         for (const auto *temporary : temporaries)
-            if (contiguous(temporary))
+            if (contiguous(temporary) && !ReadLater(temporary->instructionIndex, store))
                 compound.inlined.push_back(temporary);
         if (joins && compound.inlined.size() == 2) {
             m_compoundAssignments.erase(&store);
@@ -1870,8 +1881,10 @@ void ASTLifter::IndexRegisterWitnesses() {
 
 bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     if (inst->operands[0].type == LiftedOperandType::Register &&
-        m_currentFunction->typedLocalInitializers.contains({inst->instructionIndex, inst->operands[0].value.reg}))
+        m_currentFunction->typedLocalInitializers.contains({inst->instructionIndex, inst->operands[0].value.reg})) {
+        m_heldRegisterDefs.insert(inst);
         return true;
+    }
 
     for (size_t i = 1; i < inst->operands.size(); ++i)
         if (IsDiamondBoolLoad(inst->operands[i]))
@@ -1951,12 +1964,14 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
 
     if (inst->operation != LiftedOperation::NEWTABLE && inst->operation != LiftedOperation::DUPTABLE && inst->operation != LiftedOperation::NEWCLOSURE &&
         inst->operation != LiftedOperation::DUPCLOSURE && inst->operation != LiftedOperation::PHI && !knownInlined(inst))
-        if (const auto *reader = SoleUser(ownDef);
-            reader && ReadLater(inst->operation == LiftedOperation::NAMECALL ? inst->instructionIndex + 2 : inst->instructionIndex, *reader)) {
-            ExplainKeep(inst, "a statement on a later line reads it", reader);
-            m_heldRegisterDefs.insert(inst);
-            return true;
-        }
+        if (const auto readers = m_currentFunction->users.find(ownDef); readers != m_currentFunction->users.end())
+            for (const auto *reader : readers->second)
+                if (reader->operation != LiftedOperation::PHI &&
+                    ReadLater(inst->operation == LiftedOperation::NAMECALL ? inst->instructionIndex + 2 : inst->instructionIndex, *reader)) {
+                    ExplainKeep(inst, "a statement on a later line reads it", reader);
+                    m_heldRegisterDefs.insert(inst);
+                    return true;
+                }
 
     IndexRegisterWitnesses();
     // a write over an unread nil load fills the bare `local` that load declared

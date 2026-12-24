@@ -1360,3 +1360,22 @@ TEST_CASE("A value read by a statement on a later line is a local", "[Decompiler
     CHECK(std::regex_search(direct, std::regex(R"(while \w+\(\w+\) do\n)")));
     CHECK(std::regex_search(direct, std::regex(R"(return \(\w+\(\w+, \w+\)\)\n)")));
 }
+
+TEST_CASE("Values assigned, listed or changed keep the variables they were written with", "[Decompiler][Lifting]") {
+    const std::string source =
+        "return function(a, b, f, use)\nlocal x, y = a.x, a.y\nuse(x, y)\nif b then\nx, y = f(a)\nend\nuse(x, y)\nlocal p, q = f(b)\nuse(p, q)\nend, "
+        "function(a, b, f)\nreturn a, b or f(a, b)\nend, function(a, b, f)\nlocal n = b or f(a, b)\nreturn a, n\nend, function(a, b, f)\nlocal n = f(a)\n"
+        "n.count *= b\nf(b).size *= a\nend, function(a, f, use)\nfor i: number = #a.list, 1, -1 do\nuse(i)\nend\nlocal last: number = f(a)\nfor i = 1, last do\n"
+        "use(i)\nend\nend\n";
+    for (const std::string &code : {Output(source, 1, 1), Output("--!native\n" + source, 1, 1)}) {
+        INFO(code);
+        CHECK(std::regex_search(code, std::regex(R"(local x = \w+\.x\n\s*local y = \w+\.y\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(then\n\s*x, y = \w+\(\w+\)\n\s*end\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(const (\w+), (\w+) = \w+\(\w+\)\n\s*\w+\(\1, \2\)\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(return (\w+), (\w+) or \w+\(\1, \2\)\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(const (\w+) = \w+ or \w+\(\w+, \w+\)\n\s*return \w+, \1\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(const (\w+) = \w+\(\w+\)\n\s*\1\.count \*= \w+\n\s*\w+\(\w+\)\.size \*= \w+\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(for \w+ = #\w+\.list, 1, -1 do\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(const (\w+)(: number)? = \w+\(\w+\)\n\s*for \w+ = 1, \1 do\n)")));
+    }
+}

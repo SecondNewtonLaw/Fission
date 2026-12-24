@@ -2953,6 +2953,15 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     if (users == analyzedFunction.users.end() || users->second.size() != 1 || users->second[0]->instructionIndex != next->first)
                         break;
                 }
+                // `for i: number = f(x), n do`: the loop declares the variable
+                const auto reader = std::find_if(instrs.begin() + first->first + 1, instrs.end(), [&](const LiftedInstruction &step) {
+                    return std::ranges::any_of(step.operands, [&](const LiftedOperand &operand) {
+                        return operand.type == LiftedOperandType::Register &&
+                               operand.value.reg == (step.operation == LiftedOperation::FORNPREP ? typed.reg - 2 : typed.reg);
+                    });
+                });
+                if (reader != instrs.end() && reader->operation == LiftedOperation::FORNPREP)
+                    continue;
                 analyzedFunction.typedLocalInitializers.emplace(std::pair{first->first, static_cast<int32_t>(typed.reg)}, typed.typeName);
                 if (locals.empty())
                     analyzedFunction.debugLocalInitializers.emplace(first->first, typed.reg);
@@ -6551,7 +6560,17 @@ std::vector<std::shared_ptr<Expression>> ASTLifter::FoldMultiAssignment(
         }))
         return {};
 
-    const auto declared = [&](const LiftedInstruction *move) { return ClassifyRegisterWrite(*move).defined && !DeclaresLocal(*move, move->operands[0]); };
+    // `local a, b = f()` takes the results where the call leaves them: copied down, they go to variables that are there
+    const auto stands = [&](const LiftedInstruction *move) {
+        const SSARef target{static_cast<uint8_t>(move->operands[0].value.reg), move->operands[0].ssaVersion};
+        return !m_registersShuffled && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() && !MayBeInlined(&def) &&
+               m_definedRegisters.contains(target.regIndex) && OlderLocalEncloses(target, BlockOf(move));
+    };
+    const bool standing =
+        std::ranges::all_of(assigns, [&](const LiftedInstruction *assign) { return assign->operation == LiftedOperation::MOVE && stands(assign); });
+    const auto declared = [&](const LiftedInstruction *move) {
+        return standing || (ClassifyRegisterWrite(*move).defined && !DeclaresLocal(*move, move->operands[0]));
+    };
     declares = std::ranges::all_of(assigns, [&](const LiftedInstruction *assign) { return assign->operation == LiftedOperation::MOVE && !declared(assign); });
     std::vector<std::shared_ptr<Expression>> targets;
     for (const auto *assign : assigns) {
