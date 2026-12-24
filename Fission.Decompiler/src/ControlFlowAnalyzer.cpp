@@ -4057,12 +4057,18 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             }
         return any;
     };
+    const auto testsOwnLiteral = [](const BasicBlock &block) {
+        const auto *branch = block.lpTail;
+        return branch && (branch->operation == LiftedOperation::JUMPIF || branch->operation == LiftedOperation::JUMPIFNOT) && branch != block.lpHead &&
+               branch[-1].operation == LiftedOperation::LOAD && branch[-1].operands[0].value.reg == branch->operands[0].value.reg;
+    };
     {
         const auto dominators = ImmediateDominators(func);
         const DominatorIntervals intervals(dominators);
         const auto dominates = [&](int32_t ancestor, int32_t block) { return intervals.Dominates(ancestor, block); };
         irreducible = Irreducible(blocks, dominates);
-        if (!irreducible && stateRegisters.none() && std::ranges::none_of(blocks, testsCandidates) && std::ranges::none_of(blocks, testsArithmetic))
+        if (!irreducible && stateRegisters.none() && std::ranges::none_of(blocks, testsCandidates) && std::ranges::none_of(blocks, testsArithmetic) &&
+            std::ranges::none_of(blocks, testsOwnLiteral))
             return false;
     }
 
@@ -5910,6 +5916,25 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
     // the edges the dataflow found live, for the dead state stores below
     std::vector<std::vector<uint32_t>> effective(m_dispatchStates.contains(func.lpLiftedFunction) && stateRegisters.any() && !threaded ? blocks.size() : 0);
     bool stateFolded = false;
+    // `(a or b) and 1 or 2` compiled word for word tests the 1, shared by both ways in; the 2 is reached without that test
+    const auto handsLiteralOn = [&](const BasicBlock &block) {
+        if (block.predecessors.size() < 2 || !testsOwnLiteral(block) || block.successors.size() != 2)
+            return false;
+        const auto *taken = block.lpTail + GetJumpOffset(block.lpTail);
+        const auto other = std::ranges::find_if(block.successors, [&](const uint32_t succ) { return succ < blocks.size() && blocks[succ].lpHead != taken; });
+        const auto end = std::ranges::find_if(block.successors, [&](const uint32_t succ) { return succ < blocks.size() && blocks[succ].lpHead == taken; });
+        if (other == block.successors.end() || end == block.successors.end() || blocks[*other].predecessors.size() < 2)
+            return false;
+        if (liveIn.empty())
+            computeLiveness(nullptr);
+        const uint8_t reg = block.lpTail->operands[0].value.reg;
+        // `x or 1` tests its own `x` the same way first
+        const bool closesChain = std::ranges::any_of(block.predecessors, [&](const uint32_t pred) {
+            const auto *test = pred < blocks.size() ? blocks[pred].lpTail : nullptr;
+            return test && test->operation == block.lpTail->operation && test->operands[0].value.reg == reg && test + GetJumpOffset(test) == taken;
+        });
+        return !closesChain && liveIn[*end].test(reg) && !liveIn[*other].test(reg);
+    };
     for (size_t id = 0; id < blocks.size(); ++id) {
         auto &block = blocks[id];
         // a block the dataflow never enters still settles a test on its own constants; left standing, it reads as a live
@@ -5917,8 +5942,11 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
         if (!in[id] && !testsConstants(block) && !testsFixed(block))
             continue;
         const bool stateTest = in[id] && m_dispatchStates.contains(func.lpLiftedFunction) && testsAmong(block, stateRegisters);
-        const bool gated = irreducible || testsScratch(block) || (in[id] && testsAmong(block, liveScratch)) || stateTest || testsConstants(block) || testsFixed(block);
-        if (!gated && effective.empty())
+        // a branch constants settle is still code the program holds: unasked, only one that keeps the graph from having a structure goes
+        const bool gated = irreducible || stateTest ||
+                           (m_optimizing && (testsScratch(block) || (in[id] && testsAmong(block, liveScratch)) || testsConstants(block) || testsFixed(block)));
+        const bool handsOn = !gated && in[id] && handsLiteralOn(block);
+        if (!gated && !handsOn && effective.empty())
             continue;
         // the compiler never folds a string comparison, so outside a threaded dispatcher's junk one is the source's own test
         const auto decision = decide(block, transfer(block, in[id] ? *in[id] : State{}), m_dispatchStates.contains(func.lpLiftedFunction));
@@ -5928,14 +5956,11 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 if (succ < blocks.size() && in[succ] && (!decision || (blocks[succ].lpHead == takenHead) == *decision))
                     effective[id].push_back(succ);
         }
-        if (!gated || !decision)
+        if (!decision || !(gated || (handsOn && *decision)))
             continue;
         stateFolded |= stateTest;
         auto *branch = block.lpTail;
-        // unoptimized, `c and 1 or 2` loads the 1 and tests it
-        const bool literal = (branch->operation == LiftedOperation::JUMPIF || branch->operation == LiftedOperation::JUMPIFNOT) && branch != block.lpHead &&
-                             branch[-1].operation == LiftedOperation::LOAD && branch[-1].operands[0].value.reg == branch->operands[0].value.reg;
-        if (!literal)
+        if (!testsOwnLiteral(block))
             m_opaqueTests.insert(func.lpLiftedFunction);
         m_foldedTests[func.lpLiftedFunction] |= readsOf(*branch);
         if (*decision) {
@@ -7696,6 +7721,24 @@ bool ControlFlowAnalyzer::ThreadSkippedJumps(AnalyzedFunction &func) {
         targeted[*away] = true;
     }
     return edit.Holds();
+}
+
+void ControlFlowAnalyzer::NoteIdleStates(AnalyzedFunction &func) const {
+    for (auto &inner : func.innerFunctions)
+        NoteIdleStates(inner);
+    const auto found = m_dispatchStates.find(func.lpLiftedFunction);
+    if (found == m_dispatchStates.end())
+        return;
+    auto states = found->second;
+    const auto &code = func.lpLiftedFunction->instructions;
+    for (const auto &inst : code)
+        if (inst.operation == LiftedOperation::CAPTURE && inst.operands.size() > 1 && inst.operands[0].value.imm.n != LCT_UPVAL)
+            states.reset(inst.operands[1].value.reg);
+    for (const auto &inst : code)
+        if (inst.operation == LiftedOperation::LOAD && inst.operands.size() > 1 && inst.operands[1].type != LiftedOperandType::Register &&
+            states.test(inst.operands[0].value.reg) && func.UseCount({static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion}) == 0 &&
+            !func.IsConsumedByPhi(inst.operands[0]))
+            func.idleStates.push_back(inst.instructionIndex);
 }
 
 void ControlFlowAnalyzer::OptimizeGraph(AnalyzedFunction &func) {

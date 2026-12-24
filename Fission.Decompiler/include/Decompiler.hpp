@@ -142,6 +142,8 @@ class Decompiler {
         DecompilerSettings settings{};
         // leave the graph as it was compiled and undo no optimization
         bool plain = false;
+        // take the tests constants decide out of the graph, the code behind them with them
+        bool settleTests = false;
         // set by the run: its source does not say what its tree does
         bool faulty = false;
     };

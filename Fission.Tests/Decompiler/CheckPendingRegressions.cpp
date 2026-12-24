@@ -2626,7 +2626,7 @@ TEST_CASE("An unread local whose arithmetic may run a metamethod stays, with a n
     CheckTraceWith(source, 1, 1, flags);
 }
 
-TEST_CASE("Arms decided by literals and never-written locals are dropped, ones decided by globals stay", "[Decompiler][CheckPending][Roundtrip]") {
+TEST_CASE("Arms decided by literals and never-written locals are dropped when asked, ones decided by globals stay", "[Decompiler][CheckPending][Roundtrip]") {
     const std::string source = "local OFF = false\nlocal n = select(\"#\", ...)\n"
                                "if 2 * 3 ~= 6 then\n    print(\"dead-a\")\nend\n"
                                "if #\"abc\" == 4 then\n    print(\"dead-b\")\nend\n"
@@ -2644,7 +2644,7 @@ TEST_CASE("Arms decided by literals and never-written locals are dropped, ones d
                                "local k = n\nrepeat\n    k += 1\n    acc += k\n    if k >= 3 then\n        break\n    end\nuntil acc > 1000\n"
                                "print(first, f(), acc)";
     const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
-    CHECK(DecompileWith(source, 0, 1, flags).find("dead-b") == std::string::npos);
+    CHECK(DecompileWith(source, 0, 1, flags).find("dead-b") != std::string::npos);
     for (const int opt : {0, 1}) {
         const auto output = DecompileWith(source, opt, 1, flags | DecompilerFlags::OptimizeIR);
         INFO("O" << opt << "\n" << output);
@@ -2682,7 +2682,9 @@ TEST_CASE("Flattened state machines lose their dispatcher", "[Decompiler][CheckP
     for (const auto &source : sources) {
         const auto output = DecompileWith(source, 1, 1, flags);
         INFO(source << "\n--\n" << output);
-        CHECK_FALSE(std::regex_search(output, std::regex(R"((==|~=) (\d+|"\w+")( then| do|$))")));
+        // `step == 1` is the program's own
+        const std::regex test(R"((==|~=) (\d+|"\w+")( then| do|$))");
+        CHECK(std::distance(std::sregex_iterator(output.begin(), output.end(), test), {}) == (source.find("step == 1") != std::string::npos));
         CheckTraceWith(source, 1, 1, flags);
     }
 }
@@ -3065,7 +3067,7 @@ TEST_CASE("A nil local tested before a class reuses its register keeps its own n
 end
 print(make() ~= nil)
 )LUA";
-    const auto output = DecompileWith(source, 0, 1, static_cast<DecompilerFlags>(0));
+    const auto output = DecompileWith(source, 0, 1, DecompilerFlags::OptimizeIR);
     INFO(output);
     CHECK(output.find("dead-") == std::string::npos);
     CHECK(output.find("~= Counter") == std::string::npos);
@@ -3359,7 +3361,7 @@ print(settle(5), settle(-5), calls))LUA";
     }
 }
 
-TEST_CASE("In a flattened program a junk store overwritten before any read goes", "[Decompiler][CheckPending][Semantics]") {
+TEST_CASE("In a flattened program a junk store overwritten before any read goes with OptimizeIR", "[Decompiler][CheckPending][Semantics]") {
     const auto source = R"LUA(local zero = 0
 local acc = 0
 local state = 1
@@ -3380,10 +3382,13 @@ while true do
     end
 end)LUA";
     for (const auto &[optimization, debug] : {std::pair{1, 1}, std::pair{2, 0}}) {
-        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
-        INFO(output);
+        const auto kept = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR);
+        INFO(kept << "\n--\n" << output);
+        CHECK(kept.find("4471") != std::string::npos);
         CHECK(output.find("4471") == std::string::npos);
         CheckTraceWith(source, optimization, debug);
+        CheckTraceWith(source, optimization, debug, DecompilerFlags::OptimizeIR);
     }
 }
 
@@ -3796,7 +3801,7 @@ TEST_CASE("An arm a literal and-term decides is dropped while its test still run
 if box < box and false then print("never") end
 if box < box and true then print("always") end
 print(...))LUA";
-    const auto output = DecompileWith(source, 0, 1, DecompilerFlags::OmitFissionComments);
+    const auto output = DecompileWith(source, 0, 1, DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR);
     INFO(output);
     CHECK_FALSE(lifting_semantics_test::Contains(output, "never"));
     CHECK(std::regex_search(output, std::regex(R"(if \w+ < \w+ and true then)")));
@@ -4368,7 +4373,7 @@ end
 print(f(1, 2, 3), f(3, 2, 1), k(1, 2, 3), k(3, 2, 1))
 )LUA";
     const int optimization = GENERATE(0, 1, 2);
-    const auto flags = DecompilerFlags::OmitFissionComments | DecompilerFlags::VanillaEnvironment;
+    const auto flags = DecompilerFlags::OmitFissionComments | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OptimizeIR;
     const auto output = DecompileWith(source, optimization, 0, flags);
     INFO(output);
     CHECK(std::regex_search(output, std::regex(R"(-\(\w+ < \w+ and false or 10\.5\))")));
@@ -6601,7 +6606,7 @@ print("live", total({ 12, 13, 9 }, 3))
 )LUA";
     for (int optimization : {0, 1}) {
         CheckTraceWith(source, optimization, 1);
-        const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+        const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR);
         INFO(output);
         CHECK(output.find("dead-") == std::string::npos);
     }
@@ -6770,7 +6775,7 @@ end
 print(b.x)
 )LUA";
     for (int opt = 0; opt <= 2; ++opt) {
-        const auto output = DecompileWith(decided, opt, 1, static_cast<DecompilerFlags>(0));
+        const auto output = DecompileWith(decided, opt, 1, DecompilerFlags::OptimizeIR);
         INFO(output);
         CHECK(output.find("dead-") == std::string::npos);
         CheckTraceWith(decided, opt, 1);
@@ -8186,7 +8191,7 @@ TEST_CASE("A non-finite arithmetic test is decided instead of left as a branch",
     builder.setMainFunction(main);
     builder.finalize();
 
-    const auto flags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes | DecompilerFlags::OmitFissionComments;
+    const auto flags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes | DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR;
     Decompiler decompiler;
     const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), DecompilerSettings{flags});
     REQUIRE(result.resultCode == DecompileResult::Success);
@@ -8443,7 +8448,7 @@ for _, v in { 85, 95, 80, 5, 0 / 0 } do
 end
 print(drain(4), drain(0), zones(2), less(setmetatable({ v = 1 }, P), setmetatable({ v = 2 }, P)), calls)
 )LUA";
-    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR;
     for (const int level : {0, 1, 2}) {
         const auto output = DecompileWith(source, level, 1, flags);
         INFO(output);
@@ -8631,7 +8636,7 @@ local function live(n)
 end
 print(plan(2), grown("d"), grown(nil), live(1), live(-1), live(0 / 0))
 )LUA";
-    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+    const auto flags = DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR;
     for (const int level : {0, 1}) {
         const auto output = DecompileWith(source, level, 1, flags);
         INFO(output);

@@ -720,6 +720,8 @@ struct AnalyzedFunction {
     bool relaid{false};
     // the first register RouteThroughSelector added; 0 when it added none
     uint8_t selectorsFrom{0};
+    // stores of a dispatcher's state that nothing reads, the dispatcher being gone
+    std::vector<int32_t> idleStates{};
 };
 
 inline std::string BlockTypeToString(BlockType type) {
@@ -884,6 +886,9 @@ class ControlFlowAnalyzer {
         m_flattened = false;
         m_deferInlineSelects = m_deferredInlineSelect = false;
     }
+
+    // Fills `idleStates` from the SSA form.
+    void NoteIdleStates(AnalyzedFunction &func) const;
 
     // the program carries a flattened state machine: junk around it is the obfuscator's, not the source's
     [[nodiscard]] bool Flattened() const { return m_flattened; }

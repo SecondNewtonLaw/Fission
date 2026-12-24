@@ -48,7 +48,7 @@ TEST_CASE("Lift: dead-arm pruner keeps the call of a test that a NaN comparison 
             print("B")
         end
     )",
-        0, static_cast<DecompilerFlags>(0)
+        0, DecompilerFlags::OptimizeIR
     );
 
     INFO("decompile:\n" << out);

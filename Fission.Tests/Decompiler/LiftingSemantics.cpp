@@ -278,7 +278,7 @@ TEST_CASE("Lift: InferTypes falls back to body-use inference for uncalled functi
     CHECK(std::regex_search(out, std::regex(R"(function\s+sink\([A-Za-z_][A-Za-z_0-9]*\s*:\s*number\))")));
 }
 
-TEST_CASE("Lift: unreachable constant-false branches are removed with or without OptimizeIR", "[Decompiler][OptimizeIR]") {
+TEST_CASE("Lift: unreachable constant-false branches are removed only with OptimizeIR", "[Decompiler][OptimizeIR]") {
     const auto raw = DecompileOrFail(
         R"(
         if not true then
@@ -304,7 +304,7 @@ TEST_CASE("Lift: unreachable constant-false branches are removed with or without
     INFO("optimized decompile:\n" << optimized);
     CHECK(Contains(raw, "Decompile Options: None"));
     CHECK(Contains(optimized, "Decompile Options: OptimizeIR"));
-    CHECK_FALSE(Contains(raw, "dead"));
+    CHECK(Contains(raw, "dead"));
     CHECK_FALSE(Contains(optimized, "dead"));
     CHECK(Contains(optimized, "live"));
     CHECK_FALSE(Contains(optimized, "if not true then"));

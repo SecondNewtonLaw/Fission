@@ -1572,6 +1572,9 @@ class DeadArmPruner : Fission::LiteralValues {
         return value;
     }
 
+    // a loop test written as a literal is known without deciding anything
+    std::optional<Constant> ValueOfTest(const std::shared_ptr<Expression> &test) const { return m_decide ? Evaluate(test) : ConstantOf(test); }
+
     // whether evaluating it may run code of the program's: a call, or an operator a class can define
     static bool Runs(const std::shared_ptr<Expression> &expression) {
         if (!expression)
@@ -3523,7 +3526,7 @@ class DeadArmPruner : Fission::LiteralValues {
                     WalkScoped(loop->body);
                 }
                 TrimContinue(loop->body);
-                std::optional<Constant> forever = Evaluate(loop->condition);
+                std::optional<Constant> forever = ValueOfTest(loop->condition);
                 if (conditionWritesLoop)
                     forever.reset();
                 if (forever && Truthy(*forever) && loop->body && Reshape(*loop, kept, unreachable))
@@ -3541,7 +3544,7 @@ class DeadArmPruner : Fission::LiteralValues {
                         continue;
                     }
                 }
-                if (const auto forever = Evaluate(loop->condition); forever && Truthy(*forever) && loop->body && !LeavesLoop(loop->body->body, false))
+                if (const auto forever = ValueOfTest(loop->condition); forever && Truthy(*forever) && loop->body && !LeavesLoop(loop->body->body, false))
                     endless = true;
                 break;
             }
@@ -3596,7 +3599,7 @@ class DeadArmPruner : Fission::LiteralValues {
                     loop->condition = Fission::MakeShared<BinaryExpressionNode>("or", guard->condition, loop->condition);
                     loop->body->body.pop_back();
                 }
-                if (const auto until = Evaluate(loop->condition); until && !Truthy(*until) && loop->body && !LeavesLoop(loop->body->body, false))
+                if (const auto until = ValueOfTest(loop->condition); until && !Truthy(*until) && loop->body && !LeavesLoop(loop->body->body, false))
                     endless = true;
                 break;
             }

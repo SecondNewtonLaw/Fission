@@ -3590,6 +3590,8 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         }
 
         KeepOrderedCompoundAssignments();
+        for (const int32_t store : m_currentFunction->idleStates)
+            m_emission.MarkEmitted(store);
         m_emission.FreezePrelift();
         boost::unordered_flat_set<uint32_t> visited;
         ast.statements = LiftControlFlow(0, InvalidBlockId, visited).Run();
@@ -4522,6 +4524,7 @@ ControlFlowTask ASTLifter::LiftLoop(uint32_t index, boost::unordered_flat_set<ui
             if (AssignInstead(body, name))
                 body.insert(body.begin(), Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(name)));
         repeatNode->body = CreateBlock(body);
+        repeatNode->bCompiled = true;
         nodes.push_back(repeatNode);
     } else {
         auto whileNode = Fission::MakeShared<WhileStatementNode>();

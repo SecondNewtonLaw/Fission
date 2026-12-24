@@ -1996,6 +1996,51 @@ TEST_CASE("A constant local stays declared where it is read by name", "[Decompil
     CheckSameTrace(source, code, 0, debug);
 }
 
+TEST_CASE("Code no path reaches stays unless clean-up is asked for", "[Decompiler][Behaviour][DeadCode]") {
+    fuzz::EnableLuauFlags();
+    // where a program can be changed is worth seeing even where it never runs: a constant may be patched
+    const std::string cold = GENERATE(
+        as<std::string>{}, "if DEBUG then\nprint(\"cold\", v)\nend", "if LEVEL > 5 then\nprint(\"cold\", v)\nelseif LEVEL == 3 then\nprint(\"warm\")\nend",
+        "local on = false\nif on then\nprint(\"cold\", v)\nend", "local mode = 1\nwhile mode == 2 do\nprint(\"cold\", v)\nmode = 3\nend",
+        "for i = 1, 0 do\nprint(\"cold\", i)\nend", "local flag = nil\nif not flag then\nprint(\"warm\")\nelse\nprint(\"cold\", v)\nend",
+        "if false then\nprint(\"cold\")\nend", "while false do\nprint(\"cold\")\nend", "if v > 3 then\nif v < 2 then\nprint(\"cold\", v)\nend\nprint(\"warm\")\nend",
+        "if not DEBUG then\nprint(\"warm\")\nelse\nprint(\"cold\", v)\nend", "print(DEBUG and \"cold\" or v)", "repeat\nprint(\"cold\", v)\nuntil true"
+    );
+    const std::string source = "local DEBUG = false\nlocal LEVEL = 3\nlocal function f(v)\n" + cold + "\nreturn v\nend\nprint(f(1))\nprint(f(4))\n";
+    const int debug = GENERATE(1, 2);
+    const auto code = Output(source, 0, debug);
+    INFO(source << "\n" << code);
+    CHECK(CountOf(code, "\"cold\"") == 1);
+    CHECK((cold.ends_with("until true") == (CountOf(code, "until true") == 1)));
+    CheckSameTrace(source, code, 0, debug);
+
+    // a clean-up asked for once is not carried into the next program
+    Decompiler decompiler;
+    const auto flags = DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
+    const auto cleaned = decompiler.DecompileTestCode(source, flags | DecompilerFlags::OptimizeIR, {0, debug});
+    REQUIRE(cleaned.resultCode == DecompileResult::Success);
+    CheckSameTrace(source, cleaned.decompilationOutput, 0, debug);
+    CHECK(decompiler.DecompileTestCode(source, flags, {0, debug}).decompilationOutput == code);
+}
+
+TEST_CASE("A literal several ways lead to is the middle of one choice", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string value = GENERATE(
+        as<std::string>{}, "(a or b) and \"p\" or \"q\"", "(not a or b) and 1 or 2", "(a and b or c) and \"p\" or f(c)",
+        // these tests are the program's own
+        "a and (f(b) or 0) or 0", "a and 1 or 2", "a and false or 2", "1 or 2"
+    );
+    const std::string use = GENERATE(as<std::string>{}, "return @", "print(@)", "return { w = @ }");
+    auto line = use;
+    line.replace(line.find('@'), 1, value);
+    const std::string source = "local function f(v)\nprint(\"f\", v)\nreturn v\nend\nlocal function run(a, b, c)\n" + line +
+                               "\nend\nfor i = 0, 7 do\nlocal r = run(i % 2 == 1, i % 4 > 1, i > 3)\nprint(type(r) == \"table\" and r.w or r)\nend\n";
+    const auto code = Output(source, 0, 2);
+    INFO(source << "\n" << code);
+    CHECK(CountOf(code, value) == 1);
+    CheckSameTrace(source, code, 0, 2);
+}
+
 TEST_CASE("A value read after the loop that writes it is declared ahead of the loop", "[Decompiler][Behaviour][Loops]") {
     fuzz::EnableLuauFlags();
     const std::string loop = GENERATE(

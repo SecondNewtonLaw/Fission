@@ -489,7 +489,7 @@ static bool LeavesClosureUnread(const AnalyzedFunction &function) {
            std::ranges::any_of(function.innerFunctions, LeavesClosureUnread);
 }
 
-static void AddDecompilerOptionsToHeader(ASTFunction &ast, DecompilerFlags flags) {
+static void AddDecompilerOptionsToHeader(ASTFunction &ast, DecompilerFlags flags, const bool settledTests) {
     if (ast.statements.empty())
         return;
     auto header = NodeCast<CommentNode>(ast.statements.front());
@@ -503,6 +503,8 @@ static void AddDecompilerOptionsToHeader(ASTFunction &ast, DecompilerFlags flags
         return;
     }
     header->comment += "\n    Decompile Options: " + FormatDecompilerOptions(flags);
+    if (settledTests)
+        header->comment += "\n    Left out: branches that constants decide. With them, this code cannot be written as Luau source.";
 }
 
 static std::shared_ptr<Expression> MakeTypeAnnotation(const std::string &typeName) {
@@ -1531,6 +1533,8 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
         DecompilationResult result{};
         // it ran to its end and nothing is known to be wrong with it
         bool sound = false;
+        // the bytecode does what no compiler has it do, as far as this run looked
+        bool malformed = false;
         // no other run would take it
         bool refused = false;
     };
@@ -1549,7 +1553,8 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
             const bool malformedInput = dynamic_cast<const Fission::DecompilerError *>(&error) != nullptr;
             result.resultCode = malformedInput ? DecompileResult::FailedToDeserialize : DecompileResult::FailedToDecompile;
             result.errorMessage = error.what();
-            outcome.refused = (malformedInput && result.errorMessage.starts_with("malformed")) || dynamic_cast<const std::bad_alloc *>(&error) != nullptr;
+            outcome.malformed = malformedInput && result.errorMessage.starts_with("malformed");
+            outcome.refused = dynamic_cast<const std::bad_alloc *>(&error) != nullptr;
             m_debugNotes.Add(FissionDebugStage::Pipeline, "aborted: {}", error.what());
 #ifndef PRODUCTION_BUILD
             result.decompilationOutput = std::string("--[[ Fission failed to decompile this chunk: ") + error.what() + " ]]";
@@ -1575,7 +1580,9 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
         if (second.result.resultCode == DecompileResult::Success && (second.sound || outcome.result.resultCode != DecompileResult::Success))
             outcome = std::move(second);
     };
-    if (outcome.result.resultCode != DecompileResult::Success && outcome.result.errorMessage.find("closure nesting is too deep") != std::string::npos) {
+    const bool deepClosures =
+        outcome.result.resultCode != DecompileResult::Success && outcome.result.errorMessage.find("closure nesting is too deep") != std::string::npos;
+    if (deepClosures) {
         // A legitimately deep closure chain is refused by the nesting guard; retry once with closure
         // body sharing, which collapses the DAG unfolding instead of refusing valid compiler output.
         SetForcedClosureLifting(true);
@@ -1583,7 +1590,15 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
             ~ResetForced() { SetForcedClosureLifting(false); }
         } resetForced;
         runAgain({settings});
-    } else if (!outcome.sound && !outcome.refused && std::chrono::steady_clock::now() - started < m_decompileBudget) {
+    }
+    const auto mayRunAgain = [&] { return !outcome.sound && !outcome.refused && std::chrono::steady_clock::now() - started < m_decompileBudget; };
+    if (mayRunAgain() && outcome.result.resultCode != DecompileResult::Success && !deepClosures) {
+        // behind tests that never go one way can stand code that ties the rest into a knot or reads what nothing wrote
+        Attempt settled{settings};
+        settled.settleTests = true;
+        runAgain(std::move(settled));
+    }
+    if (mayRunAgain() && !outcome.malformed && !deepClosures) {
         // Something in the pipeline could not place or print the program: run it on the code as compiled.
         Attempt plain{settings, true};
         plain.settings.flags &= ~(DecompilerFlags::OptimizeIR | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops);
@@ -1716,12 +1731,14 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
 
     const auto controlFlowAnalyzeStart = std::chrono::steady_clock::now();
     const auto basicBlockIdentificationStart = std::chrono::steady_clock::now();
+    controlFlowAnalyzer.SetOptimizing(
+        attempt.settleTests || settings.deepDeadArms.value_or((flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR)
+    );
     auto controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
     const auto basicBlockIdentificationEnd = std::chrono::steady_clock::now();
 
     const auto optimizeGraphStart = std::chrono::steady_clock::now();
     controlFlowAnalyzer.DeferInlineSelects(recoverInline);
-    controlFlowAnalyzer.SetOptimizing(settings.deepDeadArms.value_or((flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR));
     if (!attempt.plain)
         controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
     const auto optimizeGraphEnd = std::chrono::steady_clock::now();
@@ -1780,17 +1797,19 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
             ssaBuilder.Build(controlFlowAnalyzedFunction);
         }
     }
+    if (controlFlowAnalyzer.Flattened())
+        controlFlowAnalyzer.NoteIdleStates(controlFlowAnalyzedFunction);
     const auto irOptimizationEnd = std::chrono::steady_clock::now();
 
     const auto astStart = std::chrono::steady_clock::now();
     astLifter.SetInlineSources(inlineSources);
-    const bool deepArms = settings.deepDeadArms.value_or(controlFlowAnalyzer.Flattened() || (flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR);
+    const bool deepArms = settings.deepDeadArms.value_or((flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR);
     astLifter.SetKeepUnreadLocals(!deepArms);
     auto liftedAST = astLifter.Lift(controlFlowAnalyzedFunction);
     const bool shuffledAllocator = astLifter.HadShuffledRegisters(), optimized = astLifter.Optimized();
     if (auto impls = TakeHoistedClosureImpls(); !impls.empty())
         liftedAST.statements.insert(liftedAST.statements.begin(), impls.begin(), impls.end());
-    AddDecompilerOptionsToHeader(liftedAST, flags);
+    AddDecompilerOptionsToHeader(liftedAST, flags, attempt.settleTests);
     const size_t statementsBeforeRewrite = liftedAST.statements.size();
     const bool vanillaEnvironment = (flags & DecompilerFlags::VanillaEnvironment) == DecompilerFlags::VanillaEnvironment;
     const bool robloxProgram = !vanillaEnvironment || ProgramUsesRobloxGlobals(liftedBytecode);
@@ -1957,7 +1976,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
             if (KnownLoopCleaner{false}.Run(liftedAST.statements))
                 DeadStoreEliminator{}.Run(liftedAST.statements);
         });
-    timeRewriter("Dead Arm Pruner", [&] { DeadArmPruner{deepArms, true}.Run(liftedAST.statements); });
+    timeRewriter("Dead Arm Pruner", [&] { DeadArmPruner{deepArms, deepArms}.Run(liftedAST.statements); });
     if (deepArms)
         timeRewriter("Dead Store Eliminator", [&] { DeadStoreEliminator{}.Run(liftedAST.statements); });
     // ordinary code keeps the loops its author wrote
@@ -1975,7 +1994,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         timeRewriter("State Machine Reducer", [&] { StateMachineReducer{}.Run(liftedAST.statements); });
     if (controlFlowAnalyzer.Flattened())
         timeRewriter("Exit Flag Folder", [&] { ExitFlagFolder{}.Run(liftedAST.statements); });
-    timeRewriter("Implied Test Folder", [&] { ImpliedTestFolder{deepArms}.Run(liftedAST.statements); });
+    if (deepArms)
+        timeRewriter("Implied Test Folder", [&] { ImpliedTestFolder{true}.Run(liftedAST.statements); });
     timeRewriter("Write-Only Local Eliminator 2", [&] { WriteOnlyLocalEliminator{deepArms}.Run(liftedAST.statements); });
     timeRewriter("Dead Local Eliminator 2", [&] { DeadLocalEliminator{}.Run(liftedAST.statements); });
     timeRewriter("While-True Repeat Rewriter 2", [&] { WhileTrueRepeatRewriter{}.Run(liftedAST.statements); });

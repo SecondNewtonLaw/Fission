@@ -102,7 +102,7 @@ TEST_CASE("Source: negations fold back to the positive condition", "[Decompiler]
     integration_test::Check(kNegationSource, kNegationDriver);
 }
 
-TEST_CASE("Source: one-shot repeat folds to straight-line code", "[Decompiler][Condition][Regression][Integration]") {
+TEST_CASE("Source: one-shot repeat folds to straight-line code when clean-up is asked for", "[Decompiler][Condition][Regression][Integration]") {
     const std::string source = R"LUA(
 local function step(n)
     local acc = 0
@@ -117,8 +117,12 @@ return step
     const std::string driver = "local f=__integration_subject(); print(f(3), f(0), f(-2))";
     const auto output = control_flow_regression::DecompileOrFail(source, 0, 2, driver);
     INFO("rendered source:\n" << output);
-    // `repeat ... until true` runs its body once; it must not be rendered as a loop.
-    CHECK_FALSE(control_flow_regression::Contains(output, "until true"));
+    CHECK(control_flow_regression::Contains(output, "until true"));
+    fuzz::EnableLuauFlags();
+    Decompiler decompiler;
+    const auto cleaned = decompiler.DecompileTestCode(source, DecompilerFlags::OptimizeIR, {0, 2});
+    REQUIRE(cleaned.resultCode == DecompileResult::Success);
+    CHECK_FALSE(control_flow_regression::Contains(cleaned.decompilationOutput, "until true"));
     integration_test::Check(source, driver);
 }
 

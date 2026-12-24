@@ -299,6 +299,8 @@ class RepeatStatementNode : public Statement {
   public:
     std::shared_ptr<Expression> condition;
     std::shared_ptr<BlockStatementNode> body;
+    // a loop of the program's, unlike an `until true` the lifter writes for a block with a way out
+    bool bCompiled = false;
     RepeatStatementNode() { this->nodeKind = ASTNodeKind::RepeatStatement; }
 
     void Accept(Visitor *visitor) override { visitor->Visit(this); }

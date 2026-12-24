@@ -435,7 +435,7 @@ class ConditionFolder : public ASTRewriter {
     // keeps the loop.
     void FoldOneShotRepeat(std::shared_ptr<Statement> &stmt) {
         const auto loop = NodeCast<RepeatStatementNode>(stmt);
-        if (!loop || !loop->body)
+        if (!loop || !loop->body || loop->bCompiled)
             return;
         const auto literal = AsLiteral<BooleanLiteralNode>(loop->condition);
         if (!literal || !literal->value)

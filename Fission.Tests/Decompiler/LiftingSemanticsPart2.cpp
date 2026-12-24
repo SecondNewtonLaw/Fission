@@ -460,6 +460,8 @@ TEST_CASE("Lift: an undefined read behind a constant branch is ignored", "[Decom
     const auto out = DecompileVanillaOrFail(bb.getBytecode());
     INFO("decompile:\n" << out);
     CHECK(CompilesOk(out));
+    // code is only left out when it has to be, and the output says so
+    CHECK(Contains(out, "Left out: branches that constants decide"));
 }
 
 TEST_CASE("Lift: an undefined read above a multret producer is refused", "[Decompiler][UndefinedSlot]") {
