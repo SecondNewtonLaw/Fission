@@ -95,6 +95,19 @@ class ClassMethodRewriter : public ASTRewriter {
     };
     using Positions = std::unordered_map<const Statement *, size_t>;
 
+    // the variable a chain of plain fields starts at; `path` gets the fields, each with its `.`
+    static std::shared_ptr<IdentifierExpressionNode> RootOf(const std::shared_ptr<Expression> &table, std::string &path) {
+        const auto field = NodeCast<MemberExpressionNode>(table);
+        if (!field)
+            return NodeCast<IdentifierExpressionNode>(table);
+        const auto *key = AsLiteral<StringLiteralNode>(field->key).get();
+        if (!key || !Fission::IsValidLuauIdentifier(key->value))
+            return nullptr;
+        const auto root = RootOf(field->table, path);
+        path += "." + key->value;
+        return root;
+    }
+
     static bool IsPlainAssignment(const std::shared_ptr<Statement> &statement) {
         const auto *assignment = NodeAs<AssignmentStatementNode>(statement);
         return assignment && assignment->extraLeft.empty() && assignment->extraRight.empty();
@@ -272,19 +285,25 @@ class ClassMethodRewriter : public ASTRewriter {
                 continue;
             const auto asn = std::static_pointer_cast<AssignmentStatementNode>(stmts[i]);
             const auto mem = NodeCast<MemberExpressionNode>(asn->left);
-            const auto tblId = mem ? NodeCast<IdentifierExpressionNode>(mem->table) : nullptr;
+            std::string path;
+            const auto tblId = mem ? RootOf(mem->table, path) : nullptr;
             const auto keyStr = mem ? AsLiteral<StringLiteralNode>(mem->key) : nullptr;
             if (!tblId || !tblId->identifier || !keyStr)
                 continue;
-            const bool isClass = classes.contains(tblId->identifier->name);
-            const bool isModule = moduleTables.contains(tblId->identifier->name);
+            const bool isClass = path.empty() && classes.contains(tblId->identifier->name);
+            const bool isModule = path.empty() && moduleTables.contains(tblId->identifier->name);
             // only `function T.key` names its prototype `key`
             const auto named = NodeCast<FunctionDeclarationNode>(asn->right);
-            if (!isClass && !isModule && (!named || named->bAnonymousInSource || named->functionName != keyStr->value))
+            const auto source = named ? std::nullopt : findSource(i);
+            // `function M.a.key` makes the closure, then reads the table; `M.a.key = function` reads the table first
+            const bool madeFirst = source && source->at + 1 == i && (!path.empty() || tblId->identifier->bIsGlobal) && !source->goesOn &&
+                                   source->function->bIsLocalDeclaration &&
+                                   (source->function->functionName == keyStr->value || source->function->functionName.starts_with("anon_"));
+            if (!isClass && !isModule && !madeFirst && (!path.empty() || !named || named->bAnonymousInSource || named->functionName != keyStr->value))
                 continue;
             // a metamethod keeps dot syntax, and only where its prototype carries the key's name
             const bool metamethod = keyStr->value.starts_with("__");
-            if (metamethod && (!named || named->bAnonymousInSource || named->functionName != keyStr->value))
+            if (metamethod && !madeFirst && (!named || named->bAnonymousInSource || named->functionName != keyStr->value))
                 continue;
             // both `function T.key` and `function T:key` print the key bare
             if (!Fission::IsValidLuauIdentifier(keyStr->value))
@@ -299,7 +318,6 @@ class ClassMethodRewriter : public ASTRewriter {
             if (literal && literal->unfilled.contains(keyStr->value))
                 continue;
 
-            const auto source = named ? std::nullopt : findSource(i);
             const auto fn = source ? source->function : named;
             if (!fn || !fn->lpFunctionBody || fn->bAnonymousInSource)
                 continue;
@@ -309,14 +327,16 @@ class ClassMethodRewriter : public ASTRewriter {
             // also becomes a colon method with `self`. A free function (first param used otherwise) stays
             // dot syntax with its parameters intact. The `:`/`.` definition style is pure sugar, so the
             // conversion is semantically identical and recompilable regardless of call sites.
-            const Receiver receiver =
-                !metamethod ? ReceiverOf(*fn, receivers.contains(fn.get()), isClass, m_methodCalls.contains(tblId->identifier->name + ":" + keyStr->value))
-                            : Receiver::None;
+            const Receiver receiver = !metamethod ? ReceiverOf(
+                                                        *fn, receivers.contains(fn.get()), isClass,
+                                                        path.empty() && m_methodCalls.contains(tblId->identifier->name + ":" + keyStr->value)
+                                                    )
+                                                  : Receiver::None;
             if (source)
                 Consume(stmts, *source, removed);
             if (receiver != Receiver::None)
                 DropReceiver(*fn, receiver);
-            const std::string member = (receiver != Receiver::None ? ":" : ".") + keyStr->value;
+            const std::string member = path + (receiver != Receiver::None ? ":" : ".") + keyStr->value;
             fn->functionName = tblId->identifier->name + member;
             fn->bIsLocalDeclaration = false;
             fn->bAnonymousInline = false;

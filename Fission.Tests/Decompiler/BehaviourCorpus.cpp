@@ -1804,6 +1804,11 @@ TEST_CASE("With lines, branches come back the way they were written", "[Decompil
         "if x.a then\nreturn f(1)\nend\nif x.b then\nreturn f(2)\nend\nreturn f(3)\n", "if x.a then\nreturn f(1)\nelseif x.b then\nreturn f(2)\nend\nreturn f(3)\n",
         "if x.a then return f(1) end\nif x.b then return f(2) end\nreturn f(3)\n",
         "if x.a then\nif f(x.k) then\nreturn 1\nend\nreturn 2\nelseif x.b then\nreturn 3\nend\nif x.c then\nf(2)\nend\nreturn 4\n",
+        // a guard in an arm that returns, choices in a loop, and a chain with code behind it
+        "if x.a then\nlocal n = f(x.k)\nif not n then return f(2) end\nlocal m = f(3)\nreturn n, m\nend\nf(4)\nreturn nil\n",
+        "if x.a then\nlocal n = f(x.k)\nif n == 9 then\nreturn f(2)\nend\nlocal m = f(3)\nreturn m, n\nend\nreturn f(4)\n",
+        "for _, v in x.list do\nif v.a then\nlocal n = f(v.k)\nif n then\nreturn v.k, n\nend\nelseif f(2) then\nreturn v.k\nend\nend\nreturn nil\n",
+        "if x.k < 3 then\nreturn 1, 2\nelseif x.k < 5 then\nfor i = 1, 2 do\nf(i)\nend\nreturn 3\nelseif x.a then\nreturn 4\nelseif x.b then\nif x.c then\nf(1)\nend\nreturn 5\nend\nf(2)\n",
         // a return that is written, and none where an arm only runs on to the end
         "if x.a then\nf(1)\nelse\nif x.b then\nf(2)\nreturn\nend\nf(3)\nend\n", "if x.a then\nf(1)\nelseif x.b then\nf(2)\nelse\nf(3)\nend\n",
         "if x.a then\nif x.b and x.c then\nf(1)\nreturn\nend\nf(2)\nelse\nf(3)\nend\n", "if x.a then\nif x.b then\nf(1)\nelse\nf(2)\nend\nelse\nf(3)\nend\n",
@@ -1827,6 +1832,44 @@ TEST_CASE("With lines, branches come back the way they were written", "[Decompil
     CHECK(Skeleton(code) == Skeleton(source));
     for (const auto &[optimization, debug] : {std::pair{0, 0}, {0, 1}, {1, 0}, {1, 1}, {2, 1}})
         CheckSameTrace(source, Output(source, optimization, debug), optimization, debug);
+}
+
+TEST_CASE("A value returned with a default is one expression", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const auto [body, whole] = GENERATE(table<std::string, bool>({
+        {"return x.a and x.b and (f(x.k) or 0) or 0\n", true},
+        {"return if x.a then f(x.k) or x.b else x.b\n", true},
+        {"return x.a and (f(x.k) or z) or z\n", true},
+        // tests written as statements stay
+        {"if x.a then\nlocal n = f(x.k)\nif n then\nreturn n\nend\nend\nreturn 0\n", false},
+        {"local n = f(x.k)\nif not n then\nreturn 0\nend\nreturn n\n", false},
+        {"if x.a then\nreturn f(x.k) or 0\nend\nreturn 0\n", false},
+    }));
+    const auto [optimization, debug] = GENERATE(std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2});
+    const std::string source = "local z = 5\nlocal function run(x, f)\n" + body +
+                               "end\nfor bits = 0, 7 do\nprint(run({ a = bits % 2 == 1, b = bits > 3 and 3, k = bits }, function(v) print(v) return v % 3 ~= 0 and v end))\nend\nz = 6\n";
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CHECK((CountOf(code, "if ") == 0) == whole);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
+TEST_CASE("A function declared on a global or nested table keeps its declaration", "[Decompiler][Behaviour][Closures]") {
+    fuzz::EnableLuauFlags();
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
+    const std::string source = "M = { sub = { deep = {} } }\nlocal T = { sub = {} }\nfunction M.first(a) return a + 1 end\nfunction M.sub.deep.second(a) return a + 2 end\n"
+                               "function T.sub.third(a) return a + 3 end\nM.fourth = function(a) return a + 4 end\n"
+                               "local function fifth(a) return a + 5 end\nprint(fifth(1))\nM.fifth = fifth\n"
+                               "print(M.first(1), M.sub.deep.second(1), T.sub.third(1), M.fourth(1), M.fifth(1))\n";
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CHECK(CountOf(code, "function M.first(") == 1);
+    CHECK(CountOf(code, "function M.sub.deep.second(") == 1);
+    CHECK(CountOf(code, ".sub.third(") == 2);
+    CHECK(CountOf(code, "M.fifth = ") == 1);
+    if (debug > 0)
+        CHECK(CountOf(code, "M.fourth = function(") == 1);
+    CheckSameTrace(source, code, optimization, debug);
 }
 
 TEST_CASE("An early return in an arm leaves the join of a closing if where it is", "[Decompiler][Behaviour][Conditions]") {

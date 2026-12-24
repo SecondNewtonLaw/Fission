@@ -33,7 +33,13 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         if (IsFunctionBody(stmts))
             RunToEnd(stmts);
         HoistSharedReturn(stmts);
-        Simplify(stmts, IsChainLink(stmts));
+        Simplify(
+            stmts, IsChainLink(
+                       stmts, m_enclosingStatement && m_enclosingStatement->nodeKind == ASTNodeKind::IfStatement
+                                  ? static_cast<const IfStatementNode *>(m_enclosingStatement)
+                                  : nullptr
+                   )
+        );
         if (IsFunctionBody(stmts))
             FlattenClosingElse(stmts);
         ChainOneSubject(stmts);
@@ -674,7 +680,7 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
             for (const auto &arm : {branch->thenBranch, branch->elseBranch})
                 if (arm) {
                     RunToEnd(arm->body);
-                    Simplify(arm->body, arm == branch->elseBranch && arm->body.size() == 1);
+                    Simplify(arm->body, IsChainLink(arm->body, branch.get()));
                 }
         }
     }
@@ -710,17 +716,14 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
             for (const auto &arm : {branch->thenBranch, branch->elseBranch})
                 if (arm) {
                     FoldIntoReturn(arm->body, hoisted, returned);
-                    Simplify(arm->body);
+                    Simplify(arm->body, IsChainLink(arm->body, branch.get()));
                 }
             return;
         }
     }
 
-    // whether the list is one `if`, an arm beside another: it prints as an `elseif`
-    bool IsChainLink(const std::vector<std::shared_ptr<Statement>> &stmts) const {
-        const auto *around = m_enclosingStatement && m_enclosingStatement->nodeKind == ASTNodeKind::IfStatement
-                                 ? static_cast<const IfStatementNode *>(m_enclosingStatement)
-                                 : nullptr;
+    // whether the list is one `if`, an arm of `around` beside another: it prints as an `elseif`
+    static bool IsChainLink(const std::vector<std::shared_ptr<Statement>> &stmts, const IfStatementNode *around) {
         if (!around || !around->thenBranch || !around->elseBranch || stmts.size() != 1 || !NodeAs<IfStatementNode>(stmts.front()))
             return false;
         const auto &then = around->thenBranch->body, &otherwise = around->elseBranch->body;
@@ -731,13 +734,24 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
     // return after another; only a chain that ends in an else is one there
     bool GoesOnChain(const std::vector<std::shared_ptr<Statement>> &otherwise) const {
         auto next = NodeCast<IfStatementNode>(otherwise.front());
-        if (!next || !IsLoopStatement(m_enclosingStatement))
-            return next != nullptr;
-        if (otherwise.size() != 1)
+        if (!next || otherwise.size() != 1)
             return false;
+        if (!IsLoopStatement(m_enclosingStatement))
+            return true;
         while (next->elseBranch && next->elseBranch->body.size() == 1 && NodeCast<IfStatementNode>(next->elseBranch->body.front()))
             next = NodeCast<IfStatementNode>(next->elseBranch->body.front());
         return next->elseBranch != nullptr;
+    }
+
+    // whether the else of an arm that returns a value is the code after the `if`
+    bool OpensRest(const BlockStatementNode &arm, const BlockStatementNode &otherwise) const {
+        const auto &last = otherwise.body.back();
+        if (GoesOnChain(otherwise.body) || NodeCast<BreakStatementNode>(last) || NodeCast<ContinueStatementNode>(last))
+            return false;
+        // two arms a pass of a loop can go on from are arms of one choice; two lone returns may be one expression
+        const auto returned = NodeCast<ReturnStatementNode>(last);
+        return !returned ||
+               (!returned->returnValues.empty() && arm.body.size() + otherwise.body.size() > 2 && !Continues(arm.body) && !Continues(otherwise.body));
     }
 
     // `link`: the one `if` keeps its else, which goes on the chain
@@ -752,8 +766,8 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
             // a returning guard compiles the same with or without the else; an else leading with an `if` is an elseif chain
             const auto returned = NodeCast<ReturnStatementNode>(exit);
             const auto &last = branch->elseBranch->body.back();
-            const bool returns = returned && !returned->returnValues.empty() && !branch->bFallthroughInElse && !GoesOnChain(branch->elseBranch->body) &&
-                                 !NodeCast<ReturnStatementNode>(last) && !NodeCast<BreakStatementNode>(last) && !NodeCast<ContinueStatementNode>(last);
+            const bool returns =
+                returned && !returned->returnValues.empty() && !branch->bFallthroughInElse && OpensRest(*branch->thenBranch, *branch->elseBranch);
             if (!NodeCast<ContinueStatementNode>(exit) && !NodeCast<BreakStatementNode>(exit) && !returns)
                 continue;
             // of two arms that leave, the one the test falls into is the guard
@@ -794,10 +808,8 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
                 // the test falls into an arm that leaves: the source is the guard `if c then ...; return end` and the rest after it
                 const auto &exit = ifS->thenBranch->body.back();
                 const auto returned = NodeCast<ReturnStatementNode>(exit);
-                const auto &last = ifS->elseBranch->body.back();
                 const bool leaves = NodeCast<BreakStatementNode>(exit) || NodeCast<ContinueStatementNode>(exit) ||
-                                    (returned && !returned->returnValues.empty() && !GoesOnChain(ifS->elseBranch->body) &&
-                                     !NodeCast<ReturnStatementNode>(last) && !NodeCast<BreakStatementNode>(last) && !NodeCast<ContinueStatementNode>(last));
+                                    (returned && !returned->returnValues.empty() && OpensRest(*ifS->thenBranch, *ifS->elseBranch));
                 bool declares = false;
                 for (const auto &inner : ifS->elseBranch->body)
                     Fission::ForEachDeclaredName(inner, [&](const std::string &) { declares = true; });

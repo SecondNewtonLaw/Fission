@@ -219,6 +219,10 @@ class IfExpressionFolder {
         stmts.erase(stmts.end() - 2);
     }
 
+    static std::shared_ptr<ReturnStatementNode> OnlyReturn(const std::shared_ptr<BlockStatementNode> &arm) {
+        return arm && arm->body.size() == 1 ? NodeCast<ReturnStatementNode>(arm->body.front()) : nullptr;
+    }
+
     static std::shared_ptr<ReturnStatementNode> SingleReturn(const std::shared_ptr<BlockStatementNode> &arm) {
         return arm && arm->body.size() == 1 ? ValueReturn(arm->body.front()) : nullptr;
     }
@@ -240,21 +244,65 @@ class IfExpressionFolder {
         return no.sourceLine == yes.sourceLine || (no.sourceLine == yes.sourceLine + 1 && yes.sourceLine > branch.sourceLine);
     }
 
+    // `local v = a; if v then return v end; return d` closing a block, `d` being loaded over `v` where the test does not skip it, is
+    // `return a or d`: while `v` is a local, what is returned instead of it has a register of its own
+    static bool FoldDefault(std::vector<std::shared_ptr<Statement>> &stmts, const size_t at) {
+        const auto &branch = static_cast<const IfStatementNode &>(*stmts[at]);
+        const auto yes = OnlyReturn(branch.thenBranch), no = branch.elseBranch ? OnlyReturn(branch.elseBranch) : NodeCast<ReturnStatementNode>(stmts.back());
+        const auto local = at > 0 ? Fission::AsVariableStore(stmts[at - 1]) : std::nullopt;
+        if (!yes || !no || !local || !local->declares || yes->returnValues.size() != 1 || no->returnValues.size() != 1 || yes->valueRegister < 0 ||
+            yes->valueRegister != no->valueRegister || yes->originPc < 0 || no->originPc < 0)
+            return false;
+        const auto inner = Fission::Conditions::NotOperand(branch.condition);
+        const bool first = Fission::Conditions::SameOperand(local->target, yes->returnValues.front());
+        const auto &kept = first ? *yes : *no, &loaded = first ? *no : *yes;
+        if (!Fission::Conditions::SameOperand(local->target, inner ? inner : branch.condition) ||
+            !Fission::Conditions::SameOperand(local->target, kept.returnValues.front()) || loaded.originPc >= kept.originPc ||
+            DeclarationHoister::ExpressionMentions(
+                loaded.returnValues.front(), std::static_pointer_cast<IdentifierExpressionNode>(local->target)->identifier->name
+            ))
+            return false;
+        auto folded = Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{
+            Fission::MakeShared<BinaryExpressionNode>(first == !inner ? "or" : "and", local->value, loaded.returnValues.front())
+        });
+        folded->valueRegister = kept.valueRegister;
+        folded->originPc = kept.originPc;
+        folded->sourceLine = kept.sourceLine;
+        stmts.resize(at - 1);
+        stmts.push_back(folded);
+        return true;
+    }
+
     // `return if c then a else b` tests in a temporary above the returned register, or copies a local it chooses, or stands on one line;
     // the statement form does none of these
     static void FoldReturnChoice(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t i = stmts.size(); i-- > 0;) {
             const auto ifStmt = NodeCast<IfStatementNode>(stmts[i]);
-            const auto yes = ifStmt ? SingleReturn(ifStmt->thenBranch) : nullptr;
-            if (!yes)
+            const bool trailing = ifStmt && !ifStmt->elseBranch && i + 2 == stmts.size();
+            if (ifStmt && (trailing || i + 1 == stmts.size()) && FoldDefault(stmts, i))
                 continue;
-            const bool trailing = !ifStmt->elseBranch && i + 2 == stmts.size();
-            const auto no = trailing ? ValueReturn(stmts.back()) : SingleReturn(ifStmt->elseBranch);
-            if (!no || no->valueRegister != yes->valueRegister ||
-                (ifStmt->conditionTemp <= yes->valueRegister && !yes->copiesLocal && !no->copiesLocal && !SharesLines(*ifStmt, *yes, *no)))
+            auto yes = ifStmt ? SingleReturn(ifStmt->thenBranch) : nullptr;
+            auto no = trailing ? ValueReturn(stmts.back()) : ifStmt ? SingleReturn(ifStmt->elseBranch) : nullptr;
+            // one instruction returning either of two values returns an expression
+            const auto first = ifStmt ? OnlyReturn(ifStmt->thenBranch) : nullptr;
+            const auto second = trailing ? NodeCast<ReturnStatementNode>(stmts.back()) : ifStmt ? OnlyReturn(ifStmt->elseBranch) : nullptr;
+            const bool shared = first && second && first->originPc >= 0 && second->originPc >= 0 && first->valueRegister >= 0 &&
+                                first->returnValues.size() == 1 && second->returnValues.size() == 1 && first->originPc == second->originPc;
+            if (shared) {
+                yes = first;
+                no = second;
+            }
+            if (!yes || !no || no->valueRegister != yes->valueRegister ||
+                (!shared && ifStmt->conditionTemp <= yes->valueRegister && !yes->copiesLocal && !no->copiesLocal && !SharesLines(*ifStmt, *yes, *no)))
                 continue;
-            auto folded = Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{
-                Fission::MakeShared<IfExpressionNode>(ifStmt->condition, yes->returnValues.front(), no->returnValues.front())});
+            std::shared_ptr<Expression> value = Fission::MakeShared<IfExpressionNode>(ifStmt->condition, yes->returnValues.front(), no->returnValues.front());
+            // `c and (a or b) or b`
+            if (const auto either = shared ? Fission::Conditions::AsLogical(yes->returnValues.front(), "or") : nullptr;
+                either && Fission::Conditions::SameArm(either->right, no->returnValues.front()))
+                value = Fission::MakeShared<BinaryExpressionNode>(
+                    "or", Fission::MakeShared<BinaryExpressionNode>("and", ifStmt->condition, either->left), no->returnValues.front()
+                );
+            auto folded = Fission::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{value});
             folded->valueRegister = yes->valueRegister;
             folded->originPc = yes->originPc;
             folded->sourceLine = yes->sourceLine;
@@ -415,7 +463,13 @@ class IfExpressionFolder {
         }
         ForEachStatementExpression(s, [&](const std::shared_ptr<Expression> &expr) { FoldExpression(expr); });
         const auto *repeat = NodeAs<RepeatStatementNode>(s);
-        ForEachChildBlock(s, [&](std::vector<std::shared_ptr<Statement>> &body) { Fold(body, repeat ? repeat->condition : nullptr); });
+        const auto *branch = NodeAs<IfStatementNode>(s);
+        ForEachChildBlock(s, [&](std::vector<std::shared_ptr<Statement>> &body) {
+            Fold(body, repeat ? repeat->condition : nullptr);
+            // an arm of a chain keeps the else that goes on it
+            if (!branch || !branch->elseBranch || &body != &branch->elseBranch->body || body.size() != 1)
+                OpenClosingElse(body);
+        });
     }
 
     void FoldExpression(const std::shared_ptr<Expression> &expr) {
