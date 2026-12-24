@@ -552,6 +552,20 @@ bool ASTLifter::FillsFrameOf(const LiftedInstruction &reader, int32_t reg) const
     }
 }
 
+// whether `reader` is an operation whose result has a register below `reg`, taken before `reg` was: only a temporary lies above one, and
+// a local declared ahead of another lies below it. `t.k` evaluates `t` in the result's own register.
+bool ASTLifter::ComputedAbove(const LiftedInstruction &reader, int32_t reg) {
+    const bool computes = BinaryOperatorSymbol(reader.operation) || reader.operation == LiftedOperation::GETTABLE ||
+                          reader.operation == LiftedOperation::GETTABLEN || reader.operation == LiftedOperation::NOT ||
+                          reader.operation == LiftedOperation::MINUS || reader.operation == LiftedOperation::LENGTH;
+    const auto &target = reader.operands[0];
+    if (!computes || m_registersShuffled || target.value.reg >= reg || target.value.reg < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams)
+        return false;
+    const SSARef result{static_cast<uint8_t>(target.value.reg), target.ssaVersion};
+    const auto &versions = OlderValuesOf(result.regIndex).versions;
+    return versions.empty() || versions.front() >= result.version || IsTemporary(result) || ShouldInline(&reader);
+}
+
 // the loop whose variable `merge` is; it takes over the register the start was put in
 const LiftedInstruction *ASTLifter::CountsFrom(const LiftedInstruction &merge) {
     const int32_t owner = merge.operation == LiftedOperation::PHI ? DefinitionBlock(&merge) : -1;
@@ -662,7 +676,8 @@ bool ASTLifter::IsTemporary(const SSARef &value) {
             } else if (
                 recorded ? !held(*reader)
                          : FillsFrameOf(*reader, value.regIndex) ||
-                               (readers->second.size() == 1 && (FreedByStore(*reader, value.regIndex) || FreedByRebuiltCall(*reader, value.regIndex)))
+                               (readers->second.size() == 1 && (FreedByStore(*reader, value.regIndex) || FreedByRebuiltCall(*reader, value.regIndex) ||
+                                                                ComputedAbove(*reader, value.regIndex)))
             ) {
                 filled = true;
             } else if (reader->operation != LiftedOperation::JUMPIF && reader->operation != LiftedOperation::JUMPIFNOT) {
@@ -2333,6 +2348,23 @@ std::optional<bool> ASTLifter::InlinesConstructor(const LiftedInstruction *inst)
     return std::nullopt;
 }
 
+// whether an `if` that is no part of a chain or a loop's own test decides on a call taking a function: `local ok = f(function() ... end)`
+bool ASTLifter::TestsClosureCall(const LiftedInstruction &call, const LiftedInstruction &test) const {
+    const int32_t block = BlockOf(&test);
+    if ((test.operation != LiftedOperation::JUMPIF && test.operation != LiftedOperation::JUMPIFNOT) || block < 0 || BlockOf(&call) != block)
+        return false;
+    const auto &blocks = m_currentFunction->basicBlocks;
+    const auto &here = blocks[block];
+    if (here.bType != BlockType::IfHeader || (here.predecessors.size() == 1 && blocks[here.predecessors[0]].bType == BlockType::IfHeader) ||
+        std::ranges::any_of(here.successors, [&](uint32_t next) { return m_loopsOfBlock[next].size() < m_loopsOfBlock[block].size(); }))
+        return false;
+    return std::ranges::any_of(CallArguments(call), [&](const LiftedOperand &argument) {
+        const auto *made = m_currentFunction->GetDefinition(argument);
+        return made && (made->operation == LiftedOperation::NEWCLOSURE || made->operation == LiftedOperation::DUPCLOSURE) &&
+               SoleUser({static_cast<uint8_t>(argument.value.reg), argument.ssaVersion});
+    });
+}
+
 bool ASTLifter::InlinesCall(const LiftedInstruction *inst) {
     if ((inst->operation == LiftedOperation::CALL || inst->operation == LiftedOperation::CALLFB) && inst->operands[2].value.imm.n == 0)
         return true;
@@ -2386,6 +2418,10 @@ bool ASTLifter::InlinesCall(const LiftedInstruction *inst) {
         if (BeginsDebugLocal(*inst, usedRef.regIndex) && IsTableStore(*user) && user->operands.size() > 1 && StoredTable(*user).value.reg == usedRef.regIndex &&
             StoredTable(*user).ssaVersion == usedRef.version)
             return false;
+        if (TestsClosureCall(*inst, *user)) {
+            ExplainKeep(inst, "a call written over several lines stands ahead of the test", user);
+            return false;
+        }
         // `f(x).a.b` is evaluated in one register from the call on: a result looked into from another was a local
         if (!m_registersShuffled && user->operation == LiftedOperation::GETTABLEKS && user->operands[0].value.reg < usedRef.regIndex &&
             LookupOver({static_cast<uint8_t>(user->operands[0].value.reg), user->operands[0].ssaVersion})) {

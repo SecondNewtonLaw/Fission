@@ -1238,3 +1238,39 @@ TEST_CASE("Returning tests of one value are an elseif chain", "[Decompiler][Lift
     INFO(dispatch);
     CHECK(std::regex_search(dispatch, std::regex(R"(elseif \w+ == 3 then\n\s*return "c"\n\s*end\n\s*return "d"\n)")));
 }
+
+TEST_CASE("A chosen operand stays in the operation it was chosen for", "[Decompiler][Lifting]") {
+    const std::string code = Output(
+        "local S = { a = 1 }\nreturn function(a, b, use)\nlocal w = S[if use(a) == \"number\" then a else 0]\nuse(w, w)\nlocal x = S.q[if b then 1 else 2]\nuse(x, x)\n"
+        "local z = S.q + (if b then a else 2)\nuse(z, z)\nlocal k = if b then a else 2\nlocal v = S[k]\nuse(v, v)\nend\n",
+        1, 1
+    );
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"(\w+ = \w+\[if \w+\(\w+\) == "number" then \w+ else 0\]\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(\w+ = \w+\.q\[if \w+ then 1 else 2\]\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(\w+ = \w+\.q \+ \(if \w+ then \w+ else 2\)\n)")));
+    // one the program kept in a local first
+    CHECK(std::regex_search(code, std::regex(R"((\w+) = if \w+ then \w+ else 2\n\s*const \w+ = \w+\[\1\]\n)")));
+}
+
+TEST_CASE("A choice of true or false and a double negation stay apart", "[Decompiler][Lifting]") {
+    const std::string code = Output("return function(a, b, use)\nuse(a and true or false, b)\nuse(not not a, b)\nb.x = a and true or false\nb.y = not not a\nend\n", 1, 1);
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"(\(\w+ and true or false, \w+\)\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(\(not not \w+, \w+\)\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(\.x = \w+ and true or false\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(\.y = not not \w+\n)")));
+}
+
+TEST_CASE("A call taking a function stands ahead of the if that tests it", "[Decompiler][Lifting]") {
+    const std::string code = Output(
+        "return function(f, use, a)\nlocal ok = f(a, function(x)\nuse(x)\nreturn x + 1\nend)\nif not ok then use(\"failed\") end\n"
+        "while f(a, function() return 1 end) do use(3) end\nrepeat use(4) until f(function() return 2 end)\nif use(5) then use(6) end\nend\n",
+        1, 1
+    );
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+\(\w+, function\([^)]*\)\n[^~]*\n    end\)\n\s*if not \1 then\n)")));
+    CHECK(code.find("while ") != std::string::npos);
+    CHECK(std::regex_search(code, std::regex(R"(until \w+\(function\(\))")));
+    CHECK(std::regex_search(code, std::regex(R"(if \w+\(5\) then\n)")));
+}

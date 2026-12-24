@@ -1124,6 +1124,8 @@ class ASTLifter : private ASTLifterFunctionState {
     const LiftedInstruction *LookupOver(const SSARef &value) const;
     bool SharesLine(const LiftedInstruction &first, const LiftedInstruction &second) const;
     bool FillsLoopSlot(SSARef value);
+    bool TestsClosureCall(const LiftedInstruction &call, const LiftedInstruction &test) const;
+    bool ComputedAbove(const LiftedInstruction &reader, int32_t reg);
     boost::unordered_flat_map<SSARef, bool, std::hash<SSARef>> m_frameValues;
     const AnalyzedFunction *m_frameValuesOf = nullptr;
     // per register, where a recorded local holds it

@@ -403,12 +403,16 @@ class TailValueRewriter : public ScopedRewriter {
     // elsewhere
     static std::shared_ptr<Expression>
     Merged(const std::shared_ptr<Expression> &condition, const std::shared_ptr<Expression> &yes, const std::shared_ptr<Expression> &no) {
-        if (const auto operand = Conditions::NotOperand(condition))
+        const auto taken = AsLiteral<BooleanLiteralNode>(yes), otherwise = AsLiteral<BooleanLiteralNode>(no);
+        if (const auto operand = Conditions::NotOperand(condition)) {
             if (auto merged = Merged(operand, no, yes))
                 return merged;
+            // `x and true or false` jumps; `not not x` is two operations
+            if (taken && otherwise && !taken->value && otherwise->value)
+                return nullptr;
+        }
         if (auto merged = Conditions::Simplify(MakeShared<IfExpressionNode>(condition, yes, no)); !NodeAs<IfExpressionNode>(merged))
             return merged;
-        const auto taken = AsLiteral<BooleanLiteralNode>(yes), otherwise = AsLiteral<BooleanLiteralNode>(no);
         if ((!taken && !otherwise) || !Conditions::IsBoolean(condition))
             return nullptr;
         const bool left = taken ? taken->value : !otherwise->value;
