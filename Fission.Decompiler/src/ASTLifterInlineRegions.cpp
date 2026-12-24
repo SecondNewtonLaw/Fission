@@ -21,6 +21,16 @@ void ASTLifter::StampInlineSources(std::vector<std::shared_ptr<Statement>> &stat
             statement->sourceLine = at(lifted.recoveredCallAt, statement->originPc, -1) >= 0
                                         ? -1
                                         : lifted.lpDeserialized->LineAt(statement->originPc).value_or(statement->sourceLine);
+            if (const auto list = m_listStores.find(statement->originPc); list != m_listStores.end())
+                if (auto *store = NodeAs<AssignmentStatementNode>(statement)) {
+                    store->listStore = list->second.first;
+                    store->listIndex = list->second.index;
+                    store->listCount = list->second.count;
+                    store->bListValue = list->second.ownValue;
+                    store->bListTable = list->second.ownTable;
+                    store->bListKey = list->second.ownKey;
+                    store->bListByLine = list->second.byLine;
+                }
         }
         ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { StampInlineSources(body); });
     }

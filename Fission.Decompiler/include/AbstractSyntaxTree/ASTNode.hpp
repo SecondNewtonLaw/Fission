@@ -244,6 +244,13 @@ class AssignmentStatementNode : public Statement {
     bool bFromCallTemp = false;
     // one element of a list the compiler stored with SETLIST, written out because its constructor could not be folded
     bool bListItem = false;
+    // the store is `listIndex` of the `listCount` that `a, b = x, y` compiled to, `listStore` naming the first; -1 for a store of its own
+    int32_t listStore = -1;
+    uint16_t listIndex = 0, listCount = 0;
+    // its value, and the table and key it stores to, were computed into registers of the list's own
+    bool bListValue = false, bListTable = false, bListKey = false;
+    // only their shared line tells its stores from statements
+    bool bListByLine = false;
     // the targets and values after the first of `a, b = x, y`
     std::vector<std::shared_ptr<Expression>> extraLeft, extraRight;
     AssignmentStatementNode(const std::shared_ptr<Expression> &l, const std::shared_ptr<Expression> &r) : left(l), right(r) {

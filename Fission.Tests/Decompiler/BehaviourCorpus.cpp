@@ -1092,3 +1092,53 @@ TEST_CASE("A choice keeps the order its arms were written in", "[Decompiler][Exp
     CHECK(std::regex_search(code, std::regex(R"(if \w+\.k == 1 then \w+\.z else "none")")));
     CHECK(std::regex_search(code, std::regex(R"(v = if \w+\.k == \w+ then \w+\.w elseif \w+\.k ~= \w+ then \w+\.w else 3\b)")));
 }
+
+TEST_CASE("An assignment to several targets stays one", "[Decompiler][Lifting]") {
+    const int debug = GENERATE(0, 1);
+    const std::string code = Output(
+        "local p, q, r, s\nreturn function(a, b, use, c)\np, q, r, s = nil, nil, nil, nil\np, q = a.x, b.y\np, q, r = 1, use(2)\np, q = q, p\n"
+        "a.x, a.y = a.y, a.x\na.k.x, b.k.y = b.v, a.v\na[c], b[p] = use(b), use(a)\na.x, a.y, a.z = 1, c, 2\na.p, a.q = { 1, 2 }, { k = use(1) }\n"
+        "a.m, a.n = a.m + 1, a.n + 2\na.x, a.y = if c then 1 else 2, use(3)\nend, function() return p, q, r, s end\n",
+        1, debug
+    );
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"(\w+, \w+, \w+, \w+ = nil, nil, nil, nil\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+), (\w+) = \w+\.x, \w+\.y\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(\w+, \w+, \w+ = 1, \w+\(2\)\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+), (\w+) = \2, \1\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+)\.x, \1\.y = \1\.y, \1\.x\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+)\.k\.x, (\w+)\.k\.y = \2\.v, \1\.v\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+)\[\w+\], (\w+)\[\w+\] = \w+\(\2\), \w+\(\1\)\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+)\.x, \1\.y, \1\.z = 1, \w+, 2\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+)\.p, \1\.q = \{ 1, 2 \}, \{ k = \w+\(1\) \}\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+)\.m, \1\.n = \1\.m \+ 1, \1\.n \+ 2\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+)\.x, \1\.y = [^\n]+, \w+\(3\)\n)")));
+
+    const std::string apart = Output(
+        "local p, q\nreturn function(a, use)\na.x = 1\na.y = 2\na.x = use(1)\na.y = use(2)\np = a.x\nq = a.y\nlocal u, v = use(1), use(2)\na.x = u\na.y = v\n"
+        "use(u, v)\nend, function() return p, q end\n",
+        1, debug
+    );
+    INFO(apart);
+    CHECK(apart.contains(".x = 1\n"));
+    CHECK_FALSE(std::regex_search(apart, std::regex(R"(\.x, \w+\.y = )")));
+}
+
+TEST_CASE("One line tells an assignment list of locals from statements", "[Decompiler][Lifting]") {
+    const std::string lists = Output(
+        "return function(a, use, m, n)\nlocal x, y = use(0), use(1)\nwhile use(x, y) do\nx, y = 1, 2\na.x, a.y = m, n\nif a.z then x, y = use(3), use(4) end\nend\nend\n", 1, 1
+    );
+    INFO(lists);
+    CHECK(std::regex_search(lists, std::regex(R"(\w+, \w+ = 1, 2\n)")));
+    CHECK(std::regex_search(lists, std::regex(R"((\w+)\.x, \1\.y = \w+, \w+\n)")));
+    CHECK(std::regex_search(lists, std::regex(R"(\w+, \w+ = \w+\(3\), \w+\(4\)\n)")));
+
+    // packed lines, a value that needs the store before it, and an unrolled loop are statements of their own
+    const std::string apart = Output(
+        "return function(a, use, m)\nlocal x, y = use(0), use(1)\nwhile use(x, y) do\nlocal k = use(5); k.Name = \"n\"; k.Parent = m\nx = 1 y = x + a.z\nend\n"
+        "for _ = 1, 3 do a.n = m end\nfor i = 1, 3 do a[i] = m end\nend\n",
+        2, 1
+    );
+    INFO(apart);
+    CHECK_FALSE(std::regex_search(apart, std::regex(R"(\n\s*[\w.\[\]]+, [^\n]*= )")));
+}

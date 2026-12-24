@@ -410,6 +410,13 @@ struct ASTLifterFunctionState {
         std::vector<const LiftedInstruction *> inlined;
     };
     std::unordered_map<const LiftedInstruction *, CompoundAssignment> m_compoundAssignments;
+    // a store that `a, b = x, y` compiled to: the first of them, its place among them, and which operands have registers of the list's own
+    struct ListStore {
+        int32_t first;
+        uint16_t index, count;
+        bool ownValue, ownTable, ownKey, byLine;
+    };
+    boost::unordered_flat_map<int32_t, ListStore> m_listStores;
     InstructionSet m_compoundInlined;
 
     // Per instruction index: what lifting has rendered of it so far. Copied whole to undo a speculative lift.
@@ -1119,6 +1126,7 @@ class ASTLifter : private ASTLifterFunctionState {
     const PhiIndex &Phis();
     // a live merge of `reg` joins a version older than `version`, a parameter's own value included, with one defined where `here` dominates
     bool MergeSpansWrite(uint8_t reg, int32_t here, int32_t version);
+    void CollectListStores();
     void CollectCompoundAssignments();
     // Drops compounds whose right-hand side does not fully inline: a part left as a statement would run before the load.
     void KeepOrderedCompoundAssignments();

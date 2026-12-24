@@ -1813,6 +1813,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             for (const auto *inst = block.lpHead; inst <= block.lpTail; ++inst)
                 this->m_blockOfInstruction[inst - instructions.data()] = static_cast<int32_t>(block.dwBlockId);
     ComputeLoopBodies();
+    CollectListStores();
     CollectCompoundAssignments();
 
     // pre-pass: a loop condition re-evaluates every iteration. A side-effectful def (CALL family)

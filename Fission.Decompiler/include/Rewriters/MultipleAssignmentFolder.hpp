@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -24,6 +25,16 @@
 class MultipleAssignmentFolder : public ASTRewriter {
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        // a scope opened for a list's temporaries can leave the first of them outside
+        const bool scoped = m_enclosingStatement && m_enclosingStatement->nodeKind == ASTNodeKind::BlockStatement &&
+                            static_cast<const BlockStatementNode *>(m_enclosingStatement)->bEmitAsDoBlock;
+        for (size_t index = stmts.size(); index-- > 0;)
+            if (index < stmts.size())
+                if (const auto *block = NodeAs<BlockStatementNode>(stmts[index]); block && block->bEmitAsDoBlock)
+                    FoldAcross(stmts, index);
+        FoldLists(stmts, !scoped);
+        for (size_t index = 0; index + 1 < stmts.size(); ++index)
+            JoinLine(stmts, index);
         // a scope opened only for the temporaries a fold removed opens nothing now
         for (size_t index = 0; index < stmts.size(); ++index) {
             const auto block = NodeCast<BlockStatementNode>(stmts[index]);
@@ -58,6 +69,317 @@ class MultipleAssignmentFolder : public ASTRewriter {
     }
 
   private:
+    // how many statements from a forward-only cursor on mention each name; built on first use
+    struct LaterMentions {
+        explicit LaterMentions(std::vector<std::shared_ptr<Statement>> *statements) : stmts(statements) {}
+
+        std::vector<std::shared_ptr<Statement>> *stmts;
+        bool built = false;
+        size_t cursor = 0, removed = 0;
+        int opaque = 0;
+        std::vector<std::optional<DeclarationHoister::NameSet>> sets;
+        boost::unordered_flat_map<std::string, int> count;
+
+        bool From(size_t from, const std::string &name) {
+            if (!built) {
+                built = true;
+                sets.reserve(stmts->size());
+                for (const auto &statement : *stmts) {
+                    sets.push_back(DeclarationHoister::MentionedNames(statement));
+                    if (!sets.back())
+                        ++opaque;
+                    else
+                        for (const auto &mentioned : *sets.back())
+                            ++count[mentioned];
+                }
+            }
+            for (; cursor < from; ++cursor) {
+                const auto &set = sets[cursor + removed];
+                if (!set)
+                    --opaque;
+                else
+                    for (const auto &mentioned : *set)
+                        --count[mentioned];
+            }
+            const auto found = count.find(name);
+            return opaque > 0 || (found != count.end() && found->second > 0);
+        }
+
+        // [start + 1, end) left the vector, all of it behind the cursor
+        void Erased(size_t start, size_t end) {
+            if (!built)
+                return;
+            removed += end - start - 1;
+            cursor = start + 1;
+        }
+    };
+
+    // A statement that computes one value of a list, or several with a call, into locals of its own.
+    struct ListValue {
+        std::vector<std::string> names;
+        std::shared_ptr<Expression> value;
+        bool declared = false;
+    };
+
+    std::optional<ListValue> AsListValue(const std::shared_ptr<Statement> &statement) const {
+        if (const auto prep = AsPrep(statement))
+            return ListValue{{prep->name}, prep->value, prep->declared};
+        const auto *expression = NodeAs<ExpressionStatementNode>(statement);
+        const auto called = [&]<typename Call>(const std::shared_ptr<Call> &call) -> std::optional<ListValue> {
+            if (!call || call->rets.empty() || !call->bIsLocalDeclaration)
+                return std::nullopt;
+            if constexpr (requires { call->bSpreadsVarArgs; })
+                if (call->bSpreadsVarArgs)
+                    return std::nullopt;
+            ListValue value{{}, nullptr, true};
+            for (const auto &result : call->rets) {
+                const auto *name = LocalName(result);
+                if (!name)
+                    return std::nullopt;
+                value.names.push_back(*name);
+            }
+            const auto copy = Fission::MakeShared<Call>(*call);
+            copy->rets.clear();
+            copy->retTypes.clear();
+            copy->inlineCall = true;
+            value.value = copy;
+            return value;
+        };
+        if (auto value = called(expression ? NodeCast<CallExpressionNode>(expression->expression) : nullptr))
+            return value;
+        return called(expression ? NodeCast<NameCallExpressionNode>(expression->expression) : nullptr);
+    }
+
+    // Whether a statement next to [start, end) stands on its line: the author packs statements, and two of them read like one list.
+    static bool SharesLine(const std::vector<std::shared_ptr<Statement>> &stmts, const size_t start, const size_t end) {
+        const int32_t line = stmts[end - 1]->sourceLine;
+        return (start > 0 && stmts[start - 1]->sourceLine == line) || (end < stmts.size() && stmts[end]->sourceLine == line);
+    }
+
+    // `x, y = 1, 2` computes each value straight into its local, as two statements do; standing on one line, it was the one.
+    void JoinLine(std::vector<std::shared_ptr<Statement>> &stmts, const size_t at) const {
+        const auto assignment = [&](const size_t index) {
+            const auto *candidate = index < stmts.size() ? NodeAs<AssignmentStatementNode>(stmts[index]) : nullptr;
+            return candidate && candidate->right && candidate->sourceLine >= 0 && candidate->sourceLine == stmts[at]->sourceLine &&
+                           candidate->inlineSource == stmts[at]->inlineSource
+                       ? candidate
+                       : nullptr;
+        };
+        std::vector<std::string> assigned;
+        std::vector<const AssignmentStatementNode *> joined;
+        for (size_t index = at;; ++index) {
+            const auto *next = assignment(index);
+            // an earlier local read here holds its new value, which no list gives
+            if (!next || std::ranges::any_of(assigned, [&](const std::string &name) { return DeclarationHoister::Mentions(stmts[index], name); }))
+                break;
+            const auto *name = next->extraLeft.empty() ? LocalName(next->left) : nullptr;
+            joined.push_back(next);
+            // the stores come after every value
+            if (!name)
+                break;
+            assigned.push_back(*name);
+        }
+        if (joined.size() < 2 || SharesLine(stmts, at, at + joined.size()))
+            return;
+        auto folded = Fission::MakeShared<AssignmentStatementNode>(joined.front()->left, joined.front()->right);
+        folded->originPc = joined.front()->originPc;
+        folded->sourceLine = joined.front()->sourceLine;
+        folded->inlineSource = joined.front()->inlineSource;
+        for (const auto *next : joined | std::views::drop(1)) {
+            folded->extraLeft.push_back(next->left);
+            folded->extraLeft.insert(folded->extraLeft.end(), next->extraLeft.begin(), next->extraLeft.end());
+            folded->extraRight.push_back(next->right);
+            folded->extraRight.insert(folded->extraRight.end(), next->extraRight.begin(), next->extraRight.end());
+        }
+        const auto count = static_cast<std::ptrdiff_t>(joined.size());
+        stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(at) + 1, stmts.begin() + static_cast<std::ptrdiff_t>(at) + count);
+        stmts[at] = folded;
+    }
+
+    // Puts the table or key a list computed for one of its targets back into that target.
+    template <typename Slots> bool TakesPrefix(Slots &slots, const ListValue &made) const {
+        if (made.names.size() != 1)
+            return false;
+        const auto &name = made.names.front();
+        size_t mentions = 0;
+        for (const auto &slot : slots)
+            mentions += DeclarationHoister::ExpressionMentions(slot.target, name) + DeclarationHoister::ExpressionMentions(slot.value, name);
+        if (mentions != 1)
+            return false;
+        for (auto &slot : slots) {
+            std::shared_ptr<Expression> target;
+            if (const auto *index = NodeAs<IndexExpressionNode>(slot.target))
+                target = Fission::MakeShared<IndexExpressionNode>(*index);
+            else if (const auto *member = NodeAs<MemberExpressionNode>(slot.target))
+                target = Fission::MakeShared<MemberExpressionNode>(*member);
+            const auto places = TargetSlots(target);
+            for (size_t place = 0; place < places.size(); ++place)
+                if (IsName(*places[place], name) && (place == 0 ? slot.ownTable : slot.ownKey)) {
+                    *places[place] = made.value;
+                    slot.target = target;
+                    return true;
+                }
+        }
+        return false;
+    }
+
+    static bool OpensList(const std::shared_ptr<Statement> &statement) {
+        const auto *store = NodeAs<AssignmentStatementNode>(statement);
+        return store && store->listStore >= 0 && store->listIndex == 0;
+    }
+
+    void FoldLists(std::vector<std::shared_ptr<Statement>> &stmts, const bool partial) {
+        LaterMentions mentions{&stmts};
+        for (size_t index = 0; index < stmts.size(); ++index)
+            if (OpensList(stmts[index]))
+                index = FoldList(stmts, index, partial, mentions);
+    }
+
+    // A scope opened for a list's temporaries can cut the list in two; the scope goes when the fold leaves it nothing to declare.
+    void FoldAcross(std::vector<std::shared_ptr<Statement>> &stmts, const size_t at) {
+        auto &body = std::static_pointer_cast<BlockStatementNode>(stmts[at])->body;
+        const auto head = std::ranges::find_if(body, OpensList);
+        if (head == body.end())
+            return;
+        auto whole = stmts;
+        whole.erase(whole.begin() + static_cast<std::ptrdiff_t>(at));
+        whole.insert(whole.begin() + static_cast<std::ptrdiff_t>(at), body.begin(), body.end());
+        LaterMentions mentions{&whole};
+        const size_t folded = FoldList(whole, at + static_cast<size_t>(head - body.begin()), false, mentions);
+        if (!m_folded.contains(whole[folded].get()))
+            return FoldLists(body, true);
+        // the scope keeps what it still declares, the list now inside it
+        size_t from = folded, to = folded + 1;
+        while (from > 0 && std::ranges::contains(body, whole[from - 1]))
+            --from;
+        while (to < whole.size() && std::ranges::contains(body, whole[to]))
+            ++to;
+        const auto first = whole.begin() + static_cast<std::ptrdiff_t>(from), last = whole.begin() + static_cast<std::ptrdiff_t>(to);
+        if (std::any_of(first, last, Declares)) {
+            auto scope = Fission::MakeShared<BlockStatementNode>();
+            scope->bEmitAsDoBlock = true;
+            scope->body.assign(first, last);
+            FoldLists(scope->body, true);
+            *first = scope;
+            whole.erase(first + 1, last);
+        }
+        stmts = std::move(whole);
+    }
+
+    static bool Declares(const std::shared_ptr<Statement> &statement) {
+        bool declares = false;
+        Fission::ForEachDeclaredName(statement, [&](const std::string &) { declares = true; });
+        return declares;
+    }
+
+    // Joins the stores the lifter marked as one `a, b = x, y`, taking back the locals that held its values. Returns the index to resume after.
+    // `partial`: also where a value was not found next to the stores
+    size_t FoldList(std::vector<std::shared_ptr<Statement>> &stmts, const size_t at, const bool partial, LaterMentions &mentions) {
+        const auto &head = static_cast<const AssignmentStatementNode &>(*stmts[at]);
+        const size_t count = head.listCount;
+        if (at + count > stmts.size())
+            return at;
+        struct Slot {
+            std::shared_ptr<Expression> target, value;
+            bool owned = false, ownTable = false, ownKey = false, taken = false, spread = false;
+        };
+        std::vector<Slot> slots;
+        for (size_t index = 0; index < count; ++index) {
+            const auto *store = NodeAs<AssignmentStatementNode>(stmts[at + index]);
+            if (!store || store->listStore != head.listStore || store->listIndex != index || !store->extraLeft.empty())
+                return at;
+            slots.push_back({store->left, store->right, store->bListValue, store->bListTable, store->bListKey});
+        }
+        // the target prefixes and values, nearest the stores first
+        size_t start = at;
+        std::vector<std::string> declared;
+        std::vector<std::shared_ptr<Expression>> values;
+        while (start > 0) {
+            const auto made = AsListValue(stmts[start - 1]);
+            if (!made || std::ranges::any_of(made->names, [&](const std::string &name) {
+                    return std::ranges::any_of(values, [&](const auto &value) { return DeclarationHoister::ExpressionMentions(value, name); });
+                }))
+                break;
+            const auto &name = made->names.front();
+            const auto slot =
+                std::ranges::find_if(slots, [&](const Slot &candidate) { return candidate.owned && !candidate.taken && IsName(candidate.value, name); });
+            if (slot == slots.end()) {
+                if (!TakesPrefix(slots, *made))
+                    break;
+                values.push_back(made->value);
+                if (made->declared)
+                    declared.push_back(name);
+                --start;
+                continue;
+            }
+            const auto position = static_cast<size_t>(slot - slots.begin());
+            size_t mentions = 0;
+            for (const auto &candidate : slots)
+                for (const auto &each : made->names)
+                    mentions += DeclarationHoister::ExpressionMentions(candidate.target, each) + DeclarationHoister::ExpressionMentions(candidate.value, each);
+            // results past the first fill the slots after it, to the end
+            bool fits = mentions == made->names.size() && (made->names.size() == 1 || position + made->names.size() == count);
+            for (size_t index = 1; fits && index < made->names.size(); ++index)
+                fits = IsName(slots[position + index].value, made->names[index]);
+            if (!fits)
+                break;
+            slot->value = made->value;
+            slot->taken = true;
+            for (size_t index = 1; index < made->names.size(); ++index)
+                slots[position + index].spread = slots[position + index].taken = true;
+            values.push_back(made->value);
+            if (made->declared)
+                declared.insert(declared.end(), made->names.begin(), made->names.end());
+            --start;
+        }
+        if (head.bListByLine && SharesLine(stmts, start, at + count))
+            return at;
+        const auto missing = [&](const Slot &slot) {
+            const auto places = TargetSlots(slot.target);
+            return (slot.owned && !slot.taken && LocalName(slot.value)) || (slot.ownTable && !places.empty() && LocalName(*places[0])) ||
+                   (slot.ownKey && places.size() > 1 && LocalName(*places[1]));
+        };
+        if (!partial && std::ranges::any_of(slots, missing))
+            return at;
+        // a local taken back may name another value later, which then declares it
+        std::vector<std::pair<size_t, std::shared_ptr<Statement>>> redeclared;
+        for (const auto &name : declared) {
+            if (m_tailScopeExpr && DeclarationHoister::ExpressionMentions(m_tailScopeExpr, name))
+                return at;
+            if (!mentions.From(at + count, name))
+                continue;
+            const auto later = std::find_if(stmts.begin() + static_cast<std::ptrdiff_t>(at + count), stmts.end(), [&](const auto &statement) {
+                return DeclarationHoister::Mentions(statement, name);
+            });
+            if (later == stmts.end() || DeclaresName(*later, name))
+                continue;
+            const auto write = NodeCast<AssignmentStatementNode>(*later);
+            const auto *written = write && write->extraLeft.empty() ? LocalName(write->left) : nullptr;
+            if (!written || *written != name || DeclarationHoister::ExpressionMentions(write->right, name))
+                return at;
+            redeclared.emplace_back(static_cast<size_t>(later - stmts.begin()), Fission::MakeShared<VariableDeclarationNode>(write->left, write->right));
+        }
+        for (auto &[index, declaration] : redeclared) {
+            declaration->originPc = stmts[index]->originPc;
+            declaration->sourceLine = stmts[index]->sourceLine;
+            stmts[index] = std::move(declaration);
+        }
+        auto folded = Fission::MakeShared<AssignmentStatementNode>(slots.front().target, slots.front().value);
+        folded->originPc = head.originPc;
+        folded->sourceLine = head.sourceLine;
+        folded->inlineSource = head.inlineSource;
+        for (size_t index = 1; index < count; ++index) {
+            folded->extraLeft.push_back(slots[index].target);
+            if (!slots[index].spread)
+                folded->extraRight.push_back(slots[index].value);
+        }
+        stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(start), stmts.begin() + static_cast<std::ptrdiff_t>(at + count - 1));
+        stmts[start] = folded;
+        m_folded.insert(folded.get());
+        mentions.Erased(start, at + count);
+        return start;
+    }
+
     struct Entry {
         std::shared_ptr<Expression> target, value;
         // empty when the value went straight into its target
@@ -233,54 +555,6 @@ class MultipleAssignmentFolder : public ASTRewriter {
         const auto identifier = NodeCast<IdentifierExpressionNode>(expression);
         return identifier && identifier->identifier && identifier->identifier->name == name;
     }
-
-    // `t[k], x = x, t[k]`: the compiler computes every indexed target's table and key, then each value in order (into a local
-    // target's own register, or a temporary when some value reads that local), stores the indexed targets, then moves the
-    // temporaries into their locals. Lifted, that is a run of temporaries, the stores and the moves; folds it back.
-    // how many statements from a forward-only cursor on mention each name; built on first use
-    struct LaterMentions {
-        explicit LaterMentions(std::vector<std::shared_ptr<Statement>> *statements) : stmts(statements) {}
-
-        std::vector<std::shared_ptr<Statement>> *stmts;
-        bool built = false;
-        size_t cursor = 0, removed = 0;
-        int opaque = 0;
-        std::vector<std::optional<DeclarationHoister::NameSet>> sets;
-        boost::unordered_flat_map<std::string, int> count;
-
-        bool From(size_t from, const std::string &name) {
-            if (!built) {
-                built = true;
-                sets.reserve(stmts->size());
-                for (const auto &statement : *stmts) {
-                    sets.push_back(DeclarationHoister::MentionedNames(statement));
-                    if (!sets.back())
-                        ++opaque;
-                    else
-                        for (const auto &mentioned : *sets.back())
-                            ++count[mentioned];
-                }
-            }
-            for (; cursor < from; ++cursor) {
-                const auto &set = sets[cursor + removed];
-                if (!set)
-                    --opaque;
-                else
-                    for (const auto &mentioned : *set)
-                        --count[mentioned];
-            }
-            const auto found = count.find(name);
-            return opaque > 0 || (found != count.end() && found->second > 0);
-        }
-
-        // [start + 1, end) left the vector, all of it behind the cursor
-        void Erased(size_t start, size_t end) {
-            if (!built)
-                return;
-            removed += end - start - 1;
-            cursor = start + 1;
-        }
-    };
 
     // `t[k], x = x, t[k]`: the compiler computes every indexed target's table and key, then each value in order (into a local
     // target's own register, or a temporary when some value reads that local), stores the indexed targets, then moves the

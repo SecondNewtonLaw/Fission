@@ -16,6 +16,7 @@
 #include <bit>
 #include <functional>
 #include <limits>
+#include <ranges>
 #include <span>
 
 #ifndef NDEBUG
@@ -1116,6 +1117,117 @@ static bool LoadsStoreTarget(const LiftedInstruction &load, const LiftedInstruct
 
 // Luau compiles `target op= rhs` as `load R; op R, R, rhs; store R`; the plain `target = target op rhs` loads into another register.
 // `..=` compiles like the plain form, which would evaluate a table or key that is no local twice.
+// `a.x, b.y = f(), g()` computes every value into a fresh register, in order, before the first store
+void ASTLifter::CollectListStores() {
+    m_listStores.clear();
+    if (m_registersShuffled)
+        return;
+    const auto &function = *m_currentFunction->lpLiftedFunction;
+    const auto &instructions = function.instructions;
+    const auto stores = [](const LiftedInstruction &inst) {
+        return (inst.operation == LiftedOperation::SETUPVAL || inst.operation == LiftedOperation::SETGLOBAL ||
+                (IsTableStore(inst) && inst.operation != LiftedOperation::SETLIST)) &&
+               !inst.operands.empty() && inst.operands[0].type == LiftedOperandType::Register;
+    };
+    const auto lineOf = [&](const LiftedInstruction &inst) { return function.lpDeserialized->LineAt(inst.instructionIndex).value_or(-1); };
+    for (size_t at = 0; at < instructions.size(); ++at) {
+        if (!stores(instructions[at]))
+            continue;
+        std::vector<const LiftedInstruction *> run;
+        size_t end = at;
+        for (; end < instructions.size() && BlockOf(&instructions[end]) == BlockOf(&instructions[at]); ++end)
+            if (stores(instructions[end]))
+                run.push_back(&instructions[end]);
+            else if (instructions[end].operation != LiftedOperation::NOP)
+                break;
+        at = end - 1;
+        // where the operand of a store with a register of its own was made; -1 for any other
+        const auto madeAt = [&](const LiftedInstruction &store, const size_t operand = 0) {
+            if (store.operands.size() <= operand || store.operands[operand].type != LiftedOperandType::Register)
+                return -1;
+            const auto &value = store.operands[operand];
+            const auto *made = m_currentFunction->GetDefinition(value);
+            return made && made->operation != LiftedOperation::MOVE && made->operation != LiftedOperation::NEWCLOSURE &&
+                           made->operation != LiftedOperation::DUPCLOSURE && made->instructionIndex < store.instructionIndex &&
+                           !BeginsDebugLocal(*made, value.value.reg) && (lineOf(*made) < 0 || lineOf(*made) >= lineOf(store)) &&
+                           SoleUser(SSARef{static_cast<uint8_t>(value.value.reg), value.ssaVersion}) == &store
+                       ? made->instructionIndex
+                       : -1;
+        };
+        std::vector<int32_t> valueMade;
+        for (const auto *store : run)
+            valueMade.push_back(madeAt(*store));
+        // the next store with a value of its own, from each on
+        std::vector<size_t> nextOwn(run.size() + 1, run.size());
+        for (size_t index = run.size(); index-- > 0;)
+            nextOwn[index] = valueMade[index] >= 0 ? index : nextOwn[index + 1];
+        // no list outgrows the registers of a function
+        constexpr size_t kLongest = 255;
+        for (size_t first = 0; first + 1 < run.size();) {
+            // stores of values made after the one before was stored stand alone
+            size_t last = first, owned = 0;
+            int32_t opened = -1, previous = -1, reg = -1;
+            for (size_t next = nextOwn[first]; next < (std::min)(run.size(), first + kLongest); next = nextOwn[next + 1]) {
+                const int32_t made = valueMade[next];
+                if (made >= run[first]->instructionIndex || made < previous || run[next]->operands[0].value.reg <= reg ||
+                    lineOf(*run[next]) != lineOf(*run[first]))
+                    break;
+                opened = opened < 0 ? made : opened;
+                previous = made;
+                reg = run[next]->operands[0].value.reg;
+                last = next;
+                ++owned;
+            }
+            bool list = owned > 1;
+            const bool byLine = !list;
+            // stores of what locals hold, on one line and each to a name of its own; an unrolled loop repeats a name or counts keys
+            const auto named = [&](const LiftedInstruction &store) {
+                return store.operation != LiftedOperation::SETTABLE && store.operation != LiftedOperation::SETTABLEN && lineOf(store) >= 0 &&
+                       lineOf(store) == lineOf(*run[first]);
+            };
+            const auto repeats = [&](const LiftedInstruction &a, const LiftedInstruction &b) {
+                return a.operation == b.operation &&
+                       std::ranges::equal(a.operands | std::views::drop(1), b.operands | std::views::drop(1), [](const auto &x, const auto &y) {
+                           return x.type == y.type && x.ssaVersion == y.ssaVersion && x.Payload() == y.Payload();
+                       });
+            };
+            if (!list && named(*run[first])) {
+                last = first;
+                while (last + 1 < (std::min)(run.size(), first + kLongest) && named(*run[last + 1]) && valueMade[last + 1] < run[first]->instructionIndex &&
+                       std::none_of(
+                           run.begin() + static_cast<std::ptrdiff_t>(first), run.begin() + static_cast<std::ptrdiff_t>(last + 1),
+                           [&](const auto *store) { return repeats(*store, *run[last + 1]); }
+                       ))
+                    ++last;
+                list = last > first;
+            }
+            if (!list) {
+                ++first;
+                continue;
+            }
+            // a local stored last could be a statement of its own, but not on the same line
+            const int32_t line = lineOf(*run[first]);
+            while (last + 1 < (std::min)(run.size(), first + kLongest) && line >= 0 && lineOf(*run[last + 1]) == line && valueMade[last + 1] < 0)
+                ++last;
+            for (size_t index = first; index <= last; ++index) {
+                const auto &store = *run[index];
+                const auto prefix = [&](const size_t operand) {
+                    const int32_t made = IsTableStore(store) ? madeAt(store, operand) : -1;
+                    return made >= 0 && made < (opened < 0 ? run[first]->instructionIndex : opened);
+                };
+                auto &entry = m_listStores[store.instructionIndex];
+                entry = {
+                    run[first]->instructionIndex, static_cast<uint16_t>(index - first), static_cast<uint16_t>(last - first + 1), false, false, false, byLine
+                };
+                entry.ownValue = valueMade[index] >= 0;
+                entry.ownTable = prefix(1);
+                entry.ownKey = prefix(2);
+            }
+            first = last + 1;
+        }
+    }
+}
+
 void ASTLifter::CollectCompoundAssignments() {
     m_compoundAssignments.clear();
     m_compoundInlined.clear();
@@ -1124,7 +1236,7 @@ void ASTLifter::CollectCompoundAssignments() {
     for (const auto &store : instructions) {
         Fission::CheckDecompileDeadline();
         const size_t targetOperands = store.operation == LiftedOperation::SETTABLE ? 3 : 2;
-        if (store.operands.size() < targetOperands || store.operands[0].type != LiftedOperandType::Register)
+        if (store.operands.size() < targetOperands || store.operands[0].type != LiftedOperandType::Register || m_listStores.contains(store.instructionIndex))
             continue;
         const auto *op = m_currentFunction->GetDefinition(store.operands[0]);
         const bool joins = op && op->operation == LiftedOperation::CONCAT;
