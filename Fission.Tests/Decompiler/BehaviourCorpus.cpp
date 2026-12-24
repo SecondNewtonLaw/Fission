@@ -1825,7 +1825,11 @@ TEST_CASE("With lines, branches come back the way they were written", "[Decompil
         // the arm that comes first stays first, whatever its test negates
         "if f(x.k) and not (x.a and x.b) and x.c then\nf(1)\nelse\nf(2)\nend\nreturn x.k\n",
         // two arms that do the same are the author's
-        "if x.a then\nf(1)\nelse\nf(1)\nend\nreturn x.k\n"
+        "if x.a then\nf(1)\nelse\nf(1)\nend\nreturn x.k\n",
+        // a local returned on lines of its own, behind a test of one term and of two, and once behind both arms
+        "local n = f(0)\nif x.a and x.b then\nf(1)\nreturn n\nend\nf(2)\nreturn n\n",
+        "local n = f(0)\nif x.a and x.b then\nf(1)\nelse\nf(2)\nend\nreturn n\n",
+        "local n = f(0)\nif x.a then\nx.k = n\nreturn n\nend\nif x.b then\nif x.k == n then\nx.k = 1\nreturn n\nend\nend\nif x.c then return nil end\n"
     );
     const std::string source = "local function run(x, f)\n" + body +
                                "end\nfor bits = 0, 7 do\nlocal function make(b, k, list) return { a = b % 2 == 1 or nil, b = b // 2 % 2 == 1, c = b // 4 == 1, k = k, list = list } end\n"
@@ -1875,17 +1879,21 @@ TEST_CASE("A value returned with a default is one expression", "[Decompiler][Beh
         {"return x.a and x.b and (f(x.k) or 0) or 0\n", true},
         {"return if x.a then f(x.k) or x.b else x.b\n", true},
         {"return x.a and (f(x.k) or z) or z\n", true},
+        {"return true, if x.a then x.b else f(x.k)\n", true},
+        {"local n = f(x.k)\nreturn n, x.a and x.b or n\n", true},
+        {"return if f(x.k) then z else w\n", true},
         // tests written as statements stay
+        {"if f(x.k) then\nreturn z\nend\nreturn w\n", false},
         {"if x.a then\nlocal n = f(x.k)\nif n then\nreturn n\nend\nend\nreturn 0\n", false},
         {"local n = f(x.k)\nif not n then\nreturn 0\nend\nreturn n\n", false},
         {"if x.a then\nreturn f(x.k) or 0\nend\nreturn 0\n", false},
     }));
     const auto [optimization, debug] = GENERATE(std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2});
-    const std::string source = "local z = 5\nlocal function run(x, f)\n" + body +
-                               "end\nfor bits = 0, 7 do\nprint(run({ a = bits % 2 == 1, b = bits > 3 and 3, k = bits }, function(v) print(v) return v % 3 ~= 0 and v end))\nend\nz = 6\n";
+    const std::string source = "local z, w = 5, 6\nlocal function run(x, f)\n" + body +
+                               "end\nfor bits = 0, 7 do\nprint(run({ a = bits % 2 == 1, b = bits > 3 and 3, k = bits }, function(v) print(v) return v % 3 ~= 0 and v end))\nend\nz, w = w, z\n";
     const auto code = Output(source, optimization, debug);
     INFO(source << "\n" << code);
-    CHECK((CountOf(code, "if ") == 0) == whole);
+    CHECK((CountOf(code, " then\n") == 0) == whole);
     CheckSameTrace(source, code, optimization, debug);
 }
 

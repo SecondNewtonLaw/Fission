@@ -729,8 +729,12 @@ class ReturnStatementNode : public Statement {
     std::vector<std::shared_ptr<Expression>> returnValues;
     // the register a single fixed return value leaves from; -1 otherwise
     int32_t valueRegister = -1;
+    // the instruction that made the first of several values; -1 otherwise
+    int32_t firstValueAt = -1;
     // the value is a local copied into a temporary first, as only the arm of a choice is: `return x` leaves from x's own register
     bool copiesLocal = false;
+    // the value is an upvalue, which a register of its own is loaded with
+    bool loadsUpvalue = false;
     // it stands on a line of its own, where no jump the compiler turned into a return does
     bool ownLine = false;
     // whether the arm it closes ran on to the end of the function, no `return` being written there; none where nothing tells

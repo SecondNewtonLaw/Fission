@@ -54,7 +54,16 @@ class SingleResultCalls {
                 if (Spread(call->arguments.back()) && call->arguments.size() < static_cast<size_t>(function->argumentCount))
                     call->arguments.push_back(Fission::MakeShared<NilLiteralNode>());
             }
-        ForEachSubExpression(expression, [&](const Expr &child) { Walk(child); });
+        // an operand and an arm of a choice are one value as they are
+        const bool single = expression->nodeKind == ASTNodeKind::IfExpression || expression->nodeKind == ASTNodeKind::BinaryExpression ||
+                            expression->nodeKind == ASTNodeKind::UnaryExpression;
+        ForEachSubExpression(expression, [&](const Expr &child) {
+            if (auto *call = single ? NodeAs<CallExpressionNode>(child) : nullptr)
+                call->bAdjustToOne = false;
+            else if (auto *method = single ? NodeAs<NameCallExpressionNode>(child) : nullptr)
+                method->bAdjustToOne = false;
+            Walk(child);
+        });
     }
 
     // drops the parentheses that keep a last argument to one value, if it has them

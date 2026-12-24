@@ -7225,6 +7225,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             const bool copiesLocal = rets.size() == 1 && lastRetDef && lastRetDef->operation == LiftedOperation::MOVE && lastRetDef->operands.size() > 1 &&
                                      lastRetDef->operands[1].type == LiftedOperandType::Register &&
                                      lastRetDef->operands[1].value.reg < lastRetDef->operands[0].value.reg && NodeAs<IdentifierExpressionNode>(rets.back());
+            const bool loadsUpvalue = rets.size() == 1 && lastRetDef && lastRetDef->operation == LiftedOperation::GETUPVAL;
             for (int hops = 0; lastRetDef && lastRetDef->operation == LiftedOperation::MOVE && lastRetDef->operands.size() > 1 &&
                                lastRetDef->operands[1].type == LiftedOperandType::Register && hops < 8;
                  ++hops)
@@ -7242,9 +7243,14 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 std::static_pointer_cast<ReturnStatementNode>(statements.back())->isEnd =
                     static_cast<size_t>(inst.instructionIndex) + 1 == m_currentFunction->lpLiftedFunction->instructions.size();
             }
+            if (const auto uses = m_currentFunction->implicitUses.find(&inst); rets.size() > 1 && uses != m_currentFunction->implicitUses.end())
+                if (const auto *made = m_currentFunction->GetDefinition({LiftedOperandType::Register, {inst.operands[0].value.reg}, uses->second.front()});
+                    made && made->operation != LiftedOperation::PHI)
+                    std::static_pointer_cast<ReturnStatementNode>(statements.back())->firstValueAt = made->instructionIndex;
             if (rets.size() == 1 && inst.operands.size() > 1 && inst.operands[1].value.imm.n == 2) {
                 std::static_pointer_cast<ReturnStatementNode>(statements.back())->valueRegister = inst.operands[0].value.reg;
                 std::static_pointer_cast<ReturnStatementNode>(statements.back())->copiesLocal = copiesLocal;
+                std::static_pointer_cast<ReturnStatementNode>(statements.back())->loadsUpvalue = loadsUpvalue;
                 const auto &source = *m_currentFunction->lpLiftedFunction->lpDeserialized;
                 std::static_pointer_cast<ReturnStatementNode>(statements.back())->ownLine =
                     source.LineAt(inst.instructionIndex).value_or(-1) > source.LineAt(inst.instructionIndex - 1).value_or(-1);

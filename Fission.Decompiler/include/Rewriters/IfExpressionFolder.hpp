@@ -232,7 +232,7 @@ class IfExpressionFolder {
         const auto ret = NodeCast<ReturnStatementNode>(statement);
         const auto local = ret && ret->returnValues.size() == 1 ? NodeCast<IdentifierExpressionNode>(ret->returnValues.front()) : nullptr;
         if (!ret || ret->returnValues.size() != 1 || ret->valueRegister < 0 ||
-            (local && local->identifier && !local->identifier->bIsGlobal && !ret->copiesLocal))
+            (local && local->identifier && !local->identifier->bIsGlobal && !ret->copiesLocal && !ret->loadsUpvalue))
             return nullptr;
         return ret;
     }
@@ -273,6 +273,13 @@ class IfExpressionFolder {
         return true;
     }
 
+    // two returns of the same first values, made before the test between them: `return a, if c then b else d`
+    static bool ChoosesLast(const ReturnStatementNode &yes, const ReturnStatementNode &no) {
+        const auto &left = yes.returnValues, &right = no.returnValues;
+        return left.size() > 1 && left.size() == right.size() && yes.firstValueAt >= 0 && yes.firstValueAt == no.firstValueAt &&
+               std::equal(left.begin(), left.end() - 1, right.begin(), Fission::Conditions::SameArm);
+    }
+
     // `return if c then a else b` tests in a temporary above the returned register, or copies a local it chooses, or stands on one line;
     // the statement form does none of these
     static void FoldReturnChoice(std::vector<std::shared_ptr<Statement>> &stmts) {
@@ -286,6 +293,14 @@ class IfExpressionFolder {
             // one instruction returning either of two values returns an expression
             const auto first = ifStmt ? OnlyReturn(ifStmt->thenBranch) : nullptr;
             const auto second = trailing ? NodeCast<ReturnStatementNode>(stmts.back()) : ifStmt ? OnlyReturn(ifStmt->elseBranch) : nullptr;
+            if (first && second && ChoosesLast(*first, *second)) {
+                auto values = first->returnValues;
+                values.back() = Fission::MakeShared<IfExpressionNode>(ifStmt->condition, values.back(), second->returnValues.back());
+                stmts[i] = StandingFor(stmts[i], Fission::MakeShared<ReturnStatementNode>(std::move(values)));
+                if (trailing)
+                    stmts.pop_back();
+                continue;
+            }
             const bool shared = first && second && first->originPc >= 0 && second->originPc >= 0 && first->valueRegister >= 0 &&
                                 first->returnValues.size() == 1 && second->returnValues.size() == 1 && first->originPc == second->originPc;
             if (shared) {

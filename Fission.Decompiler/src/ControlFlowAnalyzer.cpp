@@ -2705,7 +2705,14 @@ bool ControlFlowAnalyzer::ConvergeReturns(AnalyzedFunction &func) {
             copies[{tail->operands[0].value.reg, tail->operands[1].value.imm.n}].push_back(block.dwBlockId);
     }
 
-    for (const auto &[shape, members] : copies) {
+    const auto &source = *func.lpLiftedFunction->lpDeserialized;
+    for (auto &[shape, members] : copies) {
+        // a copy keeps the line of the code before it; a return on a line of its own was written there
+        const uint32_t closing = members.back();
+        std::erase_if(members, [&](const uint32_t id) {
+            const auto at = static_cast<int32_t>(blocks[id].lpTail - func.lpLiftedFunction->instructions.data());
+            return id != closing && blocks[id].lpTail != blocks[id].lpHead && source.LineAt(at).value_or(-1) > source.LineAt(at - 1).value_or(-1);
+        });
         if (members.size() < 2)
             continue;
         const int32_t first = shape.first, last = shape.first + shape.second - 2;

@@ -600,7 +600,7 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
                 return;
             body = stmts;
             // the compiler copies `return local` into the arms of the one if/else ahead of it; an arm with nothing else was a guard
-            closes = EveryArmWorks(*last) && NamesOneLocal(hoisted);
+            closes = EveryArmWorks(*last) && NamesOneLocal(hoisted) && !NodeAs<ReturnStatementNode>(hoisted)->ownLine;
         } else if (!NodeCast<ReturnStatementNode>(hoisted)) {
             return;
         }
