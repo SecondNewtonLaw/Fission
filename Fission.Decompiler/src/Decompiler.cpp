@@ -1931,6 +1931,12 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Guarded Value Folder", [&] { GuardedValueFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
     timeRewriter("And-Chain Folder", [&] { AndChainFolder{}.Run(liftedAST.statements); });
     timeRewriter("If-Expression Folder 2", [&] { IfExpressionFolder{}.Run(liftedAST.statements); });
+    timeRewriter("Guarded Value Folder 2", [&] {
+        GuardedValueFolder values{inlineSources->constantOperands};
+        values.Run(liftedAST.statements);
+        if (values.Changed())
+            IfExpressionFolder{}.Run(liftedAST.statements);
+    });
     timeRewriter("Write-Only Local Eliminator", [&] { WriteOnlyLocalEliminator{}.Run(liftedAST.statements); });
     if (deepArms)
         timeRewriter("Bool Store Folder", [&] { BoolStoreFolder{}.Run(liftedAST.statements); });

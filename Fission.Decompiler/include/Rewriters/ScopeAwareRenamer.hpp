@@ -387,6 +387,8 @@ class ScopeAwareRenamer {
     static std::string LowerFirst(const std::string &s) {
         if (s.empty())
             return s;
+        if (std::string constant = CamelFromConstant(s); !constant.empty())
+            return constant;
         std::string out = s;
         size_t upper = 0;
         while (upper < out.size() && std::isupper(static_cast<unsigned char>(out[upper])))

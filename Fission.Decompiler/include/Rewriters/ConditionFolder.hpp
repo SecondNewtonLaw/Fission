@@ -503,6 +503,30 @@ class ConjunctionSpeller : public ASTRewriter {
             default:
                 break;
             }
+            const bool tests =
+                stmt->nodeKind == ASTNodeKind::IfStatement || stmt->nodeKind == ASTNodeKind::WhileStatement || stmt->nodeKind == ASTNodeKind::RepeatStatement;
+            ForEachStatementExpression(stmt, [&](const std::shared_ptr<Expression> &expression) {
+                Flip(const_cast<std::shared_ptr<Expression> &>(expression), !tests, !tests);
+            });
         }
+    }
+
+  private:
+    // `truthy`, `falsy`: whether anything takes the value itself when it is that
+    static void Flip(std::shared_ptr<Expression> &slot, const bool truthy = true, const bool falsy = true) {
+        if (auto flipped = Fission::Conditions::FlippedGroup(slot, !truthy && !falsy))
+            slot = std::move(flipped);
+        const auto either = Fission::Conditions::AsLogical(slot, "or"), both = Fission::Conditions::AsLogical(slot, "and");
+        if (either || both) {
+            Flip((either ? either : both)->left, either && truthy, both && falsy);
+            Flip((either ? either : both)->right, truthy, falsy);
+            return;
+        }
+        const auto *choice = NodeAs<IfExpressionNode>(slot);
+        const bool negates = Fission::Conditions::NotOperand(slot) != nullptr;
+        ForEachSubExpression(slot, [&](const std::shared_ptr<Expression> &child) {
+            const bool tested = negates || (choice && &child == &choice->condition);
+            Flip(const_cast<std::shared_ptr<Expression> &>(child), !tested && (!choice || truthy), !tested && (!choice || falsy));
+        });
     }
 };

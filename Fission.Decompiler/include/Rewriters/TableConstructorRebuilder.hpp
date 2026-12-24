@@ -355,7 +355,7 @@ class TableConstructorRebuilder : public ASTRewriter {
 
         std::vector<Entry> entries;
         std::vector<std::pair<size_t, Temporary>> waiting;
-        size_t items = held, end = 0, kept = 0;
+        size_t items = held, keyed = literal.expressions.size() - held, end = 0, kept = 0;
         auto unfilled = literal.unfilled;
         const auto &model = ModelOf(table);
         std::vector<size_t> ahead;
@@ -412,7 +412,8 @@ class TableConstructorRebuilder : public ASTRewriter {
                     break;
                 enter(at, item);
                 const auto name = AsLiteral<StringLiteralNode>(key);
-                if (item || (name && unfilled.erase(name->value))) {
+                keyed += !item;
+                if (item || (name && unfilled.erase(name->value)) || (items > 0 && keyed <= literal.keyedBesideList)) {
                     items += item;
                     end = at + 1;
                     kept = entries.size();
@@ -423,6 +424,10 @@ class TableConstructorRebuilder : public ASTRewriter {
                 break;
             }
         }
+        for (size_t dropped = kept; dropped < entries.size(); ++dropped)
+            for (const auto &temporary : entries[dropped].temporaries)
+                waiting.emplace_back(temporary.at, temporary);
+        entries.resize(kept);
         // no local of the source is declared inside a constructor, so what is left goes into what reads it
         bool left = false;
         for (const auto &temporary : waiting)
@@ -438,7 +443,6 @@ class TableConstructorRebuilder : public ASTRewriter {
             }
         if (!end || left)
             return false;
-        entries.resize(kept);
 
         // an item with nothing left of its own stands anywhere before the next one
         size_t next = end;

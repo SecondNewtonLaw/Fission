@@ -21,10 +21,11 @@ class GetterRenamer {
     }
 
   private:
-    // `GetItem`, `findItem`, `CreateItemAsync` -> `item`; "" when the name is not a verb and what it gives back.
+    // `GetItem`, `find_item`, `CreateItemAsync` -> `item`; "" when the name is not a verb and what it gives back.
     static std::string Noun(std::string name) {
         static constexpr std::string_view kVerbs[] = {
-            "get", "find", "fetch", "load", "create", "build", "compute", "calculate", "resolve", "pick", "choose", "select", "parse",
+            "get",  "find",   "fetch",  "load",  "create", "build", "compute", "calculate", "resolve",
+            "pick", "choose", "select", "parse", "make",   "new",   "decode",  "extract",   "ensure",
         };
         static const std::unordered_map<std::string_view, std::string_view> kEngineResults = {
             {"LoadAnimation", "animationTrack"}, {"Raycast", "raycastResult"},   {"Blockcast", "raycastResult"},
@@ -35,9 +36,10 @@ class GetterRenamer {
         if (name.ends_with("Async"))
             name.resize(name.size() - 5);
         for (const std::string_view verb : kVerbs)
-            if (name.size() > verb.size() && std::isupper(static_cast<unsigned char>(name[verb.size()])) &&
+            if (const size_t noun = verb.size() + (name.size() > verb.size() && name[verb.size()] == '_' ? 1 : 0);
+                name.size() > noun && (noun > verb.size() || std::isupper(static_cast<unsigned char>(name[noun]))) &&
                 std::tolower(static_cast<unsigned char>(name[0])) == verb[0] && std::string_view{name}.substr(1, verb.size() - 1) == verb.substr(1))
-                return name.starts_with("FindFirst") ? "" : ScopeAwareRenamer::LowerFirst(name.substr(verb.size()));
+                return name.starts_with("FindFirst") ? "" : ScopeAwareRenamer::LowerFirst(name.substr(noun));
         return "";
     }
 

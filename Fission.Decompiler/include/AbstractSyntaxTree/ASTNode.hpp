@@ -223,6 +223,8 @@ class Identifier : public Declaration {
     bool bCopiedMerge = false;
     // the bytecode computed it in place for the one operation that reads it: never a local of the source
     bool bTemporary = false;
+    // where a declaration by the lifter names a local: its register
+    int16_t reg = -1;
     explicit Identifier(std::string name) : name(std::move(name)) { this->nodeKind = ASTNodeKind::Identifier; }
     void Accept(Visitor *visitor) override { visitor->Visit(this); }
 };
@@ -354,6 +356,8 @@ class UnaryExpressionNode : public Expression {
   public:
     std::string op;
     std::shared_ptr<Expression> operand;
+    // an instruction of its own computes it, as only the operator written there compiles to
+    bool bComputed = false;
 
     UnaryExpressionNode(std::string op, std::shared_ptr<Expression> operand) : op(std::move(op)), operand(std::move(operand)) {
         this->nodeKind = ASTNodeKind::UnaryExpression;
@@ -495,6 +499,8 @@ class TableLiteralNode : public LiteralNode {
     int32_t newTableHashSize = -1;
     // record fields its template names whose stores are not among the entries; a slot left for one holds nil
     std::set<std::string> unfilled;
+    // the most keyed fields its NEWTABLE makes room for beside a list: all of them its constructor's where that names the list
+    size_t keyedBesideList = 0;
     TableLiteralNode() : expressions() {
         this->nodeKind = ASTNodeKind::LiteralValue;
         this->bIsTableLiteral = true;

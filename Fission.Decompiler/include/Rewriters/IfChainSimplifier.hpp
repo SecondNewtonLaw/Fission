@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <set>
@@ -1112,6 +1113,56 @@ class BranchShaper : public ASTRewriter {
         }
     }
 
+    // the locals a statement declares, by register
+    template <class Visit> static void ForEachDeclared(const std::shared_ptr<Statement> &statement, Visit &&visit) {
+        const auto each = [&](const std::shared_ptr<Expression> &target, bool alone) {
+            if (const auto *name = NodeAs<IdentifierExpressionNode>(target);
+                name && name->identifier && name->identifier->reg >= 0 && !name->identifier->bTemporary)
+                visit(*name->identifier, alone);
+        };
+        if (const auto *declaration = NodeAs<VariableDeclarationNode>(statement)) {
+            each(declaration->identifier, declaration->extraIdentifiers.empty() && declaration->value);
+            for (const auto &extra : declaration->extraIdentifiers)
+                each(extra, false);
+            return;
+        }
+        const auto *held = NodeAs<ExpressionStatementNode>(statement);
+        const auto *call = held ? NodeAs<CallExpressionNode>(held->expression) : nullptr;
+        const auto *method = held ? NodeAs<NameCallExpressionNode>(held->expression) : nullptr;
+        const auto *rets = call && call->bIsLocalDeclaration ? &call->rets : method && method->bIsLocalDeclaration ? &method->rets : nullptr;
+        for (size_t at = 0; rets && at < rets->size(); ++at)
+            each((*rets)[at], rets->size() == 1);
+    }
+
+    // From O1 on a local takes the register of one read no more, once a statement of that one's own block begins. So a local in the
+    // arm standing in the register of one from around the `if`, which the test or the arm still reads, was declared beside it.
+    static bool SharesBlock(std::span<const std::shared_ptr<Statement>> before, const IfStatementNode &branch) {
+        std::array<const Identifier *, 256> holders{};
+        bool any = false;
+        for (const auto &statement : before)
+            ForEachDeclared(statement, [&](const Identifier &local, bool) { any = true, holders[static_cast<uint8_t>(local.reg)] = &local; });
+        if (!any)
+            return false;
+        const std::function<bool(const Body &)> reuses = [&](const Body &body) {
+            for (const auto &statement : body) {
+                bool found = false;
+                ForEachDeclared(statement, [&](const Identifier &local, bool alone) {
+                    const auto *holder = alone ? holders[static_cast<uint8_t>(local.reg)] : nullptr;
+                    found = found || (holder && (DeclarationHoister::ExpressionMentions(branch.condition, holder->name) ||
+                                                 (holder->name != local.name && std::ranges::any_of(branch.thenBranch->body, [&](const auto &reader) {
+                                                      return DeclarationHoister::Mentions(reader, holder->name);
+                                                  }))));
+                });
+                if (!found)
+                    ForEachChildBlock(statement, [&](const Body &inner) { found = found || reuses(inner); });
+                if (found)
+                    return true;
+            }
+            return false;
+        };
+        return reuses(branch.thenBranch->body);
+    }
+
     // a list that falls to the latch of its loop: `if a then ... end` closing it is `if not a then continue end ...` with the lines of a guard
     static void ShapeLoopEnd(Body &stmts, const std::shared_ptr<Expression> &tail, bool link = false) {
         while (true) {
@@ -1141,12 +1192,15 @@ class BranchShaper : public ASTRewriter {
             size_t first = 0;
             while (first < terms.size() && LinesBehindTest(terms[first]) < kGuardLines)
                 ++first;
+            const bool proven = first == terms.size() && SharesBlock(std::span(stmts).first(stmts.size() - 1), *branch);
+            if (proven)
+                --first;
             if (first == terms.size() || IfChainSimplifier::DeclaresTailRead(branch->thenBranch->body, tail))
                 break;
             const auto split = terms.begin() + static_cast<std::ptrdiff_t>(first) + 1;
             const auto held = Fission::Conditions::Chain("and", Tests(terms.begin(), split));
             // a comparison that skips is compiled as it is written
-            if (Fission::Conditions::HoldsOrder(held))
+            if (!proven && Fission::Conditions::HoldsOrder(held))
                 break;
             const auto guard =
                 Guard(stmts.back(), Fission::Conditions::SpelledTest(Fission::Conditions::Inverted(held)), Fission::MakeShared<ContinueStatementNode>());

@@ -1837,6 +1837,67 @@ TEST_CASE("An early return in an arm leaves the join of a closing if where it is
     CheckSameTrace(source, code, optimization, debug);
 }
 
+TEST_CASE("Locals sharing a register show whether the rest of a loop body was nested", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string body = GENERATE(as<std::string>{},
+        "for _, v in x.list do\nlocal n = f(v.k)\nif not n or n == 1 then continue end\nlocal m = v.b\nf(m)\nf(m)\nend\n",
+        "for _, v in x.list do\nlocal n = f(v.k)\nif n and n ~= 1 then\nlocal m = v.b\nf(m)\nf(m)\nend\nend\n",
+        // held by a loop's flag, taken two tests further in
+        "for _, v in x.list do\nlocal hit = false\nfor i = 1, v.k do\nif f(i) then\nhit = true\nbreak\nend\nend\nif not hit then continue end\nf(v.k)\nlocal m = f(3)\nf(m)\nf(m)\nend\n",
+        "while x.k > 0 do\nx.k -= 3\nlocal n = f(x.k)\nif not n then continue end\nif not x.a then continue end\nf(n)\nlocal m = f(1)\nf(m)\nf(m)\nend\n",
+        "while x.k > 0 do\nx.k -= 3\nlocal n = f(x.k)\nif n then\nif x.a then\nf(n)\nlocal m = f(1)\nf(m)\nf(m)\nend\nend\nend\n"
+    );
+    const std::string source = "local function run(x, f)\n" + body +
+                               "end\nfor bits = 0, 7 do\nlocal function make(b, k, list) return { a = b % 2 == 1 or nil, b = b // 2 % 2 == 1, c = b // 4 == 1, k = k, list = list } end\n"
+                               "print(run(make(bits, 9, { make(bits, 1), make(7 - bits, 2), make(bits // 2, 3) }), function(v) print(v) return v ~= 2 and v end))\nend\n";
+    const int debug = GENERATE(0, 1);
+    const auto code = Output(source, 1, debug);
+    INFO(source << "\n" << code);
+    CHECK((CountOf(code, "continue") > 0) == (CountOf(source, "continue") > 0));
+    CheckSameTrace(source, code, 1, debug);
+}
+
+TEST_CASE("A chain of comparisons used as a value is one expression", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string value = GENERATE(as<std::string>{},
+        "(m == \"a\" or m == \"b\" or m == \"c\") and g(2) < 2", "(m == \"a\" or m == \"b\" or m == \"c\") and g(2)",
+        "m == \"a\" and g(1) == 2 or m == \"b\" and g(2) == 1 or m == \"c\"", "g(1) and g(2) and g(3) ~= 1 or false",
+        "(g(1) or g(2)) and g(3) == 2 or false", "m ~= \"a\" and (g(1) ~= 2 or m == \"b\") and g(3) == 1",
+        "m == \"a\" or g(1) and g(2) ~= 1 or g(3) and g(4) == 2", "g(1) and (m == \"a\" or m == \"b\") or g(2) == 1 and m ~= \"c\" or g(3) == 2"
+    );
+    const std::string use = GENERATE(as<std::string>{}, "return {}\n", "local r = {}\ng(r)\nreturn r\n", "local t = {{ 1, k = {} }}\nreturn t.k\n");
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
+    const std::string source = "local function run(m, g)\n" + std::vformat(use, std::make_format_args(value)) +
+                               "end\nfor bits = 0, 80 do\nfor _, m in { \"a\", \"b\", \"c\", \"d\" } do\n"
+                               "print(run(m, function(i) print(i) local v = type(i) == \"number\" and bits // 3 ^ (i - 1) % 3 return v ~= 0 and v end))\nend\nend\n";
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    // inlined, the values are taken apart by what is known of `m`
+    CHECK((optimization == 2 || CountOf(code, "if ") + CountOf(code, "not ") == 0));
+    CheckSameTrace(source, code, optimization, debug);
+}
+
+TEST_CASE("Fields beside a list belong to its constructor as far as the table was sized for them", "[Decompiler][Behaviour][Tables]") {
+    fuzz::EnableLuauFlags();
+    const auto [body, stores] = GENERATE(table<std::string, int>({
+        {"return { 1, k = f(3) and f(4) == 2, l = x == 2 or f(1) }\n", 0},
+        {"local t = { \"a\", \"b\", on = x == 3 and f(4) == 1 }\nf(t)\nreturn t\n", 0},
+        {"return { { x, f = function() return x end }, { 2, keys = { { 3, n = f(x) or 1 }, { 4, n = 2 } }, o = f(x) } }\n", 0},
+        // sized for a list alone, and for one field of the two
+        {"local t = { 1 }\nt.k = f(3) and f(4) == 2\nf(t)\nreturn t\n", 1},
+        {"local t = { 1, k = f(3) and f(4) == 2 }\nt.l = x == 2 or f(1)\nf(t)\nreturn t\n", 1},
+    }));
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2});
+    const std::string source = "local function run(x, f)\n" + body +
+                               "end\nlocal function show(v)\nif type(v) ~= \"table\" then return type(v) == \"function\" and show(v()) or tostring(v) end\nlocal parts = {}\n"
+                               "for k, each in v do table.insert(parts, tostring(k) .. show(each)) end\ntable.sort(parts)\nreturn table.concat(parts, \" \")\nend\n"
+                               "for x = 1, 4 do\nprint(show(run(x, function(v) print(show(v)) return v ~= x and 2 end)))\nend\n";
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CHECK(CountOf(code, ".k = ") + CountOf(code, ".l = ") + CountOf(code, ".on = ") + CountOf(code, ".f = ") + CountOf(code, ".keys = ") == stores);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
 TEST_CASE("Without lines, two functions written alike are not one calling the other", "[Decompiler][Behaviour][Inline]") {
     fuzz::EnableLuauFlags();
     const std::string twins = "local function a(x, f)\nif x then\nf(1)\nend\nf(2)\nend\nlocal function b(x, f)\nif x then\nf(1)\nend\nf(2)\nend\n";
@@ -1870,6 +1931,9 @@ TEST_CASE("A parameter kept in one field is named after it", "[Decompiler][Namin
     const auto [source, head] = GENERATE(
         std::pair{"local M = {}\nfunction M.new(store, now)\nlocal o = make()\no.store = store\no.clock = now or 5\nreturn o\nend\nreturn M\n", "module.new(store, clock)"},
         std::pair{"return function(id, size)\nreturn { id = id, Size = size, 5 }\nend\n", "function(id, size)"},
+        // what a call makes is named by what follows the verb, `newest` is no verb
+        std::pair{"return function(f)\nlocal a, b, c = make_door(1), newCart(2), newest(3)\nlocal d = a.x + b.x + c.x\nf(a, b, c, d)\nf(c, b, a, d)\nend\n", "const door, cart, v3 ="},
+        std::pair{"return function(a, b)\nb.ROOT_DIR = a\nb.HTTPPort = b\nend\n", "function(rootDir, httpPort)"},
         // two fields, a metamethod's or an indexed store tell nothing
         std::pair{"return function(a, b, c)\nx.first = a\nx.second = a\nx.__index = b\nx[b] = c\nend\n", "function(arg0, arg1, arg2)"},
         // a name the function already uses is not taken over

@@ -50,6 +50,15 @@ inline bool IsTrueWhenTruthy(const std::shared_ptr<Expression> &expression) {
     return IsBoolean(expression);
 }
 
+// Whether the value is exactly false wherever it is falsy: `x or x > 1`.
+inline bool IsFalseWhenFalsy(const std::shared_ptr<Expression> &expression) {
+    if (const auto either = AsLogical(expression, "or"))
+        return IsFalseWhenFalsy(either->right);
+    if (const auto both = AsLogical(expression, "and"))
+        return IsFalseWhenFalsy(both->left) && IsFalseWhenFalsy(both->right);
+    return IsBoolean(expression);
+}
+
 // `made` tests what `test` did, on the same lines
 inline std::shared_ptr<Expression> OnLinesOf(const std::shared_ptr<Expression> &test, const std::shared_ptr<Expression> &made) {
     if (made->linesBehind < 0)
@@ -117,6 +126,26 @@ inline std::shared_ptr<Expression> NegatedGroup(const std::shared_ptr<Expression
     for (auto &term : terms)
         term = NegatedTerm(term);
     return Chain(conjunction ? "or" : "and", terms);
+}
+
+// `not (a ~= 1 and b ~= 2)` as `a == 1 or b == 2`: null where a term is another comparison or, for a value, the `not`
+// of what is no boolean, or where that would take more negations. `tested`: only the truth of the value matters.
+inline std::shared_ptr<Expression> FlippedGroup(const std::shared_ptr<Expression> &expression, const bool tested) {
+    const auto *negation = NodeAs<UnaryExpressionNode>(expression);
+    const auto group = NotOperand(expression);
+    if ((!AsLogical(group, "and") && !AsLogical(group, "or")) || negation->bComputed)
+        return nullptr;
+    size_t plain = 0, negated = 0;
+    const auto count = [&](const auto &self, const std::shared_ptr<Expression> &term) -> bool {
+        if (const auto operand = NotOperand(term))
+            return ++negated, tested || IsBoolean(operand);
+        const auto *binary = NodeAs<BinaryExpressionNode>(term);
+        if (binary && (binary->op == "and" || binary->op == "or"))
+            return self(self, binary->left) && self(self, binary->right);
+        plain += !binary;
+        return !binary || binary->op == "==" || binary->op == "~=";
+    };
+    return count(count, group) && plain <= negated + 1 ? NegatedGroup(group) : nullptr;
 }
 
 inline bool IsNotEqual(const std::shared_ptr<Expression> &term) {

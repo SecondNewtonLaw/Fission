@@ -245,7 +245,9 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
                 value = LiftCall(*current, current->instructionIndex, true, std::move(value));
             else {
                 const char *symbol = current->operation == LiftedOperation::NOT ? "not " : current->operation == LiftedOperation::MINUS ? "-" : "#";
-                value = Fission::MakeShared<UnaryExpressionNode>(symbol, value);
+                const auto unary = Fission::MakeShared<UnaryExpressionNode>(symbol, value);
+                unary->bComputed = true;
+                value = unary;
             }
             frames.pop_back();
             values.push_back(std::move(value));
@@ -1010,6 +1012,11 @@ std::shared_ptr<TableLiteralNode> ASTLifter::LiftTableLiteral(const LiftedInstru
     }
     if (inst.operation == LiftedOperation::NEWTABLE && inst.operands.size() > 2 && inst.operands[2].value.imm.n == 0)
         table->newTableHashSize = inst.operands[1].value.imm.n;
+    else if (
+        const int32_t encoded = inst.operation == LiftedOperation::NEWTABLE && inst.operands.size() > 2 ? inst.operands[1].value.imm.n : 0;
+        encoded > 0 && encoded < 32
+    )
+        table->keyedBesideList = size_t{1} << (encoded - 1);
     m_renderedTables.emplace(&inst, table);
     return table;
 }

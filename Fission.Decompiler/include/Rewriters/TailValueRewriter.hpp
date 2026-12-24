@@ -78,7 +78,7 @@ class TailValueRewriter : public ScopedRewriter {
         if (walk.chooses && (!branch || !branch->elseBranch || branch->elseBranch->body.empty()))
             return false;
 
-        const auto &value = found->value;
+        const auto value = WithoutFalse(found->value);
         // the block's own last statements can stay where they are
         const auto rest = walk.ending->statements;
         const size_t restAt = !rest.empty() && &rest.back() == &statements.back() ? static_cast<size_t>(rest.data() - statements.data()) : 0;
@@ -162,7 +162,7 @@ class TailValueRewriter : public ScopedRewriter {
         const auto found = Follow(walk, Code{std::span{statements}.subspan(at + 1), nullptr, walk.variable}, declaration->value, Truth::Unknown, 0);
         if (!found || !Unshared(found->value, NextVisitStamp()) || DeclarationHoister::ExpressionMentions(found->value, name->identifier->name))
             return false;
-        declaration->value = found->value;
+        declaration->value = WithoutFalse(found->value);
         statements.erase(statements.begin() + static_cast<std::ptrdiff_t>(at) + 1, statements.begin() + static_cast<std::ptrdiff_t>(end));
         return true;
     }
@@ -380,8 +380,15 @@ class TailValueRewriter : public ScopedRewriter {
         return store;
     }
 
-    static std::shared_ptr<Expression> Chain(const std::vector<Term> &terms, std::shared_ptr<Expression> last) {
-        std::vector<std::shared_ptr<Expression>> run{std::move(last)};
+    // a boolean `c or false` that no `and` ahead of it calls for
+    static std::shared_ptr<Expression> WithoutFalse(const std::shared_ptr<Expression> &value) {
+        const auto either = Conditions::AsLogical(value, "or");
+        const auto last = either ? AsLiteral<BooleanLiteralNode>(either->right) : nullptr;
+        return last && !last->value && Conditions::IsBoolean(either->left) && !Conditions::AsLogical(either->left, "and") ? either->left : value;
+    }
+
+    static std::shared_ptr<Expression> Chain(const std::vector<Term> &terms, const std::shared_ptr<Expression> &last) {
+        std::vector<std::shared_ptr<Expression>> run{terms.empty() ? last : WithoutFalse(last)};
         bool conjunction = false;
         const auto join = [&] {
             auto chain = run.back();
@@ -419,7 +426,7 @@ class TailValueRewriter : public ScopedRewriter {
         if (!left && Conditions::NotOperand(condition))
             return nullptr;
         return MakeShared<BinaryExpressionNode>(
-            (taken ? taken : otherwise)->value ? "or" : "and", left ? condition : Conditions::Negated(condition), taken ? no : yes
+            (taken ? taken : otherwise)->value ? "or" : "and", left ? condition : Conditions::Negated(condition), WithoutFalse(taken ? no : yes)
         );
     }
 
@@ -439,6 +446,8 @@ class TailValueRewriter : public ScopedRewriter {
     Choose(Walk &walk, std::shared_ptr<Expression> condition, std::shared_ptr<Expression> yes, std::shared_ptr<Expression> no, const bool elseFirst) {
         if (auto merged = Merged(condition, yes, no))
             return merged;
+        yes = WithoutFalse(yes);
+        no = WithoutFalse(no);
         if (elseFirst) {
             condition = Conditions::Inverted(condition);
             std::swap(yes, no);
@@ -556,8 +565,14 @@ class TailValueRewriter : public ScopedRewriter {
                 const auto known = !preset ? Truth::Unknown : preset->value ? Truth::Truthy : Truth::Falsy;
                 const auto yes = Follow(walk, arm(branch->thenBranch), left, known, depth + 1);
                 const auto no = yes ? Follow(walk, arm(branch->elseBranch), left, known, depth + 1) : std::nullopt;
-                return no ? std::optional{Reached{Chain(terms, Choose(walk, branch->condition, yes->value, no->value, branch->bFallthroughInElse))}}
-                          : std::nullopt;
+                if (!no)
+                    return std::nullopt;
+                auto value = Choose(walk, branch->condition, yes->value, no->value, branch->bFallthroughInElse);
+                // `true` ahead of a test that stores `false`: the end of `a and c or false`
+                const auto stored = known == Truth::Truthy && yes->kept != no->kept ? AsLiteral<BooleanLiteralNode>((yes->kept ? no : yes)->value) : nullptr;
+                if (stored && !stored->value && Conditions::IsBoolean(value) && !Conditions::AsLogical(value, "and"))
+                    value = MakeShared<BinaryExpressionNode>("or", value, stored);
+                return Reached{Chain(terms, value)};
             }
 
             // the last operand of `a and b`, folded into the `return` itself

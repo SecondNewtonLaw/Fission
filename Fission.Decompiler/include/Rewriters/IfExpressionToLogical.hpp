@@ -281,10 +281,14 @@ class IfExpressionToLogical : public ASTRewriter {
         const auto choice = NodeCast<BinaryExpressionNode>(slot);
         if (!choice || (choice->op != "or" && choice->op != "and"))
             return;
-        if (choice->op == "or")
-            if (const auto test = Fission::Conditions::AsLogical(choice->left, "and"); test && Fission::Conditions::IsTrueWhenTruthy(test->left))
+        for (auto either = choice; either && either->op == "or"; either = NodeCast<BinaryExpressionNode>(either->left)) {
+            // the last term but one, then those ahead of it
+            const auto before = Fission::Conditions::AsLogical(either->left, "or");
+            auto &term = before ? before->right : either->left;
+            if (const auto test = Fission::Conditions::AsLogical(term, "and"); test && Fission::Conditions::IsTrueWhenTruthy(test->left))
                 if (const auto yes = AsLiteral<BooleanLiteralNode>(test->right); yes && yes->value)
-                    choice->left = test->left;
+                    term = test->left;
+        }
         std::vector<std::shared_ptr<Expression>> terms;
         for (auto next = choice; next; next = Fission::Conditions::AsLogical(next->right, choice->op.c_str())) {
             terms.push_back(next->left);

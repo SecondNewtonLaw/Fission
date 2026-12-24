@@ -7252,9 +7252,11 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         ))
                     );
             for (size_t r = 0; !folded && !keptUnread && r < defs.size(); ++r)
-                if (auto &result = *NodeAs<IdentifierExpressionNode>(lhs[r])->identifier; !(result.bTemporary = IsTemporary(defs[r])))
+                if (auto &result = *NodeAs<IdentifierExpressionNode>(lhs[r])->identifier; !(result.bTemporary = IsTemporary(defs[r]))) {
+                    result.reg = defs[r].regIndex;
                     result.bCopiedMerge =
                         FeedsMerge(*m_currentFunction, {LiftedOperandType::Register, {defs[r].regIndex}, defs[r].version}) && KeptInLocal(defs[r]);
+                }
 
             // results landing in registers whose older named values all sit in closed sibling scopes are new locals
             const auto *deserializedProto = m_currentFunction->lpLiftedFunction->lpDeserialized;
@@ -7881,6 +7883,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             if (isNewDef) {
                 auto declaration = Fission::MakeShared<VariableDeclarationNode>(target, val);
                 declaration->declRegister = inst.operands[0].value.reg;
+                target->identifier->reg = declaration->declRegister;
                 if (inst.operands[1].type == LiftedOperandType::Register && inst.operands[1].value.reg > inst.operands[0].value.reg)
                     if (const auto *call = m_currentFunction->GetDefinition(inst.operands[1]);
                         call && (call->operation == LiftedOperation::CALL || call->operation == LiftedOperation::CALLFB) && call->operands.size() > 2 &&
@@ -7986,6 +7989,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                                             std::ranges::all_of(users->second, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::CAPTURE; }));
                     auto declaration = Fission::MakeShared<VariableDeclarationNode>(target, unreadNil ? nullptr : val);
                     declaration->declRegister = inst.operands[0].value.reg;
+                    target->identifier->reg = declaration->declRegister;
                     if (const auto typed = m_currentFunction->typedLocalInitializers.find({inst.instructionIndex, inst.operands[0].value.reg});
                         typed != m_currentFunction->typedLocalInitializers.end())
                         declaration->type = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(typed->second));
