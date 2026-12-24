@@ -90,10 +90,13 @@ class ShadowRenamer {
     }
 };
 
-// Gives a numbered name (`save_2`) back the spelling the debug info records (`save`) where nothing in its scope spells that.
+// Gives a numbered name (`save_2`) back the spelling the debug info records (`save`) where nothing it would hide is read.
 class RecordedNameRestorer {
   public:
     explicit RecordedNameRestorer(boost::unordered_flat_set<std::string_view> recorded) : m_recorded(std::move(recorded)) {}
+
+    // the debug info records `name`, numbered or not
+    bool Spells(std::string_view name) const { return name.starts_with(kReservedNamePrefix) || m_recorded.contains(name) || !RecordedFor(name).empty(); }
 
     void Run(std::vector<std::shared_ptr<Statement>> &root) const {
         if (m_recorded.empty())
@@ -103,11 +106,9 @@ class RecordedNameRestorer {
             const auto &variable = map.Bindings()[binding];
             if (m_recorded.contains(variable.name))
                 continue;
-            const auto name = RecordedFor(variable.name);
-            // any number of discards may be about at once
-            const bool discard = name == "_" && variable.reads == 0;
-            if (!name.empty() && (discard || map.ResolveAt(name, variable.begin) == Fission::ScopeMap::kNone))
-                map.Rename(binding, name, discard);
+            // the author hid the outer variable of that name too
+            if (const auto name = RecordedFor(variable.name); !name.empty())
+                map.Rename(binding, name, true);
         }
     }
 

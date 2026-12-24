@@ -1182,10 +1182,11 @@ TEST_CASE("Recorded locals keep their statements and names", "[Decompiler][Lifti
           R"(for i = 1, y do)", R"(function save\(t\))", R"((const|local) type = type\n)"})
         CHECK(std::regex_search(code, std::regex(kept)));
 
-    // a name read by what the local's scope holds is not given away
+    // the function's own `log` hides the table, as written
     const std::string hidden = Output("local log = {}\nlocal function run(t)\nlocal log = t.log\nlog(t)\nreturn log\nend\nlog.x = run\nreturn log\n", 1, 2);
     INFO(hidden);
-    CHECK(hidden.find("log_2(") != std::string::npos);
+    CHECK(hidden.find("log_2") == std::string::npos);
+    CHECK(hidden.find("log = t.log") != std::string::npos);
 }
 
 TEST_CASE("Functions beside a method take their receiver as self", "[Decompiler][Lifting]") {
@@ -2155,6 +2156,56 @@ TEST_CASE("A state set in a loop and beside it is one variable", "[Decompiler][B
     const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{1, 0}, std::pair{1, 1}, std::pair{2, 1});
     const auto code = Output(source, optimization, debug);
     INFO(source << "\n" << code);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
+TEST_CASE("A recorded name hides an outer one where its author let it", "[Decompiler][Naming]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = "local log = { n = 1 }\nlocal function run(t)\ndo\nlocal log = t.log\nlog(t)\nlog(t)\nend\nlog.y = t.n\nreturn log.y\nend\n"
+                               "local function own(t)\nlocal log = t.log\nlog(t)\nreturn log(t)\nend\nlocal t = { n = 4, log = function(v) print(v.n) end }\n"
+                               "print(run(t), own(t), log.n, log.y)\n";
+    const auto [optimization, debug] = GENERATE(std::pair{0, 2}, std::pair{1, 2}, std::pair{1, 1});
+    const std::string code = Output(source, optimization, debug);
+    INFO(code);
+    if (debug == 2)
+        CHECK(CountOf(code, " log = t.log") >= 1);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
+TEST_CASE("A store does not move into its constructor past a call kept in between", "[Decompiler][Behaviour][Tables]") {
+    fuzz::EnableLuauFlags();
+    const std::string between = GENERATE(as<std::string>{}, "not h(5)", "h(5) or 1", "h(5) and 1", "not (h(5) or h(6))", "h(5)");
+    const std::string store = GENERATE(as<std::string>{}, "t[f(2)] = 3", "t.k = f(2)", "t[#t + 1] = f(2)");
+    const std::string source = "local function f(v)\nprint(\"f\", v)\nreturn v\nend\nlocal function h(v)\nprint(\"h\", v)\nreturn v > 5\nend\n"
+                               "local function run(f, h)\nlocal t = { 1, b = 2 }\nlocal q = " +
+                               between + "\n" + store + "\nreturn t, q, q\nend\nlocal t, q = run(f, h)\nprint(t[1], t[2], t.b, t.k, q)\n";
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
+    const std::string code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
+TEST_CASE("Fields stored after a list's constructor stay behind it", "[Decompiler][Tables]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = "local a = { 1, 2 }\na.x = 5\nprint(a, a)\nlocal b = { 1, 2, k = 3 }\nb.x = 5\nprint(b, b)\n"
+                               "local c = { 1, k = 3, l = f(), 4 }\nc.x = 5\nc.y = 6\nprint(c, c)\nprint({ 1, 2, k = 3, [f()] = 4 })\n";
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 2});
+    const std::string code = Output(source, optimization, debug);
+    INFO(code);
+    for (const char *kept : {"{ 1, 2 }", ".x = 5\n", "{ 1, 2, k = 3 }", "{ 1, k = 3, l = f(), 4 }", ".y = 6\n", "print({ 1, 2, k = 3, [f()] = 4 })"})
+        CHECK(CountOf(code, kept) >= 1);
+}
+
+TEST_CASE("Functions of one name in one register are variables of their own", "[Decompiler][Behaviour][Closures]") {
+    fuzz::EnableLuauFlags();
+    const std::string again = GENERATE(as<std::string>{}, "f = -n", "print(n)\nf = nil", "f()", "f = f and n\nprint(f)");
+    const std::string source = "local n = 0\nrepeat\nlocal function f(k)\nif k > 0 then f(k - 1) end\nreturn k\nend\nfor a in f, 0 do\nprint(a)\nbreak\nend\n"
+                               "print(f(2))\nn += 1\nuntil n > 2\nwhile n > 0 do\nn -= 1\nlocal function f() print(\"other\") end\n" +
+                               again + "\nend\nprint(n)\n";
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{0, 2}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 2});
+    const std::string code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CHECK(CountOf(code, "local function ") == 2);
     CheckSameTrace(source, code, optimization, debug);
 }
 

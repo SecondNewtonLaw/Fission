@@ -547,7 +547,7 @@ class RobloxTypeWalk {
     }
 };
 
-static void NameFromLookups(Fission::ScopeMap &map, const std::unordered_map<uint32_t, std::string> &lookups) {
+static void NameFromLookups(Fission::ScopeMap &map, const std::unordered_map<uint32_t, std::string> &lookups, const RecordedNameRestorer &recorded) {
     std::unordered_set<std::string> taken;
     for (const auto &occurrence : map.Occurrences())
         if (occurrence.binding == Fission::ScopeMap::kNone)
@@ -558,7 +558,8 @@ static void NameFromLookups(Fission::ScopeMap &map, const std::unordered_map<uin
         if (binding.kind != Fission::ScopeMap::BindingKind::Local)
             continue;
         // one already called that was named where its scope was checked; a shadow is the shadow renamer's to split
-        if (const auto lookup = lookups.find(id); lookup != lookups.end() && lookup->second != binding.name && !binding.uncertain && !binding.exported) {
+        if (const auto lookup = lookups.find(id);
+            lookup != lookups.end() && lookup->second != binding.name && !binding.uncertain && !binding.exported && !recorded.Spells(binding.name)) {
             std::string name = lookup->second;
             const char *const separator = std::isdigit(static_cast<unsigned char>(name.back())) ? "_" : "";
             for (int &number = numbered.try_emplace(name, 1).first->second; taken.contains(name) || !map.CanRename(id, name);)
@@ -569,10 +570,10 @@ static void NameFromLookups(Fission::ScopeMap &map, const std::unordered_map<uin
     }
 }
 
-void RobloxTypeInferer::Infer(ASTFunction &ast, bool inferTypes, bool autoNameVariables) {
+void RobloxTypeInferer::Infer(ASTFunction &ast, bool inferTypes, bool autoNameVariables, const RecordedNameRestorer &recorded) {
     Fission::ScopeMap map{ast.statements};
     RobloxTypeWalk walk{map, inferTypes};
     walk.Walk(ast.statements);
     if (autoNameVariables)
-        NameFromLookups(map, walk.LookupNames());
+        NameFromLookups(map, walk.LookupNames(), recorded);
 }

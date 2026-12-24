@@ -1904,6 +1904,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // encoder can carry a Roblox program, and embedded hosts may rely on the names). A Roblox program
     // in plain bytecode still has Roblox globals, so it keeps the source-derived names.
     rewriteStage = "Naming";
+    const RecordedNameRestorer recordedNames{RecordedNames(*deserializedBytecode)};
     std::unordered_map<std::string, std::string> splitNames;
     timeRewriter("Redeclaration Splitter", [&] { splitNames = ScopeAwareRenamer::SplitRedeclaredRegisterNames(liftedAST.statements); });
     timeRewriter("Loop Variable Renamer", [&] { LoopVariableRenamer{&splitNames}.Run(liftedAST.statements); });
@@ -1936,7 +1937,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         PatternRenamer::NameComparators(liftedAST.statements);
         if (robloxProgram)
             PatternRenamer::NameEventHandlers(liftedAST.statements);
-        ScopeAwareRenamer::Run(liftedAST.statements, passes);
+        ScopeAwareRenamer::Run(liftedAST.statements, passes, [&](const std::string_view name) { return recordedNames.Spells(name); });
     });
     timeRewriter("Call Name Propagation", [&] {
         PatternRenamer::PropagateCallNames(liftedAST.statements);
@@ -2080,7 +2081,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // plain-Luau host; the server signals that with VanillaEnvironment, except for programs that
     // actually use Roblox globals.
     if (robloxProgram && (inferRobloxTypes || autoNameVariables))
-        RobloxTypeInferer{}.Infer(liftedAST, inferRobloxTypes, autoNameVariables);
+        RobloxTypeInferer{}.Infer(liftedAST, inferRobloxTypes, autoNameVariables, recordedNames);
     // Type annotations are attached above, so parameter types are readable here.
     rewriteStage = "Final Naming";
     timeRewriter("Parameter Renamer", [&] { ParameterRenamer{}.Run(liftedAST.statements); });
@@ -2091,7 +2092,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // split stage; split those too, then repair any shadow the new per-branch locals introduced.
     timeRewriter("Local Declaration Splitter (late)", [&] { LocalDeclarationSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Shadow Renamer (late)", [&] { ShadowRenamer{}.Run(liftedAST.statements); });
-    timeRewriter("Recorded Name Restorer", [&] { RecordedNameRestorer{RecordedNames(*deserializedBytecode)}.Run(liftedAST.statements); });
+    timeRewriter("Recorded Name Restorer", [&] { recordedNames.Run(liftedAST.statements); });
     timeRewriter("Parameter Alias Eliminator", [&] { if (allowLoopFolding) ParameterAliasEliminator{}.Run(liftedAST.statements); });
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
     if (shuffledAllocator)

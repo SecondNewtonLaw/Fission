@@ -38,6 +38,9 @@ class ScopeAwareRenamer {
         bool includeParams = false;
     };
 
+    // a variable of such a name keeps it
+    using Keep = std::function<bool(std::string_view)>;
+
     // The map tells names apart by node, so each place gets a node of its own first.
     static Fission::ScopeMap Resolve(Statements &root) {
         Unshare(root, NextVisitStamp());
@@ -49,13 +52,13 @@ class ScopeAwareRenamer {
         Run(root, std::span{&pass, 1});
     }
 
-    static void Run(Statements &root, std::span<const Pass> passes) {
+    static void Run(Statements &root, std::span<const Pass> passes, const Keep &keep = {}) {
         auto map = Resolve(root);
-        Run(root, map, passes);
+        Run(root, map, passes, keep);
     }
 
     // Applies each pass in order to a function before the functions nested in it, so one walk serves them all.
-    static void Run(const Statements &root, Fission::ScopeMap &map, std::span<const Pass> passes) {
+    static void Run(const Statements &root, Fission::ScopeMap &map, std::span<const Pass> passes, const Keep &keep = {}) {
         std::optional<NameIndex> index; // built only if some function has candidates
         for (uint32_t function = 0; function < map.Functions().size(); ++function) {
             Fission::CheckDecompileDeadline();
@@ -72,7 +75,7 @@ class ScopeAwareRenamer {
                 Name(
                     map, function, {scope.begin, scope.end}, candidates, pass.includeParams,
                     [&](const std::string &name, uint32_t binding) { return index->Taken(map, name, binding); },
-                    [&](const std::string &name) { index->Claim(name, function); }
+                    [&](const std::string &name) { index->Claim(name, function); }, keep
                 );
             }
         }
@@ -83,12 +86,12 @@ class ScopeAwareRenamer {
     template <class Taken, class Claim>
     static void Name(
         Fission::ScopeMap &map, uint32_t function, const Fission::ScopeMap::Span &span, const Candidates &candidates, bool includeParams, const Taken &taken,
-        const Claim &claim
+        const Claim &claim, const Keep &keep = {}
     ) {
         using Kind = Fission::ScopeMap::BindingKind;
         std::vector<std::pair<uint32_t, const std::string *>> proposed;
         for (const auto &[current, leaf] : candidates) {
-            if (!Fission::IsValidLuauIdentifier(leaf) || IsBuiltinGlobal(leaf))
+            if (!Fission::IsValidLuauIdentifier(leaf) || IsBuiltinGlobal(leaf) || (keep && keep(current)))
                 continue;
             const uint32_t binding = SoleMeaning(map, current, function, span);
             if (binding == Fission::ScopeMap::kNone)

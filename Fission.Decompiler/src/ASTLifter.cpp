@@ -472,7 +472,11 @@ static bool TakenByAnother(const AnalyzedFunction &parent, const AnalyzedFunctio
     auto around = child.enclosingNames;
     const auto own = static_cast<uint8_t>(destination.value.reg);
     around.versions = nullptr;
-    return around.contains(name) || std::ranges::any_of(parent.variableNames, [&](const auto &entry) {
+    // an earlier variable of its own register is closed once this one opens
+    around.overrides = nullptr;
+    return around.contains(name) ||
+           std::ranges::any_of(parent.ssaOverrides, [&](const auto &entry) { return entry.second == name && entry.first.regIndex != own; }) ||
+           std::ranges::any_of(parent.variableNames, [&](const auto &entry) {
                return entry.second == name && entry.first.regIndex != own && child.enclosingNames.defined.test(entry.first.regIndex);
            });
 }

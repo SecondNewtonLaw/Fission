@@ -3081,7 +3081,8 @@ bool ASTLifter::StaysAsStatement(const LiftedInstruction *e) {
         // building a spilled constructor can raise at its own position
         return !ShouldInline(e);
     default:
-        return CanOperationRaise(e->operation) && !ShouldInline(e);
+        // `not f()` and `f() or 1` run the call printed inside them
+        return !ShouldInline(e) && TreeRunsCode(e);
     }
 }
 

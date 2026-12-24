@@ -1836,11 +1836,18 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
         if (stranded == carried.end()) {
             // a constructor reserves its keyed fields in NEWTABLE's hash size, so stores past the longest prefix that
             // size counts came after the constructor
-            if (inst.operation == LiftedOperation::NEWTABLE && !bFoundSetList && !lengthRescue && !plan.stores.empty() && inst.operands.size() > 1) {
-                size_t keep = 0, records = 0;
+            if (inst.operation == LiftedOperation::NEWTABLE && !lengthRescue && !plan.stores.empty() && inst.operands.size() > 1) {
+                size_t keep = 0, keyed = 0, records = 0;
                 int32_t indices = 0;
                 for (size_t count = 1; count <= plan.stores.size(); ++count) {
                     const auto &stored = m_currentFunction->lpLiftedFunction->instructions[plan.stores[count - 1].index];
+                    if (bFoundSetList) {
+                        // beside list items every keyed field counts
+                        keyed += stored.operation != LiftedOperation::SETLIST;
+                        if (stored.operation == LiftedOperation::SETLIST || EncodeHashSize(keyed) <= inst.operands[1].value.imm.n)
+                            keep = count;
+                        continue;
+                    }
                     if (stored.operation == LiftedOperation::SETTABLEKS)
                         if (const auto *key = std::get_if<std::string>(&ConstantAt(stored.operands[2].value.imm.k).constantData); key && IsRecordKey(*key))
                             ++records;

@@ -73,7 +73,7 @@ TEST_CASE("Lift: AutoNameVariables derives names from Roblox lookup calls", "[De
         print(service, child, part)
         return service, child, part
     )",
-        0, DecompilerFlags::AutoNameVariables
+        0, DecompilerFlags::AutoNameVariables, 1
     );
 
     INFO("decompile:\n" << out);
@@ -93,7 +93,7 @@ TEST_CASE("Lift: AutoNameVariables numbers Roblox names on collision", "[Decompi
         print(child, otherChild)
         return child, otherChild
     )",
-        0, DecompilerFlags::AutoNameVariables
+        0, DecompilerFlags::AutoNameVariables, 1
     );
 
     INFO("decompile:\n" << out);
@@ -118,7 +118,7 @@ TEST_CASE("Lift: AutoNameVariables keeps references to numbered scoped locals", 
             third.Transparency = 2
         end
     )",
-        0, DecompilerFlags::AutoNameVariables
+        0, DecompilerFlags::AutoNameVariables, 1
     );
 
     INFO("decompile:\n" << out);
@@ -142,7 +142,7 @@ TEST_CASE("Lift: AutoNameVariables handles dot-call Roblox lookups", "[Decompile
         print(players, part)
         return players, part
     )",
-        0, DecompilerFlags::AutoNameVariables
+        0, DecompilerFlags::AutoNameVariables, 1
     );
 
     INFO("decompile:\n" << out);
@@ -160,7 +160,7 @@ TEST_CASE("Lift: AutoNameVariables sanitizes derived names", "[Decompiler][AutoN
         print(bad, numeric)
         return bad, numeric
     )",
-        0, DecompilerFlags::AutoNameVariables
+        0, DecompilerFlags::AutoNameVariables, 1
     );
 
     INFO("decompile:\n" << out);
@@ -170,6 +170,29 @@ TEST_CASE("Lift: AutoNameVariables sanitizes derived names", "[Decompiler][AutoN
     CHECK(Contains(out, "return bad_Name_1, _123Folder"));
 }
 
+TEST_CASE("Names the debug info records win over names made up for them", "[Decompiler][Naming]") {
+    const std::string source = "local pl = game:GetService(\"Players\")\nlocal rs = game:GetService(\"RunService\")\n"
+                               "local v1 = workspace:WaitForChild(\"Map\")\n"
+                               "local function step(who, arg1)\nlocal h = who.Character:FindFirstChildOfClass(\"Humanoid\")\n"
+                               "local untilT = os.clock() + (who.slow or 2)\nh:SetAttribute(\"SlowUntil\", untilT)\n"
+                               "local s = h:GetAttribute(\"Speed\")\nlocal fr = Instance.new(\"Frame\")\nfr.Parent = v1\nfr.Size = s\nh:Set(s, untilT, arg1)\n"
+                               "for _, x in v1:GetChildren() do\nlocal n = x.Name\nprint(n, x, n)\nend\nend\n"
+                               "rs.Heartbeat:Connect(function(d) step(pl.LocalPlayer, d) end)\n";
+    constexpr auto kNaming = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes | DecompilerFlags::AutoNameVariables;
+    const int optimization = GENERATE(0, 1);
+    const std::string named = DecompileOrFail(source, optimization, kNaming, 2);
+    INFO(named);
+    for (const char *kept :
+         {"pl: Players = ", "rs: RunService = ", "v1: Instance = ", "function step(who, arg1)", " h: Humanoid = ", " untilT: number = ", " s = h:", " fr: Frame = ",
+          "for _, x in v1:", " n = x.Name", "Connect(function(d)"})
+        CHECK(CountOccurrences(named, kept) == 1);
+    // without them the lookups name the locals
+    const std::string unnamed = DecompileOrFail(source, optimization, kNaming, 1);
+    INFO(unnamed);
+    CHECK(CountOccurrences(unnamed, "Players: Players = ") == 1);
+    CHECK(CountOccurrences(unnamed, "const slowUntil") == 1);
+}
+
 TEST_CASE("Lift: AutoNameVariables ignores unsupported calls", "[Decompiler][AutoName][RobloxTypes]") {
     const auto out = DecompileOrFail(
         R"(
@@ -177,7 +200,7 @@ TEST_CASE("Lift: AutoNameVariables ignores unsupported calls", "[Decompiler][Aut
         print(children)
         return children
     )",
-        0, DecompilerFlags::AutoNameVariables
+        0, DecompilerFlags::AutoNameVariables, 1
     );
 
     INFO("decompile:\n" << out);
@@ -201,7 +224,7 @@ TEST_CASE("Lift: AutoNameVariables and InferRobloxTypes compose without coupling
         print(players)
         return players
     )",
-        0, DecompilerFlags::AutoNameVariables
+        0, DecompilerFlags::AutoNameVariables, 1
     );
     const auto both = DecompileOrFail(
         R"(
@@ -209,7 +232,7 @@ TEST_CASE("Lift: AutoNameVariables and InferRobloxTypes compose without coupling
         print(players)
         return players
     )",
-        0, DecompilerFlags::InferRobloxTypes | DecompilerFlags::AutoNameVariables
+        0, DecompilerFlags::InferRobloxTypes | DecompilerFlags::AutoNameVariables, 1
     );
 
     INFO("typed only:\n" << typedOnly);
