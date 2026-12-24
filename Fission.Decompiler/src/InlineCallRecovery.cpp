@@ -9,6 +9,7 @@
 #include "FloatingPointClassify.hpp"
 
 #include "SSABuilder.hpp"
+#include "SafetyGuard.hpp"
 
 #include <algorithm>
 #include <array>
@@ -474,6 +475,7 @@ static bool InlinesAs(LiftedOperation callee, LiftedOperation caller) {
            // equality with an argument that is constant names the constant in the test
            ((callee == LiftedOperation::JUMPIFEQ || callee == LiftedOperation::JUMPIFNOTEQ) && caller == LiftedOperation::JUMPXEQK) ||
            (callee == LiftedOperation::NEWCLOSURE && caller == LiftedOperation::DUPCLOSURE) ||
+           (callee == LiftedOperation::FASTCALL2 && caller == LiftedOperation::FASTCALL2K) ||
            (callee == LiftedOperation::GETTABLE && (caller == LiftedOperation::GETTABLEN || caller == LiftedOperation::GETTABLEKS)) ||
            (callee == LiftedOperation::SETTABLE && (caller == LiftedOperation::SETTABLEN || caller == LiftedOperation::SETTABLEKS));
 }
@@ -488,6 +490,8 @@ static LiftedOperation InlineClassOf(LiftedOperation operation) {
         return LiftedOperation::SETTABLE;
     case LiftedOperation::DUPCLOSURE:
         return LiftedOperation::NEWCLOSURE;
+    case LiftedOperation::FASTCALL2K:
+        return LiftedOperation::FASTCALL2;
     case LiftedOperation::JUMPIFNOT:
         return LiftedOperation::JUMPIF;
     case LiftedOperation::JUMPIFNOTEQ:
@@ -748,8 +752,18 @@ struct RecoveryState {
         std::vector<std::vector<int32_t>> literals;
         // work that need not show: what a constant argument folds away, or a store into the caller's local
         std::vector<bool> foldable;
-        // work a test of constant arguments can leave out
-        std::vector<bool> droppable;
+        // the earlier work that computes what each foldable one does with: it folds only where they all do
+        std::vector<std::vector<size_t>> needs;
+        // the registers each work reads that hold what other foldable work gave them, by how far above its own first register for a call's
+        // arguments and by operand for the rest: folded, that work leaves a constant there
+        struct Fed {
+            int32_t where;
+            size_t by;
+        };
+        std::vector<std::vector<Fed>> fed;
+        // the work left out by each way the first few tests of constant arguments can go, the first leaving out nothing, and by any other test
+        std::vector<std::vector<bool>> ways;
+        std::vector<bool> loose;
         // the instructions of `body` an inlined one can open with
         std::vector<size_t> opening;
         // something other than the calls inlined still reads the function
@@ -1259,6 +1273,12 @@ LocalCallees(const AnalyzedFunction &analyzed, const InlineSourceMap &map, Recov
         if (!proto || proto->isvararg || !map.lifted.contains(proto) || creation.operands.empty())
             continue;
         const auto users = analyzed.users.find(SSARef{static_cast<uint8_t>(creation.operands[0].value.reg), creation.operands[0].ssaVersion});
+        // a call is inlined through a local set only once, and a closure captures any other by reference
+        if (OpenAt(function, state)[static_cast<size_t>(creation.instructionIndex)].test(static_cast<size_t>(creation.operands[0].value.reg)) ||
+            (users != analyzed.users.end() && std::ranges::any_of(users->second, [](const LiftedInstruction *user) {
+                 return user->operation == LiftedOperation::CAPTURE && EffectiveCaptureMode(*user) == LCT_REF;
+             })))
+            continue;
         const bool read = users != analyzed.users.end() && std::ranges::any_of(users->second, [&](const LiftedInstruction *user) {
                               if (user->operation != LiftedOperation::CAPTURE || user->instructionIndex <= 0)
                                   return true;
@@ -1297,6 +1317,12 @@ static bool Works(const LiftedInstruction &instruction) {
     const auto operation = instruction.operation;
     return operation != LiftedOperation::MOVE && operation != LiftedOperation::LOAD && operation != LiftedOperation::LOADNJUMP &&
            operation != LiftedOperation::JUMP && operation != LiftedOperation::RETURN && operation != LiftedOperation::GETUPVAL;
+}
+
+// work of its own, not a part of the operation next to it
+static bool WorksAlone(const LiftedInstruction &instruction) {
+    return Works(instruction) && instruction.operation != LiftedOperation::NOP && instruction.operation != LiftedOperation::CAPTURE &&
+           !IsFastCall(instruction.operation);
 }
 
 // a call, or something only made to be used: arithmetic and field accesses read the same wherever they stand
@@ -4868,11 +4894,10 @@ static std::optional<Recovery> RecoverRegion(
     for (size_t b = 0; b < n; ++b)
         bodyTexts[b] = FormatText(body, function.lpDeserialized->constants, b);
     const auto calleeBuiltins = Builtins(calleeBody), bodyBuiltins = Builtins(body);
+    std::vector<LiftedOperation> bodyClass(n);
+    std::ranges::transform(body, bodyClass.begin(), [](const LiftedInstruction *instruction) { return InlineClass(instruction->operation); });
     // a literal the callee loads is the same literal inlined, so arms differing only in it align to the right one
     const auto same = [&](size_t a, size_t b) {
-        if (InlineClass(calleeBody[a]->operation) != InlineClass(body[b]->operation) &&
-            (calleeBody[a]->operation != LiftedOperation::GETUPVAL || body[b]->operation != LiftedOperation::MOVE))
-            return false;
         if (foldedExit(*body[b]) || (calleeBuiltins[a] >= 0 && calleeBuiltins[a] != bodyBuiltins[b]))
             return false;
         if (const int32_t line = calleeLines[a] >= 0 ? lineOf(function, *body[b]) : -1; line != calleeLines[a] && ownLines.contains(line))
@@ -4940,11 +4965,15 @@ static std::optional<Recovery> RecoverRegion(
     std::vector<uint32_t> lengths((m + 1) * (n + 1), 0);
     const auto length = [&](size_t a, size_t b) -> uint32_t & { return lengths[a * (n + 1) + b]; };
     std::vector<bool> alike(m * n);
-    for (size_t a = m; a-- > 0;)
+    for (size_t a = m; a-- > 0;) {
+        const auto calleeClass = InlineClass(calleeBody[a]->operation);
+        const bool copies = calleeBody[a]->operation == LiftedOperation::GETUPVAL;
         for (size_t b = n; b-- > 0;) {
-            alike[a * n + b] = same(a, b);
-            length(a, b) = (std::max)({alike[a * n + b] ? length(a + 1, b + 1) + weight(a, b) : 0, length(a + 1, b), length(a, b + 1)});
+            const bool alikeHere = (bodyClass[b] == calleeClass || (copies && bodyClass[b] == LiftedOperation::MOVE)) && same(a, b);
+            alike[a * n + b] = alikeHere;
+            length(a, b) = (std::max)({alikeHere ? length(a + 1, b + 1) + weight(a, b) : 0, length(a + 1, b), length(a, b + 1)});
         }
+    }
     // among those, each operation of the body is taken as early as it can be, for the first of the callee's that it can stand for
     std::vector<bool> bodyMatched(n, false);
     for (size_t a = 0, b = 0; b < n && length(a, b) > 0; ++b) {
@@ -5846,16 +5875,30 @@ static std::vector<int32_t> LiteralIds(const LiftedInstruction &instruction, con
 static std::optional<RecoveryState::Candidate>
 AlignmentCandidate(RecoveryCache &cache, const LiftedFunction &lifted, int32_t source, RecoveryState &state, const InlineSourceMap &map) {
     const auto *callee = lifted.lpDeserialized;
-    const auto &body = CalleeScan(cache, lifted, state, map).body;
-    RecoveryState::Candidate candidate{source, body, {}, {}, {}, {}, {}, false};
-    std::bitset<256> constant;
+    const auto &scan = CalleeScan(cache, lifted, state, map);
+    const auto &body = scan.body;
+    RecoveryState::Candidate candidate{source, body, {}, {}, {}, {}, {}, {}, {}, {}, false};
+    // no local set again is a constant to the compiler
+    std::bitset<256> constant, set;
     for (int32_t parameter = 0; parameter < callee->numparams; ++parameter)
-        constant.set(parameter);
+        (scan.firstWrite[parameter] < body.size() ? set : constant).set(parameter);
     std::array<const LuauTable *, 256> built{};
-    std::vector<size_t> workAt;
-    std::vector<bool> droppable(body.size(), false), stays(body.size(), false);
+    std::vector<size_t> workAt, knownTests;
+    std::vector<bool> stays(body.size(), false);
+    // per register, the work behind its value
+    std::array<std::vector<size_t>, 256> behind;
+    // per register, the foldable work whose value it holds, whichever way led here
+    constexpr size_t kNone = std::numeric_limits<size_t>::max();
+    std::array<size_t, 256> givenBy;
+    givenBy.fill(kNone);
+    boost::unordered_flat_set<int32_t> joins;
+    for (const auto *instruction : body)
+        if (const auto target = JumpTarget(*instruction))
+            joins.insert(*target);
     for (size_t at = 0; at < body.size(); ++at) {
         const auto *instruction = body[at];
+        if (joins.contains(instruction->instructionIndex))
+            givenBy.fill(kNone);
         const bool tests = Tests(instruction->operation);
         bool known =
             tests || (Evaluates(instruction->operation) && !instruction->operands.empty() && instruction->operands[0].type == LiftedOperandType::Register);
@@ -5866,14 +5909,32 @@ AlignmentCandidate(RecoveryCache &cache, const LiftedFunction &lifted, int32_t s
                 return constant.test(static_cast<size_t>(reg));
             });
         if (tests && known)
-            for (const int8_t way : {int8_t{0}, int8_t{1}}) {
-                std::vector<int8_t> taken(body.size(), -1);
-                taken[at] = way;
-                const auto runs = RunsGiven(body, taken);
-                for (size_t each = 0; each < body.size(); ++each)
-                    droppable[each] = droppable[each] || !runs[each];
-            }
+            knownTests.push_back(at);
+        std::vector<size_t> needs;
+        if (known || instruction->operation == LiftedOperation::MOVE) {
+            const auto read = Fission::RegistersRead(*instruction);
+            for (size_t reg = 0; reg < behind.size(); ++reg)
+                if (read.test(reg))
+                    needs.insert(needs.end(), behind[reg].begin(), behind[reg].end());
+        }
+        size_t given = instruction->operation == LiftedOperation::MOVE ? givenBy[instruction->operands[1].value.reg] : kNone;
         if (Works(*instruction)) {
+            auto &fed = candidate.fed.emplace_back();
+            if (BaseOperation(instruction->operation) == LiftedOperation::CALL) {
+                const int32_t base = instruction->operands[0].value.reg;
+                // constants go into the text a call formats, and the arguments after them move up
+                for (int32_t reg = scan.texts[at] ? 256 : base + 1; reg < 256 && Takes(*instruction, reg); ++reg)
+                    if (givenBy[reg] != kNone)
+                        fed.push_back({reg - base, givenBy[reg]});
+            } else
+                for (size_t index = 0; index < instruction->operands.size(); ++index)
+                    if (instruction->operands[index].type == LiftedOperandType::Register &&
+                        SSABuilder::GetRegisterAccess(*instruction, index) == AccessType::Read && givenBy[instruction->operands[index].value.reg] != kNone)
+                        fed.push_back({static_cast<int32_t>(index), givenBy[instruction->operands[index].value.reg]});
+            if (known && !tests)
+                given = candidate.work.size();
+            candidate.needs.push_back(known ? needs : std::vector<size_t>{});
+            needs.assign(1, candidate.work.size());
             workAt.push_back(at);
             candidate.work.push_back(instruction);
             candidate.literals.push_back(LiteralIds(*instruction, *callee, state));
@@ -5885,14 +5946,43 @@ AlignmentCandidate(RecoveryCache &cache, const LiftedFunction &lifted, int32_t s
         }
         const auto written = Writes(*instruction);
         for (size_t reg = 0; reg < built.size(); ++reg)
-            if (written.test(reg))
+            if (written.test(reg)) {
                 built[reg] = TemplateOf(*instruction, callee->constants);
+                behind[reg] = needs;
+                givenBy[reg] = given;
+            }
         constant &= ~written;
-        if (known && !tests)
+        if (known && !tests && !set.test(instruction->operands[0].value.reg))
             constant.set(instruction->operands[0].value.reg);
     }
+    // a test shows, or goes one way or the other; past the first few each arm can be missing on its own
+    constexpr size_t kMostTests = 3;
+    std::vector<bool> loose(body.size(), false);
+    for (const size_t test : knownTests | std::views::drop(kMostTests))
+        for (const int8_t way : {int8_t{0}, int8_t{1}}) {
+            std::vector<int8_t> taken(body.size(), -1);
+            taken[test] = way;
+            const auto runs = RunsGiven(body, taken);
+            for (size_t each = 0; each < body.size(); ++each)
+                loose[each] = loose[each] || !runs[each];
+        }
     for (const size_t at : workAt)
-        candidate.droppable.push_back(droppable[at]);
+        candidate.loose.push_back(loose[at]);
+    candidate.ways.emplace_back(workAt.size(), false);
+    size_t ways = 1;
+    for (size_t test = 0; test < (std::min)(knownTests.size(), kMostTests); ++test)
+        ways *= 3;
+    for (size_t way = 0; way < ways; ++way) {
+        std::vector<int8_t> taken(body.size(), -1);
+        for (size_t test = 0, rest = way; rest > 0; ++test, rest /= 3)
+            taken[knownTests[test]] = static_cast<int8_t>(rest % 3) - 1;
+        const auto runs = RunsGiven(body, taken);
+        std::vector<bool> dropped;
+        for (const size_t at : workAt)
+            dropped.push_back(!runs[at]);
+        if (!std::ranges::contains(candidate.ways, dropped))
+            candidate.ways.push_back(std::move(dropped));
+    }
     // whatever is ahead of the first operation bound to stay can fold away under constant arguments, as can the first two
     const auto opens = RunsGiven(body, std::vector<int8_t>(body.size(), -1), stays);
     for (size_t at = 0; at < body.size(); ++at)
@@ -5935,6 +6025,11 @@ struct AlignmentSite {
         literals.resize(instructions.size());
         for (size_t at = 0; at < instructions.size(); ++at) {
             literals[at] = LiteralIds(instructions[at], *function.lpDeserialized, state);
+            // past the first constants of a function, an operand is loaded ahead of the operation
+            for (size_t operand = 0; operand < literals[at].size(); ++operand)
+                if (const auto &read = instructions[at].operands[operand]; literals[at][operand] < 0 && read.type == LiftedOperandType::Register)
+                    if (const auto *load = analyzed.GetDefinition(read); load && load->operation == LiftedOperation::LOAD && load->operands.size() > 1)
+                        literals[at][operand] = LiteralIds(*load, *function.lpDeserialized, state)[1];
             positions[static_cast<uint8_t>(InlineClass(instructions[at].operation))].push_back(static_cast<int32_t>(at));
         }
     }
@@ -5951,33 +6046,77 @@ struct AlignmentSite {
             return false;
         for (size_t operand = 0; operand < work.operands.size(); ++operand)
             if (work.operands[operand].type == LiftedOperandType::ImmediateConstant && candidate.literals[index][operand] >= 0 &&
-                literals[at][operand] >= 0 && candidate.literals[index][operand] != literals[at][operand])
+                candidate.literals[index][operand] != literals[at][operand])
                 return false;
         return true;
     }
 
-    // the last instruction it takes to show the candidate's work in order from `from` on, none when it does not show by `limit`
-    std::optional<int32_t> Covers(const RecoveryState::Candidate &candidate, int32_t from, int32_t limit, bool dropping) const {
+    // whether the instruction at `at` finds a constant wherever the work that made the value for the candidate's own folded away
+    bool
+    FedConstants(const RecoveryState::Candidate &candidate, size_t work, const std::vector<bool> &shown, const std::vector<bool> &dropped, int32_t at) const {
+        const auto &instructions = analyzed.lpLiftedFunction->instructions;
+        const auto &reader = instructions[at];
+        const bool calls = BaseOperation(reader.operation) == LiftedOperation::CALL;
+        return std::ranges::all_of(candidate.fed[work], [&](const auto &input) {
+            if (shown[input.by] || dropped[input.by] || candidate.loose[input.by])
+                return true;
+            if (!calls && reader.operands[input.where].type != LiftedOperandType::Register)
+                return true;
+            const int32_t reg = calls ? reader.operands[0].value.reg + input.where : reader.operands[input.where].value.reg;
+            constexpr int32_t kFarthest = 64;
+            for (int32_t writer = at - 1; writer >= 0 && at - writer <= kFarthest; --writer)
+                if (Writes(instructions[writer]).test(static_cast<size_t>(reg)))
+                    return instructions[writer].operation == LiftedOperation::LOAD || instructions[writer].operation == LiftedOperation::LOADNJUMP;
+            return true;
+        });
+    }
+
+    struct Extent {
+        // the last instruction it takes to show the work, and the load behind it of a constant the candidate can return, or the same
+        int32_t work, result;
+    };
+
+    // how far the candidate's work shows in order from `from` on, none when it does not show by `limit`
+    std::optional<Extent> Covers(const RecoveryState::Candidate &candidate, int32_t from, int32_t limit, const std::vector<bool> &dropped) const {
+        const auto &instructions = analyzed.lpLiftedFunction->instructions;
+        std::vector<bool> shown(candidate.work.size(), false);
         // work that may be gone only needs aligning when present
-        const auto optional = [&](size_t index) { return candidate.foldable[index] || (dropping && candidate.droppable[index]); };
+        const auto optional = [&](size_t index) {
+            return dropped[index] || candidate.loose[index] ||
+                   (candidate.foldable[index] && std::ranges::none_of(candidate.needs[index], [&](size_t need) { return shown[need]; }));
+        };
         size_t next = 0;
         int32_t covered = from;
+        // the region opens with the callee's work
+        std::optional<int32_t> last;
         while (covered <= limit && next < candidate.work.size()) {
-            if (Aligns(candidate, next, covered)) {
+            if (!dropped[next] && Aligns(candidate, next, covered) && FedConstants(candidate, next, shown, dropped, covered)) {
+                shown[next] = true;
+                last = covered;
                 ++next, ++covered;
+            } else if (!WorksAlone(instructions[covered]) && !IsFastCall(instructions[covered].operation)) {
+                ++covered;
             } else if (optional(next)) {
                 ++next;
             } else {
                 const auto &alike = positions[static_cast<uint8_t>(InlineClass(candidate.work[next]->operation))];
                 const auto at = std::ranges::upper_bound(alike, covered);
-                if (at == alike.end() || *at > limit)
+                if (!last || at == alike.end() || *at > limit)
                     return std::nullopt;
                 covered = *at;
             }
         }
         while (next < candidate.work.size() && optional(next))
             ++next;
-        return next < candidate.work.size() ? std::nullopt : std::optional{covered - 1};
+        if (!last || next < candidate.work.size())
+            return std::nullopt;
+        int32_t result = *last;
+        if (const auto *leave = candidate.body.back(); leave->operation == LiftedOperation::RETURN && leave->operands[1].value.imm.n != 1) {
+            ++result;
+            while (result < limit && instructions[result].operation == LiftedOperation::NOP)
+                ++result;
+        }
+        return Extent{*last, result <= limit && instructions[result].operation == LiftedOperation::LOAD ? result : *last};
     }
 
     // whether [lo, hi] holds no more of any operation than the candidate has, as a body must unless a loop of it was unrolled
@@ -5992,8 +6131,7 @@ struct AlignmentSite {
         for (int32_t pc = lo; pc <= hi; ++pc) {
             const auto &instruction = function.instructions[pc];
             const bool rebuilt = static_cast<size_t>(pc) < function.recoveredCallAt.size() && function.recoveredCallAt[pc] >= 0;
-            if (Works(instruction) && !rebuilt && instruction.operation != LiftedOperation::NOP && instruction.operation != LiftedOperation::CAPTURE &&
-                !IsFastCall(instruction.operation) && left[static_cast<uint8_t>(InlineClass(instruction.operation))]-- == 0)
+            if (WorksAlone(instruction) && !rebuilt && left[static_cast<uint8_t>(InlineClass(instruction.operation))]-- == 0)
                 return false;
         }
         return true;
@@ -6014,16 +6152,26 @@ struct AlignmentSite {
     std::optional<Recovery> Recover(const RecoveryState::Candidate &candidate, int32_t start, int32_t lo, int32_t ceiling) const {
         const auto &instructions = analyzed.lpLiftedFunction->instructions;
         const auto size = static_cast<int32_t>(instructions.size());
+        // a function that reads like one used elsewhere is as likely written twice
+        if (candidate.read && std::ranges::equal(
+                                  instructions, map.lifted.find(map.sources[candidate.source].function)->second->instructions, {},
+                                  &LiftedInstruction::operation, &LiftedInstruction::operation
+                              ))
+            return std::nullopt;
         for (int32_t from = start; from <= lo; ++from) {
             const int32_t limit = (std::min)({size - 1, ceiling, from + 4 * static_cast<int32_t>(candidate.body.size()) + 16});
             // all the work first, then without what a constant argument may have left out
             int32_t shown = -1;
-            for (const bool dropping : {false, true}) {
-                const auto last = Covers(candidate, from, limit, dropping);
-                if (!last || *last == shown || !HoldsOnly(candidate, from, *last))
+            for (const auto &dropped : candidate.ways) {
+                const auto extent = Covers(candidate, from, limit, dropped);
+                if (!extent || extent->work == shown || !HoldsOnly(candidate, from, extent->work))
                     continue;
-                shown = *last;
-                for (const int32_t hi : ClosedEnds(instructions, incoming, from, (std::max)(lo, shown), limit)) {
+                shown = extent->work;
+                auto ends = ClosedEnds(instructions, incoming, from, (std::max)(lo, shown), limit);
+                if (extent->result > shown)
+                    if (const auto whole = ClosedEnds(instructions, incoming, from, (std::max)(lo, extent->result), limit); !whole.empty())
+                        ends.insert(ends.begin(), whole.front());
+                for (const int32_t hi : ends) {
                     if (!MayShow(candidate, from, hi) || !tried.emplace(candidate.source, from, hi).second)
                         continue;
                     cache.read = candidate.read;
@@ -6043,7 +6191,7 @@ static void ForEachOpening(const RecoveryState::Candidate &candidate, const std:
         const auto *instruction = candidate.body[at];
         for (const auto operation :
              {instruction->operation, LiftedOperation::MOVE, LiftedOperation::GETTABLEN, LiftedOperation::GETTABLEKS, LiftedOperation::SETTABLEN,
-              LiftedOperation::SETTABLEKS, LiftedOperation::JUMPXEQK, LiftedOperation::DUPCLOSURE})
+              LiftedOperation::SETTABLEKS, LiftedOperation::JUMPXEQK, LiftedOperation::DUPCLOSURE, LiftedOperation::FASTCALL2K})
             if (InlinesAs(instruction->operation, operation))
                 visit(operation);
         // `if c then return end` inlined jumps out of the body on `c`
@@ -6191,6 +6339,7 @@ static void InferRecoveries(
         });
     };
     for (int32_t lo = 0; lo < size;) {
+        Fission::CheckDecompileDeadline();
         bool recovered = false;
         for (size_t owner = 0; owner < indexes.size() && !recovered; ++owner) {
             const auto opens = indexes[owner]->opening.find(instructions[lo].operation);
