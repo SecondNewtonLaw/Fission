@@ -217,7 +217,7 @@ class Identifier : public Declaration {
     bool bSynthetic = false;
     // its register stayed allocated past its only read in the bytecode: a source local, not a temporary to fuse
     bool bHeldRegister = false;
-    // a merged value the bytecode copies out of its own register: a source local, foldable but never fused into its reader
+    // a merged value the bytecode reads as it reads a local: foldable but never fused into its reader
     bool bCopiedMerge = false;
     // the bytecode computed it in place for the one operation that reads it: never a local of the source
     bool bTemporary = false;

@@ -1118,6 +1118,7 @@ class ASTLifter : private ASTLifterFunctionState {
     bool FreedByRebuiltCall(const LiftedInstruction &reader, int32_t reg);
     bool ReplacedByRebuiltCall(const LiftedInstruction &reader, int32_t reg) const;
     bool OutlivesRead(const SSARef &value);
+    bool KeptInLocal(const SSARef &value);
     bool IsTemporary(const SSARef &value);
     const LiftedInstruction *CountsFrom(const LiftedInstruction &merge);
     std::optional<SSARef> WrittenOver(const SSARef &value) const;

@@ -487,6 +487,78 @@ bool ASTLifter::OutlivesRead(const SSARef &value) {
            !FreedByStore(*reader, value.regIndex);
 }
 
+// whether a value, or one it merges into, is read the way only a local is: copied up into a call's frame, taken by an operation that
+// writes above it, or a boolean made only to be tested. A temporary is made in the slot that needs it.
+bool ASTLifter::KeptInLocal(const SSARef &value) {
+    const auto *function = m_currentFunction->lpLiftedFunction->lpDeserialized;
+    if (m_registersShuffled || !function->locvars.empty() || value.regIndex < function->numparams)
+        return false;
+    const auto &rebuilt = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+    // whether a merge joins the operands of an `and`, `or` or comparison, all but the last tested or made a boolean: a condition jumps
+    // on those and leaves no value
+    const auto spellsTest = [&](const LiftedInstruction *merge) {
+        const auto &blocks = m_currentFunction->basicBlocks;
+        std::vector<const LiftedInstruction *> joins{merge};
+        size_t plain = 0;
+        bool skips = false;
+        for (size_t k = 0; k < joins.size(); ++k) {
+            const int32_t join = DefinitionBlock(joins[k]);
+            for (size_t at = 1; at < joins[k]->operands.size(); ++at) {
+                const auto &input = joins[k]->operands[at];
+                const auto *made = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr;
+                if (!made || join < 0 || at > blocks[join].predecessors.size() || joins.size() > 32)
+                    return false;
+                const uint32_t from = blocks[join].predecessors[at - 1];
+                skips = skips || (from < blocks.size() && blocks[from].bTerminator == BlockTerminator::Conditional);
+                if (made->operation == LiftedOperation::NOT || made->operation == LiftedOperation::LOADNJUMP ||
+                    (made->operation == LiftedOperation::LOAD && made->operands[1].type == LiftedOperandType::ImmediateBool))
+                    continue;
+                const auto users = m_currentFunction->users.find({static_cast<uint8_t>(input.value.reg), input.ssaVersion});
+                if (users != m_currentFunction->users.end() && std::ranges::any_of(users->second, [](const LiftedInstruction *user) {
+                        return user->operation == LiftedOperation::JUMPIF || user->operation == LiftedOperation::JUMPIFNOT;
+                    }))
+                    continue;
+                if (made->operation != LiftedOperation::PHI)
+                    ++plain;
+                else if (!std::ranges::contains(joins, made))
+                    joins.push_back(made);
+            }
+        }
+        return plain == 0 || (plain == 1 && skips);
+    };
+    std::vector<SSARef> merged{value};
+    for (size_t k = 0; k < merged.size() && k < 32; ++k) {
+        const auto readers = m_currentFunction->users.find(merged[k]);
+        if (readers == m_currentFunction->users.end())
+            continue;
+        for (const auto *reader : readers->second) {
+            const auto &operands = reader->operands;
+            if (reader->operation == LiftedOperation::PHI) {
+                const SSARef next{static_cast<uint8_t>(operands[0].value.reg), operands[0].ssaVersion};
+                if (m_livePhis.contains(reader) && next.regIndex == value.regIndex && !std::ranges::contains(merged, next))
+                    merged.push_back(next);
+                continue;
+            }
+            const auto at = static_cast<size_t>(reader->instructionIndex);
+            if (at < rebuilt.size() && rebuilt[at] >= 0)
+                continue;
+            if (reader->operation == LiftedOperation::JUMPIF || reader->operation == LiftedOperation::JUMPIFNOT) {
+                const auto *made = m_currentFunction->GetDefinition(operands[0]);
+                if (readers->second.size() == 1 && made && made->operation == LiftedOperation::PHI && spellsTest(made))
+                    return true;
+                continue;
+            }
+            const bool computes = reader->operation == LiftedOperation::MOVE || LooksUpMethod(*reader) || BinaryOperatorSymbol(reader->operation) ||
+                                  reader->operation == LiftedOperation::GETTABLE || reader->operation == LiftedOperation::GETTABLEKS ||
+                                  reader->operation == LiftedOperation::GETTABLEN || reader->operation == LiftedOperation::NOT ||
+                                  reader->operation == LiftedOperation::MINUS || reader->operation == LiftedOperation::LENGTH;
+            if (computes && operands[0].value.reg > value.regIndex)
+                return true;
+        }
+    }
+    return false;
+}
+
 // whether `reg` is given up with the call, rebuilt from its inlined body, that `reader` passes it to: a local would hold it on, and
 // would lie below where the result goes
 bool ASTLifter::FreedByRebuiltCall(const LiftedInstruction &reader, int32_t reg) {
@@ -1787,6 +1859,17 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         ExplainKeep(inst, "it writes a parameter's register");
         return true;
     }
+
+    // a test of a negation or a comparison jumps on its operands: one that reads the boolean reads a local
+    const bool madeBoolean = inst->operation == LiftedOperation::NOT ||
+                             (inst->operation == LiftedOperation::CONDVALUE && inst->operands.back().type == LiftedOperandType::ImmediateBool &&
+                              inst->operands[inst->operands.size() - 2].type == LiftedOperandType::ImmediateBool);
+    if (madeBoolean && !m_registersShuffled && deserialized->locvars.empty() && !knownInlined(inst))
+        if (const auto *test = SoleUser(ownDef); test && (test->operation == LiftedOperation::JUMPIF || test->operation == LiftedOperation::JUMPIFNOT)) {
+            ExplainKeep(inst, "a test reads the boolean it makes");
+            m_heldRegisterDefs.insert(inst);
+            return true;
+        }
 
     IndexRegisterWitnesses();
     // a write over an unread nil load fills the bare `local` that load declared
@@ -3748,6 +3831,7 @@ void ASTLifter::SetInlineSources(std::shared_ptr<const InlineSourceMap> sources)
         sources = std::shared_ptr<const InlineSourceMap>(map, ChunkFactsHolder{std::move(sources)});
     }
     m_inlineSources = std::move(sources);
+    m_optimized = Chunk() && Chunk()->Optimized();
 }
 
 const Fission::ChunkFacts *ASTLifter::Chunk() const {

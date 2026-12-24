@@ -1289,3 +1289,38 @@ TEST_CASE("A call kept in a freed local's register stays in its choice", "[Decom
     CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+\(9\)\n\s*if not \1 then\n\s*\1 = \w+\(8\)\n)")));
     CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+\n\s*if \1 then\n\s*\1 = \w+\(\1\)\n)")));
 }
+
+TEST_CASE("A chosen value read as a local stays a local", "[Decompiler][Lifting]") {
+    const std::string head = "local S = { at = print }\nreturn function(p, id, f, a, b, use)\n";
+    for (const int debug : {0, 1}) {
+        const std::string code = Output(
+            head + "local eq = p and p.E[id]\nlocal it = f(eq)\nuse(it, it)\nlocal h = if a then a.list[1] else b:Point()\nlocal q = h:Lerp(b, 2)\nuse(q, q)\n"
+                   "local hit = a:match(\"x\") ~= nil or a:match(\"y\") ~= nil\nif hit then use(1) end\nlocal free = not f(a, b) and not S.at(a)\nif free then use(2) end\n"
+                   "local far = a < b\nif far then use(3) end\nlocal odd = (a + b) % 2 == 0\nlocal col = odd and f(1) or f(2)\nuse(col, col)\nend\n",
+            1, debug
+        );
+        INFO(code);
+        CHECK(std::regex_search(code, std::regex(R"((\w+) = (\w+) and \2\.E\[\w+\]\n\s*const \w+ = \w+\(\1\)\n)")));
+        CHECK(std::regex_search(code, std::regex(R"((\w+) = if \w+ then \w+\.list\[1\] else \w+:Point\(\)\n\s*const \w+ = \1:Lerp\()")));
+        CHECK(std::regex_search(code, std::regex(R"((\w+)(: boolean)? = \w+:match\("x"\) ~= nil or \w+:match\("y"\) ~= nil\n\s*if \1 then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"((\w+)(: boolean)? = not \w+\(\w+, \w+\) and not \w+\.at\(\w+\)\n\s*if \1 then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"((\w+)(: boolean)? = \w+ < \w+\n\s*if \1 then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"((\w+)(: boolean)? = \(\w+ \+ \w+\) % 2 == 0\n\s*const \w+ = \1 and )")));
+
+        // the same values written where they are read
+        const std::string direct = Output(
+            head + "local it = f(p and p.E[id])\nuse(it, it)\nlocal q = (if a then a.list[1] else b:Point()):Lerp(b, 2)\nuse(q, q)\n"
+                   "if a:match(\"x\") ~= nil or a:match(\"y\") ~= nil then use(1) end\nif not f(a, b) and not S.at(a) then use(2) end\nif a < b then use(3) end\n"
+                   "if if a then b == 1 else p then use(4) end\nlocal col = (a + b) % 2 == 0 and f(1) or f(2)\nuse(col, col)\nend\n",
+            1, debug
+        );
+        INFO(direct);
+        CHECK(std::regex_search(direct, std::regex(R"(= \w+\((\w+) and \1\.E\[\w+\]\)\n)")));
+        CHECK(std::regex_search(direct, std::regex(R"(= \(if \w+ then \w+\.list\[1\] else \w+:Point\(\)\):Lerp\()")));
+        CHECK(std::regex_search(direct, std::regex(R"(if \w+:match\("x"\) ~= nil or \w+:match\("y"\) ~= nil then\n)")));
+        CHECK(std::regex_search(direct, std::regex(R"(if not \w+\(\w+, \w+\) and not \w+\.at\(\w+\) then\n)")));
+        CHECK(std::regex_search(direct, std::regex(R"(if \w+ < \w+ then\n)")));
+        CHECK(std::regex_search(direct, std::regex(R"(if if \w+ then \w+ == 1 else \w+ then\n)")));
+        CHECK(std::regex_search(direct, std::regex(R"(= \(\w+ \+ \w+\) % 2 == 0 and )")));
+    }
+}

@@ -1393,7 +1393,6 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
     } releaseState{this};
     m_reassignedGlobals.clear();
     m_hadShuffledRegisters = false;
-    m_optimized = Chunk() && Chunk()->Optimized();
     for (const auto &[_, function] : liftedFunctions)
         for (const auto &inst : function->lpLiftedFunction->instructions)
             if (inst.operation == LiftedOperation::SETGLOBAL && inst.operands.size() > 1)
@@ -7135,7 +7134,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                         ))
                     );
             for (size_t r = 0; !folded && !keptUnread && r < defs.size(); ++r)
-                NodeAs<IdentifierExpressionNode>(lhs[r])->identifier->bTemporary = IsTemporary(defs[r]);
+                if (auto &result = *NodeAs<IdentifierExpressionNode>(lhs[r])->identifier; !(result.bTemporary = IsTemporary(defs[r])))
+                    result.bCopiedMerge =
+                        FeedsMerge(*m_currentFunction, {LiftedOperandType::Register, {defs[r].regIndex}, defs[r].version}) && KeptInLocal(defs[r]);
 
             // results landing in registers whose older named values all sit in closed sibling scopes are new locals
             const auto *deserializedProto = m_currentFunction->lpLiftedFunction->lpDeserialized;
@@ -7746,6 +7747,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             auto val = LiftExpression(inst.operands[1], false);
             // a value folded into its copy can be a local's
             target->identifier->bTemporary = lookedInto || (!heldWrite && (NodeAs<IdentifierExpressionNode>(val) || movesDown) && IsTemporary(copied));
+            target->identifier->bCopiedMerge = !target->identifier->bTemporary && FeedsMerge(*m_currentFunction, inst.operands[0]) && KeptInLocal(copied);
 
             if (auto valId = NodeCast<IdentifierExpressionNode>(val); valId && valId->identifier) {
                 if (target->identifier->name == valId->identifier->name)
@@ -7842,6 +7844,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 auto target = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(inst.operands[0])));
                 target->identifier->bHeldRegister = fillsDeclaration;
                 target->identifier->bTemporary = !fillsDeclaration && IsTemporary(currentRef);
+                target->identifier->bCopiedMerge =
+                    !target->identifier->bTemporary && FeedsMerge(*m_currentFunction, inst.operands[0]) && KeptInLocal(currentRef);
                 auto val = LiftExpression(inst.operands[0], true);
                 // a single target already adjusts `...` to one value
                 if (inst.operation == LiftedOperation::GETVARARGS)

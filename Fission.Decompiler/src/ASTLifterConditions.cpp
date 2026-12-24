@@ -371,7 +371,7 @@ void ASTLifter::HoistPhiLocals(
                 identifier->bCopiedMerge =
                     std::ranges::any_of(users->second, [](const LiftedInstruction *user) { return user->operation == LiftedOperation::MOVE; });
             identifier->bTemporary = IsTemporary(merged);
-            identifier->bCopiedMerge = identifier->bCopiedMerge || (!identifier->bTemporary && OutlivesRead(merged));
+            identifier->bCopiedMerge = identifier->bCopiedMerge || (!identifier->bTemporary && (OutlivesRead(merged) || KeptInLocal(merged)));
             nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(identifier));
             declaredInBlock().insert(name);
             m_definedRegisters.insert(reg);
@@ -2323,6 +2323,8 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             return std::nullopt;
         const auto &phiOut = test.phiNodes.front().operands[0];
         const int32_t valueReg = phiOut.value.reg;
+        if (KeptInLocal(SSARef{static_cast<uint8_t>(valueReg), phiOut.ssaVersion}))
+            return std::nullopt;
         ValueTerm term{testId, {}, {}};
         std::vector<uint32_t> walk{entryId};
         while (!walk.empty()) {
