@@ -6058,7 +6058,9 @@ static void InferRecoveries(
     AnalyzedFunction &analyzed, std::span<const LiftedFunction *const> chain, const InlineSourceMap &map, RecoveryState &state,
     std::vector<Recovery> &recoveries
 ) {
-    // unoptimized code inlines nothing
+    // unoptimized code inlines nothing, nor does code compiled below O2
+    if (map.singleResultBuiltinsSpread)
+        return;
     if (!state.optimized)
         state.optimized = std::ranges::any_of(map.lifted, [](const auto &entry) {
             return std::ranges::any_of(entry.second->instructions, [](const LiftedInstruction &instruction) {

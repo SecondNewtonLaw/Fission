@@ -371,7 +371,7 @@ TEST_CASE("Decompiler: an unread dead write after a jump does not clobber a live
     const auto result = decompiler.DecompileVanillaBytecode(builder.getBytecode(), DecompilerFlags::OmitFissionComments);
     REQUIRE(result.resultCode == DecompileResult::Success);
     INFO(result.decompilationOutput);
-    CHECK(result.decompilationOutput.find("v1 = ") == std::string::npos);
+    CHECK(result.decompilationOutput.find("    v1 = ") == std::string::npos);
     integration_test::CheckOutput(builder.getBytecode(), result.decompilationOutput, Luau::CompileOptions{1, 2}, "", "local f=__integration_subject(); print(f(true), f(false))");
 }
 

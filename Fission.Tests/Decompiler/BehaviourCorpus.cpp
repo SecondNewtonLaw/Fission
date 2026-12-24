@@ -1379,3 +1379,35 @@ TEST_CASE("Values assigned, listed or changed keep the variables they were writt
         CHECK(std::regex_search(code, std::regex(R"(const (\w+)(: number)? = \w+\(\w+\)\n\s*for \w+ = 1, \1 do\n)")));
     }
 }
+
+TEST_CASE("Code compiled below O2 repeats a helper's body without calling it", "[Decompiler][Inline]") {
+    const std::string head = "local source = Random.new()\nlocal function roll()\nreturn source:NextNumber()\nend\n";
+    const std::string direct = "return function(a)\nreturn source:NextNumber() < a.k\nend, function(a, b)\nlocal x = source:NextNumber() * a\nreturn math.floor(x)\nend\n";
+    const std::string called = "return function(a)\nreturn roll() < a.k\nend, function(a, b)\nlocal x = roll() * a\nreturn math.floor(x)\nend\n";
+    const auto count = [](const std::string &code) {
+        size_t found = 0;
+        for (size_t at = code.find(":NextNumber()"); at != std::string::npos; at = code.find(":NextNumber()", at + 1))
+            ++found;
+        return found;
+    };
+    CHECK(count(Output(head + direct, 1, 0)) == 3);
+    CHECK(count(Output(head + called, 1, 0)) == 1);
+    CHECK(count(Output(head + called, 2, 0)) == 1);
+}
+
+TEST_CASE("A return each arm works towards is written once, a guard's stays", "[Decompiler][ControlFlow]") {
+    const std::string source =
+        "local make, rows = f, g\nreturn function(i)\nlocal r = rows[i]\nif r then return r end\nr = make(i)\nrows[i] = r\nreturn r\nend, "
+        "function(i)\nlocal r = rows[i]\nif not r then\nr = make(i)\nrows[i] = r\nend\nreturn r\nend, "
+        "function(i, w)\nlocal r = rows[i]\nif w then\nif i then\nr = 2\nprint(3)\nelse\nprint(4)\nend\nelse\nprint(5)\nend\nreturn r\nend\n";
+    for (const int debug : {1, 2}) {
+        const std::string code = Output(source, 1, debug);
+        INFO(code);
+        CHECK(std::regex_search(code, std::regex(R"(if (\w+) then\n\s*return \1\n\s*end\n\n\s*[^\n]*make\(\w+\)|if (\w+) then\n\s*return \2\n\s*end\n\n\s*[^\n]* = \w+\(\w+\)\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if not (\w+) then\n\s*\1 = \w+\(\w+\)\n\s*\w+\[\w+\] = \1\n\s*end\n\n\s*return \1\n)")));
+        CHECK(std::regex_search(code, std::regex(R"((\w+) = 2\n\n\s*print\(3\)\n\s*else\n\s*print\(4\)\n\s*end\n\s*else\n\s*print\(5\)\n\s*end\n\n\s*return \1\n)")));
+    }
+    const std::string plain = Output("return function(a)\nprint(a)\nreturn 2\nend, function(a)\nlocal n = 2\nprint(a)\nreturn n\nend\n", 1, 1);
+    INFO(plain);
+    CHECK(std::regex_search(plain, std::regex(R"(print\(\w+\)\n\s*return 2\n)")));
+}

@@ -15,6 +15,7 @@
 #include "SourceGenerator/Generator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <memory>
 #include <set>
@@ -563,6 +564,28 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
                NodeCast<IdentifierExpressionNode>(returned->returnValues.front());
     }
 
+    static std::shared_ptr<IfStatementNode> ClosingIfElse(const std::shared_ptr<BlockStatementNode> &arm) {
+        const auto closing = arm && !arm->body.empty() ? NodeCast<IfStatementNode>(arm->body.back()) : nullptr;
+        return closing && closing->elseBranch ? closing : nullptr;
+    }
+
+    // the return the first arm of the if/else ends in
+    static std::shared_ptr<Statement> FirstArmReturn(std::shared_ptr<IfStatementNode> branch) {
+        while (const auto nested = ClosingIfElse(branch->thenBranch))
+            branch = nested;
+        return branch->thenBranch && !branch->thenBranch->body.empty() && NodeCast<ReturnStatementNode>(branch->thenBranch->body.back())
+                   ? branch->thenBranch->body.back()
+                   : nullptr;
+    }
+
+    // whether every arm of the if/else does something ahead of what it ends in
+    static bool EveryArmWorks(const IfStatementNode &branch) {
+        return std::ranges::all_of(std::array{branch.thenBranch, branch.elseBranch}, [](const std::shared_ptr<BlockStatementNode> &arm) {
+            const auto nested = ClosingIfElse(arm);
+            return nested ? EveryArmWorks(*nested) : arm && arm->body.size() > 1;
+        });
+    }
+
     // Luau copies the return that follows an if chain into each arm, so the chain arrives as guards that return.
     // Where a block continues into `return R`, `if c then A; return R end; rest` is `if c then A else rest end`.
     // A lone `if c then return R end` guard clause is left alone unless an arm with work shows the split.
@@ -574,15 +597,15 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         bool closes = false;
         if (const auto last = NodeCast<IfStatementNode>(stmts.back())) {
             // an if/else closing the block returns the same value on every path
-            if (!last->thenBranch || last->thenBranch->body.empty() || !NodeCast<ReturnStatementNode>(last->thenBranch->body.back()))
+            hoisted = FirstArmReturn(last);
+            if (!hoisted)
                 return;
-            hoisted = last->thenBranch->body.back();
             const std::string hoistedText = Rendered(hoisted);
             if (!ReturnsOnEveryPath(last, hoistedText))
                 return;
             body = stmts;
-            // the compiler copies `return local` into the arms of the one if/else ahead of it
-            closes = last->thenBranch->body.size() > 1 && NamesOneLocal(hoisted);
+            // the compiler copies `return local` into the arms of the one if/else ahead of it; an arm with nothing else was a guard
+            closes = EveryArmWorks(*last) && NamesOneLocal(hoisted);
         } else if (!NodeCast<ReturnStatementNode>(hoisted)) {
             return;
         }

@@ -496,23 +496,26 @@ bool ASTLifter::ReadLater(int32_t written, const LiftedInstruction &reader) cons
     if (!line || !function->locvars.empty() || written >= reader.instructionIndex)
         return false;
     // a rebuilt call has a line of the helper's, and so does what its result goes through on the way
-    const auto &rebuilt = m_currentFunction->lpLiftedFunction->recoveredCallAt;
-    std::vector<int32_t> parts{written};
-    for (size_t k = 0; k < parts.size() && k < 32; ++k) {
-        if (static_cast<size_t>(parts[k]) < rebuilt.size() && rebuilt[parts[k]] >= 0)
-            return false;
-        for (const auto &operand : instructions[parts[k]].operands | std::views::drop(1))
-            if (const auto *made = operand.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(operand) : nullptr;
-                made && made->operation != LiftedOperation::PHI && made->instructionIndex < parts[k])
-                parts.push_back(made->instructionIndex);
-    }
+    const auto fromHelper = [&] {
+        const auto &rebuilt = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+        std::vector<int32_t> parts{written};
+        for (size_t k = 0; !rebuilt.empty() && k < parts.size() && k < 32; ++k) {
+            if (static_cast<size_t>(parts[k]) < rebuilt.size() && rebuilt[parts[k]] >= 0)
+                return true;
+            for (const auto &operand : instructions[parts[k]].operands | std::views::drop(1))
+                if (const auto *made = operand.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(operand) : nullptr;
+                    made && made->operation != LiftedOperation::PHI && made->instructionIndex < parts[k])
+                    parts.push_back(made->instructionIndex);
+        }
+        return false;
+    };
     switch (reader.operation) {
     case LiftedOperation::SETTABLE:
     case LiftedOperation::SETTABLEKS:
     case LiftedOperation::SETTABLEN:
     case LiftedOperation::SETGLOBAL:
     case LiftedOperation::SETUPVAL:
-        return function->LineAt(reader.instructionIndex).value_or(0) > *line;
+        return function->LineAt(reader.instructionIndex).value_or(0) > *line && !fromHelper();
     case LiftedOperation::RETURN:
         if (reader.operands.size() < 2 || reader.operands[1].value.imm.n != 2)
             return false;
@@ -544,7 +547,7 @@ bool ASTLifter::ReadLater(int32_t written, const LiftedInstruction &reader) cons
     for (int32_t at = written + 1; at <= reader.instructionIndex; ++at)
         if (instructions[at].operation != LiftedOperation::NOP && function->LineAt(at).value_or(0) <= *line)
             return false;
-    return true;
+    return !fromHelper();
 }
 
 // whether a value, or one it merges into, is read the way only a local is: copied up into a call's frame, taken by an operation that
@@ -1785,6 +1788,20 @@ bool ASTLifter::ShouldInlineImpl(const LiftedInstruction *inst) {
         }
     if (m_compoundInlined.contains(inst) || m_loopBoundInlined.contains(inst))
         return true;
+    // `return 2` loads the constant last of all: one loaded ahead of other work was given to a variable
+    if (copiedConstant && !m_registersShuffled && inst->operands[0].type == LiftedOperandType::Register)
+        if (const auto *user = SoleUser({static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion});
+            user && user->operation == LiftedOperation::RETURN && user->operands.size() > 1 && user->operands[1].value.imm.n == 2 &&
+            user->instructionIndex > inst->instructionIndex) {
+            const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+            if (std::any_of(
+                    instructions.begin() + inst->instructionIndex + 1, instructions.begin() + user->instructionIndex,
+                    [](const LiftedInstruction &between) { return between.operation != LiftedOperation::NOP; }
+                )) {
+                m_heldRegisterDefs.insert(inst);
+                return false;
+            }
+        }
     if (MustMaterialize(inst))
         return false;
     if (const auto constructor = InlinesConstructor(inst))
@@ -1944,9 +1961,10 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     if (const auto defs = m_defsByInstruction.find(inst); defs != m_defsByInstruction.end() && defs->second.size() == 1 && defs->second.front().regIndex == ownDef.regIndex)
         ownDef = defs->second.front();
 
+    const bool makesValue = inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI &&
+                            (SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write || ownDef.version != inst->operands[0].ssaVersion);
     // a parameter's register holds only that parameter: writing it is `param = ...`, never a temporary
-    if (inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && ownDef.regIndex < deserialized->numparams &&
-        (SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write || ownDef.version != inst->operands[0].ssaVersion) && !knownInlined(inst)) {
+    if (makesValue && ownDef.regIndex < deserialized->numparams && !knownInlined(inst)) {
         ExplainKeep(inst, "it writes a parameter's register");
         return true;
     }
@@ -1963,7 +1981,7 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         }
 
     if (inst->operation != LiftedOperation::NEWTABLE && inst->operation != LiftedOperation::DUPTABLE && inst->operation != LiftedOperation::NEWCLOSURE &&
-        inst->operation != LiftedOperation::DUPCLOSURE && inst->operation != LiftedOperation::PHI && !knownInlined(inst))
+        inst->operation != LiftedOperation::DUPCLOSURE && makesValue && !knownInlined(inst))
         if (const auto readers = m_currentFunction->users.find(ownDef); readers != m_currentFunction->users.end())
             for (const auto *reader : readers->second)
                 if (reader->operation != LiftedOperation::PHI &&
