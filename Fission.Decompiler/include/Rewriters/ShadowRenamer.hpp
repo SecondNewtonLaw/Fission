@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -85,5 +87,41 @@ class ShadowRenamer {
             ++number;
         m_last.insert_or_assign(name, std::pair{binding, number});
         return map.Rename(binding, candidate());
+    }
+};
+
+// Gives a numbered name (`save_2`) back the spelling the debug info records (`save`) where nothing in its scope spells that.
+class RecordedNameRestorer {
+  public:
+    explicit RecordedNameRestorer(boost::unordered_flat_set<std::string_view> recorded) : m_recorded(std::move(recorded)) {}
+
+    void Run(std::vector<std::shared_ptr<Statement>> &root) const {
+        if (m_recorded.empty())
+            return;
+        Fission::ScopeMap map{root};
+        for (uint32_t binding = 0; binding < map.Bindings().size(); ++binding) {
+            const auto &variable = map.Bindings()[binding];
+            if (m_recorded.contains(variable.name))
+                continue;
+            const auto name = RecordedFor(variable.name);
+            // any number of discards may be about at once
+            const bool discard = name == "_" && variable.reads == 0;
+            if (!name.empty() && (discard || map.ResolveAt(name, variable.begin) == Fission::ScopeMap::kNone))
+                map.Rename(binding, name, discard);
+        }
+    }
+
+  private:
+    boost::unordered_flat_set<std::string_view> m_recorded;
+
+    std::string RecordedFor(std::string_view name) const {
+        while (true) {
+            const auto digits = name.find_last_not_of("0123456789");
+            if (digits == std::string_view::npos || digits == 0 || digits + 1 == name.size() || name[digits] != '_')
+                return {};
+            name = name.substr(0, digits);
+            if (m_recorded.contains(name))
+                return std::string{name};
+        }
     }
 };

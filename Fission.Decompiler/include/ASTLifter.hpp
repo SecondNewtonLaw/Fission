@@ -356,8 +356,11 @@ struct ASTLifterFunctionState {
     // per loop: first and last instruction index and the earliest exit head
     mutable std::vector<std::optional<std::tuple<int32_t, int32_t, int32_t>>> m_loopSpans;
     mutable const void *m_loopSpansOf = nullptr;
-    // debug locals per register, in declaration order
-    mutable std::array<std::vector<const LuauLocalVar *>, 256> m_localsByReg;
+    struct RecordedLocal {
+        // `latestEnd`: of this one and those opened before it
+        int32_t start, latestEnd;
+    };
+    mutable std::array<std::vector<RecordedLocal>, 256> m_localsByReg;
     mutable const void *m_localsByRegOf = nullptr;
     // per SSA value, the blocks whose phis merge it, ascending
     boost::unordered_flat_map<SSARef, std::vector<int32_t>, std::hash<SSARef>> m_phiMergeBlocks;
@@ -1096,6 +1099,8 @@ class ASTLifter : private ASTLifterFunctionState {
     std::optional<SSARef> InlinedChainInto(const LiftedInstruction &inst, const LiftedInstruction *target, int depthLimit = 16);
     // True if a debug local in `reg` begins right after `inst` (and its AUX word), so `inst` declares it.
     bool BeginsDebugLocal(const LiftedInstruction &inst, int32_t reg) const;
+    const std::vector<RecordedLocal> &LocalsOf(int32_t reg) const;
+    bool WritesDebugLocal(const LiftedInstruction *inst) const;
     // A later write to a captured variable whose declaration was never emitted; assigns instead.
     bool AssignsCapturedOrphan(const LiftedInstruction &inst);
     // True if `inst`'s write to `target` declares a local although its register was used before.
@@ -1114,6 +1119,9 @@ class ASTLifter : private ASTLifterFunctionState {
     bool ReplacedByRebuiltCall(const LiftedInstruction &reader, int32_t reg) const;
     bool OutlivesRead(const SSARef &value);
     bool IsTemporary(const SSARef &value);
+    const LiftedInstruction *CountsFrom(const LiftedInstruction &merge);
+    std::optional<SSARef> WrittenOver(const SSARef &value) const;
+    bool FillsLoopSlot(SSARef value);
     boost::unordered_flat_map<SSARef, bool, std::hash<SSARef>> m_frameValues;
     const AnalyzedFunction *m_frameValuesOf = nullptr;
     // per register, where a recorded local holds it

@@ -513,13 +513,13 @@ class LocalFusion : public ASTRewriter {
         const auto *stored = map.Find(temporary->name.get());
         if (!stored || stored->binding == ScopeMap::kNone || !map.IsPrivate(stored->binding))
             return false;
-        const auto *overwriter = temporary->assigned && temporary->proven ? ReadByOverwriter(stmts, index, *stored) : nullptr;
-        const auto reached = overwriter ? std::optional{Reached{overwriter, std::nullopt}} : OnlyRead(stmts, index, *stored, temporary->assigned, block);
+        const auto *overwriter = temporary->proven ? ReadByOverwriter(stmts, index, *stored) : nullptr;
+        const auto reached = overwriter ? std::optional{Reached{overwriter, index + 1}} : OnlyRead(stmts, index, *stored, temporary->assigned, block);
         const auto place = reached ? PlaceOf(consumer, reached->read->node) : std::nullopt;
         if (!place || (place->target && ((!m_allowShuffledTemporaries && !temporary->proven) || AsLiteral<TableLiteralNode>(temporary->value))))
             return false;
         // a declared local the source goes on to reuse stays declared, unless its first value is only passed along
-        if (reached->rebind && !temporary->assigned && !place->stored && !(place->argumentOf && OnlyInspects(*place->argumentOf)))
+        if (reached->rebind && !temporary->assigned && !temporary->proven && !place->stored && !(place->argumentOf && OnlyInspects(*place->argumentOf)))
             return false;
         const auto value = Fission::WithoutResults(temporary->value);
         if (!FitsIn(*temporary, value, consumer, *place, stored->function))

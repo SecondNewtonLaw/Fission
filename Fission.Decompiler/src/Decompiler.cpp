@@ -261,6 +261,18 @@ static bool LibraryMayChange(const Fission::ScopeMap &names, const std::string &
 
 // True when a chunk reaches for Roblox-specific lookup/require contracts. Vanilla hosts treat these
 // as implementation-defined, so source-derived names from them must stay off.
+static boost::unordered_flat_set<std::string_view> RecordedNames(const DeserializedBytecode &bytecode) {
+    boost::unordered_flat_set<std::string_view> names;
+    for (const auto &function : bytecode.functions) {
+        if (function.debugName)
+            names.insert(*function.debugName);
+        for (const auto &local : function.locvars)
+            names.insert(local.varname);
+        names.insert(function.upvalueNames.begin(), function.upvalueNames.end());
+    }
+    return names;
+}
+
 static bool ProgramUsesEnvironmentSensitiveCalls(const DeserializedBytecode &bytecode) {
     static constexpr std::string_view kSensitive[] = {
         "require", "GetService", "FindFirstChild", "WaitForChild", "GetAttribute", "FindFirstAncestor", "GetChildren",
@@ -2046,6 +2058,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // split stage; split those too, then repair any shadow the new per-branch locals introduced.
     timeRewriter("Local Declaration Splitter (late)", [&] { LocalDeclarationSplitter{}.Run(liftedAST.statements); });
     timeRewriter("Shadow Renamer (late)", [&] { ShadowRenamer{}.Run(liftedAST.statements); });
+    timeRewriter("Recorded Name Restorer", [&] { RecordedNameRestorer{RecordedNames(*deserializedBytecode)}.Run(liftedAST.statements); });
     timeRewriter("Parameter Alias Eliminator", [&] { if (allowLoopFolding) ParameterAliasEliminator{}.Run(liftedAST.statements); });
     ScopeAwareRenamer::PruneStaleRenameComments(liftedAST.statements);
     if (shuffledAllocator)

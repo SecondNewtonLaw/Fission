@@ -7728,7 +7728,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     isNewDef = true;
                     freshLocalWrite = true;
                     // a value computed above and moved down into the slot a dead local freed: only a `local` statement does that
-                    heldWrite = write.held && inst.operands[1].type == LiftedOperandType::Register && inst.operands[1].value.reg > inst.operands[0].value.reg;
+                    heldWrite = write.held && inst.operands[1].type == LiftedOperandType::Register && inst.operands[1].value.reg > inst.operands[0].value.reg &&
+                                !FillsLoopSlot({static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion});
                 }
             if (freshLocalWrite && m_registersShuffled && !m_phiConsumers.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}) &&
                 !m_currentFunction->ssaOverrides.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
@@ -7740,7 +7741,9 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             target->identifier->bHeldRegister = heldWrite;
             auto val = LiftExpression(inst.operands[1], false);
             // a value folded into its copy can be a local's
-            target->identifier->bTemporary = !heldWrite && NodeAs<IdentifierExpressionNode>(val) &&
+            target->identifier->bTemporary = !heldWrite &&
+                                             (NodeAs<IdentifierExpressionNode>(val) || (inst.operands[1].type == LiftedOperandType::Register &&
+                                                                                        inst.operands[1].value.reg > inst.operands[0].value.reg)) &&
                                              IsTemporary({static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion});
 
             if (auto valId = NodeCast<IdentifierExpressionNode>(val); valId && valId->identifier) {

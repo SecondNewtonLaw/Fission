@@ -1093,7 +1093,8 @@ print(fixed, counted, captured, shadowed))LUA";
     CHECK(result.output.find("local counted =") != std::string::npos);
     CHECK(result.output.find("local captured =") != std::string::npos);
     CHECK(result.output.find("const shadowed =") != std::string::npos);
-    CHECK(result.output.find("const shadowed_2 =") != std::string::npos);
+    CHECK(result.output.find("local shadowed_2 = tonumber(\"3\")") != std::string::npos);
+    CHECK(result.output.find("shadowed_2 += 1") != std::string::npos);
 }
 
 TEST_CASE("Replay: a closure-keyed constructor stored to a global keeps every item", "[Decompiler][ReplayRegress][Semantics]") {

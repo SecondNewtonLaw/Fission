@@ -1142,3 +1142,47 @@ TEST_CASE("One line tells an assignment list of locals from statements", "[Decom
     INFO(apart);
     CHECK_FALSE(std::regex_search(apart, std::regex(R"(\n\s*[\w.\[\]]+, [^\n]*= )")));
 }
+
+TEST_CASE("A loop header keeps the expressions written in it", "[Decompiler][Lifting]") {
+    const std::string source = "return function(a, b, use)\n"
+                               "for i = #a + 1, #b.rows do use(i) end\n"
+                               "for i = a.n - 1, use(#b.n + 1).m, a.x.y do use(i) end\n"
+                               "for i = a.n or 1, math.min(b.n, 9) do use(i) end\n"
+                               "for k, v in use(a).list do use(k, v) end\n"
+                               "for k, v in (a.b or b.c).d do use(k, v) end\n"
+                               "end\n";
+    for (const int debug : {1, 2}) {
+        const std::string whole = Output(source, 1, debug);
+        INFO(whole);
+        CHECK_FALSE(std::regex_search(whole, std::regex(R"(\b(local|const) )")));
+        CHECK(std::regex_search(whole, std::regex(R"(= #\w+ \+ 1, #\w+\.rows do)")));
+        CHECK(std::regex_search(whole, std::regex(R"(= \w+\.n - 1, \w+\(#\w+\.n \+ 1\)\.m, \w+\.x\.y do)")));
+        CHECK(std::regex_search(whole, std::regex(R"(in \(\w+\.b or \w+\.c\)\.d do)")));
+    }
+
+    // a start the program keeps in a local stays there
+    const std::string locals = Output(
+        "return function(a, b, use)\nlocal n = a.n + 1\nfor i = n, b.n + 1 do use(i) end\nend\n", 1, 1
+    );
+    INFO(locals);
+    CHECK(std::regex_search(locals, std::regex(R"((\w+)(: number)? = \w+\.n \+ 1\n\s*\n?\s*for \w+ = \1, )")));
+}
+
+TEST_CASE("Recorded locals keep their statements and names", "[Decompiler][Lifting]") {
+    const std::string code = Output(
+        "local next = next\nlocal store = { save = function(k) return k end }\nlocal function save(t)\nlocal w = store.save(5)\nw = w.n\nstore.save(w)\n"
+        "local _, a = store.save(1)\nlocal _, b = store.save(2)\nlocal y = store.save(4).k\nfor i = 1, y do store.save(i) end\n"
+        "for _, v in next, t do store.save(v, a, b) end\nend\nsave({})\nlocal type = type\nif type(save) == \"function\" then print(store.kind) end\nreturn save\n",
+        1, 2
+    );
+    INFO(code);
+    for (const char *kept :
+         {R"((const|local) next = next\n)", R"(local w = store\.save\(5\)\n\s*w = w\.n\n)", R"(\b_, a = )", R"(\b_, b = )", R"(\by = store\.save\(4\)\.k\n)",
+          R"(for i = 1, y do)", R"(function save\(t\))", R"((const|local) type = type\n)"})
+        CHECK(std::regex_search(code, std::regex(kept)));
+
+    // a name read by what the local's scope holds is not given away
+    const std::string hidden = Output("local log = {}\nlocal function run(t)\nlocal log = t.log\nlog(t)\nreturn log\nend\nlog.x = run\nreturn log\n", 1, 2);
+    INFO(hidden);
+    CHECK(hidden.find("log_2(") != std::string::npos);
+}

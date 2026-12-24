@@ -552,6 +552,38 @@ bool ASTLifter::FillsFrameOf(const LiftedInstruction &reader, int32_t reg) const
     }
 }
 
+// the loop whose variable `merge` is; it takes over the register the start was put in
+const LiftedInstruction *ASTLifter::CountsFrom(const LiftedInstruction &merge) {
+    const int32_t owner = merge.operation == LiftedOperation::PHI ? DefinitionBlock(&merge) : -1;
+    const auto *prep = owner >= 0 ? m_currentFunction->basicBlocks[owner].lpTail : nullptr;
+    return prep && prep->operation == LiftedOperation::FORNPREP && FillsFrameOf(*prep, merge.operands[0].value.reg) ? prep : nullptr;
+}
+
+// what the one reader of a value writes over it: `f(x).a`
+std::optional<SSARef> ASTLifter::WrittenOver(const SSARef &value) const {
+    const auto readers = m_currentFunction->users.find(value);
+    if (readers == m_currentFunction->users.end() || readers->second.size() != 1)
+        return std::nullopt;
+    const auto *reader = readers->second.front();
+    if (reader->operation == LiftedOperation::PHI || LooksUpMethod(*reader) || IsCall(*reader) || reader->operands.empty() ||
+        reader->operands[0].type != LiftedOperandType::Register || reader->operands[0].value.reg != value.regIndex ||
+        reader->operands[0].ssaVersion <= value.version || SSABuilder::GetRegisterAccess(*reader, 0) != AccessType::Write)
+        return std::nullopt;
+    return SSARef{value.regIndex, reader->operands[0].ssaVersion};
+}
+
+// whether a loop header takes the value. Its slots are the only temporaries a call's result is copied down to; anywhere else the
+// copy means a `local`
+bool ASTLifter::FillsLoopSlot(SSARef value) {
+    while (const auto next = WrittenOver(value))
+        value = *next;
+    const auto readers = m_currentFunction->users.find(value);
+    return readers != m_currentFunction->users.end() && std::ranges::any_of(readers->second, [&](const LiftedInstruction *reader) {
+               return CountsFrom(*reader) ||
+                      ((reader->operation == LiftedOperation::FORNPREP || OpensGenericFor(*reader)) && FillsFrameOf(*reader, value.regIndex));
+           });
+}
+
 // whether a value and all it merges with are only ever read as such a slot or by a store that gives it up, tests and the fields of a
 // table on the way aside: `f(a or b)`. Where the locals are recorded, whether none of them holds it at any of its reads.
 bool ASTLifter::IsTemporary(const SSARef &value) {
@@ -567,14 +599,15 @@ bool ASTLifter::IsTemporary(const SSARef &value) {
     }
     if (const auto known = m_frameValues.find(value); known != m_frameValues.end())
         return known->second;
+    const bool recorded = !m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty();
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> seen{value};
     std::vector<SSARef> pending{value};
-    const bool recorded = !m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty();
     const auto held = [&](const LiftedInstruction &reader) {
         const auto &ranges = m_debugLocalRanges[value.regIndex];
         const auto after = std::ranges::upper_bound(ranges, reader.instructionIndex, {}, &std::pair<int32_t, int32_t>::first);
         return after != ranges.begin() && reader.instructionIndex < std::prev(after)->second;
     };
+    std::vector<SSARef> rest;
     bool filled = false, other = false;
     while (!pending.empty() && !other) {
         const SSARef at = pending.back();
@@ -589,9 +622,20 @@ bool ASTLifter::IsTemporary(const SSARef &value) {
         const auto readers = m_currentFunction->users.find(at);
         if (readers == m_currentFunction->users.end())
             continue;
+        if (const auto next = recorded || m_registersShuffled ? std::nullopt : WrittenOver(at)) {
+            if (seen.insert(*next).second) {
+                pending.push_back(*next);
+                rest.push_back(*next);
+            }
+            continue;
+        }
         for (const auto *reader : readers->second) {
             if (reader->operation == LiftedOperation::PHI) {
                 const SSARef merge{static_cast<uint8_t>(reader->operands[0].value.reg), reader->operands[0].ssaVersion};
+                if (const auto *prep = CountsFrom(*reader); prep && !(recorded && held(*prep))) {
+                    filled = true;
+                    continue;
+                }
                 if (m_livePhis.contains(reader) && seen.insert(merge).second)
                     pending.push_back(merge);
             } else if (
@@ -612,9 +656,14 @@ bool ASTLifter::IsTemporary(const SSARef &value) {
             }
         }
     }
+    const bool temporary = filled && !other;
+    // what is written over a value that turned out a local may still be a temporary
+    for (const auto &next : rest)
+        if (!temporary)
+            seen.erase(next);
     for (const auto &merged : seen)
-        m_frameValues[merged] = filled && !other;
-    return filled && !other;
+        m_frameValues[merged] = temporary;
+    return temporary;
 }
 
 bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
@@ -872,24 +921,49 @@ bool ASTLifter::BeginsDebugLocal(const LiftedInstruction &inst, int32_t reg) con
     auto next = static_cast<size_t>(inst.instructionIndex) + 1;
     while (next < instructions.size() && instructions[next].operation == LiftedOperation::NOP)
         ++next;
-    const auto &locals = m_currentFunction->lpLiftedFunction->lpDeserialized->locvars;
+    if (reg < 0 || reg >= 256)
+        return false;
+    const auto &sameReg = LocalsOf(reg);
+    const auto first = std::ranges::upper_bound(sameReg, inst.instructionIndex, {}, &RecordedLocal::start);
+    // a move-elided inline parameter aliases a local that stays live across it; the write assigns that local
+    return first != sameReg.end() && static_cast<size_t>(first->start) <= next &&
+           (first == sameReg.begin() ||
+            std::prev(first)->latestEnd <= std::prev(std::ranges::upper_bound(sameReg, static_cast<int32_t>(next), {}, &RecordedLocal::start))->start);
+}
+
+// the named locals the debug info keeps in a register, by where they open
+const std::vector<ASTLifter::RecordedLocal> &ASTLifter::LocalsOf(int32_t reg) const {
     if (m_localsByRegOf != m_currentFunction) {
         for (auto &list : m_localsByReg)
             list.clear();
-        for (const auto &local : locals)
-            m_localsByReg[local.reg].push_back(&local);
+        for (const auto &local : m_currentFunction->lpLiftedFunction->lpDeserialized->locvars)
+            if (!local.varname.empty())
+                m_localsByReg[local.reg].push_back({local.startpc, local.endpc});
+        for (auto &list : m_localsByReg) {
+            std::ranges::sort(list, {}, &RecordedLocal::start);
+            for (size_t at = 1; at < list.size(); ++at)
+                list[at].latestEnd = (std::max)(list[at].latestEnd, list[at - 1].latestEnd);
+        }
         m_localsByRegOf = m_currentFunction;
     }
-    if (reg < 0 || reg >= 256)
+    return m_localsByReg[reg];
+}
+
+// whether the debug info names a local that keeps what `inst` writes
+bool ASTLifter::WritesDebugLocal(const LiftedInstruction *inst) const {
+    const auto &function = *m_currentFunction->lpLiftedFunction;
+    if (function.lpDeserialized->locvars.empty() || inst->operation == LiftedOperation::PHI || inst->operands[0].type != LiftedOperandType::Register)
         return false;
-    const auto &sameReg = m_localsByReg[reg];
-    return std::ranges::any_of(sameReg, [&](const auto *local) {
-        if (local->startpc <= inst.instructionIndex || static_cast<size_t>(local->startpc) > next || local->varname.empty())
-            return false;
-        // a move-elided inline parameter aliases a local that stays live across it; the write assigns that local
-        return std::ranges::none_of(sameReg, [&](const auto *owner) {
-            return owner != local && owner->startpc <= inst.instructionIndex && owner->endpc > local->startpc && !owner->varname.empty();
-        });
+    const auto &rebuilt = function.recoveredCallAt;
+    if (static_cast<size_t>(inst->instructionIndex) < rebuilt.size() && rebuilt[inst->instructionIndex] >= 0)
+        return false;
+    const auto defs = m_defsByInstruction.find(inst);
+    if (defs == m_defsByInstruction.end())
+        return false;
+    return std::ranges::any_of(defs->second, [&](const SSARef &ref) {
+        const auto &locals = LocalsOf(ref.regIndex);
+        const auto after = std::ranges::upper_bound(locals, inst->instructionIndex, {}, &RecordedLocal::start);
+        return (after != locals.begin() && std::prev(after)->latestEnd > inst->instructionIndex) || BeginsDebugLocal(*inst, ref.regIndex);
     });
 }
 
@@ -1637,6 +1711,11 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
 
     if (UnreadNilDeclaration(inst)) {
         m_heldRegisterDefs.insert(inst);
+        return true;
+    }
+
+    if (WritesDebugLocal(inst)) {
+        ExplainKeep(inst, "a recorded local holds it");
         return true;
     }
 

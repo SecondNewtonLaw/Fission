@@ -14,12 +14,12 @@
 #include <regex>
 #include <string>
 
-static DecompilationResult DecompileForNotes(const std::string &source, bool enabled = true) {
+static DecompilationResult DecompileForNotes(const std::string &source, bool enabled = true, int debug = 2) {
     for (auto *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
         if (std::strncmp(flag->name, "Luau", 4) == 0)
             flag->value = true;
     Decompiler decompiler{};
-    const Luau::CompileOptions options{1, 2};
+    const Luau::CompileOptions options{1, debug};
     const auto bytecode = Luau::compile(source, options);
     REQUIRE_FALSE(bytecode.empty());
     REQUIRE(bytecode.front() != '\0');
@@ -66,7 +66,8 @@ TEST_CASE("Debug notes name the instruction blocking effect movement", "[Decompi
 end
 local value = mark("first", 3)
 print("between")
-return value)LUA");
+return value)LUA",
+                                            true, 1);
     REQUIRE(result.resultCode == DecompileResult::Success);
     CHECK(result.debugNotes.find("keep _") != std::string::npos);
     CHECK(result.debugNotes.find("barrier _") != std::string::npos);
