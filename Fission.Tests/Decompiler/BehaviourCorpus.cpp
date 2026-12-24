@@ -1324,3 +1324,39 @@ TEST_CASE("A chosen value read as a local stays a local", "[Decompiler][Lifting]
         CHECK(std::regex_search(direct, std::regex(R"(= \(\w+ \+ \w+\) % 2 == 0 and )")));
     }
 }
+
+TEST_CASE("A value read by a statement on a later line is a local", "[Decompiler][Lifting]") {
+    const std::string head = "local S = { at = print }\nreturn function(a, b, f, use)\n";
+    const std::string code = Output(
+        head + "local d = f(a)\nif d then use(1) end\nlocal k = a.kind\nif k == \"x\" then use(2) end\nlocal p = f(b)\np.Size = 3\nlocal n = a and b or 4\nS.count = n\n"
+               "local info = S.at(a)\nlocal size = info.size\nuse(size, size)\nwhile true do\nlocal more = f(a)\nif not more then break end\nuse(4)\nend\nlocal r = f(a, a)\nreturn r\nend\n",
+        1, 1
+    );
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+\(\w+\)\n\s*if \1 then\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+\.kind\n\s*if \1 == "x" then\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+\(\w+\)\n\s*\1\.Size = 3\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+ and \w+ or 4\n\s*\w+\.count = \1\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+\.at\(\w+\)\n\s*const \w+ = \1\.size\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(while true do\n\s*const (\w+) = \w+\(\w+\)\n\s*if not \1 then\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+\(\w+, \w+\)\n\s*return \1\n)")));
+
+    // one statement each, some over several lines, and a helper the compiler inlined from an earlier line
+    const std::string direct = Output(
+        "local S = { at = print }\nlocal function near(x)\nreturn x.left - 1\nend\nreturn function(a, b, f, use)\nif f(a) then use(1) end\nif a.kind == \"x\" then use(2) end\n"
+        "f(b).Size = 3\nS.count = a and b or 4\nlocal size = f(\na,\nb\n).size\nuse(size, size)\nS.near = near(a)\nif near(b) == 2 then use(3) end\n"
+        "S.list = f(\na,\nb\n)\nwhile f(a) do use(4) end\nreturn (f(\na,\na\n))\nend\n",
+        1, 1
+    );
+    INFO(direct);
+    CHECK(std::regex_search(direct, std::regex(R"(if \w+\(\w+\) then\n)")));
+    CHECK(std::regex_search(direct, std::regex(R"(if \w+\.kind == "x" then\n)")));
+    CHECK(std::regex_search(direct, std::regex(R"(\w+\(\w+\)\.Size = 3\n)")));
+    CHECK(std::regex_search(direct, std::regex(R"(\w+\.count = \w+ and \w+ or 4\n)")));
+    CHECK(std::regex_search(direct, std::regex(R"(= \w+\(\w+, \w+\)\.size\n)")));
+    CHECK(std::regex_search(direct, std::regex(R"(\w+\.near = near\(\w+\)\n)")));
+    CHECK(std::regex_search(direct, std::regex(R"(if near\(\w+\) == 2 then\n)")));
+    CHECK(std::regex_search(direct, std::regex(R"(\w+\.list = \w+\(\w+, \w+\)\n)")));
+    CHECK(std::regex_search(direct, std::regex(R"(while \w+\(\w+\) do\n)")));
+    CHECK(std::regex_search(direct, std::regex(R"(return \(\w+\(\w+, \w+\)\)\n)")));
+}

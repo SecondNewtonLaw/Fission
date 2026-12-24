@@ -487,6 +487,66 @@ bool ASTLifter::OutlivesRead(const SSARef &value) {
            !FreedByStore(*reader, value.regIndex);
 }
 
+// whether `reader` is a statement of its own after the line that made what it reads: a store names its target's line, a return and a test go
+// by the last line their value was made on
+bool ASTLifter::ReadLater(int32_t written, const LiftedInstruction &reader) const {
+    const auto *function = m_currentFunction->lpLiftedFunction->lpDeserialized;
+    const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+    const auto line = function->LineAt(written);
+    if (!line || !function->locvars.empty() || written >= reader.instructionIndex)
+        return false;
+    // a rebuilt call has a line of the helper's, and so does what its result goes through on the way
+    const auto &rebuilt = m_currentFunction->lpLiftedFunction->recoveredCallAt;
+    std::vector<int32_t> parts{written};
+    for (size_t k = 0; k < parts.size() && k < 32; ++k) {
+        if (static_cast<size_t>(parts[k]) < rebuilt.size() && rebuilt[parts[k]] >= 0)
+            return false;
+        for (const auto &operand : instructions[parts[k]].operands | std::views::drop(1))
+            if (const auto *made = operand.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(operand) : nullptr;
+                made && made->operation != LiftedOperation::PHI && made->instructionIndex < parts[k])
+                parts.push_back(made->instructionIndex);
+    }
+    switch (reader.operation) {
+    case LiftedOperation::SETTABLE:
+    case LiftedOperation::SETTABLEKS:
+    case LiftedOperation::SETTABLEN:
+    case LiftedOperation::SETGLOBAL:
+    case LiftedOperation::SETUPVAL:
+        return function->LineAt(reader.instructionIndex).value_or(0) > *line;
+    case LiftedOperation::RETURN:
+        if (reader.operands.size() < 2 || reader.operands[1].value.imm.n != 2)
+            return false;
+        break;
+    case LiftedOperation::JUMPIFEQ:
+    case LiftedOperation::JUMPIFLE:
+    case LiftedOperation::JUMPIFLT:
+    case LiftedOperation::JUMPIFNOTEQ:
+    case LiftedOperation::JUMPIFNOTLE:
+    case LiftedOperation::JUMPIFNOTLT: {
+        // `a and f(x)`, the comparison on the next line
+        const int32_t block = BlockOf(&reader);
+        const auto &blocks = m_currentFunction->basicBlocks;
+        if (block < 0 || (blocks[block].predecessors.size() == 1 && blocks[blocks[block].predecessors[0]].bType == BlockType::IfHeader))
+            return false;
+        break;
+    }
+    case LiftedOperation::JUMPIF:
+    case LiftedOperation::JUMPIFNOT:
+    case LiftedOperation::JUMPXEQK:
+        break;
+    default:
+        if (reader.operation != LiftedOperation::GETTABLE && reader.operation != LiftedOperation::GETTABLEKS && reader.operation != LiftedOperation::GETTABLEN)
+            return false;
+    }
+    // an expression over several lines goes on past the line it is made on
+    if (written > 0 && reader.operation != LiftedOperation::RETURN && function->LineAt(written - 1).value_or(0) > *line)
+        return false;
+    for (int32_t at = written + 1; at <= reader.instructionIndex; ++at)
+        if (instructions[at].operation != LiftedOperation::NOP && function->LineAt(at).value_or(0) <= *line)
+            return false;
+    return true;
+}
+
 // whether a value, or one it merges into, is read the way only a local is: copied up into a call's frame, taken by an operation that
 // writes above it, or a boolean made only to be tested. A temporary is made in the slot that needs it.
 bool ASTLifter::KeptInLocal(const SSARef &value) {
@@ -526,6 +586,19 @@ bool ASTLifter::KeptInLocal(const SSARef &value) {
         }
         return plain == 0 || (plain == 1 && skips);
     };
+    const auto lastWritten = [&](const LiftedInstruction *merge) {
+        std::vector<const LiftedInstruction *> joins{merge};
+        int32_t last = -1;
+        for (size_t k = 0; k < joins.size() && k < 32; ++k)
+            for (const auto &input : joins[k]->operands | std::views::drop(1))
+                if (const auto *made = input.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(input) : nullptr; !made)
+                    continue;
+                else if (made->operation != LiftedOperation::PHI)
+                    last = (std::max)(last, made->instructionIndex);
+                else if (!std::ranges::contains(joins, made))
+                    joins.push_back(made);
+        return last;
+    };
     std::vector<SSARef> merged{value};
     for (size_t k = 0; k < merged.size() && k < 32; ++k) {
         const auto readers = m_currentFunction->users.find(merged[k]);
@@ -542,6 +615,11 @@ bool ASTLifter::KeptInLocal(const SSARef &value) {
             const auto at = static_cast<size_t>(reader->instructionIndex);
             if (at < rebuilt.size() && rebuilt[at] >= 0)
                 continue;
+            const auto *joined = m_currentFunction->GetDefinition({LiftedOperandType::Register, {merged[k].regIndex}, merged[k].version});
+            if (joined && joined->operation == LiftedOperation::PHI)
+                if (const int32_t last = lastWritten(joined);
+                    last >= 0 && !MayBeInlined(&m_currentFunction->lpLiftedFunction->instructions[last]) && ReadLater(last, *reader))
+                    return true;
             if (reader->operation == LiftedOperation::JUMPIF || reader->operation == LiftedOperation::JUMPIFNOT) {
                 const auto *made = m_currentFunction->GetDefinition(operands[0]);
                 if (readers->second.size() == 1 && made && made->operation == LiftedOperation::PHI && spellsTest(made))
@@ -1867,6 +1945,15 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     if (madeBoolean && !m_registersShuffled && deserialized->locvars.empty() && !knownInlined(inst))
         if (const auto *test = SoleUser(ownDef); test && (test->operation == LiftedOperation::JUMPIF || test->operation == LiftedOperation::JUMPIFNOT)) {
             ExplainKeep(inst, "a test reads the boolean it makes");
+            m_heldRegisterDefs.insert(inst);
+            return true;
+        }
+
+    if (inst->operation != LiftedOperation::NEWTABLE && inst->operation != LiftedOperation::DUPTABLE && inst->operation != LiftedOperation::NEWCLOSURE &&
+        inst->operation != LiftedOperation::DUPCLOSURE && inst->operation != LiftedOperation::PHI && !knownInlined(inst))
+        if (const auto *reader = SoleUser(ownDef);
+            reader && ReadLater(inst->operation == LiftedOperation::NAMECALL ? inst->instructionIndex + 2 : inst->instructionIndex, *reader)) {
+            ExplainKeep(inst, "a statement on a later line reads it", reader);
             m_heldRegisterDefs.insert(inst);
             return true;
         }

@@ -67,7 +67,7 @@ end
 local value = mark("first", 3)
 print("between")
 return value)LUA",
-                                            true, 1);
+                                            true, 0);
     REQUIRE(result.resultCode == DecompileResult::Success);
     CHECK(result.debugNotes.find("keep _") != std::string::npos);
     CHECK(result.debugNotes.find("barrier _") != std::string::npos);

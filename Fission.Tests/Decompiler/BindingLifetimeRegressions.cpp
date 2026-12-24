@@ -129,7 +129,7 @@ return check)LUA");
     CHECK(std::regex_search(result.output, std::regex(R"((local|const) (\w+) = buffer\.readi32\(\w+, 0\) == 1\s+assert\(\2, "bad header"\))")));
 }
 
-TEST_CASE("A held call result stays a local in the if and fuses into the return", "[Decompiler][LocalFusion]") {
+TEST_CASE("A held call result stays a local in the if and the return", "[Decompiler][LocalFusion]") {
     const int previousDebugLevel = fuzz::debugLevel;
     fuzz::debugLevel = 1;
     const auto result = fuzz::FullDecompile(R"LUA(local function get(...) return ... end
@@ -147,7 +147,7 @@ return f)LUA");
     INFO(result.output);
     // `return 1` lands above the call's register, so the tested value is a local the then-arm still holds
     CHECK(std::regex_search(result.output, std::regex(R"((?:local|const) (\w+) = get\(\)\s+if \1 then)")));
-    CHECK(result.output.find("return (get())") != std::string::npos);
+    CHECK(std::regex_search(result.output, std::regex(R"((?:local|const) (\w+) = get\(\)\s+return \1\s)")));
 }
 
 TEST_CASE("An upvalue store is not fused into the following return", "[Decompiler][LocalFusion][Upvalue]") {
