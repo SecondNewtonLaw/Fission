@@ -1897,6 +1897,25 @@ TEST_CASE("A value returned with a default is one expression", "[Decompiler][Beh
     CheckSameTrace(source, code, optimization, debug);
 }
 
+TEST_CASE("A call that ends an arm beside another comes back whole", "[Decompiler][Behaviour][InlineCalls]") {
+    fuzz::EnableLuauFlags();
+    const std::string helper = GENERATE(as<std::string>{}, "print(x, db)\ncb()\n", "if db then\nprint(x, type(cb))\nelse\ncb()\nend\n");
+    const std::string body = GENERATE(
+        as<std::string>{}, "if q then\nreturn\nend\nq = true\n", "if q then\nreturn\nend\nq = true\nhelper(1, print)\n",
+        "helper(1, function()\nq = not q\nprint(q, db)\nend)\n", "if q then\nreturn\nend\nhelper(2, function()\nq = not q\nprint(q, db)\nend)\n"
+    );
+    const std::string rest = GENERATE(as<std::string>{}, "else\narg.x = 1\nend\n", "elseif event == \"b\" then\nif arg.k == 2 then\nouter()\nend\nend\n",
+                                      "return\nend\narg.x = 2\n");
+    const int debug = GENERATE(1, 2);
+    const std::string source = "local q, db = false, nil\nlocal function helper(x, cb)\n" + helper + "end\nlocal function outer()\n" + body +
+                               "end\nlocal function run(event, arg)\nif event == \"a\" then\ndb = arg.db\nouter()\n" + rest +
+                               "end\nfor bits = 0, 15 do\nlocal arg = { k = bits // 4, db = bits % 4 > 1 }\nrun(bits % 2 == 0 and \"a\" or \"b\", arg)\nprint(arg.x, q, db)\nend\n";
+    const auto code = Output(source, 2, debug);
+    INFO(source << "\n" << code);
+    CHECK(CountOf(code, "outer()") == CountOf(source, "outer()"));
+    CheckSameTrace(source, code, 2, debug);
+}
+
 TEST_CASE("The literals of a choice are no sign of junk", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string arms = GENERATE(as<std::string>{}, "1 or 2", "\"p\" or \"q\"", "1 or f(2)");

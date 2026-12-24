@@ -4777,8 +4777,17 @@ static std::optional<Recovery> RecoverRegion(
             break;
         }
     int32_t after = hi + 1;
-    while (after < static_cast<int32_t>(instructions.size()) && instructions[after].operation == LiftedOperation::NOP)
-        ++after;
+    // the jump that closes the arm the call ends may lead to it
+    for (int hops = 0; after < static_cast<int32_t>(instructions.size()) && hops < 8;) {
+        if (instructions[after].operation == LiftedOperation::NOP) {
+            ++after;
+        } else if (const auto target = JumpTarget(instructions[after]); target && *target > after && instructions[after].operation == LiftedOperation::JUMP) {
+            after = *target;
+            ++hops;
+        } else {
+            break;
+        }
+    }
     const auto *callerReturn = after < static_cast<int32_t>(instructions.size()) && instructions[after].operation == LiftedOperation::RETURN &&
                                        instructions[after].operands.size() > 1
                                    ? &instructions[after]
@@ -6658,6 +6667,8 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
     bool rest = false;
     int32_t restEnclosing = -1;
     std::optional<RecoveryCache> cache;
+    // where the jumps of each body lead
+    std::optional<boost::unordered_flat_set<std::pair<int32_t, int32_t>>> jumpedInto;
     std::vector<uint8_t> prepassed(static_cast<size_t>(size), 0);
     // An inlined body whose own lines were all overwritten by nested inlined calls leaves no source origin behind.
     // Once those nested calls are rebuilt, match an enclosing callee that names one of them in its recovered calls.
@@ -6762,10 +6773,35 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
             }
             return true;
         };
+        const auto firstLine = [&] {
+            const auto lifted = map.lifted.find(map.sources[origin[pc]].function);
+            if (lifted != map.lifted.end())
+                for (size_t at = 0; at < lifted->second->instructions.size() && at < lifted->second->inlineLine.size(); ++at)
+                    if (const auto operation = lifted->second->instructions[at].operation;
+                        operation != LiftedOperation::NOP && operation != LiftedOperation::PREPVARARGS)
+                        return lifted->second->inlineLine[at];
+            return -1;
+        };
+        // past its own first line, a run that an earlier part of its body jumps into goes on with that body
+        const auto goesOnHere = [&] {
+            if (!jumpedInto) {
+                jumpedInto.emplace();
+                for (int32_t at = 0; at < size; ++at)
+                    if (auto target = initial[at] < 0 ? std::nullopt : JumpTarget(function.instructions[at]); target && *target > at) {
+                        while (*target < size && function.instructions[*target].operation == LiftedOperation::NOP)
+                            ++*target;
+                        jumpedInto->emplace(*target, initial[at]);
+                    }
+            }
+            const int32_t first = firstLine();
+            return first >= 0 && static_cast<size_t>(pc) < function.inlineLine.size() && function.inlineLine[pc] > first &&
+                   jumpedInto->contains({pc, origin[pc]});
+        };
         // a body split by one inlined into it is a fragment; it recovers once the nested call is rebuilt and rejoins it
         const auto splitBy = [&](const auto &nested) {
-            return !rest && ((neighbours[0] >= 0 && neighbours[0] != origin[pc] && nested(origin[pc], neighbours[0]) && opensWithCall(origin[pc])) ||
-                             (neighbours[1] >= 0 && neighbours[1] != origin[pc] && nested(origin[pc], neighbours[1])));
+            return !rest &&
+                   ((neighbours[0] >= 0 && neighbours[0] != origin[pc] && nested(origin[pc], neighbours[0]) && (opensWithCall(origin[pc]) || goesOnHere())) ||
+                    (neighbours[1] >= 0 && neighbours[1] != origin[pc] && nested(origin[pc], neighbours[1])));
         };
         if (splitBy(surelyEncloses)) {
             pc = hi + 1;
@@ -6818,14 +6854,6 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
             }
         // the caller's own work between two bodies on one line (`f(x) * 10 + f(1)`) keeps the last body's line; the next body starts
         // where the lines fall back to the callee's first one, or close by with any of the callee's work
-        const auto firstLine = [&] {
-            const auto lifted = map.lifted.find(map.sources[origin[pc]].function);
-            if (lifted != map.lifted.end())
-                for (size_t at = 0; at < lifted->second->instructions.size() && at < lifted->second->inlineLine.size(); ++at)
-                    if (const auto operation = lifted->second->instructions[at].operation; operation != LiftedOperation::NOP && operation != LiftedOperation::PREPVARARGS)
-                        return lifted->second->inlineLine[at];
-            return -1;
-        };
         // a text on the line where the callee makes the one it returns is one it folded
         const auto foldedText = [&](int32_t at) {
             const auto lifted = map.lifted.find(map.sources[origin[pc]].function);
@@ -6897,7 +6925,8 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
         // one that calls whatever it was given may be such a fragment, unless the run is all of it
         if (splitBy(encloses) &&
             !(recovery && std::all_of(function.instructions.begin() + recovery->hi + 1, function.instructions.begin() + hi + 1, [](const auto &after) {
-                  return after.operation == LiftedOperation::NOP || after.operation == LiftedOperation::RETURN || IsFastCall(after.operation);
+                  return after.operation == LiftedOperation::NOP || after.operation == LiftedOperation::RETURN || after.operation == LiftedOperation::JUMP ||
+                         IsFastCall(after.operation);
               }))) {
             pc = hi + 1;
             continue;
@@ -6924,7 +6953,7 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
                 function.instructions.begin() + recovery->hi + 1, function.instructions.begin() + hi + 1,
                 [](const auto &after) {
                     const auto operation = after.operation;
-                    return operation == LiftedOperation::NOP || IsFastCall(operation);
+                    return operation == LiftedOperation::NOP || operation == LiftedOperation::JUMP || IsFastCall(operation);
                 }
             ) ||
             [&] {
