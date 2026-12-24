@@ -1885,6 +1885,39 @@ TEST_CASE("A guard with several tests closing a function comes back as a guard",
     CheckSameTrace(source, code, optimization, debug);
 }
 
+TEST_CASE("Checks in a row that each store what they test stay apart", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    // a later local of the block takes the register, and with it the name, of the tested one
+    const std::string rest = GENERATE(as<std::string>{},
+        "local base = x.d or \"p\"\nprint(base)\nlocal u = base == \"p\" and list[x.e or 1] or list[2]\nfor k, c in pairs(u or {}) do print(k, c) end\n",
+        "local base = x.d or \"p\"\nlocal u = base == \"p\" and x or list\nprint(u.a)\nfor k, c in ipairs(list or {}) do print(c) end\n",
+        "local z = x.a\nprint(z, z)\nlocal y = x.b\nprint(z, y)\nlocal w = x.c\nprint(w, y)\n", "print(why)\n"
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{2, 1});
+    const std::string source = "local list = {}\nlocal function first(i, s) return s.a, \"a\" end\n"
+                               "local function second(i, t) print(\"b\", t) return i.b, \"b\" end\nlocal function third(i) print(\"c\") return i.c, \"c\" end\n"
+                               "local function run(id, x)\nlocal ok, why = first(id, x)\nif ok then ok, why = second(x, list[id]) end\n"
+                               "if ok then ok, why = third(x) end\nif not ok then return false, why end\n" +
+                               rest + "return true\nend\nfor i = 0, 7 do\nprint(run(i, { a = i % 2 == 1, b = i // 2 % 2 == 1, c = i // 4 == 1 }))\nend\n";
+    CheckSameTrace(source, Output(source, optimization, debug), optimization, debug);
+}
+
+TEST_CASE("Code behind a switch in a table of settings is kept", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string body = GENERATE(as<std::string>{},
+        "if settings.on then\nprint(\"on\", x)\nend\n", "if not settings.on then return end\nprint(\"on\", x)\n",
+        "local buffered = if settings.on then { x } else nil\nif buffered then\nprint(\"on\", #buffered)\nend\n",
+        "if #settings.list == 0 or settings.level > 2 then\nprint(\"on\", x)\nend\n"
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{2, 1});
+    const std::string source = "local settings = { on = false, level = 1, list = { 1, 2 } }\nlocal function run(x)\nfor _, v in settings.list do print(v) end\n" + body +
+                               "end\nrun(1)\nrun(2)\n";
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CHECK(CountOf(code, "\"on\"") > 0);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
 TEST_CASE("A chain of comparisons used as a value is one expression", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string value = GENERATE(as<std::string>{},

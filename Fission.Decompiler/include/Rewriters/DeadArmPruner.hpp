@@ -1558,7 +1558,8 @@ class DeadArmPruner : Fission::LiteralValues {
             return value;
         }
         if (std::shared_ptr<Expression> base, index; Access(expression, base, index)) {
-            if (m_inValue)
+            // the compiler folds the fields it can know: a test still on one was left standing, arms and all
+            if (m_inValue || !m_deep)
                 return std::nullopt;
             const auto *table = NameOf(base);
             const auto *binding = table ? Find(*table) : nullptr;
@@ -1570,7 +1571,7 @@ class DeadArmPruner : Fission::LiteralValues {
             // a constructor of constant, non-nil, positional entries has no border but its count
             std::shared_ptr<TableLiteralNode> table = unary->op == "#" ? AsLiteral<TableLiteralNode>(unary->operand) : nullptr;
             const auto *straight = m_straight;
-            if (const auto *name = unary->op == "#" && !table && !m_inValue ? NameOf(unary->operand) : nullptr) {
+            if (const auto *name = unary->op == "#" && !table && !m_inValue && m_deep ? NameOf(unary->operand) : nullptr) {
                 // a sealed local's entries were evaluated where the table was built
                 table = TableOf(*name, Find(*name));
                 if (table)
@@ -3250,26 +3251,22 @@ class DeadArmPruner : Fission::LiteralValues {
     }
 
     // `if c then A end if c then B end` over a local nothing writes again tests once, when A leaves nothing B could see
-    void MergeRepeatedGuards(std::vector<std::shared_ptr<Statement>> &body) const {
+    bool RepeatsGuard(const std::shared_ptr<Statement> &before, const std::shared_ptr<Statement> &statement) const {
         const auto lone = [](const std::shared_ptr<IfStatementNode> &branch) {
             return branch && branch->thenBranch && (!branch->elseBranch || branch->elseBranch->body.empty());
         };
-        for (size_t at = 0; at + 1 < body.size();) {
-            const auto first = NodeCast<IfStatementNode>(body[at]), second = NodeCast<IfStatementNode>(body[at + 1]);
-            bool holds = true, again = true;
-            const auto *name = lone(first) ? Tested(first->condition, holds) : nullptr;
-            const auto *other = lone(second) ? Tested(second->condition, again) : nullptr;
-            if (!name || !other || *name != *other || holds != again || std::ranges::any_of(first->thenBranch->body, Binds)) {
-                ++at;
-                continue;
-            }
-            m_walked.Forget(first.get());
-            m_freeNames.Forget(first.get());
-            ForgetFacts(first.get());
-            auto &into = first->thenBranch->body;
-            into.insert(into.end(), second->thenBranch->body.begin(), second->thenBranch->body.end());
-            body.erase(body.begin() + static_cast<std::ptrdiff_t>(at) + 1);
-        }
+        const auto first = NodeCast<IfStatementNode>(before), second = NodeCast<IfStatementNode>(statement);
+        bool holds = true, again = true;
+        const auto *name = lone(first) ? Tested(first->condition, holds) : nullptr;
+        const auto *other = lone(second) ? Tested(second->condition, again) : nullptr;
+        if (!name || !other || *name != *other || holds != again || std::ranges::any_of(first->thenBranch->body, Binds))
+            return false;
+        m_walked.Forget(first.get());
+        m_freeNames.Forget(first.get());
+        ForgetFacts(first.get());
+        auto &into = first->thenBranch->body;
+        into.insert(into.end(), second->thenBranch->body.begin(), second->thenBranch->body.end());
+        return true;
     }
 
     void WalkBlock(std::vector<std::shared_ptr<Statement>> &body) {
@@ -3696,11 +3693,13 @@ class DeadArmPruner : Fission::LiteralValues {
                 });
                 break;
             }
+            // a later local of the block may take the tested one's name
+            if (!kept.empty() && RepeatsGuard(kept.back(), statement))
+                continue;
             kept.push_back(std::move(statement));
             unreachable = unreachable || endless;
         }
         DropOverwrittenFields(kept);
-        MergeRepeatedGuards(kept);
         body = std::move(kept);
     }
 };
