@@ -2315,6 +2315,393 @@ TEST_CASE("A tail two ways share runs on both", "[Decompiler][Behaviour][Loops][
     CheckSameTrace(source, output.decompilationOutput, optimization, debug);
 }
 
+TEST_CASE("A captured loop variable stays one cell however its inner loop ends", "[Decompiler][Behaviour][Closures][Loops]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = GENERATE(
+        as<std::string>{},
+        // nothing but a return leaves the inner loop
+        "local later, t, fuel = {}, { 5, 8 }, 5\n"
+        "local function run(n)\n"
+        "for k, e in ipairs(t) do\n"
+        "while true do\n"
+        "fuel -= 1\n"
+        "e, n = n, 1\n"
+        "if fuel < 0 then\n"
+        "return 1\n"
+        "end\n"
+        "local function g(p)\n"
+        "return e + p\n"
+        "end\n"
+        "later[#later + 1] = g\n"
+        "end\n"
+        "end\n"
+        "end\n"
+        "print(run(3))\n"
+        "for _, g in later do\n"
+        "print(g(1))\n"
+        "end\n",
+        "local later, fuel = {}, 4\n"
+        "local function run(n)\n"
+        "for i = 5, 1, -2 do\n"
+        "repeat\n"
+        "fuel -= 1\n"
+        "i, n = n, 1\n"
+        "if fuel < 0 then\n"
+        "break\n"
+        "end\n"
+        "local function g(p)\n"
+        "return i + p\n"
+        "end\n"
+        "later[#later + 1] = g\n"
+        "until false\n"
+        "end\n"
+        "end\n"
+        "print(run(3))\n"
+        "for _, g in later do\n"
+        "print(g(1))\n"
+        "end\n",
+        // the write is on the way out
+        "local later = {}\n"
+        "local function run(list, stop)\n"
+        "for k, e in ipairs(list) do\n"
+        "local function g(p)\n"
+        "return e + p\n"
+        "end\n"
+        "later[#later + 1] = g\n"
+        "if k == stop then\n"
+        "e = 100\n"
+        "later[#later + 1] = function() return e end\n"
+        "break\n"
+        "end\n"
+        "end\n"
+        "for i = 1, 4 do\n"
+        "local function g(p)\n"
+        "return i + p\n"
+        "end\n"
+        "later[#later + 1] = g\n"
+        "if i == stop then\n"
+        "i = 200\n"
+        "later[#later + 1] = function() return i end\n"
+        "return i\n"
+        "end\n"
+        "end\n"
+        "end\n"
+        "print(run({4, 5, 6}, 2))\n"
+        "for _, g in later do\n"
+        "print(g(1))\n"
+        "end\n",
+        // the arm that leaves is laid out inside the inner loop
+        "local later, log, fuel = {}, {}, 4\n"
+        "local function run(n)\n"
+        "for i = 5, 1, -2 do\n"
+        "repeat\n"
+        "fuel -= 1\n"
+        "i, n = n, 1\n"
+        "if fuel < 0 or #log > 3 then\n"
+        "print(\"out\")\n"
+        "break\n"
+        "end\n"
+        "local function g(p)\n"
+        "return i + p\n"
+        "end\n"
+        "later[#later + 1] = g\n"
+        "until false\n"
+        "end\n"
+        "for k, e in ipairs(log) do\n"
+        "break\n"
+        "end\n"
+        "end\n"
+        "print(run(3))\n"
+        "for _, g in later do\n"
+        "print(g(1))\n"
+        "end\n"
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
+    const auto extra = GENERATE(DecompilerFlags::OmitFissionComments, DecompilerFlags::RecoverInline, DecompilerFlags::OptimizeIR);
+    Decompiler decompiler;
+    const auto output = decompiler.DecompileTestCode(source, DecompilerFlags::OmitFissionComments | extra, {optimization, debug});
+    REQUIRE(output.resultCode == DecompileResult::Success);
+    INFO(source << "\n" << output.decompilationOutput);
+    CheckSameTrace(source, output.decompilationOutput, optimization, debug);
+}
+
+TEST_CASE("A state stepped inside a counted loop leaves it one end", "[Decompiler][Behaviour][Loops][Dispatch]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = GENERATE(
+        as<std::string>{},
+        "local function run()\n"
+        "local total = 0\n"
+        "for k3, e3 in list do\n"
+        "if #log ~= 10 then\n"
+        "local s4 = 85\n"
+        "while s4 ~= 4 do\n"
+        "if s4 == 212 then\n"
+        "if 8 > 4 then\n"
+        "end\n"
+        "else\n"
+        "if s4 == 85 then\n"
+        "s4 = 4\n"
+        "end\n"
+        "end\n"
+        "end\n"
+        "if n < 5 then\n"
+        "local n = if 3 >= 1 then if #log >= #list then 10 else 1 else n\n"
+        "continue\n"
+        "end\n"
+        "break\n"
+        "end\n"
+        "end\n"
+        "return if n < n then 8 else 0\n"
+        "end\n"
+        "list, log, n = { 1, 2, 3 }, { 1, 2 }, 3\n"
+        "print(run())\n"
+        "n = 9\n"
+        "print(run())\n",
+        "local function run()\n"
+        "\n"
+        "for k3, e3 in list do\n"
+        "if #log ~= 10 then\n"
+        "local s4 = 85\n"
+        "while s4 ~= 4 do\n"
+        "if s4 == 212 then\n"
+        "if 8 > 4 then\n"
+        "end\n"
+        "else\n"
+        "if s4 == 85 then\n"
+        "s4 = 4\n"
+        "end\n"
+        "end\n"
+        "end\n"
+        "if n < 5 then\n"
+        "local m = if #log >= #list then 10 else 1\n"
+        "continue\n"
+        "end\n"
+        "break\n"
+        "end\n"
+        "end\n"
+        "return if n < n then 8 else 0\n"
+        "end\n"
+        "list, log, n = { 1, 2, 3 }, { 1, 2 }, 3\n"
+        "print(run())\n"
+        "n = 9\n"
+        "print(run())\n"
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
+    const auto extra = GENERATE(DecompilerFlags::OmitFissionComments, DecompilerFlags::RecoverInline, DecompilerFlags::OptimizeIR);
+    Decompiler decompiler;
+    const auto output = decompiler.DecompileTestCode(source, DecompilerFlags::OmitFissionComments | extra, {optimization, debug});
+    REQUIRE(output.resultCode == DecompileResult::Success);
+    INFO(source << "\n" << output.decompilationOutput);
+    CheckSameTrace(source, output.decompilationOutput, optimization, debug);
+}
+
+TEST_CASE("An inner loop can leave the loop around it too", "[Decompiler][Behaviour][Loops][Dispatch]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = GENERATE(
+        as<std::string>{},
+        "local function run(n, log, fuel)\n"
+        "local s9 = 29\n"
+        "while s9 ~= 228 do\n"
+        "if s9 == 244 then\n"
+        "if fuel > 0 and n >= #log then\n"
+        "s9 = 29\n"
+        "else\n"
+        "s9 += -16\n"
+        "end\n"
+        "elseif s9 == 38 then\n"
+        "if fuel > 0 and (#log >= n or 11 <= #log) then\n"
+        "s9 = 60\n"
+        "else\n"
+        "s9 += 157\n"
+        "end\n"
+        "elseif s9 == 29 then\n"
+        "fuel -= 1\n"
+        "s9 = 60\n"
+        "elseif s9 == 195 then\n"
+        "s9 += 33\n"
+        "else\n"
+        "print(n, fuel, #log)\n"
+        "fuel -= 1\n"
+        "if n > 2 then\n"
+        "s9 = 244\n"
+        "else\n"
+        "s9 = 38\n"
+        "end\n"
+        "end\n"
+        "end\n"
+        "return fuel\n"
+        "end\n"
+        "for n = 0, 4 do print(run(n, {1, 2, 3}, 6)) end\n"
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
+    const auto extra = GENERATE(DecompilerFlags::OmitFissionComments, DecompilerFlags::RecoverInline, DecompilerFlags::OptimizeIR);
+    Decompiler decompiler;
+    const auto output = decompiler.DecompileTestCode(source, DecompilerFlags::OmitFissionComments | extra, {optimization, debug});
+    REQUIRE(output.resultCode == DecompileResult::Success);
+    INFO(source << "\n" << output.decompilationOutput);
+    CheckSameTrace(source, output.decompilationOutput, optimization, debug);
+}
+
+TEST_CASE("A variable an inlined closure took by value goes on being written", "[Decompiler][Behaviour][Closures][Inline]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = GENERATE(
+        as<std::string>{},
+        "local later, seen = {}, nil\n"
+        "local function keep(a)\n"
+        "local function g(p)\n"
+        "return a + p\n"
+        "end\n"
+        "later[#later + 1] = g\n"
+        "end\n"
+        "local function run(n)\n"
+        "while n > 0 do\n"
+        "n -= 1\n"
+        "seen = if n > 2 then (keep(n) or 2) else nil\n"
+        "end\n"
+        "end\n"
+        "print(run(5), seen)\n"
+        "for _, g in later do\n"
+        "print(g(1))\n"
+        "end\n",
+        "local later = {}\n"
+        "local function keep(a)\n"
+        "local function g(p)\n"
+        "return a + p\n"
+        "end\n"
+        "later[#later + 1] = g\n"
+        "end\n"
+        "local function run(n)\n"
+        "keep(n)\n"
+        "n += 1\n"
+        "keep(n)\n"
+        "if n > 2 then n = 0 keep(n) end\n"
+        "keep(n)\n"
+        "end\n"
+        "run(5)\n"
+        "run(1)\n"
+        "for _, g in later do\n"
+        "print(g(1))\n"
+        "end\n",
+        "local t, log, fuel = { 5, 8, 2 }, {}, 25\n"
+        "local function h1(a, b)\n"
+        "if 0 >= a then\n"
+        "local function g2(p2)\n"
+        "return a + p2\n"
+        "end\n"
+        "elseif (if #log ~= 7 then 5 else b) < 10 then\n"
+        "end\n"
+        "return (a - b)\n"
+        "end\n"
+        "local function run(n)\n"
+        "while true do\n"
+        "fuel -= 1\n"
+        "if fuel < 0 then\n"
+        "return n\n"
+        "end\n"
+        "n = (if n ~= n then t[1 + n % 3] else n) % 997\n"
+        "log[#log + 1] = h1(n, n) % 997\n"
+        "n += n\n"
+        "end\n"
+        "end\n"
+        "for k = 0, 3 do\n"
+        "fuel = 25\n"
+        "print(run(k))\n"
+        "end\n"
+        "print(#log)\n"
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{1, 1}, std::pair{2, 0}, std::pair{2, 1}, std::pair{2, 2});
+    const auto extra = GENERATE(DecompilerFlags::OmitFissionComments, DecompilerFlags::RecoverInline, DecompilerFlags::OptimizeIR);
+    Decompiler decompiler;
+    const auto output = decompiler.DecompileTestCode(source, DecompilerFlags::OmitFissionComments | extra, {optimization, debug});
+    REQUIRE(output.resultCode == DecompileResult::Success);
+    INFO(source << "\n" << output.decompilationOutput);
+    CheckSameTrace(source, output.decompilationOutput, optimization, debug);
+}
+
+TEST_CASE("Local functions of one name in scopes one after the other stay two", "[Decompiler][Behaviour][Closures]") {
+    fuzz::EnableLuauFlags();
+    const std::string source = GENERATE(
+        as<std::string>{},
+        "local count = 0\n"
+        "local function run()\n"
+        "while true do\n"
+        "local function f(p)\n"
+        "count += 1\n"
+        "if count % 4 ~= 0 then\n"
+        "f(p)\n"
+        "end\n"
+        "end\n"
+        "f(nil)\n"
+        "if count > 9 then\n"
+        "error(\"done\", 0)\n"
+        "end\n"
+        "end\n"
+        "local function f()\n"
+        "end\n"
+        "if {} then\n"
+        "f %= 5\n"
+        "end\n"
+        "return function() f() end\n"
+        "end\n"
+        "print(pcall(run))\n"
+        "print(count)\n",
+        "local count = 0\n"
+        "local function run(n)\n"
+        "while n > 0 do\n"
+        "n -= 1\n"
+        "local function f(p)\n"
+        "count += 1\n"
+        "if count % 4 ~= 0 then\n"
+        "f(p)\n"
+        "end\n"
+        "end\n"
+        "f(nil)\n"
+        "end\n"
+        "local function f()\n"
+        "return 7\n"
+        "end\n"
+        "if n == 0 then\n"
+        "f = function() return 8 end\n"
+        "end\n"
+        "return function() return f() end\n"
+        "end\n"
+        "print(run(3)(), count)\n",
+        // one scope, which stays one function
+        "local count = 0\n"
+        "while true do\n"
+        "local function f(p)\n"
+        "count += 1\n"
+        "if p > 0 then\n"
+        "f(p - 1)\n"
+        "end\n"
+        "end\n"
+        "f(2)\n"
+        "if count > 5 then break end\n"
+        "end\n"
+        "print(count)\n"
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{0, 2}, std::pair{1, 0}, std::pair{1, 2}, std::pair{2, 1});
+    const auto extra = GENERATE(DecompilerFlags::OmitFissionComments, DecompilerFlags::RecoverInline, DecompilerFlags::OptimizeIR);
+    Decompiler decompiler;
+    const auto output = decompiler.DecompileTestCode(source, DecompilerFlags::OmitFissionComments | extra, {optimization, debug});
+    REQUIRE(output.resultCode == DecompileResult::Success);
+    INFO(source << "\n" << output.decompilationOutput);
+    CheckSameTrace(source, output.decompilationOutput, optimization, debug);
+}
+
+TEST_CASE("A loop that only breaks leaves the recorded names alone", "[Decompiler][Behaviour][Loops][Naming]") {
+    fuzz::EnableLuauFlags();
+    const std::string loop = GENERATE(as<std::string>{}, "for _, value in pairs(list) do\nbreak\nend", "for index = 1, stop do\nbreak\nend", "for _, value in pairs(list) do\ncount += value\nend");
+    const std::string source = "local function first(list, stop)\nlocal found, count = nil, 0\nfor i = 5, 1, -2 do\nlocal half = i / 2\ncount += half\n"
+                               "if half == stop then\nfound = half\nend\nend\n" + loop + "\nreturn found, count\nend\nprint(first({ 1, 2 }, 1.5))\n";
+    const int optimization = GENERATE(0, 1);
+    const std::string code = Output(source, optimization, 2);
+    INFO(code);
+    CHECK(code.contains("function first(list, stop"));
+    CHECK(code.contains("found = half"));
+    CheckSameTrace(source, code, optimization, 2);
+}
+
 TEST_CASE("Clean-up keeps what a program does", "[Decompiler][Behaviour][Optimize]") {
     fuzz::EnableLuauFlags();
     const std::string source = GENERATE(
@@ -2330,7 +2717,11 @@ TEST_CASE("Clean-up keeps what a program does", "[Decompiler][Behaviour][Optimiz
         "else\nstep = 12\nend\nelseif step == 116 then\nstep = 21\nelseif step == 288 then\nstep += -172\nend\nuntil step == 12\nreturn 7\nend\nprint(run(1, 5))\n",
         // building the table fails
         "print((pcall(function()\nif #{ x = -(-false) } then print(\"in\") end\nend)))\n",
-        "print((pcall(function()\nwhile #{ x = 1 + {} } do\nprint(\"in\")\nbreak\nend\nend)))\n"
+        "print((pcall(function()\nwhile #{ x = 1 + {} } do\nprint(\"in\")\nbreak\nend\nend)))\n",
+        "print((pcall(function()\nrepeat\nuntil #{ [nil] = 0, y = 0 }\nend)))\n", "print((pcall(function()\nrepeat\nuntil #{ [0 / 0] = 0, y = 0 }\nend)))\n",
+        // arithmetic nothing reads still fails
+        "print((pcall(function()\nlocal flag = 458\nlocal unread = if flag then 790 - \"x\" elseif true then true else nil\nend)))\n",
+        "print((pcall(function()\nlocal flag = 458\nlocal unread = if flag then 790 - \"12\" elseif true then true else nil\nend)))\n"
     );
     const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
     Decompiler decompiler;

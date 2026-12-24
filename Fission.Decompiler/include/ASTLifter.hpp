@@ -1087,7 +1087,7 @@ class ASTLifter : private ASTLifterFunctionState {
     // whether a write of `current` at `here` assigns an existing variable: a predeclared register, a value a read merge joins,
     // or an older named value of the register defined in a block dominating `here`
     bool ReadPastItsLoop(const SSARef &value, int32_t here);
-    bool WritesLoopVariableCell(const SSARef &value, int32_t here) const;
+    bool WritesOuterCell(const SSARef &value, int32_t here) const;
     bool OlderLocalEncloses(const SSARef &current, int32_t here);
     void EnsureDominatorIntervals();
     bool BlockDominates(int32_t dominator, int32_t block);
@@ -1127,7 +1127,7 @@ class ASTLifter : private ASTLifterFunctionState {
     // A later write to a captured variable whose declaration was never emitted; assigns instead.
     bool AssignsCapturedOrphan(const LiftedInstruction &inst);
     // True if `inst`'s write to `target` declares a local although its register was used before.
-    bool DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand &target) const;
+    bool DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand &target);
     // True if `target` is a by-reference captured value created inside a loop and never carried to the
     // loop header: each iteration owns a fresh cell, so its declaration belongs at the definition
     // instead of being hoisted above the loop (where every iteration would share one binding).
@@ -1157,6 +1157,8 @@ class ASTLifter : private ASTLifterFunctionState {
     bool DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target) const;
     // a CLOSEUPVALS that only precedes a return out of a loop ends no cell for the paths that continue
     bool ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) const;
+    bool ClosesInPass(int32_t closeIndex, uint32_t loop) const;
+    bool ClosedEachPass(int32_t reg, uint32_t loop) const;
     // the current function's upvalue closes from the first at or past `from`; all of them when they are not in position order
     std::vector<std::pair<int32_t, uint8_t>>::const_iterator ClosesFrom(int32_t from) const;
     const PhiIndex &Phis();

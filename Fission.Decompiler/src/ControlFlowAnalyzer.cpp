@@ -536,7 +536,7 @@ std::vector<BasicBlock> ControlFlowAnalyzer::PartitionBlocks(LiftedFunction *lpL
     return basicBlocks;
 }
 
-// Whether every loop end goes back to the body its one prep falls into. Copied code can leave an end that goes on at a copy of the
+// Makes every loop end go back to the body its one prep falls into. Copied code can leave an end that goes on at a copy of the
 // body, or two preps ahead of one body: where the copies run alike they are made one. Returns whether the code changed.
 static bool JoinLoopCopies(LiftedFunction &function) {
     using Fission::LoopForest;
@@ -654,8 +654,14 @@ static bool JoinLoopCopies(LiftedFunction &function) {
     std::erase_if(preps, [&](int32_t at) { return !LoopForest::Prepares(code[at].operation); });
     for (const int32_t latch : latches) {
         const int32_t resumes = Fission::JumpTargetOf(code[latch], latch);
-        if (std::ranges::any_of(preps, [&](int32_t prep) { return resumesAt(prep, latch); }))
+        if (const auto own = std::ranges::find_if(preps, [&](int32_t prep) { return resumesAt(prep, latch); }); own != preps.end()) {
+            // a body that begins with a jump out sends the end there too; it goes back to the body in compiler layout
+            if (*own < latch && resumes > latch && alike(*own + 1, resumes)) {
+                Fission::PointJumpAt(code[latch], latch, *own + 1);
+                changed = true;
+            }
             continue;
+        }
         const auto prep = std::ranges::find_if(preps, [&](int32_t at) { return pairs(at, latch) && alike(at + 1, resumes); });
         if (prep == preps.end())
             continue;
@@ -6089,6 +6095,44 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 if (isBranch(block.lpTail->operation))
                     kept |= readsOf(*block.lpTail) & scratch;
             }
+        const auto arithmetic = [](LiftedOperation operation) {
+            return operation == LiftedOperation::ADD || operation == LiftedOperation::SUB || operation == LiftedOperation::MUL ||
+                   operation == LiftedOperation::ADDK || operation == LiftedOperation::SUBK || operation == LiftedOperation::MULK;
+        };
+        // the registers something other than a number is ever put in: arithmetic on one can fail
+        std::bitset<256> mixed;
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (const auto *cursor : reached) {
+                const auto &ops = cursor->operands;
+                if (cursor->operation == LiftedOperation::NOP || !definesFirst(*cursor) || mixed.test(ops[0].value.reg) || arithmetic(cursor->operation))
+                    continue;
+                const auto value = cursor->operation == LiftedOperation::LOAD && ops.size() > 1 ? immediate(ops[1]) : std::nullopt;
+                if (cursor->operation == LiftedOperation::MOVE ? mixed.test(ops[1].value.reg) : !value || value->kind != Value::Kind::Number) {
+                    mixed.set(ops[0].value.reg);
+                    grew = true;
+                }
+            }
+        }
+        boost::unordered_flat_set<const LiftedInstruction *> failing;
+        for (const auto &block : blocks) {
+            if (!in[block.dwBlockId] || !block.lpHead)
+                continue;
+            State state = *in[block.dwBlockId];
+            for (const auto *cursor = block.lpHead; cursor <= block.lpTail; ++cursor) {
+                const auto counts = [&](const LiftedOperand &operand) {
+                    if (operand.type == LiftedOperandType::Register && !mixed.test(operand.value.reg))
+                        return true;
+                    const auto value = read(state, operand);
+                    return value && value->kind == Value::Kind::Number;
+                };
+                if (arithmetic(cursor->operation) && !std::all_of(cursor->operands.begin() + 1, cursor->operands.end(), counts)) {
+                    failing.insert(cursor);
+                    kept |= readsOf(*cursor) & scratch;
+                }
+                step(*cursor, state);
+            }
+        }
         for (bool grew = true; grew;) {
             grew = false;
             for (const auto *cursor : reached)
@@ -6100,22 +6144,11 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
         }
         for (auto *cursor : reached) {
             auto &instruction = *cursor;
-            switch (instruction.operation) {
-            case LiftedOperation::LOAD:
-            case LiftedOperation::MOVE:
-            case LiftedOperation::NOT:
-            case LiftedOperation::ADD:
-            case LiftedOperation::SUB:
-            case LiftedOperation::MUL:
-            case LiftedOperation::ADDK:
-            case LiftedOperation::SUBK:
-            case LiftedOperation::MULK:
-                break;
-            default:
-                continue;
-            }
-            if (!instruction.operands.empty() && instruction.operands[0].type == LiftedOperandType::Register && computed.test(instruction.operands[0].value.reg) &&
-                !kept.test(instruction.operands[0].value.reg) && std::ranges::all_of(instruction.operands, [&](const LiftedOperand &operand) {
+            const bool plain = instruction.operation == LiftedOperation::LOAD || instruction.operation == LiftedOperation::MOVE ||
+                               instruction.operation == LiftedOperation::NOT;
+            if ((plain || arithmetic(instruction.operation)) && definesFirst(instruction) && computed.test(instruction.operands[0].value.reg) &&
+                !kept.test(instruction.operands[0].value.reg) && !failing.contains(cursor) &&
+                std::ranges::all_of(instruction.operands, [&](const LiftedOperand &operand) {
                     return operand.type != LiftedOperandType::Register || scratch.test(operand.value.reg);
                 })) {
                 instruction.operation = LiftedOperation::NOP;
@@ -6378,6 +6411,14 @@ bool ControlFlowAnalyzer::SplitStateBodies(AnalyzedFunction &func, const std::ve
             if (!dominates(head, static_cast<int32_t>(fromId)) ||
                 std::ranges::none_of(blocks[head].predecessors, [&](uint32_t pred) { return dominates(head, static_cast<int32_t>(pred)); }))
                 continue;
+            // a counted loop ends its passes in one place, which every copy shares
+            const auto endsPass = [&](uint32_t id) {
+                const auto *tail = blocks[id].lpTail;
+                return tail && (tail->operation == LiftedOperation::FORNLOOP || tail->operation == LiftedOperation::FORGLOOP) &&
+                       std::ranges::contains(blocks[id].successors, static_cast<uint32_t>(head));
+            };
+            if (endsPass(targetId))
+                break;
             ++regionEpoch;
             region.clear();
             pending.assign(1, targetId);
@@ -6390,7 +6431,7 @@ bool ControlFlowAnalyzer::SplitStateBodies(AnalyzedFunction &func, const std::ve
                 if (blocks[id].lpHead)
                     words += static_cast<size_t>(blocks[id].lpTail - blocks[id].lpHead) + 2;
                 for (const uint32_t succ : blocks[id].successors)
-                    if (static_cast<int32_t>(succ) == head)
+                    if (static_cast<int32_t>(succ) == head || (succ < blocks.size() && endsPass(succ)))
                         loopsBack = true;
                     else if (succ < blocks.size() && inRegion[succ] != regionEpoch && dominates(head, static_cast<int32_t>(succ))) {
                         inRegion[succ] = regionEpoch;
@@ -6982,13 +7023,6 @@ static bool ThreadConstantFlagTests(AnalyzedFunction &func, bool written, bool *
         case LiftedOperation::LOAD:
         case LiftedOperation::MOVE:
         case LiftedOperation::NOT:
-        case LiftedOperation::ADD:
-        case LiftedOperation::SUB:
-        case LiftedOperation::MUL:
-        case LiftedOperation::ADDK:
-        case LiftedOperation::SUBK:
-        case LiftedOperation::MULK:
-        case LiftedOperation::LENGTH:
             return !instruction.operands.empty() && instruction.operands[0].type == LiftedOperandType::Register &&
                    registerReads[instruction.operands[0].value.reg] == 0;
         default:

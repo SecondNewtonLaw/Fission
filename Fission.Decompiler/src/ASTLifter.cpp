@@ -591,7 +591,8 @@ bool ASTLifter::RegisterHeldOtherVariable(const LiftedInstruction &inst, const L
             for (const auto &ref : defs->second)
                 if (ref.regIndex == target.value.reg)
                     return ResolveVariableName({LiftedOperandType::Register, {ref.regIndex}, ref.version}, false) != ResolveVariableName(target, false);
-    return false;
+    const auto write = ClassifyRegisterWrite(inst);
+    return (!write.defined && write.fresh) || DeclaresLocal(inst, target);
 }
 
 // The debug name of a loop variable bound right after its `for` prep instruction.
@@ -2229,13 +2230,13 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             std::vector<int32_t> entering, inside;
         };
         std::map<std::pair<uint8_t, uint32_t>, CarriedCell> carriedCells;
-        const auto carriedCell = [&](uint8_t reg, int32_t captureIndex, int32_t closeIndex) -> const CarriedCell * {
+        const auto carriedCell = [&](uint8_t reg, int32_t captureIndex) -> const CarriedCell * {
             const int32_t at = BlockOf(&instrs[static_cast<size_t>(captureIndex)]);
             if (at < 0 || static_cast<size_t>(at) >= m_loopsOfBlock.size())
                 return nullptr;
             std::optional<uint32_t> carrying;
             for (const uint32_t loop : m_loopsOfBlock[at]) {
-                if (closeIndex > PassEndOf(loop) && (!carrying || m_loops[loop].members.size() > m_loops[*carrying].members.size()))
+                if (!ClosedEachPass(reg, loop) && (!carrying || m_loops[loop].members.size() > m_loops[*carrying].members.size()))
                     carrying = loop;
             }
             if (!carrying)
@@ -2400,7 +2401,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 for (const size_t at : picked)
                     versions.insert(definitions[at].first);
             }
-            if (const auto *carried = carriedCell(reg, captureIndex, closeIndex)) {
+            if (const auto *carried = carriedCell(reg, captureIndex)) {
                 versions.insert(carried->inside.begin(), carried->inside.end());
                 versions.insert(carried->entering.begin(), carried->entering.end());
             }
@@ -2677,7 +2678,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                                         break;
                                     }
                                 }
-                            if (const auto *carried = carriedCell(reg, cap.instructionIndex, cellClose); carried && !carried->entering.empty())
+                            if (const auto *carried = carriedCell(reg, cap.instructionIndex); carried && !carried->entering.empty())
                                 starts = {carried->entering.begin(), carried->entering.end()};
                             // `local c = a; a, c = f(c)`: the copy declared the local the call result then rewrites
                             const auto feeds = [&](int32_t from, int32_t to) { return std::ranges::contains(feedTargets(reg, from), to); };
@@ -8495,7 +8496,7 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         // assigns that variable (e.g. a loop accumulator) rather than declaring a new one
         if (startsNewBinding && constructor && here >= 0 && MergeSpansWrite(current.regIndex, here))
             startsNewBinding = false;
-        if (startsNewBinding && WritesLoopVariableCell(current, here))
+        if (startsNewBinding && WritesOuterCell(current, here))
             startsNewBinding = false;
         // a loop body's local ends with the body: while a value of the register is read past the loop, the enclosing local holds it
         if (startsNewBinding && !shuffledReuse && here >= 0 && !history.outlived.empty() &&

@@ -6,6 +6,7 @@
 #include "ASTLifterShared.hpp"
 #include "Analysis/ChunkFacts.hpp"
 #include "Analysis/InstructionEffects.hpp"
+#include "Analysis/ProgramEquivalence.hpp"
 #include "DenominatorAnalysis.hpp"
 #include "FloatingPointClassify.hpp"
 #include "SSABuilder.hpp"
@@ -912,28 +913,56 @@ bool ASTLifter::HoldsLoopVariablePastInnerLoop(int32_t reg, int32_t here) {
     });
 }
 
-// whether a closure shares the value by reference with the variable of a `for` around it: no loop in between closes the cell
-bool ASTLifter::WritesLoopVariableCell(const SSARef &value, int32_t here) const {
+// whether a closure shares the value by reference with a variable from ahead of the loop around it: a local of the body is
+// closed at the end of every pass, unless the loop itself declares it
+bool ASTLifter::WritesOuterCell(const SSARef &value, int32_t here) const {
     if (here < 0 || !m_referenceCapturedValues.contains(value))
         return false;
-    auto around = m_loopsOfBlock[here];
-    std::ranges::sort(around, {}, [&](const uint32_t loop) { return m_loops[loop].members.size(); });
-    for (const uint32_t loop : around) {
-        const auto latch = m_loops[loop].latch;
-        const auto *tail = latch < m_currentFunction->basicBlocks.size() ? m_currentFunction->basicBlocks[latch].lpTail : nullptr;
-        if (tail && !tail->operands.empty()) {
-            const int32_t base = tail->operands[0].value.reg;
-            if (tail->operation == LiftedOperation::FORNLOOP && value.regIndex == base + 2)
-                return true;
-            if (tail->operation == LiftedOperation::FORGLOOP && tail->operands.size() > 2 && value.regIndex >= base + 3 &&
-                value.regIndex < base + 3 + static_cast<int32_t>(tail->operands[2].value.imm.n & 0xff))
-                return true;
-        }
-        const int32_t first = std::get<0>(LoopSpanOf(loop)), last = PassEndOf(loop);
-        if (std::ranges::any_of(m_currentFunction->lpLiftedFunction->upvalueCloses, [&](const auto &close) {
-                return close.first >= first && close.first <= last && close.second <= value.regIndex;
-            }))
-            return false;
+    const auto &around = m_loopsOfBlock[here];
+    if (around.empty())
+        return false;
+    const uint32_t loop = std::ranges::min(around, {}, [&](const uint32_t id) { return m_loops[id].members.size(); });
+    const auto latch = m_loops[loop].latch;
+    const auto *tail = latch < m_currentFunction->basicBlocks.size() ? m_currentFunction->basicBlocks[latch].lpTail : nullptr;
+    if (tail && !tail->operands.empty()) {
+        const int32_t base = tail->operands[0].value.reg;
+        if (tail->operation == LiftedOperation::FORNLOOP && value.regIndex == base + 2)
+            return true;
+        if (tail->operation == LiftedOperation::FORGLOOP && tail->operands.size() > 2 && value.regIndex >= base + 3 &&
+            value.regIndex < base + 3 + static_cast<int32_t>(tail->operands[2].value.imm.n & 0xff))
+            return true;
+    }
+    return !ClosedEachPass(value.regIndex, loop);
+}
+
+// whether a close is on the way from the loop's head back to it; an arm that leaves the loop can be laid out inside it
+bool ASTLifter::ClosesInPass(int32_t closeIndex, uint32_t loop) const {
+    const auto &stream = m_currentFunction->lpLiftedFunction->instructions;
+    const auto &blocks = m_currentFunction->basicBlocks;
+    if (closeIndex < std::get<0>(LoopSpanOf(loop)) || closeIndex > PassEndOf(loop))
+        return false;
+    int32_t block = BlockOf(&stream[closeIndex]);
+    // an empty block taken out of the graph closes for the code it jumps to
+    for (int hops = 0; block >= 0 && blocks[block].bType == BlockType::Dead && blocks[block].bBypassed && blocks[block].lpTail && hops < 32; ++hops) {
+        const auto *tail = blocks[block].lpTail;
+        const int32_t next = tail->operation == LiftedOperation::JUMP ? Fission::JumpTargetOf(*tail, tail->instructionIndex) : tail->instructionIndex + 1;
+        block = next >= 0 && static_cast<size_t>(next) < stream.size() ? BlockOf(&stream[next]) : -1;
+    }
+    if (block < 0 || static_cast<size_t>(block) >= m_loopsOfBlock.size())
+        return false;
+    // a block that only jumps back is the end of the pass, member or not
+    const auto &next = blocks[block].successors;
+    return std::ranges::contains(m_loopsOfBlock[block], loop) || (next.size() == 1 && next[0] == m_loops[loop].header);
+}
+
+// whether every pass of the loop ends the cell in `reg`: a local of its body
+bool ASTLifter::ClosedEachPass(int32_t reg, uint32_t loop) const {
+    const auto &closes = m_currentFunction->lpLiftedFunction->upvalueCloses;
+    for (auto close = ClosesFrom(std::get<0>(LoopSpanOf(loop))); close != closes.end(); ++close) {
+        if (m_closesSorted && close->first > PassEndOf(loop))
+            break;
+        if (close->second <= reg && ClosesInPass(close->first, loop))
+            return true;
     }
     return false;
 }
@@ -957,7 +986,7 @@ bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
     // a parameter's register holds that parameter for the whole function
     if (m_hoistedRegisters.contains(current.regIndex) || current.regIndex < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams)
         return true;
-    if (HoldsLoopVariablePastInnerLoop(current.regIndex, here) || WritesLoopVariableCell(current, here))
+    if (HoldsLoopVariablePastInnerLoop(current.regIndex, here) || WritesOuterCell(current, here))
         return true;
     if (!IsTemporary(current) && ReadPastItsLoop(current, here))
         return true;
@@ -1271,9 +1300,14 @@ bool ASTLifter::WritesDebugLocal(const LiftedInstruction *inst) const {
     });
 }
 
-bool ASTLifter::DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand &target) const {
-    return !m_hoistedRegisters.contains(target.value.reg) && (m_valueCapturedValues.contains({static_cast<uint8_t>(target.value.reg), target.ssaVersion}) ||
-                                                              BeginsDebugLocal(inst, target.value.reg) || DeclaresLoopLocal(inst, target));
+bool ASTLifter::DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand &target) {
+    if (m_hoistedRegisters.contains(target.value.reg))
+        return false;
+    const SSARef value{static_cast<uint8_t>(target.value.reg), target.ssaVersion};
+    if (BeginsDebugLocal(inst, target.value.reg) || DeclaresLoopLocal(inst, target))
+        return true;
+    // a closure takes a parameter of an inlined body by value, and that can be a variable other values merge into
+    return m_valueCapturedValues.contains(value) && !MergeSpansWrite(value.regIndex, BlockOf(&inst));
 }
 
 std::vector<std::pair<int32_t, uint8_t>>::const_iterator ASTLifter::ClosesFrom(int32_t from) const {
@@ -1419,11 +1453,9 @@ bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOpe
     int32_t closeIndex = std::numeric_limits<int32_t>::max();
     for (auto close = ClosesFrom(inst.instructionIndex + 1); close != m_currentFunction->lpLiftedFunction->upvalueCloses.end(); ++close) {
         const auto &[index, lowest] = *close;
-        // a close threading left unreachable ends nothing
-        if (const int32_t closeBlock = BlockOf(&m_currentFunction->lpLiftedFunction->instructions[index]);
-            closeBlock >= 0 && blocks[closeBlock].bType == BlockType::Dead && !blocks[closeBlock].bBypassed)
-            continue;
-        if (index > inst.instructionIndex && lowest <= target.value.reg && !ClosesBeforeReturn(index, inst.instructionIndex)) {
+        if (index > loop->second && m_closesSorted)
+            break;
+        if (index > inst.instructionIndex && lowest <= target.value.reg && ClosesInPass(index, loopId)) {
             closeIndex = index;
             break;
         }

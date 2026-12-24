@@ -472,7 +472,13 @@ class LoopForest {
         const auto held = [&](uint32_t id) { return m_table.Contains(*loop.parent, id); };
         if (passes) {
             const uint32_t end = m_table.loops[*loop.parent].continueAt;
-            const auto follow = Meeting(ways, [&](uint32_t id) { return held(id) && (id == end || !Dominates(end, id)); });
+            const auto inPass = [&](uint32_t id) { return held(id) && (id == end || !Dominates(end, id)); };
+            auto follow = Meeting(ways, inPass);
+            // a way that leaves both loops meets nothing in the outer one
+            if (std::vector<uint32_t> staying; !follow) {
+                std::ranges::copy_if(ways, std::back_inserter(staying), held);
+                follow = Meeting(staying, inPass);
+            }
             if (follow && held(*follow) && !m_table.Contains(index, *follow)) {
                 loop.follow = follow;
                 return;

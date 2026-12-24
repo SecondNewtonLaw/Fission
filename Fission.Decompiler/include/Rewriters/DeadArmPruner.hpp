@@ -1071,6 +1071,9 @@ class DeadArmPruner : Fission::LiteralValues {
             if (!key || !value)
                 return std::nullopt;
             const auto *number = std::get_if<double>(&*key);
+            // a table takes neither nil nor NaN for a key
+            if (std::holds_alternative<std::monostate>(*key) || (number && std::isnan(*number)))
+                return std::nullopt;
             if (!number || *number < 1 || *number != std::floor(*number))
                 continue;
             // which of two stores to one key lands last is up to the constructor
