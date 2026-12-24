@@ -766,6 +766,12 @@ struct ASTLifterFunctionState {
     boost::unordered_flat_set<const LiftedInstruction *> m_livePhis;
     // per merge, its last input
     boost::unordered_flat_map<const LiftedInstruction *, int32_t> m_lastMerged;
+    // per value, whether one of its own reads is a local's, and else the merges it goes on into
+    struct LocalReads {
+        bool local = false;
+        std::vector<SSARef> into;
+    };
+    boost::unordered_flat_map<SSARef, LocalReads, std::hash<SSARef>> m_localReads;
     boost::unordered_flat_map<SSARef, bool, std::hash<SSARef>> m_frameValues;
     const AnalyzedFunction *m_frameValuesOf = nullptr;
     // per register, where a recorded local holds it

@@ -622,38 +622,53 @@ bool ASTLifter::KeptInLocal(const SSARef &value) {
         }
         return plain == 0 || (plain == 1 && skips);
     };
-    std::vector<SSARef> merged{value};
-    for (size_t k = 0; k < merged.size() && k < 32; ++k) {
-        const auto readers = m_currentFunction->users.find(merged[k]);
+    const auto readsOf = [&](const SSARef &read) {
+        LocalReads reads;
+        const auto readers = m_currentFunction->users.find(read);
         if (readers == m_currentFunction->users.end())
-            continue;
+            return reads;
+        const auto *joined = m_currentFunction->GetDefinition({LiftedOperandType::Register, {read.regIndex}, read.version});
         for (const auto *reader : readers->second) {
             const auto &operands = reader->operands;
             if (reader->operation == LiftedOperation::PHI) {
                 const SSARef next{static_cast<uint8_t>(operands[0].value.reg), operands[0].ssaVersion};
-                if (m_livePhis.contains(reader) && next.regIndex == value.regIndex && !std::ranges::contains(merged, next))
-                    merged.push_back(next);
+                if (m_livePhis.contains(reader) && next.regIndex == read.regIndex && !std::ranges::contains(reads.into, next))
+                    reads.into.push_back(next);
                 continue;
             }
             const auto at = static_cast<size_t>(reader->instructionIndex);
             if (at < rebuilt.size() && rebuilt[at] >= 0)
                 continue;
-            const auto *joined = m_currentFunction->GetDefinition({LiftedOperandType::Register, {merged[k].regIndex}, merged[k].version});
-            if (joined && joined->operation == LiftedOperation::PHI && ReadOnLaterLine(merged[k], *reader))
-                return true;
+            reads.local = joined && joined->operation == LiftedOperation::PHI && ReadOnLaterLine(read, *reader);
+            if (reads.local)
+                return reads;
             if (reader->operation == LiftedOperation::JUMPIF || reader->operation == LiftedOperation::JUMPIFNOT) {
                 const auto *made = m_currentFunction->GetDefinition(operands[0]);
-                if (readers->second.size() == 1 && made && made->operation == LiftedOperation::PHI && spellsTest(made))
-                    return true;
+                reads.local = readers->second.size() == 1 && made && made->operation == LiftedOperation::PHI && spellsTest(made);
+                if (reads.local)
+                    return reads;
                 continue;
             }
             const bool computes = reader->operation == LiftedOperation::MOVE || LooksUpMethod(*reader) || BinaryOperatorSymbol(reader->operation) ||
                                   reader->operation == LiftedOperation::GETTABLE || reader->operation == LiftedOperation::GETTABLEKS ||
                                   reader->operation == LiftedOperation::GETTABLEN || reader->operation == LiftedOperation::NOT ||
                                   reader->operation == LiftedOperation::MINUS || reader->operation == LiftedOperation::LENGTH;
-            if (computes && operands[0].value.reg > value.regIndex)
-                return true;
+            reads.local = computes && operands[0].value.reg > read.regIndex;
+            if (reads.local)
+                return reads;
         }
+        return reads;
+    };
+    std::vector<SSARef> merged{value};
+    for (size_t k = 0; k < merged.size() && k < 32; ++k) {
+        auto known = m_localReads.find(merged[k]);
+        if (known == m_localReads.end())
+            known = m_localReads.emplace(merged[k], readsOf(merged[k])).first;
+        if (known->second.local)
+            return true;
+        for (const auto &next : known->second.into)
+            if (!std::ranges::contains(merged, next))
+                merged.push_back(next);
     }
     return false;
 }
