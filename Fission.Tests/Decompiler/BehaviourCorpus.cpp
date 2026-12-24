@@ -1897,6 +1897,23 @@ TEST_CASE("A value returned with a default is one expression", "[Decompiler][Beh
     CheckSameTrace(source, code, optimization, debug);
 }
 
+TEST_CASE("The literals of a choice are no sign of junk", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string arms = GENERATE(as<std::string>{}, "1 or 2", "\"p\" or \"q\"", "1 or f(2)");
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{0, 1}, std::pair{0, 2}, std::pair{1, 1});
+    const std::string source = "local function run(x, f)\nlocal done = false\nif x.k ~= 9 then\nif x.a and x.b then\nif x.c then\nx.at = f(1) and " + arms +
+                               "\nelse\nx.at = x.k == 2 and " + arms +
+                               "\nend\nelse\nf(3)\nend\nlocal a, b = x.k, x.s\nif b == \"s\" then\nif f(4) then\nif f(5) then\nif f(x.a and 6 or 7) then\nend\nend\n"
+                               "if f(x.c and 8 or (b == \"t\" and 9 or 10)) then\ndone = true\nelse\nif b == \"u\" then f(11) end\nend\nend\nend\n"
+                               "if not done then\nlocal u, v = a == 3, b == \"v\"\nif u or v then\nf(12)\nend\nend\nend\nreturn x.at\nend\n"
+                               "for bits = 0, 31 do\nprint(run({ a = bits % 2 == 1, b = bits % 4 > 1, c = bits % 8 > 3, k = bits // 8 + 1, s = bits % 3 == 0 and \"v\" or "
+                               "\"s\" }, function(v)\nprint(v)\nreturn (v + bits) % 3 ~= 0\nend))\nend\n";
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CHECK(CountOf(code, "(12)") == 1);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
 TEST_CASE("A function declared on a global or nested table keeps its declaration", "[Decompiler][Behaviour][Closures]") {
     fuzz::EnableLuauFlags();
     const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});

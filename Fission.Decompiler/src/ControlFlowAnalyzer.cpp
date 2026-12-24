@@ -2537,7 +2537,8 @@ void ControlFlowAnalyzer::DetermineBasicBlocksInternalAdvanced(AnalyzedFunction 
                 }
             }
             if (folded) {
-                FoldTwinArms(func);
+                if (dispatched || m_opaqueTests.contains(func.lpLiftedFunction))
+                    FoldTwinArms(func);
                 func.basicBlocks = this->PartitionBlocks(func.lpLiftedFunction);
                 this->LinkBasicBlocks(func.basicBlocks);
             }
@@ -5931,6 +5932,11 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             continue;
         stateFolded |= stateTest;
         auto *branch = block.lpTail;
+        // unoptimized, `c and 1 or 2` loads the 1 and tests it
+        const bool literal = (branch->operation == LiftedOperation::JUMPIF || branch->operation == LiftedOperation::JUMPIFNOT) && branch != block.lpHead &&
+                             branch[-1].operation == LiftedOperation::LOAD && branch[-1].operands[0].value.reg == branch->operands[0].value.reg;
+        if (!literal)
+            m_opaqueTests.insert(func.lpLiftedFunction);
         m_foldedTests[func.lpLiftedFunction] |= readsOf(*branch);
         if (*decision) {
             const auto jump = *JumpOperand(branch->operation);

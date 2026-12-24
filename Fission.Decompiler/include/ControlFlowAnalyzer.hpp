@@ -826,6 +826,8 @@ class ControlFlowAnalyzer {
     bool m_threadingAllowed = false;
     // functions whose threading was undone: a later pass over the same stream sees the undo's output, not the original
     boost::unordered_flat_set<const LiftedFunction *> m_threadingUndone;
+    // functions with a test no source writes: one of constants made ahead of it, not of a literal beside it
+    boost::unordered_flat_set<const LiftedFunction *> m_opaqueTests;
     // functions whose blocks were out of compiler order
     boost::unordered_flat_set<const LiftedFunction *> m_relaid;
     // the register each function's inserted loop dispatchers keep their state in
@@ -874,6 +876,7 @@ class ControlFlowAnalyzer {
         m_dispatchStates.clear();
         m_idleFolds.clear();
         m_threadingUndone.clear();
+        m_opaqueTests.clear();
         m_relaid.clear();
         m_entryStates.clear();
         m_foldedTests.clear();
