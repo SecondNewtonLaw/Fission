@@ -1365,7 +1365,7 @@ bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOpe
         const auto &[index, lowest] = *close;
         // a close threading left unreachable ends nothing
         if (const int32_t closeBlock = BlockOf(&m_currentFunction->lpLiftedFunction->instructions[index]);
-            closeBlock >= 0 && blocks[closeBlock].bType == BlockType::Dead)
+            closeBlock >= 0 && blocks[closeBlock].bType == BlockType::Dead && !blocks[closeBlock].bBypassed)
             continue;
         if (index > inst.instructionIndex && lowest <= target.value.reg && !ClosesBeforeReturn(index, inst.instructionIndex)) {
             closeIndex = index;

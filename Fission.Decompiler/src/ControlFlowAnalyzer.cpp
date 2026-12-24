@@ -1042,6 +1042,7 @@ void ControlFlowAnalyzer::OptimiseGraphInternal(std::vector<BasicBlock> &blocks)
                 }
 
                 block.bType = BlockType::Dead; // mark dead
+                block.bBypassed = !block.predecessors.empty();
                 Explain(block, "optimize: empty forwarding block removed; predecessors redirected to B{}", targetId);
                 block.successors.clear();
                 block.predecessors.clear();

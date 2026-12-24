@@ -1954,6 +1954,26 @@ TEST_CASE("A local captured in two arms is one local", "[Decompiler][Behaviour][
     CheckSameTrace(source, Output(source, optimization, debug), optimization, debug);
 }
 
+TEST_CASE("A captured local is one local in the arms that leave its loop, and per pass where it is made in one", "[Decompiler][Behaviour][Closures]") {
+    fuzz::EnableLuauFlags();
+    const std::string body = GENERATE(as<std::string>{},
+        // written, then left by a return or a break
+        "local c, d = x.a, x.c\nif c then\nlocal n = 0\nrepeat\nif d ~= 4 then\nv5, d = f(4, v5)\nelseif f(5, n) then\nc, v3 = f(6, c)\nreturn 1\nend\nf(function() return c end)\nuntil n > 2\nend\n",
+        "local c = x.a\nfor n = 1, 4 do\nif f(n) == 2 then\nc = f(6, c)\nbreak\nend\nf(function() c = n return c end)\nend\nreturn c\n",
+        // the register behind the closure's arm holds something else
+        "if x then\nfor i, v in { x, x } do\nif not x.a then\nlocal b, c = f(4, i)\nif x.c then\nf(function() c, b = b, c return b end)\nend\nelseif v then\nfor _ = 1, 1 do\nreturn f(16)\nend\nend\nreturn\nend\nend\n",
+        // a temporary held the register earlier in the pass, and a global has its generated name
+        "local n = 0\nrepeat\nn += 1\nlocal c = v3\nfor _ = 1, 2 do\nc, v4 = f(3, c)\nf(function() v3, c = c, v3 return c end)\nend\nuntil n > 2 or x.a\n",
+        "local k, n = 1, 0\nwhile n < 3 do\nn += 1\nlocal c = v4\nfor _, w in { v3, k } do\nc = f(w, c)\nf(function() v4, c = c, v4 return c end)\nend\nend\nreturn n\n"
+    );
+    const auto [optimization, debug] = GENERATE(std::pair{0, 0}, std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{2, 1});
+    const std::string source = "local function run(x, f)\n" + body +
+                               "end\nfor bits = 0, 3 do\nv3, v4 = 1, 2\nlocal kept = {}\nlocal function call(v, w)\n"
+                               "if type(v) == \"function\" then table.insert(kept, v) return v(), 6 end\nprint(v, w)\nreturn ((v or 0) * 3 + (w or 1) + bits) % 7, v\nend\n"
+                               "print(run({ a = bits % 2 == 1 and 2, c = bits > 1 }, call))\nfor _, v in kept do print(v()) end\nprint(v3, v4)\nend\n";
+    CheckSameTrace(source, Output(source, optimization, debug), optimization, debug);
+}
+
 TEST_CASE("A choice settled by an earlier test still gives one value", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string use = GENERATE(as<std::string>{}, "return if v then 1 else f(v)\n", "return f(1, if v then 1 else f(v))\n", "return { if v then 1 else f(v) }\n",

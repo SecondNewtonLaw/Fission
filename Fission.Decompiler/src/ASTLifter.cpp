@@ -2241,8 +2241,9 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             const auto &ordered = definitionsByPosition(reg);
             const auto &[first, last, exitHead] = LoopSpanOf(*carrying);
             for (auto def = std::ranges::lower_bound(ordered, std::pair{first, size_t{0}}); def != ordered.end() && def->first <= last; ++def)
+                // an arm that leaves the loop is laid out in it but no part of it
                 if (const int32_t block = BlockOf(&instrs[static_cast<size_t>(def->first)]);
-                    block >= 0 && std::ranges::contains(m_loopsOfBlock[block], *carrying))
+                    block >= 0 && BlockDominates(static_cast<int32_t>(m_loops[*carrying].header), block))
                     entry->second.inside.push_back(definitions[def->second].first);
             std::vector<uint32_t> pending{m_loops[*carrying].header};
             boost::unordered_flat_set<uint32_t> seen{pending.front()};
@@ -2367,17 +2368,25 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             {
                 // past both the close and every reached range nothing joins the cell
                 int32_t bound = closeIndex;
+                // behind a close ahead of a return lies code of another arm, where the register may hold something else
+                int32_t armClose = closeIndex;
+                for (auto close = closesFrom(static_cast<int32_t>(capturesEnd)); close != upvalueCloses.end(); ++close)
+                    if (close->first >= static_cast<int32_t>(capturesEnd) && close->second <= reg) {
+                        armClose = (std::min)(armClose, close->first);
+                        if (closesSorted)
+                            break;
+                    }
                 const auto &ordered = definitionsByPosition(reg);
                 std::vector<size_t> picked;
                 for (auto at = std::ranges::upper_bound(ordered, std::pair{captureIndex, std::numeric_limits<size_t>::max()}); at != ordered.end(); ++at) {
-                    if (at->first >= closeIndex && !spansBuilt) {
+                    if (at->first >= armClose && !spansBuilt) {
                         buildSpans();
                         bound = (std::max)(closeIndex, spans.empty() ? closeIndex : spans.back().second);
                     }
                     if (at->first >= bound)
                         break;
                     if (const auto *definition = definitions[at->second].second;
-                        definition->operation != LiftedOperation::PHI && (at->first < closeIndex || reached(at->first)))
+                        definition->operation != LiftedOperation::PHI && (at->first < armClose || reached(at->first)))
                         picked.push_back(at->second);
                 }
                 std::ranges::sort(picked);

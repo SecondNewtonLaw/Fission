@@ -84,6 +84,7 @@ struct BasicBlock {
     std::uint32_t dwBlockFlags = 0x0;
     BlockType bType = BlockType::Error;
     BlockTerminator bTerminator = BlockTerminator::Error;
+    bool bBypassed = false; // empty and taken out of the graph; control still passes through it
     LiftedInstruction *lpHead = nullptr;
     LiftedInstruction *lpTail = nullptr;
 
