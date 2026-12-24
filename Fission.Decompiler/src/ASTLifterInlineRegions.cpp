@@ -7,6 +7,36 @@
 
 #include "AbstractSyntaxTree/Traversal.hpp"
 
+// Whether a statement can be of the body: what the caller does with a call's value next carries the callee's line, its tests and the
+// constants they choose among them.
+static bool MayStandIn(const LiftedFunction &body, const std::shared_ptr<Statement> &statement, LiftedOperation operation) {
+    const auto loads = [](LiftedOperation each) { return each == LiftedOperation::LOAD || each == LiftedOperation::LOADNJUMP; };
+    const auto tests = [](LiftedOperation each) {
+        switch (each) {
+        case LiftedOperation::JUMPIF:
+        case LiftedOperation::JUMPIFNOT:
+        case LiftedOperation::JUMPIFEQ:
+        case LiftedOperation::JUMPIFLE:
+        case LiftedOperation::JUMPIFLT:
+        case LiftedOperation::JUMPIFNOTEQ:
+        case LiftedOperation::JUMPIFNOTLE:
+        case LiftedOperation::JUMPIFNOTLT:
+        case LiftedOperation::JUMPXEQK:
+        case LiftedOperation::AND:
+        case LiftedOperation::OR:
+        case LiftedOperation::ANDK:
+        case LiftedOperation::ORK:
+        case LiftedOperation::CONDVALUE:
+            return true;
+        default:
+            return false;
+        }
+    };
+    if (NodeAs<IfStatementNode>(statement))
+        return std::ranges::any_of(body.instructions, tests, &LiftedInstruction::operation);
+    return !loads(operation) || std::ranges::any_of(body.instructions, loads, &LiftedInstruction::operation);
+}
+
 void ASTLifter::StampInlineSources(std::vector<std::shared_ptr<Statement>> &statements) {
     const auto &lifted = *m_currentFunction->lpLiftedFunction;
     const auto at = [](const std::vector<int32_t> &table, int32_t pc, int32_t fallback) {
@@ -17,6 +47,10 @@ void ASTLifter::StampInlineSources(std::vector<std::shared_ptr<Statement>> &stat
             continue;
         if (statement->originPc >= 0) {
             statement->inlineSource = at(lifted.inlineOrigin, statement->originPc, -1);
+            if (m_inlineSources && statement->inlineSource >= 0)
+                if (const auto body = m_inlineSources->lifted.find(m_inlineSources->sources[statement->inlineSource].function);
+                    body != m_inlineSources->lifted.end() && !MayStandIn(*body->second, statement, lifted.instructions[statement->originPc].operation))
+                    statement->inlineSource = -1;
             // a call rebuilt from an inlined body has no line of its own
             statement->sourceLine = at(lifted.recoveredCallAt, statement->originPc, -1) >= 0
                                         ? -1

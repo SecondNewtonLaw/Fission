@@ -1938,6 +1938,27 @@ TEST_CASE("A function that reads a constant table's fields is called again where
     CheckSameTrace(source, code, 2, debug);
 }
 
+TEST_CASE("What the caller does with an inlined call's value is no part of the call", "[Decompiler][Behaviour][InlineCalls]") {
+    fuzz::EnableLuauFlags();
+    const auto [body, call, expected] = GENERATE(table<std::string, std::string, std::string>({
+        {"return byte(\"0\") <= c and c <= byte(\"9\")", "w(c)", "return c >= 48 and c <= 57"},
+        {"return c == byte(\" \") or c == byte(\"\\t\") or c == 50", "w(c)", "return c == 32 or c == 9 or c == 50"},
+        {"return { twice(c), twice(c + 1) }", "#w(c)", "w("},
+        {"return { twice(c) }", "w(c)[1]", "w("},
+        {"return { a = twice(c) }", "w(c).a", "w("},
+        {"if c > 40 then\nreturn { twice(c) }\nend\nreturn { c, c }", "#w(c)", "w("},
+    }));
+    const int debug = GENERATE(1, 2);
+    const std::string source = "local function byte(s)\nreturn string.byte(s)\nend\nlocal function twice(n)\nprint(n)\nreturn n * 2\nend\nlocal function w(c)\n" + body +
+                               "\nend\nlocal function run(c)\nprint(" + call + ")\nend\nfor _, c in { 9, 32, 47, 48, 50, 57, 58 } do\nrun(c)\nend\n";
+    auto code = Output(source, 2, debug);
+    INFO(source << "\n" << code);
+    for (const std::string parameter : {"value", "arg0"})
+        code = std::regex_replace(code, std::regex("\\b" + parameter + "\\b"), "c");
+    CHECK(CountOf(code, expected) >= (expected == "w(" ? 2 : 1));
+    CheckSameTrace(source, code, 2, debug);
+}
+
 TEST_CASE("The literals of a choice are no sign of junk", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string arms = GENERATE(as<std::string>{}, "1 or 2", "\"p\" or \"q\"", "1 or f(2)");

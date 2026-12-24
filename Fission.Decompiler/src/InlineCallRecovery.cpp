@@ -308,7 +308,8 @@ BuildInlineSourceMap(const DeserializedBytecode &bytecode, Fission::InstructionD
 
 static std::optional<int32_t> JumpTarget(const LiftedInstruction &instruction);
 
-// a list's SETLIST, and the NOP its aux word lifts to, keep the stale line of an inlined last item; they belong with the constructor
+// a list's SETLIST, the NOP its aux word lifts to and the jump or read of the list behind it keep the stale line of an inlined last item; they belong
+// with the constructor
 static void SettleListOrigins(LiftedFunction &function) {
     const auto &instructions = function.instructions;
     if (std::ranges::none_of(instructions, [](const LiftedInstruction &instruction) { return instruction.operation == LiftedOperation::SETLIST; }))
@@ -324,7 +325,11 @@ static void SettleListOrigins(LiftedFunction &function) {
                     (opener.operation == LiftedOperation::NEWTABLE || opener.operation == LiftedOperation::DUPTABLE) && opener.instructionIndex >= 0 &&
                     static_cast<size_t>(opener.instructionIndex) < function.inlineOrigin.size()) {
                     const int32_t stale = function.inlineOrigin[setList.instructionIndex];
-                    for (size_t settle = at; settle < instructions.size() && (settle == at || instructions[settle].operation == LiftedOperation::NOP); ++settle)
+                    const auto follows = [&](const LiftedInstruction &each) {
+                        return each.operation == LiftedOperation::NOP || each.operation == LiftedOperation::JUMP ||
+                               Fission::RegistersRead(each).test(setList.operands[0].value.reg);
+                    };
+                    for (size_t settle = at; settle < instructions.size() && (settle == at || follows(instructions[settle])); ++settle)
                         if (const auto pc = instructions[settle].instructionIndex;
                             pc >= 0 && static_cast<size_t>(pc) < function.inlineOrigin.size() && function.inlineOrigin[pc] == stale)
                             function.inlineOrigin[pc] = function.inlineOrigin[opener.instructionIndex];

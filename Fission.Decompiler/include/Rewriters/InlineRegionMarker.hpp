@@ -192,6 +192,11 @@ class InlineRegionMarker {
             const size_t start = i;
             while (i < statements.size() && origins[i] == origin)
                 ++i;
+            // the caller's return of what a call gave carries the callee's line; no body inlined returns
+            if (i == start + 1 && NodeAs<ReturnStatementNode>(statements[start])) {
+                rebuilt.push_back(std::move(statements[start]));
+                continue;
+            }
             const auto &source = m_sources->sources[origin];
             auto comment = Fission::MakeShared<CommentNode>(
                 std::format(
