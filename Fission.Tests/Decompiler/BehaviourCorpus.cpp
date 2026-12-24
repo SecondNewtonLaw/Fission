@@ -475,8 +475,8 @@ TEST_CASE("Loops left early and lists of chosen values read back as written", "[
         "            see(v)\n            note(i, v)\n            break\n        end\n    end\n    see(t)\nend\n",
         "return function(t, ready)\n    while ready() do\n        if t.a or t.b then\n            see(t)\n            break\n"
         "        end\n    end\n    see(ready)\nend\n",
-        "return function(t)\n    for i = 1, #t do\n        if t[i] == nil or t[i].x then\n            continue\n        end\n"
-        "        see(t[i])\n        break\n    end\n    see(t)\nend\n",
+        "return function(t)\n    for i = 1, #t do\n        if t[i] ~= nil and not t[i].x then\n            see(t[i])\n            break\n        end\n"
+        "    end\n    see(t)\nend\n",
         "return function(p, wrap, make)\n    const list = {\n        wrap(p.a, 1),\n"
         "        p.Stroke and make(\"s\")({ Mode = p.Mode, Color = wrap(p.Stroke, p.Time) }),\n        wrap(p.b, 2),\n    }\n"
         "    return list, make(\"f\", list)\nend\n",
@@ -1634,7 +1634,7 @@ TEST_CASE("A negated and/or test is spelled as the negated terms; order comparis
         CHECK(std::regex_search(code, std::regex(R"(if not \w+ and not \w+ then\n)")));
         CHECK(std::regex_search(code, std::regex(R"(while \(\w+ == \w+ or \w+\) and \w+ < 3 do\n)")));
         CHECK(std::regex_search(code, std::regex(R"(= not \(\w+ and \w+\)\n)")));
-        CHECK(std::regex_search(code, std::regex(R"(if not \(\w+ < \w+\) or not \w+ then\n)")));
+        CHECK(std::regex_search(code, std::regex(R"(if not \(\w+ < \w+ and \w+\) then\n)")));
         CheckSameTrace(source, code, 1, debug);
     }
 }
@@ -1684,4 +1684,98 @@ TEST_CASE("Declarations and stores written on one line stay one statement", "[De
     CHECK_FALSE(std::regex_search(apart, std::regex(R"(\n\s*(const|local) \w+, )")));
     CHECK_FALSE(std::regex_search(apart, std::regex(R"(\n\s*\w+(\.\w+|\[\d\]), )")));
     CHECK(std::regex_search(apart, std::regex(R"(const (\w+) = \w+\.s\n\s*const \w+ = \1\.t\n)")));
+}
+
+TEST_CASE("A skip point wraps the rest of a loop body unless its test prints as a continue", "[Decompiler][Loops][Behaviour]") {
+    fuzz::EnableLuauFlags();
+    const auto [head, foot] = GENERATE(table<std::string, std::string>({
+        {"for i = 1, 12 do\n", "end\n"},
+        {"local i = 0\nwhile i < 12 do\ni = i + 1\n", "end\n"},
+        {"for i in ipairs({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }) do\n", "end\n"},
+    }));
+    const auto [test, continues] = GENERATE(table<std::string, bool>({
+        {"a == 1 and b == 2", false}, {"not x", false}, {"x", false}, {"x or y", false}, {"not (a < b)", false}, {"a < b", true},
+        {"a < b or y", true},
+    }));
+    const auto [optimization, debug] = GENERATE(std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1});
+    const std::string source = "local acc = {}\n" + head + "local a, b, x, y = i % 3, i % 2, i % 4 == 0, i % 5 == 0\nif " + test +
+                               " then continue end\nacc[#acc + 1] = i\nacc[#acc + 2] = i\nacc[#acc + 3] = i\n" + foot +
+                               "print(table.concat(acc, \",\"))\n";
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CHECK((CountOf(code, "continue") > 0) == continues);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
+TEST_CASE("A skip point before a rest that ends in break or return wraps it", "[Decompiler][Loops][Behaviour]") {
+    fuzz::EnableLuauFlags();
+    const std::string exit = GENERATE(as<std::string>{}, "break\n", "return acc\n");
+    const int debug = GENERATE(1, 2);
+    const std::string source = "local function run(n)\nlocal acc = {}\nfor i = 1, n do\nlocal a, b = i % 3, i % 2\nif a == 1 and b == 0 then continue end\n"
+                               "acc[#acc + 1] = i\n" + exit + "end\nreturn acc\nend\nprint(table.concat(run(12), \",\"))\n";
+    const auto code = Output(source, 1, debug);
+    INFO(source << "\n" << code);
+    CHECK(CountOf(code, "continue") == 0);
+    CheckSameTrace(source, code, 1, debug);
+}
+
+TEST_CASE("A skip point in a repeat body wraps the rest when the until reads a local declared before it", "[Decompiler][Loops][Behaviour]") {
+    fuzz::EnableLuauFlags();
+    const std::string source =
+        "local n, seen = 0, {}\nrepeat\nn = n + 1\nlocal z = n * 2\nif n % 3 == 1 then continue end\nseen[#seen + 1] = z\nuntil z > 10\n"
+        "print(table.concat(seen, \",\"))\n";
+    const int debug = GENERATE(1, 2);
+    const auto code = Output(source, 1, debug);
+    INFO(code);
+    CHECK(CountOf(code, "continue") == 0);
+    CheckSameTrace(source, code, 1, debug);
+}
+
+TEST_CASE("Skip points in an arm closing a loop body follow the same rule", "[Decompiler][Loops][Behaviour]") {
+    fuzz::EnableLuauFlags();
+    const auto [test, continues] = GENERATE(table<std::string, bool>({{"b == 1", false}, {"a < b", true}}));
+    const int debug = GENERATE(1, 2);
+    const std::string source =
+        "local acc = {}\nfor i = 1, 12 do\nlocal a, b, x = i % 3, i % 2, i % 4 == 0\nif a == 0 then\nacc[#acc + 1] = -1\nif " + test +
+        " then continue end\nacc[#acc + 1] = -2\nelse\nif x then continue end\nacc[#acc + 1] = -3\nend\nend\nprint(table.concat(acc, \",\"))\n";
+    const auto code = Output(source, 1, debug);
+    INFO(source << "\n" << code);
+    CHECK((CountOf(code, "continue") > 0) == continues);
+    CheckSameTrace(source, code, 1, debug);
+}
+
+TEST_CASE("A negated test with order comparisons is spelled as one negated group in ifs, while and until", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string source =
+        "local function run(x, y, a, b, ok, f)\nlocal n = 0\nif not (x and y and a >= 0 and a <= 100) then f(1) end\n"
+        "if not (x and a < b) then f(2) end\nwhile not (ok and n > 3) do n += 1 end\n"
+        "repeat n += 1 until not (y and n < b)\nlocal v = not (x and a > b)\nf(v, n)\nend\n"
+        "run(true, true, 5, 3, true, print)\nrun(false, true, -1, 7, true, print)\nrun(true, false, 200, 2, true, print)\n";
+    const int debug = GENERATE(1, 2);
+    const auto code = Output(source, 1, debug);
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"(if not \(\w+ and \w+ and \w+ >= 0 and \w+ <= 100\) then\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(if not \(\w+ and \w+ < \w+\) then\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(while not \(\w+ and \w+ > 3\) do\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(until not \(\w+ and \w+ < \w+\)\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(= not \(\w+ and \w+ < \w+\)\n)")));
+    CheckSameTrace(source, code, 1, debug);
+}
+
+TEST_CASE("Negated comparisons beside other terms of a test or a value keep their spelling", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string source =
+        "local function run(v, r, len, e, m, a, b, f)\nif type(v) ~= \"number\" or not (v >= 0 and v <= 1) then f(1) end\n"
+        "if type(r) ~= \"number\" or not (r > 0) then f(2) end\nif len < 1 or len > 40 or not (e >= 0 and e <= m) then f(3) end\n"
+        "if not a or not b then f(4) end\nlocal w = not (a and b < len)\nf(w)\nend\n"
+        "run(0.5, 2, 3, 1, 2, true, 1, print)\nrun(\"x\", -1, 50, 1, 2, false, 5, print)\nrun(1, \"y\", 0, -3, 4, nil, 2, print)\n";
+    const int debug = GENERATE(1, 2);
+    const auto code = Output(source, 1, debug);
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"(if type\(\w+\) ~= "number" or not \(\w+ >= 0 and \w+ <= 1\) then\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(if type\(\w+\) ~= "number" or not \(\w+ > 0\) then\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(if \w+ < 1 or \w+ > 40 or not \(\w+ >= 0 and \w+ <= \w+\) then\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(if not \w+ or not \w+ then\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(= not \(\w+ and \w+ < \w+\)\n)")));
+    CheckSameTrace(source, code, 1, debug);
 }

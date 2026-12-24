@@ -5682,7 +5682,7 @@ return V
     CHECK(output.find("__add = function") == std::string::npos);
 }
 
-TEST_CASE("A run of skip guards before a loop's last statement stays guards", "[Decompiler][CheckPending][Loops]") {
+TEST_CASE("A run of free skip guards before a loop's last statement wraps the rest", "[Decompiler][CheckPending][Loops]") {
     const auto source = R"LUA(local function process(items)
     local count = 0
     for index = 1, #items do
@@ -5703,7 +5703,8 @@ print(process({ { skip = true }, {}, {} }))
     CheckTraceWith(source, 1, 1, flags);
     const auto output = DecompileWith(source, 1, 1, flags);
     INFO(output);
-    CHECK(output.find("continue") != std::string::npos);
+    CHECK(output.find("continue") == std::string::npos);
+    CHECK(output.find("if value2 ~= nil and not value2.skip then") != std::string::npos);
 }
 
 TEST_CASE("An inlined iterator factory a for loop reads three values from is its call", "[Decompiler][CheckPending][Inline]") {

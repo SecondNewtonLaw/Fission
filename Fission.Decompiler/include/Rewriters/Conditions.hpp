@@ -116,6 +116,40 @@ inline std::shared_ptr<Expression> NegatedGroup(const std::shared_ptr<Expression
     return Chain(conjunction ? "or" : "and", terms);
 }
 
+inline bool IsNotEqual(const std::shared_ptr<Expression> &term) {
+    const auto *binary = NodeAs<BinaryExpressionNode>(term);
+    return binary && binary->op == "~=";
+}
+
+inline bool IsOrderNegation(const std::shared_ptr<Expression> &term) {
+    const auto *compare = NodeAs<BinaryExpressionNode>(NotOperand(term));
+    return compare && IsOrder(compare->op);
+}
+
+// Or-terms with the `not` terms around the first `not (a < b)` as one `not (t1 and t2 ..)`; null if that is one term.
+inline std::shared_ptr<Expression> SpelledOrderGroup(const std::vector<std::shared_ptr<Expression>> &terms) {
+    size_t first = 0;
+    while (first < terms.size() && !IsOrderNegation(terms[first]))
+        ++first;
+    if (first == terms.size())
+        return nullptr;
+    size_t begin = first;
+    while (begin > 0 && NotOperand(terms[begin - 1]))
+        --begin;
+    size_t end = first + 1;
+    while (end < terms.size() && (NotOperand(terms[end]) || IsNotEqual(terms[end])))
+        ++end;
+    if (end - begin < 2)
+        return nullptr;
+    std::vector<std::shared_ptr<Expression>> group;
+    for (size_t i = begin; i < end; ++i)
+        group.push_back(NegatedTerm(terms[i]));
+    std::vector<std::shared_ptr<Expression>> spelled(terms.begin(), terms.begin() + static_cast<std::ptrdiff_t>(begin));
+    spelled.push_back(MakeShared<UnaryExpressionNode>("not ", Chain("and", group)));
+    spelled.insert(spelled.end(), terms.begin() + static_cast<std::ptrdiff_t>(end), terms.end());
+    return Chain("or", spelled);
+}
+
 // Spells `not (and/or group)` in a test, and the same within its and/or terms, as the negated terms.
 inline std::shared_ptr<Expression> SpelledTest(const std::shared_ptr<Expression> &test) {
     if (const auto operand = NotOperand(test); operand && (AsLogical(operand, "and") || AsLogical(operand, "or")) && !HoldsOrder(operand))
@@ -123,6 +157,22 @@ inline std::shared_ptr<Expression> SpelledTest(const std::shared_ptr<Expression>
     const auto *binary = NodeAs<BinaryExpressionNode>(test);
     if (!binary || (binary->op != "and" && binary->op != "or"))
         return test;
+    if (binary->op == "or") {
+        std::vector<std::shared_ptr<Expression>> terms;
+        Terms(test, "or", terms);
+        std::vector<std::shared_ptr<Expression>> spelled;
+        bool changed = false;
+        for (const auto &term : terms) {
+            const auto once = SpelledTest(term);
+            changed = changed || once != term;
+            Terms(once, "or", spelled);
+        }
+        if (auto grouped = SpelledOrderGroup(spelled))
+            return grouped;
+        if (!changed)
+            return test;
+        return Chain("or", spelled);
+    }
     const auto left = SpelledTest(binary->left);
     const auto right = SpelledTest(binary->right);
     if (left == binary->left && right == binary->right)

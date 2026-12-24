@@ -111,7 +111,6 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
                 branch->thenBranch = branch->elseBranch;
                 branch->elseBranch = nullptr;
             }
-        NestNegatedCompareGuards(stmts, tail);
         if (const auto branch = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back())) {
             if (branch->thenBranch)
                 NestTailNegatedCompareGuards(branch->thenBranch->body, nullptr);
@@ -121,28 +120,7 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
     }
 
     void RewriteLoopStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
-        NestNegatedCompareGuards(stmts, m_tailScopeExpr);
-        // a lone `if c then continue end` ahead of the body's last statement: sources write `if not c then <statement> end` far more
-        // often, while a run of such guards (or one folded from them with `or`) stays one
-        const auto skipGuard = [](const std::shared_ptr<Statement> &statement) {
-            const auto guard = NodeCast<IfStatementNode>(statement);
-            return guard && !guard->elseBranch && guard->thenBranch && !guard->thenBranch->body.empty() &&
-                   NodeCast<ContinueStatementNode>(guard->thenBranch->body.back());
-        };
-        if (stmts.size() >= 2 && (stmts.size() < 3 || !skipGuard(stmts[stmts.size() - 3])))
-            if (const auto guard = NodeCast<IfStatementNode>(stmts[stmts.size() - 2]);
-                guard && skipGuard(guard) && guard->thenBranch->body.size() == 1 &&
-                !(NodeCast<BinaryExpressionNode>(guard->condition) && NodeCast<BinaryExpressionNode>(guard->condition)->op == "or") &&
-                (NodeCast<AssignmentStatementNode>(stmts.back()) || NodeCast<ExpressionStatementNode>(stmts.back()) ||
-                 NodeCast<CompoundBinaryExpressionNode>(stmts.back()) || NodeCast<ReturnStatementNode>(stmts.back())) &&
-                !DeclaresTailRead(std::span(stmts).last(1), m_tailScopeExpr)) {
-                guard->condition = Fission::Conditions::Inverted(guard->condition);
-                guard->thenBranch->body.front() = stmts.back();
-                stmts.pop_back();
-            }
-        WrapLeavingEnd(stmts, m_tailScopeExpr);
-        if (const auto tail = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back()))
-            NestContinueGuards(tail);
+        WrapSkipGuards(stmts, m_tailScopeExpr);
         HoistCopiedLoopTail(stmts);
         ElseContinuedArms(stmts, m_tailScopeExpr);
         if (!m_loopRepeat)
@@ -273,62 +251,85 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
         return !read;
     }
 
-    static const BinaryExpressionNode *Joins(const std::shared_ptr<Expression> &condition) {
-        if (const auto *negation = NodeAs<UnaryExpressionNode>(condition); negation && negation->op == "not ")
-            return Joins(negation->operand);
-        const auto *joined = NodeAs<BinaryExpressionNode>(condition);
-        return joined && (joined->op == "and" || joined->op == "or") ? joined : nullptr;
+    enum class SkipKind { Continue, Wrap, Free };
+
+    // `if c then continue end` with nothing else in its arm
+    static const IfStatementNode *SkipGuard(const std::shared_ptr<Statement> &statement) {
+        const auto *guard = NodeAs<IfStatementNode>(statement);
+        return guard && !guard->elseBranch && guard->thenBranch && guard->thenBranch->body.size() == 1 &&
+                       NodeCast<ContinueStatementNode>(guard->thenBranch->body.front())
+                   ? guard
+                   : nullptr;
     }
 
-    // how many terms of the condition, or of its opposite, take a `not`
-    static size_t Denials(const std::shared_ptr<Expression> &condition, bool opposite) {
-        if (const auto *negation = NodeAs<UnaryExpressionNode>(condition); negation && negation->op == "not ")
-            return Denials(negation->operand, !opposite);
+    // An order test written plainly prints as continue; `not (a < b)` prints as a wrap. Both in one condition reads as continue.
+    static void ProvenShape(const std::shared_ptr<Expression> &condition, bool &continues, bool &wraps) {
         const auto *binary = NodeAs<BinaryExpressionNode>(condition);
-        if (binary && (binary->op == "and" || binary->op == "or"))
-            return Denials(binary->left, opposite) + Denials(binary->right, opposite);
-        return opposite && !(binary && (binary->op == "==" || binary->op == "~="));
-    }
-
-    // `if c then continue end; A; break` closing a loop body is `if not c then A; break end`
-    static void WrapLeavingEnd(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tail) {
-        if (stmts.empty() || (!NodeCast<BreakStatementNode>(stmts.back()) && !NodeCast<ReturnStatementNode>(stmts.back())))
-            return;
-        for (size_t i = stmts.size() - 1; i-- > 0;) {
-            const auto guard = NodeCast<IfStatementNode>(stmts[i]);
-            if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 ||
-                !NodeCast<ContinueStatementNode>(guard->thenBranch->body.front()))
-                continue;
-            // terms that only read well as the guard's
-            if ((Joins(guard->condition) && Denials(guard->condition, true) > Denials(guard->condition, false)) ||
-                DeclaresTailRead(std::span(stmts).subspan(i + 1), tail))
-                return;
-            guard->condition = Fission::Conditions::Inverted(guard->condition);
-            guard->thenBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
-            stmts.resize(i + 1);
-            return;
+        if (binary && (binary->op == "and" || binary->op == "or")) {
+            ProvenShape(binary->left, continues, wraps);
+            ProvenShape(binary->right, continues, wraps);
+        } else if (binary && Fission::Conditions::IsOrder(binary->op)) {
+            continues = true;
+        } else if (const auto *negation = NodeAs<UnaryExpressionNode>(condition); negation && negation->op == "not ") {
+            const auto *compare = NodeAs<BinaryExpressionNode>(negation->operand);
+            wraps = wraps || (compare && Fission::Conditions::IsOrder(compare->op));
         }
     }
 
-    // Luau threads an arm's closing `if c then A end` straight to the loop latch, the same jump as a
-    // `continue` guard; inside an arm that ends the iteration the plain if is the source shape.
-    static void NestContinueGuards(const std::shared_ptr<IfStatementNode> &branch) {
-        for (const auto &arm : {branch->thenBranch, branch->elseBranch}) {
-            if (!arm)
+    static SkipKind KindOf(const std::shared_ptr<Expression> &condition) {
+        bool continues = false, wraps = false;
+        ProvenShape(condition, continues, wraps);
+        return continues ? SkipKind::Continue : wraps ? SkipKind::Wrap : SkipKind::Free;
+    }
+
+    // the guard at `at` takes everything after it as its arm; the list ends there
+    static void WrapRest(std::vector<std::shared_ptr<Statement>> &stmts, size_t at) {
+        auto *guard = NodeAs<IfStatementNode>(stmts[at]);
+        guard->condition = Fission::Conditions::SpelledTest(Fission::Conditions::Inverted(guard->condition));
+        guard->thenBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(at + 1), stmts.end());
+        stmts.resize(at + 1);
+    }
+
+    // Skip points in a list that falls to the loop latch, from the last run to the first. A run is contiguous skip points,
+    // ending in the closing if of the list when that is already a wrap; its length decides how many free ones wrap.
+    static void WrapSkipGuards(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tail) {
+        if (const auto last = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back()))
+            for (const auto &arm : {last->thenBranch, last->elseBranch})
+                if (arm)
+                    WrapSkipGuards(arm->body, nullptr);
+        const auto closing = [&](size_t at) {
+            const auto *guard = NodeAs<IfStatementNode>(stmts[at]);
+            return at + 1 == stmts.size() && !SkipGuard(stmts[at]) && guard && !guard->elseBranch && guard->thenBranch && !guard->thenBranch->body.empty();
+        };
+        std::vector<std::pair<size_t, size_t>> runs;
+        for (size_t at = 0; at < stmts.size(); ++at) {
+            if (!SkipGuard(stmts[at]) && !closing(at))
                 continue;
-            auto &body = arm->body;
-            for (size_t i = 0; i + 1 < body.size(); ++i) {
-                const auto guard = NodeCast<IfStatementNode>(body[i]);
-                if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 ||
-                    !NodeCast<ContinueStatementNode>(guard->thenBranch->body.front()))
+            size_t end = at;
+            while (end + 1 < stmts.size() && (SkipGuard(stmts[end + 1]) || closing(end + 1)))
+                ++end;
+            runs.emplace_back(at, end);
+            at = end;
+        }
+        for (size_t run = runs.size(); run-- > 0;) {
+            const auto [first, finish] = runs[run];
+            const size_t count = finish - first + 1;
+            bool blocked = false;
+            for (size_t at = finish + 1; at-- > first;) {
+                if (closing(at))
                     continue;
-                guard->condition = Fission::Conditions::Inverted(guard->condition);
-                guard->thenBranch->body.assign(body.begin() + static_cast<std::ptrdiff_t>(i + 1), body.end());
-                body.resize(i + 1);
-                break;
+                if (at + 1 == stmts.size()) {
+                    blocked = true;
+                    continue;
+                }
+                const auto kind = KindOf(SkipGuard(stmts[at])->condition);
+                if (kind == SkipKind::Continue) {
+                    blocked = true;
+                    continue;
+                }
+                if ((kind == SkipKind::Wrap || (!blocked && (count <= 3 || at == finish))) && !DeclaresTailRead(std::span(stmts).subspan(at + 1), tail))
+                    WrapRest(stmts, at);
             }
-            if (const auto last = body.empty() ? nullptr : NodeCast<IfStatementNode>(body.back()))
-                NestContinueGuards(last);
         }
     }
 
@@ -463,27 +464,6 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
             return true;
         const auto branch = NodeCast<IfStatementNode>(body.back());
         return branch && branch->thenBranch && branch->elseBranch && AlwaysExits(branch->thenBranch->body) && AlwaysExits(branch->elseBranch->body);
-    }
-
-    static void NestNegatedCompareGuards(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tail) {
-        for (auto *body = &stmts; body;) {
-            auto *next = static_cast<std::vector<std::shared_ptr<Statement>> *>(nullptr);
-            for (size_t i = 0; i + 1 < body->size(); ++i) {
-                const auto guard = NodeCast<IfStatementNode>((*body)[i]);
-                if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 ||
-                    !NodeCast<ContinueStatementNode>(guard->thenBranch->body.front()))
-                    continue;
-                const auto compare = NegatedCompare(guard->condition);
-                if (!compare || DeclaresTailRead(std::span(*body).subspan(i + 1), body == &stmts ? tail : nullptr))
-                    continue;
-                guard->condition = compare;
-                guard->thenBranch->body.assign(body->begin() + static_cast<std::ptrdiff_t>(i + 1), body->end());
-                body->resize(i + 1);
-                next = &guard->thenBranch->body;
-                break;
-            }
-            body = next;
-        }
     }
 
     // `if c then return a else return b end` closing a function reads as a guard: `if c then return a end; return b`
