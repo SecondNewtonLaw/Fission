@@ -7767,7 +7767,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 statements.push_back(declaration);
             } else {
                 auto assignment = Fission::MakeShared<AssignmentStatementNode>(target, val);
-                assignment->bFromCallTemp = NodeCast<CallExpressionNode>(val) || NodeCast<NameCallExpressionNode>(val);
+                assignment->bFromCallTemp = (NodeCast<CallExpressionNode>(val) || NodeCast<NameCallExpressionNode>(val)) &&
+                                            inst.operands[1].value.reg == inst.operands[0].value.reg + 1;
                 statements.push_back(assignment);
             }
             break;

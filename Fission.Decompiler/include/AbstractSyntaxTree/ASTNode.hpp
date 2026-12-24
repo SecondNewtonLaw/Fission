@@ -240,7 +240,7 @@ class AssignmentStatementNode : public Statement {
   public:
     std::shared_ptr<Expression> left;
     std::shared_ptr<Expression> right;
-    // a MOVE from a call's temporary: `v = f()` into a live local, never one arm of `v = X or f()`
+    // a MOVE from a call made right above `v`: `v = f()` into the local declared last, which `local v = X or f()` would call in place
     bool bFromCallTemp = false;
     // one element of a list the compiler stored with SETLIST, written out because its constructor could not be folded
     bool bListItem = false;

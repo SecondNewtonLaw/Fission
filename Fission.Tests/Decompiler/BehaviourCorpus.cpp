@@ -1274,3 +1274,18 @@ TEST_CASE("A call taking a function stands ahead of the if that tests it", "[Dec
     CHECK(std::regex_search(code, std::regex(R"(until \w+\(function\(\))")));
     CHECK(std::regex_search(code, std::regex(R"(if \w+\(5\) then\n)")));
 }
+
+TEST_CASE("A call kept in a freed local's register stays in its choice", "[Decompiler][Lifting]") {
+    const std::string code = Output(
+        "return function(a, f, use)\nlocal d = f(0)\nlocal e = f(1)\nuse(d, d, e)\nlocal x = f(\"x\", a) or f(\"y\", a)\nuse(x, x)\nuse(e)\n"
+        "local y = a and a:Find(\"z\")\nuse(y, y)\nlocal z = f(9)\nif not z then z = f(8) end\nuse(z, z)\n"
+        "local w = a\nif w then w = f(w) end\nuse(w, w)\nend\n",
+        1, 1
+    );
+    INFO(code);
+    CHECK(std::regex_search(code, std::regex(R"(= \w+\("x", \w+\) or \w+\("y", \w+\)\n)")));
+    CHECK(std::regex_search(code, std::regex(R"(= (\w+) and \1:Find\("z"\)\n)")));
+    // the program's own guarded stores
+    CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+\(9\)\n\s*if not \1 then\n\s*\1 = \w+\(8\)\n)")));
+    CHECK(std::regex_search(code, std::regex(R"((\w+) = \w+\n\s*if \1 then\n\s*\1 = \w+\(\1\)\n)")));
+}
