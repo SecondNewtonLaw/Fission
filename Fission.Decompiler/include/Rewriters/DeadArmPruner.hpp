@@ -1046,8 +1046,9 @@ class DeadArmPruner : Fission::LiteralValues {
         return table;
     }
 
-    // `#` of a constructor whose positive integer keys holding values are exactly 1..n: n is then its only border
-    std::optional<double> Border(const TableLiteralNode &table) const {
+    // `#` of a constructor whose positive integer keys holding values are exactly 1..n: n is then its only border. One
+    // `written` in the expression itself goes with it, so building it has to run nothing
+    std::optional<double> Border(const TableLiteralNode &table, const bool written) const {
         boost::unordered_flat_set<double> seen, held;
         double position = 0;
         for (const auto &entry : table.expressions) {
@@ -1059,8 +1060,11 @@ class DeadArmPruner : Fission::LiteralValues {
             const bool keyed = pair && pair->op == "=";
             if (keyed && !m_deep)
                 return std::nullopt;
-            if (keyed && entry->nodeKind == ASTNodeKind::BinaryExpression && NodeCast<IdentifierExpressionNode>(pair->left))
+            if (keyed && entry->nodeKind == ASTNodeKind::BinaryExpression && NodeCast<IdentifierExpressionNode>(pair->left)) {
+                if (written && !Inert(pair->right))
+                    return std::nullopt;
                 continue;
+            }
             const auto member = keyed ? NodeCast<MemberExpressionNode>(pair->left) : nullptr;
             const auto key = keyed ? Evaluate(member && !member->table ? member->key : pair->left) : std::optional<Constant>{Constant{++position}};
             const auto value = Evaluate(keyed ? pair->right : entry);
@@ -1664,6 +1668,7 @@ class DeadArmPruner : Fission::LiteralValues {
         if (const auto unary = NodeCast<UnaryExpressionNode>(expression)) {
             // a constructor of constant, non-nil, positional entries has no border but its count
             std::shared_ptr<TableLiteralNode> table = unary->op == "#" ? AsLiteral<TableLiteralNode>(unary->operand) : nullptr;
+            const bool written = table != nullptr;
             const auto *straight = m_straight;
             if (const auto *name = unary->op == "#" && !table && !m_inValue && m_deep ? NameOf(unary->operand) : nullptr) {
                 // a sealed local's entries were evaluated where the table was built
@@ -1675,7 +1680,7 @@ class DeadArmPruner : Fission::LiteralValues {
                 const auto *outer = std::exchange(m_straight, straight);
                 auto *env = straight ? m_env : nullptr;
                 std::swap(env, m_env);
-                const auto border = Border(*table);
+                const auto border = Border(*table, written);
                 m_straight = outer;
                 m_env = env;
                 return border ? std::optional{Constant{*border}} : std::nullopt;
@@ -3135,6 +3140,17 @@ class DeadArmPruner : Fission::LiteralValues {
         m_inValue = outer;
     }
 
+    // simplifies values of the statement behind `kept`
+    template <typename Values> void SimplifyBehind(const std::vector<std::shared_ptr<Statement>> &kept, Values &&values) {
+        const Statements prefix{kept};
+        const auto *straight = std::exchange(m_straight, m_deep ? &prefix : nullptr);
+        const auto *block = m_block;
+        Decides(m_deep ? &kept : nullptr);
+        values();
+        Decides(block);
+        m_straight = straight;
+    }
+
     void Simplify(std::shared_ptr<Expression> &slot) {
         if (!slot)
             return;
@@ -3699,12 +3715,7 @@ class DeadArmPruner : Fission::LiteralValues {
             }
             case ASTNodeKind::VariableDeclaration: {
                 const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(subject);
-                {
-                    const Statements prefix{kept};
-                    const auto *outerStraight = std::exchange(m_straight, m_deep ? &prefix : nullptr);
-                    SimplifyValue(declaration->value);
-                    m_straight = outerStraight;
-                }
+                SimplifyBehind(kept, [&] { SimplifyValue(declaration->value); });
                 std::optional<Constant> value;
                 const auto facts = LocalFacts(declaration->bConst);
                 const bool fixed = declaration->value && facts.unwritten;
@@ -3742,15 +3753,12 @@ class DeadArmPruner : Fission::LiteralValues {
                 const auto expression = std::static_pointer_cast<Expression>(subject);
                 const bool plain = subject->nodeKind == ASTNodeKind::CallExpression;
                 const auto &rets = plain ? std::static_pointer_cast<CallExpressionNode>(expression)->rets : std::static_pointer_cast<NameCallExpressionNode>(expression)->rets;
-                {
-                    const Statements prefix{kept};
-                    const auto *outerStraight = std::exchange(m_straight, m_deep ? &prefix : nullptr);
+                SimplifyBehind(kept, [&] {
                     ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
                         if (!std::ranges::contains(rets, child))
                             SimplifyValue(const_cast<std::shared_ptr<Expression> &>(child));
                     });
-                    m_straight = outerStraight;
-                }
+                });
                 if (const auto inlined = rets.size() == 1 ? Outlined(expression, true) : nullptr) {
                     const auto call = std::static_pointer_cast<CallExpressionNode>(expression);
                     if (call->bIsLocalDeclaration) {
@@ -3779,12 +3787,9 @@ class DeadArmPruner : Fission::LiteralValues {
                     if (followed || cls->bLocal || cls->bExported)
                         Declare(cls->className, std::move(binding));
                 }
-                {
-                    const Statements prefix{kept};
-                    const auto *outerStraight = std::exchange(m_straight, m_deep ? &prefix : nullptr);
+                SimplifyBehind(kept, [&] {
                     ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &slot) { SimplifyValue(const_cast<std::shared_ptr<Expression> &>(slot)); });
-                    m_straight = outerStraight;
-                }
+                });
                 ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &nested) {
                     m_scopes.emplace_back();
                     WalkBlock(nested);

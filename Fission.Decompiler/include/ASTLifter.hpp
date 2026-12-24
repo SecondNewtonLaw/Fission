@@ -752,6 +752,8 @@ struct ASTLifterFunctionState {
         bool loopWrapper = false;
         // the exit and the innermost of the loops open around it, which its own `break` and `continue` mean
         uint32_t exit = ~0u, loop = ~0u;
+        // where the walk ended
+        uint32_t stop = ~0u;
     };
     std::unordered_map<uint32_t, std::shared_ptr<BlockLift>> m_blockLifts;
     // visited blocks a walk meets as a tail it must repeat, with the loop exit that tail runs to
@@ -1085,6 +1087,7 @@ class ASTLifter : private ASTLifterFunctionState {
     // whether a write of `current` at `here` assigns an existing variable: a predeclared register, a value a read merge joins,
     // or an older named value of the register defined in a block dominating `here`
     bool ReadPastItsLoop(const SSARef &value, int32_t here);
+    bool WritesLoopVariableCell(const SSARef &value, int32_t here) const;
     bool OlderLocalEncloses(const SSARef &current, int32_t here);
     void EnsureDominatorIntervals();
     bool BlockDominates(int32_t dominator, int32_t block);

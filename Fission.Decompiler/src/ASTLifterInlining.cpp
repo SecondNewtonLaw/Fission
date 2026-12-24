@@ -912,6 +912,32 @@ bool ASTLifter::HoldsLoopVariablePastInnerLoop(int32_t reg, int32_t here) {
     });
 }
 
+// whether a closure shares the value by reference with the variable of a `for` around it: no loop in between closes the cell
+bool ASTLifter::WritesLoopVariableCell(const SSARef &value, int32_t here) const {
+    if (here < 0 || !m_referenceCapturedValues.contains(value))
+        return false;
+    auto around = m_loopsOfBlock[here];
+    std::ranges::sort(around, {}, [&](const uint32_t loop) { return m_loops[loop].members.size(); });
+    for (const uint32_t loop : around) {
+        const auto latch = m_loops[loop].latch;
+        const auto *tail = latch < m_currentFunction->basicBlocks.size() ? m_currentFunction->basicBlocks[latch].lpTail : nullptr;
+        if (tail && !tail->operands.empty()) {
+            const int32_t base = tail->operands[0].value.reg;
+            if (tail->operation == LiftedOperation::FORNLOOP && value.regIndex == base + 2)
+                return true;
+            if (tail->operation == LiftedOperation::FORGLOOP && tail->operands.size() > 2 && value.regIndex >= base + 3 &&
+                value.regIndex < base + 3 + static_cast<int32_t>(tail->operands[2].value.imm.n & 0xff))
+                return true;
+        }
+        const int32_t first = std::get<0>(LoopSpanOf(loop)), last = PassEndOf(loop);
+        if (std::ranges::any_of(m_currentFunction->lpLiftedFunction->upvalueCloses, [&](const auto &close) {
+                return close.first >= first && close.first <= last && close.second <= value.regIndex;
+            }))
+            return false;
+    }
+    return false;
+}
+
 // whether a value written inside a loop is read once the loop is over: its local is declared ahead of the loop
 bool ASTLifter::ReadPastItsLoop(const SSARef &value, int32_t here) {
     const auto readers = m_currentFunction->users.find(value);
@@ -931,7 +957,7 @@ bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
     // a parameter's register holds that parameter for the whole function
     if (m_hoistedRegisters.contains(current.regIndex) || current.regIndex < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams)
         return true;
-    if (HoldsLoopVariablePastInnerLoop(current.regIndex, here))
+    if (HoldsLoopVariablePastInnerLoop(current.regIndex, here) || WritesLoopVariableCell(current, here))
         return true;
     if (!IsTemporary(current) && ReadPastItsLoop(current, here))
         return true;
@@ -2092,9 +2118,12 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
                 }
 
     IndexRegisterWitnesses();
-    // a write over an unread nil load fills the bare `local` that load declared
-    if (m_nilDeclared.test(ownDef.regIndex) && inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI && ownDef.version > 1 && !knownInlined(inst) &&
-        SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
+    // a write over an unread nil load fills the bare `local` that load declared; a local never takes an open list of values
+    const bool openList = (inst->operation == LiftedOperation::GETVARARGS && inst->operands.size() > 1 && inst->operands[1].value.imm.n == 0) ||
+                          ((inst->operation == LiftedOperation::CALL || inst->operation == LiftedOperation::CALLFB) && inst->operands.size() > 2 &&
+                           inst->operands[2].value.imm.n == 0);
+    if (!openList && m_nilDeclared.test(ownDef.regIndex) && inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI &&
+        ownDef.version > 1 && !knownInlined(inst) && SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
         if (const auto *previous = ReachingDefinition(ownDef, BlockOf(inst))) {
             bool fills = UnreadNilDeclaration(previous);
             if (!fills && previous->operation == LiftedOperation::PHI &&
