@@ -671,7 +671,7 @@ namespace {
         bool returnsNumber = true;
 
         struct Loop {
-            bool breaks = false, canContinue = true;
+            bool breaks = false, canContinue = true, continues = false;
         };
 
         std::string text(int value) { return std::to_string(value); }
@@ -756,6 +756,7 @@ namespace {
                 loop->breaks = true;
                 line("break");
             } else if (loop && loop->canContinue && b.chance(30)) {
+                loop->continues = true;
                 line("continue");
             } else {
                 line("return " + result());
@@ -845,7 +846,8 @@ namespace {
                 const bool endless = b.chance(30);
                 spend(loop, !endless);
                 block(depth - 1, &loop, 3, false);
-                line(endless ? "until false" : "until fuel < 0 or " + test(1));
+                // a `continue` may not jump over a local the test reads
+                line(endless ? "until false" : loop.continues ? "until fuel < 0" : "until fuel < 0 or " + test(1));
                 return !endless || loop.breaks;
             }
             case 4: {

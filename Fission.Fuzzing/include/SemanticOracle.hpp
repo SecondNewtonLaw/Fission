@@ -208,7 +208,9 @@ namespace fuzz {
         // different line numbers for the same semantic error.
         inline std::string NormalizeError(const std::string &msg) {
             static const std::regex locRe(R"((\[string \"[^\"]*\"\]|\bchunk):\d+:?\s*)");
-            return NormalizeAddresses(std::regex_replace(msg, locRe, ""));
+            // the compiler may put the constant of a sum or product last, whichever way the source has it
+            static const std::regex sumRe(R"(arithmetic \((add|mul)\) on (?:nil and number|number and nil))");
+            return NormalizeAddresses(std::regex_replace(std::regex_replace(msg, locRe, ""), sumRe, "arithmetic ($1) on nil and number"));
         }
     } // namespace detail
 
