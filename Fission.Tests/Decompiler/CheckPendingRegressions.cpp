@@ -3874,9 +3874,9 @@ print(a)
     const int optimization = GENERATE(0, 1, 2);
     const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
     INFO(output);
-    CHECK(std::regex_search(output, std::regex(R"(\nelseif \w+ < 3 and \(\w+ < \w+ or \w+ == 0\) then\nelseif )")));
-    CHECK(std::regex_search(output, std::regex(R"(elseif \w+ < \w+ or \w+ < \w+ and \w+ ~= \w+ then\n\s*print\(2\)\nelseif \w+ == \w+ then\nend)")));
-    CHECK(std::regex_search(output, std::regex(R"(\nif \w+ < 3 and \(\w+ < \w+ or \w+ == 0\) then\nend)")));
+    CHECK(std::regex_search(output, std::regex(R"(\nelseif \w+ < 3 and \(\w+ > \w+ or \w+ == 0\) then\nelseif )")));
+    CHECK(std::regex_search(output, std::regex(R"(elseif \w+ > \w+ or \w+ > \w+ and \w+ ~= \w+ then\n\s*print\(2\)\nelseif \w+ == \w+ then\nend)")));
+    CHECK(std::regex_search(output, std::regex(R"(\nif \w+ < 3 and \(\w+ > \w+ or \w+ == 0\) then\nend)")));
     CHECK_FALSE(lifting_semantics_test::Contains(output, "if not"));
     CheckTraceWith(source, optimization, 1);
 }

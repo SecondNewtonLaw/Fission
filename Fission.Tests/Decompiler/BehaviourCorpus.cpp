@@ -466,7 +466,7 @@ TEST_CASE("Loops left early and lists of chosen values read back as written", "[
         "        if type(k) ~= \"number\" or k < 1 then\n            ok = false\n            break\n        end\n    end\n"
         "    if ok then\n        return \"list\", n\n    end\n    return \"map\"\nend\nreturn kind\n",
         "return function(t, limit)\n    local fine = true\n    for i, v in t do\n        if v == nil then\n"
-        "            fine = false\n            break\n        end\n        if limit < v then\n            see(i)\n"
+        "            fine = false\n            break\n        end\n        if v > limit then\n            see(i)\n"
         "            fine = false\n            break\n        end\n    end\n    if fine then\n        see(t)\n    else\n"
         "        see(limit)\n    end\nend\n",
         "return function(t, key)\n    local at\n    local found = false\n    for i, v in t do\n        if v == key then\n"
@@ -1804,6 +1804,9 @@ TEST_CASE("With lines, branches come back the way they were written", "[Decompil
         "if x.a then\nreturn f(1)\nend\nif x.b then\nreturn f(2)\nend\nreturn f(3)\n", "if x.a then\nreturn f(1)\nelseif x.b then\nreturn f(2)\nend\nreturn f(3)\n",
         "if x.a then return f(1) end\nif x.b then return f(2) end\nreturn f(3)\n",
         "if x.a then\nif f(x.k) then\nreturn 1\nend\nreturn 2\nelseif x.b then\nreturn 3\nend\nif x.c then\nf(2)\nend\nreturn 4\n",
+        // an order test and its else, and the same negated over three lines
+        "for i, v in x.list do\nif i < x.k then\nf(v.k)\nelse\nbreak\nend\nend\nf(2)\n", "if x.k > 3 then\nf(1)\nelse\nreturn f(2)\nend\n",
+        "for i, v in x.list do\nif not (i < x.k) then\nbreak\nend\nf(v.k)\nf(i)\nend\nf(2)\n",
         // a guard in an arm that returns, choices in a loop, and a chain with code behind it
         "if x.a then\nlocal n = f(x.k)\nif not n then return f(2) end\nlocal m = f(3)\nreturn n, m\nend\nf(4)\nreturn nil\n",
         "if x.a then\nlocal n = f(x.k)\nif n == 9 then\nreturn f(2)\nend\nlocal m = f(3)\nreturn m, n\nend\nreturn f(4)\n",
@@ -1832,6 +1835,38 @@ TEST_CASE("With lines, branches come back the way they were written", "[Decompil
     CHECK(Skeleton(code) == Skeleton(source));
     for (const auto &[optimization, debug] : {std::pair{0, 0}, {0, 1}, {1, 0}, {1, 1}, {2, 1}})
         CheckSameTrace(source, Output(source, optimization, debug), optimization, debug);
+}
+
+TEST_CASE("A choice whose value is made in its arm is an if-expression", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const std::string choice = GENERATE(as<std::string>{}, "if x.a then { k = 1 } else nil", "if x.a then -n else n", "if x.a then function() return n end else nil",
+                                        "x.a and { k = 1 } or nil", "x.a and -n or n");
+    const auto [optimization, debug] = GENERATE(std::pair{0, 1}, std::pair{1, 0}, std::pair{1, 1}, std::pair{2, 1});
+    const std::string source = "local function run(x, f)\nlocal n = f(x.k) + 1\nf(" + choice + ")\nreturn " + choice +
+                               "\nend\nfor bits = 0, 3 do\nprint(type(run({ a = bits % 2 == 1, k = bits }, function(v) print(type(v)) return v end)))\nend\n";
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    const std::string body = code.substr(0, code.find("for "));
+    CHECK(CountOf(body, choice.starts_with("if") ? "if " : " and ") == 2);
+    CheckSameTrace(source, code, optimization, debug);
+}
+
+TEST_CASE("A script that negates one group as a whole does so with the others", "[Decompiler][Behaviour][Conditions]") {
+    fuzz::EnableLuauFlags();
+    const auto [first, groups] = GENERATE(table<std::string, int>({
+        {"if not (x.a and x.k > 1) then\nreturn 1\nend\n", 2},
+        // each term has its own spelling here
+        {"if not x.a or x.k <= 1 then\nreturn 1\nend\n", 0},
+        {"if not (x.k > 0 and x.k < 3) then\nreturn 1\nend\n", 1},
+    }));
+    const auto [optimization, debug] = GENERATE(std::pair{1, 0}, std::pair{1, 1}, std::pair{2, 1});
+    const std::string source = "local function run(x, f)\n" + first +
+                               "if not (x.b and x.c) then\nf(2)\nend\nif not x.b or x.k == 2 then\nf(3)\nend\nreturn 4\nend\n"
+                               "for bits = 0, 15 do\nprint(run({ a = bits % 2 == 1, b = bits // 2 % 2 == 1, c = bits // 4 % 2 == 1, k = bits % 5 }, print))\nend\n";
+    const auto code = Output(source, optimization, debug);
+    INFO(source << "\n" << code);
+    CHECK(CountOf(code, "not (") == static_cast<size_t>(groups));
+    CheckSameTrace(source, code, optimization, debug);
 }
 
 TEST_CASE("A value returned with a default is one expression", "[Decompiler][Behaviour][Conditions]") {

@@ -987,6 +987,7 @@ class BranchShaper : public ASTRewriter {
         m_link = around && around->elseBranch && &around->elseBranch->body == &stmts && stmts.size() == 1;
         for (size_t at = 0; at < stmts.size(); ++at) {
             SplitSkips(stmts, at);
+            PlainOrder(stmts, at);
             NestTests(stmts[at]);
             if (stmts.size() == at + 1)
                 LeaveElse(stmts);
@@ -1052,6 +1053,29 @@ class BranchShaper : public ASTRewriter {
             return;
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(at));
         stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(at), guards.begin(), guards.end());
+    }
+
+    // `if not (a < b) then break end; rest` as `if a < b then rest else break end`: an order test negated on its own is hardly ever written
+    void PlainOrder(Body &stmts, const size_t at) const {
+        const auto branch = NodeCast<IfStatementNode>(stmts[at]);
+        const auto order = branch ? Fission::Conditions::NotOperand(branch->condition) : nullptr;
+        const auto *compare = NodeAs<BinaryExpressionNode>(order);
+        if (!compare || !Fission::Conditions::IsOrder(compare->op) || branch->elseBranch || !branch->thenBranch || branch->thenBranch->body.size() != 1 ||
+            at + 1 == stmts.size() || LinesBehindTest(branch->condition) >= kGuardLines ||
+            IfChainSimplifier::DeclaresTailRead(std::span(stmts).subspan(at + 1), m_tailScopeExpr))
+            return;
+        const auto returned = NodeCast<ReturnStatementNode>(branch->thenBranch->body.front());
+        if (!NodeAs<BreakStatementNode>(branch->thenBranch->body.front()) && (!returned || returned->returnValues.empty()))
+            return;
+        const auto exit = branch->thenBranch;
+        branch->condition = order;
+        branch->thenBranch = Fission::MakeShared<BlockStatementNode>();
+        branch->thenBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(at + 1), stmts.end());
+        stmts.resize(at + 1);
+        if (IfChainSimplifier::AlwaysExits(branch->thenBranch->body))
+            stmts.push_back(exit->body.front());
+        else
+            branch->elseBranch = exit;
     }
 
     // `if a and b then ... end` as `if a then if b then ... end end`, where each test sits on the line above what it guards

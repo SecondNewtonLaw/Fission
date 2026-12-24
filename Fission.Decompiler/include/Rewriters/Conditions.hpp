@@ -186,6 +186,17 @@ inline std::shared_ptr<Expression> SpelledOrderGroup(const std::vector<std::shar
 inline std::shared_ptr<Expression> SpelledTest(const std::shared_ptr<Expression> &test) {
     if (const auto operand = NotOperand(test); operand && (AsLogical(operand, "and") || AsLogical(operand, "or")) && !HoldsOrder(operand))
         return NegatedGroup(operand);
+    // `not (a and not (b <= 0) and ..)` is `not a or b <= 0 or ..`
+    if (const auto operand = NotOperand(test); AsLogical(operand, "and")) {
+        std::vector<std::shared_ptr<Expression>> terms;
+        Terms(operand, "and", terms);
+        if (std::ranges::any_of(terms, IsOrderNegation)) {
+            for (auto &term : terms)
+                term = HoldsOrder(term) ? MakeShared<UnaryExpressionNode>("not ", term) : NegatedTerm(term);
+            const auto grouped = SpelledOrderGroup(terms);
+            return grouped ? grouped : Chain("or", terms);
+        }
+    }
     const auto *binary = NodeAs<BinaryExpressionNode>(test);
     if (!binary || (binary->op != "and" && binary->op != "or"))
         return test;

@@ -3879,6 +3879,11 @@ std::shared_ptr<Expression> ASTLifter::LiftTest(const LiftedInstruction *inst) {
             default:
                 break;
             }
+        // of two locals, the younger is what is measured
+        if (std::string_view(op) != mirrored && a.type == LiftedOperandType::Register && b.type == LiftedOperandType::Register && !reads(a) && !reads(b) &&
+            a.value.reg < b.value.reg && b.value.reg >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams &&
+            NodeCast<IdentifierExpressionNode>(left) && NodeCast<IdentifierExpressionNode>(right))
+            return Fission::MakeShared<BinaryExpressionNode>(mirrored, right, left);
         if (std::string_view(op) != mirrored && pureLiteral && !NodeCast<LiteralNode>(right))
             return Fission::MakeShared<BinaryExpressionNode>(mirrored, right, left);
         return Fission::MakeShared<BinaryExpressionNode>(op, left, right);

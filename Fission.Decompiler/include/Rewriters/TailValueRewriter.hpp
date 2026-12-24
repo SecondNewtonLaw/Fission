@@ -455,7 +455,8 @@ class TailValueRewriter : public ScopedRewriter {
             condition = std::move(operand);
             std::swap(yes, no);
         }
-        if (IsTruthy(yes))
+        // `c and yes or no` tests every `yes` but a constant
+        if (IsTruthy(yes) && FoldedConstant(yes) != ConstantKind::None)
             return MakeShared<BinaryExpressionNode>("or", MakeShared<BinaryExpressionNode>("and", condition, yes), no);
         // `not c and no or a or b`: another arm can go on to share that `b`
         if (Conditions::AsLogical(yes, "or") && IsTruthy(no)) {

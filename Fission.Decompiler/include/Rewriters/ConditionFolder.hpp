@@ -479,6 +479,16 @@ class ConditionFolder : public ASTRewriter {
 };
 
 class ConjunctionSpeller : public ASTRewriter {
+  public:
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) {
+        ASTRewriter::Run(statements);
+        // an author who negates one group as a whole does so with most
+        if (m_negatesGroups) {
+            m_fewest = 2;
+            ASTRewriter::Run(statements);
+        }
+    }
+
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         for (auto &stmt : stmts) {
@@ -513,16 +523,31 @@ class ConjunctionSpeller : public ASTRewriter {
 
   private:
     // `not a or not b or not c or not d` and longer is mostly written `not (a and b and c and d)`
-    static std::shared_ptr<Expression> AllOf(const std::shared_ptr<Expression> &test) {
-        constexpr size_t kFewest = 4;
+    size_t m_fewest = 4;
+    // whether a test negates a group with an order test in it, `not (a and b > 0)`, which nothing else spells
+    bool m_negatesGroups = false;
+
+    static bool AllOrder(const std::shared_ptr<Expression> &group) {
+        std::vector<std::shared_ptr<Expression>> terms;
+        Fission::Conditions::Terms(group, "and", terms);
+        return std::ranges::all_of(terms, [](const std::shared_ptr<Expression> &term) {
+            const auto *compare = NodeAs<BinaryExpressionNode>(term);
+            return compare && Fission::Conditions::IsOrder(compare->op);
+        });
+    }
+
+    std::shared_ptr<Expression> AllOf(const std::shared_ptr<Expression> &test) {
         std::vector<std::shared_ptr<Expression>> terms;
         Fission::Conditions::Terms(test, "or", terms);
+        for (const auto &term : terms)
+            if (const auto group = Fission::Conditions::AsLogical(Fission::Conditions::NotOperand(term), "and"))
+                m_negatesGroups = m_negatesGroups || (Fission::Conditions::HoldsOrder(group) && !AllOrder(group));
         for (auto &term : terms) {
             term = Fission::Conditions::NotOperand(term);
             if (!term || NodeAs<BinaryExpressionNode>(term))
                 return test;
         }
-        return terms.size() < kFewest ? test : Fission::MakeShared<UnaryExpressionNode>("not ", Fission::Conditions::Chain("and", terms));
+        return terms.size() < m_fewest ? test : Fission::MakeShared<UnaryExpressionNode>("not ", Fission::Conditions::Chain("and", terms));
     }
 
     // `truthy`, `falsy`: whether anything takes the value itself when it is that
