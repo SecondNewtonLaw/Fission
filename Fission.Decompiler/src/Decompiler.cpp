@@ -1710,6 +1710,9 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto inlineSources = BuildInlineSourceMap(*deserializedBytecode, decoder, liftedBytecode);
     AssignInlineOrigins(liftedBytecode, *inlineSources);
     MarkInlinedCallees(liftedBytecode, *inlineSources);
+    const bool recoverInline = (flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline;
+    if (recoverInline)
+        FoldTableFields(liftedBytecode, *inlineSources);
 
     const auto controlFlowAnalyzeStart = std::chrono::steady_clock::now();
     const auto basicBlockIdentificationStart = std::chrono::steady_clock::now();
@@ -1717,7 +1720,6 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto basicBlockIdentificationEnd = std::chrono::steady_clock::now();
 
     const auto optimizeGraphStart = std::chrono::steady_clock::now();
-    const bool recoverInline = (flags & DecompilerFlags::RecoverInline) == DecompilerFlags::RecoverInline;
     controlFlowAnalyzer.DeferInlineSelects(recoverInline);
     controlFlowAnalyzer.SetOptimizing(settings.deepDeadArms.value_or((flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR));
     if (!attempt.plain)
@@ -1753,9 +1755,10 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         controlFlowAnalyzer.IdentifyStructures(controlFlowAnalyzedFunction);
         ssaBuilder.Build(controlFlowAnalyzedFunction);
     }
+    const bool jumpsBack = recoverInline && RestoreTableReads(liftedBytecode);
     controlFlowAnalyzer.DeferInlineSelects(false);
     // selects and flag tests deferred for a recovery that never came fold now
-    if (controlFlowAnalyzer.TakeDeferredInlineSelect()) {
+    if (controlFlowAnalyzer.TakeDeferredInlineSelect() || jumpsBack) {
         controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
         controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
         controlFlowAnalyzer.PruneUnreachable(controlFlowAnalyzedFunction);

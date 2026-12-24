@@ -1916,6 +1916,28 @@ TEST_CASE("A call that ends an arm beside another comes back whole", "[Decompile
     CheckSameTrace(source, code, 2, debug);
 }
 
+TEST_CASE("A function that reads a constant table's fields is called again where it was inlined", "[Decompiler][Behaviour][InlineCalls]") {
+    fuzz::EnableLuauFlags();
+    const std::string body = GENERATE(
+        as<std::string>{}, "local v = A[x.y] or A.name\nprint(v)\nreturn v", "print(x.y)\nreturn x.y or A.name", "print(x.k)\nreturn (x.k or A.n) + 1",
+        "if x.y == A.name then\nprint(x.k)\nend\nreturn x.k", "if x.k > A.n then\nprint(x.k)\nend\nreturn x.name",
+        "print(x.k - A.n, A.n - x.k, x.k / A.n)\nreturn x.k", "print(x.name .. A.name .. x.name)\nreturn 5", "print(if x.y then A.n else 7)\nreturn x.y",
+        "for i = 1, A.n do\nprint(i, x.k)\nend\nreturn x.k",
+        "if x.y then\nreturn A.name\nend\nreturn x.k"
+    );
+    // a table something else is done with is no constant
+    const auto [use, holds] = GENERATE(table<std::string, bool>({{"", true}, {"A.n = 4\n", false}, {"print(#A.name, type(rawget(A, \"n\")))\n", false}}));
+    const int debug = GENERATE(1, 2);
+    const std::string source = "local A = { name = \"ok\", n = 6 }\n" + use + "local function f(x)\n" + body +
+                               "\nend\nlocal function g(k)\nk.r = f(k)\nend\nlocal function h(k, m)\nif m then\nf(k)\nelse\nf(m or k)\nend\nprint(k.r)\nend\n"
+                               "for i = 1, 8 do\nlocal k = { k = i, name = `n{i}`, y = if i % 3 == 0 then \"ok\" elseif i % 3 == 1 then \"n\" else nil }\ng(k)\nh(k, i > 3)\nend\n";
+    const auto code = Output(source, 2, debug);
+    INFO(source << "\n" << code);
+    if (holds)
+        CHECK(CountOf(code, "f(k)") + CountOf(code, "f(arg0)") >= 2);
+    CheckSameTrace(source, code, 2, debug);
+}
+
 TEST_CASE("The literals of a choice are no sign of junk", "[Decompiler][Behaviour][Conditions]") {
     fuzz::EnableLuauFlags();
     const std::string arms = GENERATE(as<std::string>{}, "1 or 2", "\"p\" or \"q\"", "1 or f(2)");

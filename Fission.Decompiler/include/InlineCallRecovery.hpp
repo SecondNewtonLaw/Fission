@@ -55,6 +55,11 @@ void AssignInlineOrigins(LiftedFunction &root, const InlineSourceMap &map);
 // Sets LiftedFunction::inlinedElsewhere on every function some inlineOrigin in the tree names.
 void MarkInlinedCallees(LiftedFunction &root, const InlineSourceMap &map);
 
+// Puts into inlined bodies the constants of tables only ever read, which the function itself was compiled with; `RestoreTableReads` puts the
+// reads left back, and is true where that brought jumps back, after which CFA and SSA must be rebuilt.
+void FoldTableFields(LiftedFunction &root, const InlineSourceMap &map);
+bool RestoreTableReads(LiftedFunction &root);
+
 // Rewrites each inlined body proven to do what its callee does into a call of the callee's closure. True when an instruction stream changed, after
 // which the tree's CFA and SSA must be rebuilt.
 bool RecoverInlinedCalls(AnalyzedFunction &root, const InlineSourceMap &map);

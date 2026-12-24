@@ -15,14 +15,16 @@
 #include <array>
 #include <bit>
 #include <bitset>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <cmath>
 #include <cstring>
 #include <format>
 #include <functional>
-#include <ranges>
 #include <limits>
+#include <list>
 #include <map>
+#include <ranges>
 #include <span>
 #include <unordered_map>
 
@@ -385,12 +387,11 @@ static void RejoinBodyExits(LiftedFunction &function) {
         last = first;
         if (function.inlineOrigin[first] < 0)
             continue;
+        const auto leaves = [&](int32_t at) { return code[at].operation == LiftedOperation::JUMP || code[at].operation == LiftedOperation::RETURN; };
         // the arms of one test can hold two bodies of one function; what skips the first ahead of it enters the second
-        while (last + 1 < size && function.inlineOrigin[last + 1] == function.inlineOrigin[first] &&
-               !(code[last].operation == LiftedOperation::JUMP && entry[last + 1] < first))
+        while (last + 1 < size && function.inlineOrigin[last + 1] == function.inlineOrigin[first] && !(leaves(last) && entry[last + 1] < first))
             ++last;
         int32_t leave = last;
-        const auto leaves = [&](int32_t at) { return code[at].operation == LiftedOperation::JUMP || code[at].operation == LiftedOperation::RETURN; };
         if (!leaves(leave))
             for (++leave; leave < size && code[leave].operation == LiftedOperation::NOP;)
                 ++leave;
@@ -436,6 +437,14 @@ void AssignInlineOrigins(LiftedFunction &function, const InlineSourceMap &map) {
     }
     SettleListOrigins(function);
     RejoinBodyExits(function);
+}
+
+// a constant loaded in place of a table's field, the table and the field's name kept behind it
+static bool StandsForField(const LiftedInstruction &instruction) { return instruction.operation == LiftedOperation::LOAD && instruction.operands.size() == 4; }
+
+// `x or K` in place of a test that jumps over the read of such a field; behind it the table, by register or upvalue, and the field's name
+static bool StandsForDefault(const LiftedInstruction &instruction) {
+    return (instruction.operation == LiftedOperation::ORK || instruction.operation == LiftedOperation::ANDK) && instruction.operands.size() == 5;
 }
 
 static LiftedOperation BaseOperation(LiftedOperation operation) {
@@ -519,7 +528,9 @@ static LiftedOperation InlineClass(LiftedOperation operation) {
 
 // operands the two forms share: DUPCLOSURE also carries its prototype's id, a test against a constant which way it goes
 static size_t AlignedOperands(const LiftedInstruction &instruction) {
-    return instruction.operation == LiftedOperation::DUPCLOSURE ? 2 : instruction.operation == LiftedOperation::JUMPXEQK ? 3 : instruction.operands.size();
+    return instruction.operation == LiftedOperation::DUPCLOSURE || StandsForField(instruction)   ? 2
+           : instruction.operation == LiftedOperation::JUMPXEQK || StandsForDefault(instruction) ? 3
+                                                                                                 : instruction.operands.size();
 }
 
 static std::optional<std::string> ConstantKey(const LuauConstant &constant) {
@@ -1833,6 +1844,275 @@ static InlineArgument ArgumentFor(const FoldValue &value, const std::vector<Luau
     for (const float lane : std::get<1>(value))
         key += std::format(".{}", std::bit_cast<uint32_t>(lane));
     return InlineArgument{std::move(key), operand, ConstantFor(value)};
+}
+
+// Tables built with constant fields, of which the program does nothing but read a field. The compiler folds such a read, but not in the bodies
+// it inlines.
+class ConstantTables {
+    struct Table {
+        boost::unordered_flat_map<std::string_view, const LuauConstant *> fields;
+        bool escapes = false;
+    };
+    using Held = std::vector<Table *>;
+
+    const InlineSourceMap &m_map;
+    std::list<Table> m_tables;
+    boost::unordered_flat_map<const LiftedInstruction *, Table *> m_made;
+    boost::unordered_flat_map<LiftedFunction *, Held> m_captured;
+
+    Table *TableOf(const LiftedFunction &function, const LiftedInstruction &instruction) {
+        const auto [at, added] = m_made.emplace(&instruction, nullptr);
+        if (!added)
+            return at->second;
+        const auto &constants = function.lpDeserialized->constants;
+        const auto &shape = std::get<LuauTable>(constants[instruction.operands[1].value.imm.k].constantData);
+        auto &table = m_tables.emplace_back();
+        for (size_t field = 0; field < shape.keys.size() && field < shape.valueConstantIndices.size(); ++field)
+            if (const int32_t value = shape.valueConstantIndices[field];
+                value >= 0 && static_cast<size_t>(value) < constants.size() && !shape.keys[field].empty())
+                table.fields[shape.keys[field]] = &constants[value];
+        return at->second = &table;
+    }
+
+    template <typename Visit> void Walk(LiftedFunction &function, const Held &upvalues, Visit &&read) {
+        std::array<Table *, 256> held{};
+        auto &code = function.instructions;
+        std::vector<std::pair<LiftedFunction *, Held>> children;
+        for (size_t pc = 0; pc < code.size(); ++pc) {
+            auto &instruction = code[pc];
+            const auto operation = instruction.operation;
+            const bool reads = operation == LiftedOperation::GETTABLEKS;
+            Table *made = nullptr;
+            if (operation == LiftedOperation::GETUPVAL) {
+                if (const auto index = static_cast<size_t>(instruction.operands[1].value.imm.n); index < upvalues.size())
+                    made = upvalues[index];
+            } else if (operation == LiftedOperation::SETUPVAL) {
+                if (const auto index = static_cast<size_t>(instruction.operands[1].value.imm.n); index < upvalues.size() && upvalues[index])
+                    upvalues[index]->escapes = true;
+            } else if (operation == LiftedOperation::DUPTABLE) {
+                made = TableOf(function, instruction);
+            } else if (reads) {
+                if (auto *table = held[instruction.operands[1].value.reg])
+                    read(function, instruction, *table);
+            } else if (operation == LiftedOperation::NEWCLOSURE || operation == LiftedOperation::DUPCLOSURE) {
+                Held captured;
+                for (size_t at = pc + 1; at < code.size() && code[at].operation == LiftedOperation::CAPTURE; ++at) {
+                    const auto &operands = code[at].operands;
+                    if (operands[0].value.imm.n != 2)
+                        captured.push_back(held[operands[1].value.reg]);
+                    else if (const auto index = static_cast<size_t>(operands[1].value.imm.n); index < upvalues.size())
+                        captured.push_back(upvalues[index]);
+                    else
+                        captured.push_back(nullptr);
+                }
+                if (auto *child = Child(function, instruction))
+                    children.emplace_back(child, std::move(captured));
+            }
+            if (!reads && operation != LiftedOperation::CAPTURE && operation != LiftedOperation::GETTABLE && operation != LiftedOperation::GETTABLEN)
+                if (const auto read = Fission::RegistersRead(instruction); read.any())
+                    for (size_t reg = 0; reg < held.size(); ++reg)
+                        if (held[reg] && read.test(reg))
+                            held[reg]->escapes = true;
+            const auto changed = Fission::RegistersChanged(instruction);
+            for (size_t reg = 0; reg < held.size(); ++reg)
+                if (changed.test(reg))
+                    held[reg] = nullptr;
+            if (made)
+                held[instruction.operands[0].value.reg] = made;
+        }
+        for (auto &[child, captured] : children) {
+            const auto [at, added] = m_captured.emplace(child, captured);
+            // made in two places of different variables
+            if (!added && at->second != captured)
+                for (const auto &variables : {at->second, captured})
+                    for (auto *table : variables)
+                        if (table)
+                            table->escapes = true;
+        }
+        for (auto &child : function.subfunctions)
+            if (const auto captured = m_captured.find(&child); captured != m_captured.end())
+                Walk(child, Held(captured->second), read);
+    }
+
+    LiftedFunction *Child(LiftedFunction &function, const LiftedInstruction &instruction) const {
+        const DeserializedFunction *proto = nullptr;
+        const auto &owner = *function.lpDeserialized;
+        const int32_t k = instruction.operands[1].value.imm.k;
+        if (instruction.operation == LiftedOperation::NEWCLOSURE)
+            proto = k >= 0 && static_cast<size_t>(k) < owner.subfunctions.size() ? owner.subfunctions[k] : nullptr;
+        else if (k >= 0 && static_cast<size_t>(k) < owner.constants.size() && std::holds_alternative<LuauProto>(owner.constants[k].constantData))
+            proto = std::get<LuauProto>(owner.constants[k].constantData);
+        const auto child = std::ranges::find(function.subfunctions, proto, &LiftedFunction::lpDeserialized);
+        return proto && child != function.subfunctions.end() ? &*child : nullptr;
+    }
+
+    // Whether the function the instruction was inlined from reads that field on its line itself, by its name or by a value it was given.
+    bool ReadAsWritten(const LiftedFunction &function, size_t pc, const Table &table) const {
+        const auto callee = m_map.lifted.find(m_map.sources[function.inlineOrigin[pc]].function);
+        if (callee == m_map.lifted.end())
+            return true;
+        const auto &body = *callee->second;
+        const auto named = [](const LiftedFunction &owner, const LiftedInstruction &instruction) -> std::string_view {
+            return std::get<std::string>(owner.lpDeserialized->constants[instruction.operands[2].value.imm.k].constantData);
+        };
+        // on that line, in order: the reads by a value, those by a name, and the literals
+        struct Written {
+            enum : uint8_t { ByValue, Named, Literal } kind;
+            std::string text;
+        };
+        std::vector<Written> written;
+        for (size_t at = 0; at < body.instructions.size() && at < body.inlineLine.size(); ++at) {
+            const auto &instruction = body.instructions[at];
+            if (body.inlineLine[at] != function.inlineLine[pc])
+                continue;
+            if (instruction.operation == LiftedOperation::GETTABLEKS)
+                written.push_back({Written::Named, std::string(named(body, instruction))});
+            else if (instruction.operation == LiftedOperation::GETTABLE)
+                written.push_back({Written::ByValue, {}});
+            else
+                for (const auto &operand : instruction.operands)
+                    if (auto literal = LiteralKey(operand, body.lpDeserialized->constants))
+                        written.push_back({Written::Literal, std::move(*literal)});
+        }
+        if (std::ranges::none_of(written, [name = named(function, function.instructions[pc])](const Written &one) {
+                return one.kind == Written::ByValue || (one.kind == Written::Named && one.text == name);
+            }))
+            return false;
+        size_t first = pc, next = 0;
+        while (first > 0 && function.inlineOrigin[first - 1] == function.inlineOrigin[pc] && function.inlineLine[first - 1] == function.inlineLine[pc])
+            --first;
+        for (size_t at = first; at <= pc; ++at) {
+            const auto &instruction = function.instructions[at];
+            const bool field = instruction.operation == LiftedOperation::GETTABLEKS;
+            if (!field && instruction.operation != LiftedOperation::GETTABLE && instruction.operation != LiftedOperation::GETTABLEN)
+                continue;
+            const auto name = field ? named(function, instruction) : std::string_view{};
+            const auto value = field ? table.fields.find(name) : table.fields.end();
+            const auto literal = value == table.fields.end() ? std::nullopt : ConstantKey(*value->second);
+            while (next < written.size() && written[next].kind != Written::ByValue &&
+                   !(field && written[next].kind == Written::Named && written[next].text == name) &&
+                   !(written[next].kind == Written::Literal && written[next].text == literal))
+                ++next;
+            if (at == pc)
+                return next >= written.size() || written[next].kind != Written::Literal;
+            ++next;
+        }
+        return true;
+    }
+
+  public:
+    explicit ConstantTables(const InlineSourceMap &map) : m_map(map) {}
+
+    void Fold(LiftedFunction &root) {
+        Walk(root, {}, [](LiftedFunction &, LiftedInstruction &, Table &) {});
+        if (m_tables.empty() || std::ranges::all_of(m_tables, &Table::escapes))
+            return;
+        std::vector<std::pair<LiftedFunction *, LiftedInstruction *>> folded;
+        std::vector<LuauConstant> values;
+        Walk(root, {}, [&](LiftedFunction &function, LiftedInstruction &instruction, Table &table) {
+            const auto pc = static_cast<size_t>(&instruction - function.instructions.data());
+            if (table.escapes || pc >= function.inlineOrigin.size() || function.inlineOrigin[pc] < 0)
+                return;
+            const std::string_view name = std::get<std::string>(function.lpDeserialized->constants[instruction.operands[2].value.imm.k].constantData);
+            if (const auto field = table.fields.find(name); field != table.fields.end() && !ReadAsWritten(function, pc, table)) {
+                folded.emplace_back(&function, &instruction);
+                values.push_back(*field->second);
+            }
+        });
+        for (size_t at = 0; at < folded.size(); ++at) {
+            auto &[function, instruction] = folded[at];
+            auto &constants = function->lpDeserialized->constants;
+            auto loaded = ArgumentOf(values[at], constants);
+            if (!loaded)
+                continue;
+            if (loaded->value) {
+                loaded->operand.value.imm.k = static_cast<int32_t>(constants.size());
+                constants.push_back(std::move(values[at]));
+            }
+            instruction->operation = LiftedOperation::LOAD;
+            instruction->operands = {instruction->operands[0], loaded->operand, instruction->operands[1], instruction->operands[2]};
+            JoinDefault(*function, static_cast<int32_t>(instruction - function->instructions.data()));
+        }
+    }
+
+  private:
+    // `x or T.field` tests x and jumps over the read; with the constant known it is one instruction
+    static void JoinDefault(LiftedFunction &function, int32_t read) {
+        auto &code = function.instructions;
+        auto &load = code[read];
+        const auto &target = load.operands[0];
+        const bool upvalue = read > 0 && code[read - 1].operation == LiftedOperation::GETUPVAL && code[read - 1].operands[0].value.reg == target.value.reg;
+        const int32_t at = read - (upvalue ? 2 : 1);
+        if (at < 0 || (code[at].operation != LiftedOperation::JUMPIF && code[at].operation != LiftedOperation::JUMPIFNOT) ||
+            code[at].operands[0].value.reg != target.value.reg || function.inlineOrigin[at] != function.inlineOrigin[read])
+            return;
+        int32_t next = read + 1;
+        while (next < static_cast<int32_t>(code.size()) && code[next].operation == LiftedOperation::NOP)
+            ++next;
+        const auto past = JumpTarget(code[at]);
+        if (!past || *past <= read || (*past > next && !LeadsOn(code, next, *past)))
+            return;
+        auto constant = load.operands[1];
+        if (constant.type != LiftedOperandType::ImmediateConstant) {
+            auto &constants = function.lpDeserialized->constants;
+            const bool truth = constant.type == LiftedOperandType::ImmediateBool;
+            LuauConstant value{truth ? LUA_TBOOLEAN : LUA_TNUMBER};
+            if (truth)
+                value.constantData = constant.value.imm.b;
+            else
+                value.constantData = static_cast<double>(constant.value.imm.n);
+            const auto held = std::ranges::find(constants, ConstantKey(value), ConstantKey);
+            constant.type = LiftedOperandType::ImmediateConstant;
+            constant.value.imm.k = static_cast<int32_t>(held - constants.begin());
+            if (held == constants.end())
+                constants.push_back(std::move(value));
+        }
+        load.operation = code[at].operation == LiftedOperation::JUMPIF ? LiftedOperation::ORK : LiftedOperation::ANDK;
+        load.operands = {target, target, constant, upvalue ? code[read - 1].operands[1] : load.operands[2], load.operands[3]};
+        for (int32_t gone = at; gone < read; ++gone) {
+            code[gone].operation = LiftedOperation::NOP;
+            code[gone].operands.clear();
+        }
+    }
+};
+
+void FoldTableFields(LiftedFunction &root, const InlineSourceMap &map) {
+    if (map.hasLineInfo)
+        ConstantTables(map).Fold(root);
+}
+
+bool RestoreTableReads(LiftedFunction &root) {
+    auto &code = root.instructions;
+    bool jumps = false;
+    for (int32_t at = 0; at < static_cast<int32_t>(code.size()); ++at) {
+        auto &instruction = code[at];
+        if (StandsForField(instruction)) {
+            instruction.operation = LiftedOperation::GETTABLEKS;
+            instruction.operands.erase(instruction.operands.begin() + 1);
+        } else if (StandsForDefault(instruction)) {
+            const auto target = instruction.operands[0], table = instruction.operands[3], name = instruction.operands[4];
+            const int32_t slots = table.type == LiftedOperandType::Register ? 1 : 2;
+            if (at < slots ||
+                std::any_of(code.begin() + at - slots, code.begin() + at, [](const auto &slot) { return slot.operation != LiftedOperation::NOP; })) {
+                instruction.operands.resize(3);
+                continue;
+            }
+            auto &test = code[at - slots];
+            test.operation = instruction.operation == LiftedOperation::ORK ? LiftedOperation::JUMPIF : LiftedOperation::JUMPIFNOT;
+            test.operands = {target, Integer(0)};
+            Fission::PointJumpAt(test, at - slots, at + 1);
+            if (slots == 2) {
+                code[at - 1].operation = LiftedOperation::GETUPVAL;
+                code[at - 1].operands = {target, table};
+            }
+            instruction.operation = LiftedOperation::GETTABLEKS;
+            instruction.operands = {target, slots == 2 ? target : table, name};
+            jumps = true;
+        }
+    }
+    for (auto &child : root.subfunctions)
+        jumps = RestoreTableReads(child) || jumps;
+    return jumps;
 }
 
 // What the compiler folds a builtin of numbers to, for the ones giving a number.
@@ -4930,7 +5210,11 @@ static std::optional<Recovery> RecoverRegion(
             const auto target = JumpTarget(*calleeBody[a]);
             return target && *target > calleeBody[exit]->instructionIndex && (exit + 1 >= m || *target <= calleeBody[exit + 1]->instructionIndex);
         };
-        if (!(InlinesAs(calleeOperation, bodyOperation) || guardReturn()) || AlignedOperands(*calleeBody[a]) != AlignedOperands(*body[b]))
+        // the callee's test names a constant that is a table's field here; the literals are compared below
+        const bool testsField = calleeOperation == LiftedOperation::JUMPXEQK && calleeBody[a]->operands.size() > 3 &&
+                                calleeBody[a]->operands[2].type == LiftedOperandType::ImmediateConstant &&
+                                bodyOperation == (calleeBody[a]->operands[3].value.imm.b ? LiftedOperation::JUMPIFNOTEQ : LiftedOperation::JUMPIFEQ);
+        if (!(InlinesAs(calleeOperation, bodyOperation) || testsField || guardReturn()) || AlignedOperands(*calleeBody[a]) != AlignedOperands(*body[b]))
             return false;
         if (calleeOperation != bodyOperation && bodyOperation == LiftedOperation::JUMPXEQK &&
             (body[b]->operands.size() < 4 || body[b]->operands[3].value.imm.b != (calleeOperation == LiftedOperation::JUMPIFNOTEQ)) && !guardReturn())
@@ -5251,8 +5535,16 @@ static std::optional<Recovery> RecoverRegion(
         const auto at = static_cast<size_t>(body[b]->instructionIndex);
         return body[b]->operation == LiftedOperation::GETUPVAL && at < function.recoveredCallAt.size() && function.recoveredCallAt[at] >= 0;
     };
+    // the callee has a field of the table in its place
+    const auto namesTable = [&](size_t b) {
+        size_t read = b + 1;
+        while (read < n && body[read]->operation == LiftedOperation::NOP)
+            ++read;
+        return body[b]->operation == LiftedOperation::GETUPVAL && read < n && StandsForField(*body[read]) &&
+               body[read]->operands[2].value.reg == body[b]->operands[0].value.reg;
+    };
     for (size_t b = 0; b < n; ++b)
-        if (!bodyMatched[b] && !shortcut(b) && !foldedExit(*body[b]) && !addedCapture(b) && !namesCalled(b) &&
+        if (!bodyMatched[b] && !shortcut(b) && !foldedExit(*body[b]) && !addedCapture(b) && !namesCalled(b) && !namesTable(b) &&
             (callerCopy(b) || (body[b]->operation != LiftedOperation::MOVE && body[b]->operation != LiftedOperation::JUMP &&
                                body[b]->operation != LiftedOperation::LOAD && body[b]->operation != LiftedOperation::LOADNJUMP))) {
             // the caller's own work after an inlined call in the same expression keeps the callee's line; it is not body
