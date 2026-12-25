@@ -502,6 +502,10 @@ if (BUILD_FUZZING)
             Fission.Fuzzing/include/LuauAstGenerator.hpp
             Fission.Fuzzing/include/FissionAstGenerator.hpp
             Fission.Fuzzing/include/FuzzOracle.hpp
+            Fission.Fuzzing/include/BytecodeProof.hpp
+            Fission.Fuzzing/include/PatternEnumerator.hpp
+            Fission.Fuzzing/include/ProgramShape.hpp
+            Fission.Fuzzing/include/ProofCampaign.hpp
             Fission.Fuzzing/include/SemanticOracle.hpp
     )
     target_include_directories(Fission.Fuzzing PRIVATE Fission.Fuzzing/include)
@@ -561,6 +565,7 @@ if (BUILD_TESTING)
             Fission.Tests/Decompiler/ClassDeclarations.cpp
             Fission.Tests/Decompiler/CheckPendingRegressions.cpp
             Fission.Tests/Decompiler/BehaviourCorpus.cpp
+            Fission.Tests/Decompiler/BytecodeProofTests.cpp
             Fission.Tests/Decompiler/PersistentMapTests.cpp
             Fission.Tests/Decompiler/StateMachines.cpp
             Fission.Tests/Decompiler/ScopeCaptureRegressions.cpp

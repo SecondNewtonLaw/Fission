@@ -16,6 +16,7 @@
 #include "Luau/BytecodeUtils.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cstdint>
 #include <format>
 #include <iterator>
@@ -61,7 +62,8 @@ namespace fuzz {
             for (size_t k = opIndex; k-- > 0;) {
                 const uint32_t insn = code[opStarts[k]];
                 const auto op = static_cast<LuauOpcode>(LUAU_INSN_OP(insn));
-                if (op == LOP_NOP || Luau::isFastCall(op))
+                // a method is looked up behind the arguments of its call
+                if (op == LOP_NOP || op == LOP_NAMECALL || Luau::isFastCall(op))
                     continue;
                 if ((op == LOP_CALL || op == LOP_CALLFB) && LUAU_INSN_C(insn) == 0)
                     return LUAU_INSN_A(insn);
@@ -267,6 +269,41 @@ namespace fuzz {
                     return {next, target};
                 return {next};
             }
+        }
+
+        inline std::vector<int32_t> OperationStarts(const std::vector<uint32_t> &code) {
+            std::vector<int32_t> starts;
+            for (int32_t pc = 0; pc < static_cast<int32_t>(code.size()); pc += Luau::getOpLength(static_cast<LuauOpcode>(LUAU_INSN_OP(code[pc]))))
+                starts.push_back(pc);
+            return starts;
+        }
+
+        // the registers still read before they are written, ahead of each operation
+        inline std::vector<std::bitset<256>> LiveBefore(const std::vector<uint32_t> &code, const std::vector<int32_t> &opStarts) {
+            std::vector<std::bitset<256>> before(code.size() + 2);
+            for (bool changed = true; changed;) {
+                changed = false;
+                for (size_t at = opStarts.size(); at-- > 0;) {
+                    const int32_t pc = opStarts[at];
+                    std::bitset<256> live;
+                    for (const int32_t next : Successors(code, pc))
+                        if (next >= 0 && static_cast<size_t>(next) < code.size())
+                            live |= before[static_cast<size_t>(next)];
+                    const auto access = Describe(code, opStarts, at);
+                    for (const int reg : access.writes)
+                        live.reset(static_cast<size_t>(reg) & 0xFF);
+                    for (const int reg : access.reads)
+                        live.set(static_cast<size_t>(reg) & 0xFF);
+                    if (access.tailUnknown)
+                        for (size_t reg = LUAU_INSN_A(code[static_cast<size_t>(pc)]); reg < live.size(); ++reg)
+                            live.set(reg);
+                    if (live != before[static_cast<size_t>(pc)]) {
+                        before[static_cast<size_t>(pc)] = live;
+                        changed = true;
+                    }
+                }
+            }
+            return before;
         }
 
         inline void Union(std::vector<int32_t> &into, const std::vector<int32_t> &from, bool &changed) {

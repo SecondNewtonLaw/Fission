@@ -1,0 +1,440 @@
+--@ the arm that leaves a loop on its last pass has the loop's variables open
+return function(p, q)
+    for i = 1, 2 do
+        if i == 1 then
+            local kept = nil
+            repeat
+                keep(function() kept = step(kept) return kept end)
+                for i = 1, 2 do
+                end
+                kept, i = i, kept
+            until i == 1
+            keep(function() i = step(i) return i end)
+            return kept
+        end
+    end
+end
+--@ a variable closures share is one for both ways out of a pass
+return function(p, q)
+    repeat
+        local a, b = two(q)
+        if b == 1 then
+            keep(function() a = step(a) return a end)
+            return 1
+        end
+        keep(function() a = step(a) return a end)
+        a = b
+    until more()
+    return p, q
+end
+--@ a shared variable set after the function that reads it was handed out
+return function(p, q)
+    while more() do
+        local a = f(1)
+        if q then
+            keep(function() return a end)
+            return 1
+        end
+        keep(function() return a end)
+        a = 2
+    end
+end
+--@ a loop's own variable set in a loop of its body
+return function(p, q)
+    local a, b = two(q)
+    for k, v in t do
+        return 1
+    end
+    local c = 1
+    for k, v in t do
+        keep(function() v = step(v) return v end)
+        while more() do
+            v = k
+        end
+    end
+    return p, q, a, b, c
+end
+--@ a loop's own variable set and shared in a loop of its body
+return function(p, q)
+    for k, v in t do
+        repeat
+            k = 1
+            f(v)
+            keep(function() k = step(k) return k end)
+        until more()
+    end
+    return p, q
+end
+--@ a helper that gives one of two values, tested by an endless loop
+local function h(p)
+    f(p)
+    return p and 1 or 2
+end
+return function(p, q)
+    local a = q
+    do
+        local b = h(a)
+        while b do
+        end
+    end
+    return p, q, a
+end
+--@ a loop in an arm that returns, closures over what is declared before it
+return function(p, q)
+    for i = 1, 2 do
+        if i == 1 then
+            local a = nil
+            repeat
+                keep(function() a = step(a) return a end)
+                local b = f(a)
+            until b
+            return a
+        end
+        f(i)
+    end
+    return p, q
+end
+--@ a method called for an item that is negated
+return function(p, q)
+    f({ t:m(not f(q)), q }, q)
+end
+--@ a local set to one of two values by way of itself
+return function(p, q)
+    local a, b = two(q)
+    local c, d = two(b)
+    d = if c then d else q
+    return d, q
+end
+--@ a list's second local set in one arm
+return function(p, q)
+    local a = q
+    local b, c = two(a)
+    c = (if c then f(1) else c)
+    t.k = c
+    return p, q, a, b, c
+end
+--@ a local set in both arms, one with more work
+return function(p, q)
+    local a = f(p)
+    f(1)
+    if a then
+        a = f(1)
+    else
+        a = f(1)
+        if more() then
+            f(1)
+        end
+        f(1)
+    end
+    f(1)
+    return a, q
+end
+--@ a parameter that takes nothing before it is stored
+local function h(p)
+end
+return function(p, q)
+    q = h(q)
+    t.k, t.n = (if q then f(1) else q), two(p)
+    return p, q
+end
+--@ a local named like the one it copies is what the closure takes
+return function(p, q)
+    local a, b = p, q
+    f(1)
+    local b = a
+    local k = a + 6
+    if more() then keep(function() return b end) end
+    return k
+end
+--@ the same with a helper that reads the first
+local function h(x) return x + 6 end
+return function(p, q)
+    local a, b = p, q
+    f(1)
+    local b = a
+    local k = h(a)
+    if more() then keep(function() return b end) end
+    return k
+end
+--@ a table made of one of its own items
+return function(p, q)
+    local v = { p, q }
+    v = { v[1] }
+    if v[1] ~= nil then
+    end
+    return v
+end
+--@ a comparison of two chosen values
+return function(p, q)
+    if (q.n and p) <= (p and 1 or 2) then f(1) end
+end
+--@ a function made in one arm of a loop over a table is not there without it
+return function(p, q)
+    for k, v in t do
+        if more() then
+            local function once(a) return f(a) end
+        end
+        f(1)
+    end
+end
+--@ the same behind a comparison
+return function(p, q)
+    for k, v in t do
+        if v == 1 then
+            local function once(a) return f(a) end
+        end
+        f(1)
+    end
+end
+--@ a counted loop left in its first pass takes text for a number
+return function(p, q)
+    while 1 == 1 do
+        for i = step(q), 3 do
+            break
+        end
+        break
+    end
+    return p, q
+end
+--@ a counted loop that returns, in a loop
+return function(p, q)
+    repeat
+        if q == 1 then
+            for i = 1, 2 do
+                return 1
+            end
+            break
+        end
+    until q
+    return p, q
+end
+--@ list assignments around blocks with locals named like the outer ones
+return function(p, q)
+    local a, b, c = p, q, 0
+    t.k.z, t.n = (31 + t.k.z), step(1000)
+    do local a, b = two(c and two(b)) end
+    t.k.z, t.n = select(2, 1, 2, 3), select(2, 1, 2, 3)
+    do
+        local a = two(nil) .. p
+        b = a and b or c
+    end
+end
+--@ a list assignment ahead of a function that takes any number of values
+return function(p, q)
+    local b, a, c = f(p)
+    t.k, t.n = 0, select(2, 1, 2, 3)
+    local function all(...) q = select("#", ...) return ... end
+    a = all(two(c and 2.5))
+    t.k, c = -q, more() and f(f(1000)) or tostring(true)
+    return a, b, c
+end
+--@ a function in a function that both set what is outside
+return function(p, q)
+    local a, c = 2.5, 0
+    for _, e in { 11.5, q } do
+        c = 0.5
+    end
+    local function outer(x)
+        local function inner(y)
+            q = y
+            return q == x
+        end
+        return inner(x)
+    end
+    a = outer(c)
+    return a, q
+end
+--@ a table filled in one arm of a loop and shared
+return function(p, q)
+    while more() do
+        local a = (if q == 1 then { q, k = f(q) } else 1)
+        q = p[a]
+        keep(function() a = step(a) return a end)
+    end
+end
+--@ the second result of a call decides whether an outer loop goes on
+return function(p, q)
+    repeat
+        if q == 1 then
+            return q and 1 or 2
+        end
+        local x, y = two(q)
+        repeat
+        until y
+    until y
+    return p
+end
+--@ a shared variable set on the way out of a later pass
+return function(p, q)
+    local x = f(p)
+    repeat
+        if more() then
+            x = 1
+            return x
+        end
+        keep(function() return x end)
+    until more()
+    return q
+end
+--@ a shared variable set again outside the arm that shared it
+return function(p, q)
+    local x = f(p)
+    if x then
+        if more() then
+            x = f(1)
+            for i = 1, 2 do
+                x = f(2)
+            end
+            keep(function() x = step(x) return x end)
+        end
+        x = f(4)
+    end
+    x = f(5)
+    return x, q
+end
+--@ a list with a call at its end, in an operand that a test chooses
+return function(p, q)
+    repeat
+        if q == 1 then
+            return ((q and 1 or 2) and ({ q, two(q) })) + f(q)
+        end
+    until q
+end
+--@ a call's result against a local set before it
+return function(p, q)
+    local x = q and (f(q))
+    f((f(q)) == x, q)
+    return q
+end
+--@ a local that takes over the register of one set before it decides whether the loop goes on
+return function(p, q)
+    repeat
+        local a = q
+        if more() then
+            local b = a
+            b = 1
+        else
+            if a == 1 then
+                return p.n
+            end
+            return a
+        end
+        local c = a
+        repeat
+        until c == 1
+    until c and f(q)
+    return q
+end
+--@ a function that calls itself, in the register of a constant local
+return function(p, q)
+    while more() do
+        local x, y = nil, f(q)
+        local function again(a)
+            y = again(a)
+            return a
+        end
+        keep(again)
+    end
+    return p, q
+end
+--@ a shared variable read before a call that may set it
+return function(p, q)
+    repeat
+        q, p = p, q
+        if q then
+            q ..= { q, two(q) }
+            return q
+        end
+        keep(function() q = step(q) return q end)
+    until q
+    return p, q
+end
+--@ a list built from its own length
+return function(p, q)
+    local v = { p, q }
+    v = { #v, f(q) }
+    local n = #v
+    v = { v[1], #v, 3 }
+    if #v > n then
+        return f(v[2]), #v
+    end
+    return n
+end
+--@ a call reads the variable one of its results takes the place of
+return function(p, q)
+    for i = 1, 3 do
+        local first, second = p[q](two(f(i) or 0))
+        q = second
+    end
+    local none
+    local k, v = f()
+    while q do
+        k, v = f(k)
+    end
+end
+--@ two locals of one name, one a second name for another local
+return function(p, q)
+    local a, c = q
+    local d = t
+    local c = a
+    f(-c, d)
+    keep(function() return c end)
+end
+--@ a function made in a loop, in the register of a shared variable after it
+return function(p, q)
+    local c
+    while true do
+        if more() then return end
+        local function inner()
+            t.k = function() c = p end
+        end
+        f(q)
+    end
+    local z
+    keep(function() z = z end)
+end
+--@ a list item computed in a register used again
+return function(p, q)
+    t = {}
+    t = { two(t[1] or 0), 1 }
+    local k, v = f(p)
+    while q do
+        v = f()
+    end
+    return #t, two(p.k or q)
+end
+--@ a result nothing reads, of a variable the functions made in a loop share
+return function(p, q)
+    local x, y = two(q)
+    while y do
+        x = 1
+        f(y)
+        keep(function() x = step(x) return x end)
+    end
+    local z = f(q)
+    while p do
+        z = 1
+        f(p)
+        keep(function() z = step(z) return z end)
+    end
+end
+--@ a value chosen in a repeat loop goes into a table under its own name
+return function(p, q)
+    repeat
+        local x = if q then f(1) else p
+        x = { k = f(x) }
+        f(x)
+    until x
+end
+--@ a second name for a function, and a value put back where it is
+return function(p)
+    p(two(f() or 0) - 1)
+    for e in p do
+        local function b() end
+        b = b
+        p(b)
+        b = b or e
+        b = b
+        f(b)
+    end
+end

@@ -1,0 +1,2503 @@
+//
+// Created by Dottik on 25/12/2026.
+//
+// Proves that two chunks do the same for every input. Both are walked side by side over symbols standing for the values their
+// registers hold. What only moves values about (copies, constants, jumps, tests of a known value) is stepped over; whatever a program
+// can notice (a call, a table access, a comparison that may run code) has to come next in both, on the same values. A call of a
+// function the program made itself is walked into. A state met before ends its path. Reads the bytecode itself, so a slip in the decompiler's own passes cannot
+// hide on both sides.
+#pragma once
+
+#include "Deserializer.hpp"
+#include "SSAOracle.hpp"
+
+#include "../src/BuiltinFolding.h" // the Luau compiler's own
+#include "Luau/Allocator.h"
+#include "Luau/Compiler.h"
+#include "Luau/Lexer.h"
+#include "lualib.h"
+
+#include <algorithm>
+#include <array>
+#include <bitset>
+#include <cmath>
+#include <cstdint>
+#include <format>
+#include <initializer_list>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace fuzz {
+    class BytecodeProof {
+      public:
+        // where the two stop agreeing: the functions by their number in the chunk, and the words reached there
+        struct Verdict {
+            bool proven = false;
+            std::string reason{};
+            std::array<uint32_t, 2> functions{};
+            std::array<int, 2> at{-1, -1};
+        };
+
+        // `commutes`: the compiler was free to write `1 + x` as `x + 1` where it takes x for a number, by an annotation for one
+        static Verdict Compare(const DeserializedBytecode &a, const DeserializedBytecode &b, bool commutes = false) {
+            if (!a.lpMainFunction || !b.lpMainFunction)
+                return {false, "no main function"};
+            BytecodeProof proof;
+            proof.m_commutes = commutes;
+            proof.FixGlobals({&a, &b});
+            if (proof.Functions(*a.lpMainFunction, *b.lpMainFunction, {}))
+                return {true};
+            Verdict first = std::exchange(proof.m_verdict, {});
+            // one of them may have written out the turns of a loop, or a function where it is called
+            proof.m_proven.clear();
+            proof.m_countsOut = true;
+            if (proof.Functions(*a.lpMainFunction, *b.lpMainFunction, {}))
+                return {true};
+            return proof.m_verdict.reason == kTooLarge ? first : proof.m_verdict;
+        }
+
+        // tells what both programs do next, step by step
+        static inline bool trace = false;
+
+      private:
+        // the names of the standard library, and whether they hold tables
+        static const std::map<std::string, bool> &Library() {
+            static const std::map<std::string, bool> library = [] {
+                std::map<std::string, bool> names;
+                const std::unique_ptr<lua_State, void (*)(lua_State *)> state{luaL_newstate(), lua_close};
+                luaL_openlibs(state.get());
+                lua_pushvalue(state.get(), LUA_GLOBALSINDEX);
+                for (lua_pushnil(state.get()); lua_next(state.get(), 1) != 0; lua_pop(state.get(), 1))
+                    names.emplace(std::string("s:") + lua_tostring(state.get(), 2), lua_istable(state.get(), 3));
+                return names;
+            }();
+            return library;
+        }
+        // the names of the standard library neither chunk gives another value: they hold the same wherever they are read
+        void FixGlobals(std::initializer_list<const DeserializedBytecode *> chunks) {
+            m_fixed.clear();
+            for (const auto &[name, table] : Library())
+                m_fixed.insert(name);
+            for (const auto *chunk : chunks)
+                for (const auto &function : chunk->functions) {
+                    for (const auto &constant : function.constants)
+                        if (const auto *name = std::get_if<LuauString>(&constant.constantData);
+                            name && (*name == "_G" || *name == "getfenv" || *name == "setfenv" || *name == "loadstring"))
+                            return m_fixed.clear();
+                    for (size_t at = 0; at < function.instructions.size(); at += static_cast<size_t>((std::max)(function.instructions[at].GetOpCodeSize(), 1)))
+                        if (function.instructions[at].GetOpCode() == LOP_SETGLOBAL && at + 1 < function.instructions.size())
+                            if (const uint32_t index = function.instructions[at + 1].instruction; index < function.constants.size())
+                                if (const auto *name = std::get_if<LuauString>(&function.constants[index].constantData))
+                                    m_fixed.erase("s:" + *name);
+                }
+        }
+
+        using Function = DeserializedFunction;
+        static constexpr int kSilentSteps = 2000; // between two things a program can notice
+        static constexpr int kSteps = 20000;
+        static constexpr double kTurns = 16; // of a loop walked turn by turn
+        static constexpr size_t kCalls = 8;  // walked into, one in another
+        static constexpr const char *kTooLarge = "too large";
+
+        // apart at one pair of places before what they agree on is taken instead
+        size_t States() const { return m_countsOut ? 40 : 6; }
+
+        struct Constant {
+            std::string key; // spelled with its type
+            std::optional<double> number;
+            bool falsy = false;
+        };
+        struct Place {
+            bool shared = false;
+            int at = -1; // a symbol, or a cell
+        };
+        struct Symbol {
+            int constant = 0; // 0 if unknown
+            int truth = -1;
+            bool number = false, real = false; // no NaN
+            int gives = -1;                    // a function that returns this many values whenever it does
+            std::vector<std::pair<int, bool>> equals{};
+            // A function that shares no variable, or a table, that nothing else has got hold of yet: nobody sees when it is made or
+            // that it is. Which function or what kind of table, and the values it took.
+            const Function *made = nullptr;
+            std::string table{};
+            std::vector<int> parts{};
+            const Function *calls = nullptr;         // what calling it runs, whoever has it
+            std::vector<Place> lent{};               // and the variables that takes along
+            std::vector<int> cells{};                // the variables a part is the value of; written, they leave nothing known of it
+            bool computed = false;                   // no object: `table` says what was done with the parts, which nobody can notice
+            size_t fields = 0;                       // so many of the parts are the text keys of a table and their values, in one order
+            std::vector<std::pair<int, int>> runs{}; // the others: lists from an index on, so many values; 0 for a key and its value
+            bool object = false;                     // a table or a function, whoever has it
+            bool IsTable() const { return !table.empty() && !computed; }
+            bool IsOwn() const { return made || IsTable(); }
+            bool IsObject() const { return object || IsOwn(); }
+        };
+        // A variable closures share: what it holds in each program. `fixed`: one program hands out its value instead, so nothing may change it.
+        struct Cell {
+            std::array<int, 2> held{};
+            bool fixed = false, written = false; // by some closure, so any call may change it once other code was given one that has it
+            bool given = false;
+        };
+        // a call walked into: where it goes on, and what takes its results
+        struct Caller {
+            const Function *function = nullptr;
+            int next = 0, into = 0, count = 0; // -1: however many there are
+            bool open = false;                 // they are a list
+            std::vector<Place> registers{}, upvalues{};
+        };
+        struct Side {
+            const Function *function = nullptr;
+            std::vector<Caller> callers;
+            int pc = 0, part = 0;
+            int carried = -1;    // between the steps of one instruction
+            bool turned = false; // went back since its last step
+            bool enters = false; // goes into the call it is at
+            bool takes = false;  // makes the next function out of what its variables hold, which nothing may change from there on
+            // the register an open result list starts at; the list, or how many values it is known to have
+            int tail = -1, tailValue = -1, tailCount = -1;
+            std::vector<Place> registers, upvalues;
+        };
+        struct State {
+            std::array<Side, 2> sides;
+            std::vector<Cell> cells; // those of the upvalues first
+            std::vector<Symbol> symbols;
+            std::vector<int> varargs; // all of them as a list, then one by one
+            int world = -1;           // stands for all that other code can change, until it runs again
+            bool settled = false;     // stands for the states met at its places
+        };
+        // what a program does next
+        struct Step {
+            enum Kind { Value, Test, Return, Split, Closure, Hang } kind = Value;
+            std::string key;
+            std::vector<int> operands;
+            std::vector<std::pair<int, int>> results; // register, index of the result
+            int tail = -1;                            // the register the whole result list goes to
+            int next = 0, otherwise = 0, part = 0;
+            bool runsCode = false, usesTail = false;
+            bool numbers = false, truthy = false; // the results
+            bool carries = false;                 // the result goes to the next part
+            int gives = -1;                       // results the callee has at all
+            int counted = -1;                     // those of the result list that are used
+            bool known = false;                   // a call of a function that can be gone into
+            int copies = -1, copiedTo = -1;
+            // a split: the symbol asked about, and the constant if not its truth
+            int asked = -1, constant = 0;
+            const Function *made = nullptr;
+            std::vector<std::pair<int, int>> captures; // kind, register
+        };
+        // what a closure is given: equal ids are one variable
+        struct Given {
+            struct One {
+                bool shared = false, fixed = false;
+                int id = 0;
+                int constant = 0, truth = -1, gives = -1;
+                bool object = false;
+                bool number = false, real = false;
+                const Function *calls = nullptr;
+                auto operator<=>(const One &) const = default;
+            };
+            std::array<std::vector<One>, 2> values;
+            auto operator<=>(const Given &) const = default;
+        };
+
+        struct Code {
+            std::vector<uint32_t> words;
+            std::vector<std::bitset<256>> live; // before each word
+            std::vector<int> constants;         // 0 where the kind is not followed
+            std::set<int> writes, uses;         // its upvalues that it or a function in it writes, or does anything with
+            std::vector<int> order;             // the latter, by where it does first
+            int gives = -1;
+        };
+
+        BytecodeProof() {
+            m_constants.push_back({});
+            m_nil = Intern("nil"), m_false = Intern("false"), m_true = Intern("true");
+        }
+
+        int Intern(const std::string &key) {
+            const auto [found, fresh] = m_constantIds.try_emplace(key, static_cast<int>(m_constants.size()));
+            if (fresh)
+                m_constants.push_back({key, std::nullopt, key == "nil" || key == "false"});
+            return found->second;
+        }
+        int Number(double value) {
+            const int id = Intern(std::format("n:{}", value));
+            m_constants[static_cast<size_t>(id)].number = value;
+            return id;
+        }
+        int Text(const std::string &text) { return Intern("s:" + text); }
+
+        int ConstantOf(const LuauConstant &constant) {
+            if (constant.kType == LUA_TSTRING)
+                return Text(std::get<LuauString>(constant.constantData));
+            if (constant.kType == LUA_TNUMBER)
+                return Number(std::get<LuauNumber>(constant.constantData));
+            if (constant.kType == LUA_TBOOLEAN)
+                return std::get<LuauBoolean>(constant.constantData) ? m_true : m_false;
+            if (constant.kType == LUA_TNIL && !constant.IsClassShape())
+                return m_nil;
+            if (constant.kType == LUA_TVECTOR) {
+                std::string key = "v:";
+                std::visit(
+                    [&](const auto &parts) {
+                        for (const auto part : parts)
+                            key += std::format("{},", part);
+                    },
+                    std::get<LuauVectorConstant>(constant.constantData).components
+                );
+                return Intern(key);
+            }
+            return 0;
+        }
+
+        // the function an instruction makes a closure of, if it does
+        static const Function *Made(const Function &function, uint32_t word) {
+            const auto index = static_cast<size_t>(LUAU_INSN_D(word));
+            if (LUAU_INSN_OP(word) == LOP_NEWCLOSURE)
+                return index < function.subfunctions.size() ? function.subfunctions[index] : nullptr;
+            if (LUAU_INSN_OP(word) == LOP_DUPCLOSURE && index < function.constants.size())
+                if (const auto &held = function.constants[index].constantData; std::holds_alternative<LuauProto>(held))
+                    return std::get<LuauProto>(held);
+            return nullptr;
+        }
+
+        const Code &CodeOf(const Function &function) {
+            const auto [found, fresh] = m_code.try_emplace(&function);
+            Code &code = found->second;
+            if (!fresh)
+                return code;
+            for (const auto &instruction : function.instructions)
+                code.words.push_back(instruction.instruction);
+            for (const auto &constant : function.constants)
+                code.constants.push_back(ConstantOf(constant));
+            const auto starts = ssa_oracle::OperationStarts(code.words);
+            std::vector<uint8_t> reached(code.words.size());
+            for (std::vector<int32_t> pending{0}; !pending.empty();) {
+                const int32_t at = pending.back();
+                pending.pop_back();
+                if (at < 0 || static_cast<size_t>(at) >= reached.size() || std::exchange(reached[static_cast<size_t>(at)], uint8_t{1}))
+                    continue;
+                for (const int32_t to : ssa_oracle::Successors(code.words, at))
+                    pending.push_back(to);
+            }
+            std::set<int> given;
+            code.live = ssa_oracle::LiveBefore(code.words, starts);
+            for (size_t at = 0; at < starts.size(); ++at) {
+                const uint32_t word = code.words[starts[at]];
+                if (!reached[static_cast<size_t>(starts[at])])
+                    continue;
+                // `n = n`
+                if (const uint32_t after = at + 1 < starts.size() ? code.words[starts[at + 1]] : 0;
+                    LUAU_INSN_OP(word) == LOP_GETUPVAL && LUAU_INSN_OP(after) == LOP_SETUPVAL && LUAU_INSN_A(word) == LUAU_INSN_A(after) &&
+                    LUAU_INSN_B(word) == LUAU_INSN_B(after) && at + 2 < starts.size() && !code.live[static_cast<size_t>(starts[at + 2])][LUAU_INSN_A(word)]) {
+                    ++at;
+                    continue;
+                }
+                if (LUAU_INSN_OP(word) == LOP_RETURN) {
+                    given.insert(static_cast<int>(LUAU_INSN_B(word)) - 1);
+                } else if (LUAU_INSN_OP(word) == LOP_SETUPVAL || LUAU_INSN_OP(word) == LOP_GETUPVAL) {
+                    if (code.uses.insert(LUAU_INSN_B(word)).second)
+                        code.order.push_back(LUAU_INSN_B(word));
+                    // not where it only puts back what it is
+                    const uint32_t before = at > 0 ? code.words[starts[at - 1]] : 0;
+                    if (LUAU_INSN_OP(word) == LOP_SETUPVAL &&
+                        !(LUAU_INSN_OP(before) == LOP_GETUPVAL && LUAU_INSN_A(before) == LUAU_INSN_A(word) && LUAU_INSN_B(before) == LUAU_INSN_B(word)))
+                        code.writes.insert(LUAU_INSN_B(word));
+                } else if (const Function *made = Made(function, word)) {
+                    const auto &inner = CodeOf(*made);
+                    std::vector<int> captures;
+                    for (; at + 1 < starts.size() && LUAU_INSN_OP(code.words[starts[at + 1]]) == LOP_CAPTURE; ++at)
+                        captures.push_back(
+                            LUAU_INSN_A(code.words[starts[at + 1]]) == LCT_UPVAL ? static_cast<int>(LUAU_INSN_B(code.words[starts[at + 1]])) : -1
+                        );
+                    for (const int used : inner.order)
+                        if (static_cast<size_t>(used) < captures.size() && captures[static_cast<size_t>(used)] >= 0) {
+                            const int taken = captures[static_cast<size_t>(used)];
+                            if (inner.writes.contains(used))
+                                code.writes.insert(taken);
+                            if (code.uses.insert(taken).second)
+                                code.order.push_back(taken);
+                        }
+                }
+            }
+            code.gives = given.size() == 1 ? *given.begin() : -1;
+            // what a function that is never used, or only tested, takes along is not needed for it
+            auto words = code.words;
+            std::set<int32_t> targets;
+            for (const auto start : starts)
+                for (const int32_t to : ssa_oracle::Successors(code.words, start))
+                    if (LUAU_INSN_OP(code.words[static_cast<size_t>(start)]) != LOP_CAPTURE)
+                        targets.insert(to);
+            for (const auto start : starts) {
+                auto past = static_cast<size_t>(start) + 1;
+                if (!Made(function, words[static_cast<size_t>(start)]))
+                    continue;
+                while (past < words.size() && LUAU_INSN_OP(words[past]) == LOP_CAPTURE)
+                    ++past;
+                if (past == static_cast<size_t>(start) + 1 || past >= words.size() || targets.contains(static_cast<int32_t>(past)) ||
+                    LUAU_INSN_A(words[past]) != LUAU_INSN_A(words[static_cast<size_t>(start)]))
+                    continue;
+                if (LUAU_INSN_OP(words[past]) == LOP_JUMPIF)
+                    words[past] = (words[past] & 0xFFFF0000u) | static_cast<uint32_t>(LOP_JUMP);
+                else if (LUAU_INSN_OP(words[past]) == LOP_JUMPIFNOT)
+                    words[past] = static_cast<uint32_t>(LOP_NOP);
+            }
+            while (true) {
+                code.live = ssa_oracle::LiveBefore(words, starts);
+                bool dropped = false;
+                for (const auto start : starts) {
+                    auto past = static_cast<size_t>(start) + 1;
+                    if (!Made(function, words[static_cast<size_t>(start)]))
+                        continue;
+                    while (past < words.size() && LUAU_INSN_OP(words[past]) == LOP_CAPTURE)
+                        ++past;
+                    if (past < words.size() && !code.live[past][LUAU_INSN_A(words[static_cast<size_t>(start)])]) {
+                        std::fill(words.begin() + start, words.begin() + static_cast<std::ptrdiff_t>(past), static_cast<uint32_t>(LOP_NOP));
+                        dropped = true;
+                    }
+                }
+                if (!dropped)
+                    break;
+            }
+            return code;
+        }
+
+        static int Fresh(State &state) { return Fresh(state, Symbol{}); }
+        static int Fresh(State &state, Symbol symbol) {
+            state.symbols.push_back(std::move(symbol));
+            return static_cast<int>(state.symbols.size()) - 1;
+        }
+        int Known(State &state, int constant) const {
+            // one symbol for one constant: two states that hold another one there both times still agree that all its places hold the same
+            for (size_t at = 0; constant != 0 && at < state.symbols.size(); ++at)
+                if (state.symbols[at].constant == constant)
+                    return static_cast<int>(at);
+            const auto &facts = m_constants[static_cast<size_t>(constant)];
+            return Fresh(state, {.constant = constant, .truth = facts.falsy ? 0 : 1, .number = facts.number.has_value()});
+        }
+        std::optional<double> NumberOf(const State &state, int symbol) const { return m_constants[static_cast<size_t>(state.symbols[symbol].constant)].number; }
+        // the result of something nobody can notice; done twice with the same values it is one
+        static int Compute(State &state, const std::string &key, const std::vector<int> &parts, bool number) {
+            const auto alike = [&](const int left, const int right) {
+                return left == right || (state.symbols[left].constant != 0 && state.symbols[left].constant == state.symbols[right].constant);
+            };
+            for (size_t at = 0; at < state.symbols.size(); ++at)
+                if (const Symbol &symbol = state.symbols[at]; symbol.computed && symbol.table == key && std::ranges::equal(symbol.parts, parts, alike))
+                    return static_cast<int>(at);
+            return Fresh(state, {.truth = number ? 1 : -1, .number = number, .table = key, .parts = parts, .computed = true});
+        }
+        // whether nothing writes the variable `made` takes from a register at `pc` any more, so that it may as well be a copy
+        bool StaysAsItIs(const Function &function, int pc, int next, int reg, const Function &made, size_t capture) {
+            if (CodeOf(made).writes.contains(static_cast<int>(capture)))
+                return false;
+            const auto [known, fresh] = m_stays.try_emplace({&function, pc, reg}, true);
+            if (!fresh)
+                return known->second;
+            const auto &words = CodeOf(function).words;
+            const auto starts = ssa_oracle::OperationStarts(words);
+            std::vector<uint8_t> seen(words.size());
+            std::vector<int32_t> pending{next};
+            while (!pending.empty()) {
+                const int32_t at = pending.back();
+                pending.pop_back();
+                if (at < 0 || static_cast<size_t>(at) >= words.size() || std::exchange(seen[static_cast<size_t>(at)], uint8_t{1}))
+                    continue;
+                const uint32_t word = words[static_cast<size_t>(at)];
+                if (LUAU_INSN_OP(word) == LOP_CLOSEUPVALS && static_cast<int>(LUAU_INSN_A(word)) <= reg)
+                    continue;
+                const auto writes = ssa_oracle::Describe(words, starts, static_cast<size_t>(std::ranges::lower_bound(starts, at) - starts.begin())).writes;
+                bool written = std::ranges::find(writes, reg) != writes.end() && !(LUAU_INSN_OP(word) == LOP_MOVE && LUAU_INSN_B(word) == LUAU_INSN_A(word));
+                if (const Function *other = Made(function, word))
+                    for (int taken = at + 1, index = 0;
+                         static_cast<size_t>(taken) < words.size() && LUAU_INSN_OP(words[static_cast<size_t>(taken)]) == LOP_CAPTURE; ++taken, ++index)
+                        written |= LUAU_INSN_A(words[static_cast<size_t>(taken)]) == LCT_REF &&
+                                   static_cast<int>(LUAU_INSN_B(words[static_cast<size_t>(taken)])) == reg && CodeOf(*other).writes.contains(index);
+                if (written)
+                    return m_stays[{&function, pc, reg}] = false;
+                for (const int32_t to : ssa_oracle::Successors(words, at))
+                    pending.push_back(to);
+            }
+            return true;
+        }
+        // the text of a constant string, or what a whole number becomes
+        std::optional<std::string> TextOf(const State &state, int symbol) const {
+            const auto &key = m_constants[static_cast<size_t>(state.symbols[symbol].constant)].key;
+            if (const auto number = NumberOf(state, symbol);
+                number && std::floor(*number) == *number && std::abs(*number) < 1e14 && !(*number == 0 && std::signbit(*number)))
+                return std::format("{:.0f}", *number);
+            return key.starts_with("s:") ? std::optional{key.substr(2)} : std::nullopt;
+        }
+        // `a` of the first program and `b` of the second, or two of one
+        bool Same(const State &state, int a, int b) {
+            // what holds itself is the same if nothing else tells the two apart
+            if (a == b || std::ranges::contains(m_comparing, std::pair{a, b}))
+                return true;
+            if (a < 0 || b < 0)
+                return false;
+            m_comparing.emplace_back(a, b);
+            const bool same = Equal(state, a, b);
+            m_comparing.pop_back();
+            return same;
+        }
+        bool Equal(const State &state, int a, int b) {
+            const Symbol &x = state.symbols[a], &y = state.symbols[b];
+            if (x.constant != 0)
+                return x.constant == y.constant;
+            if (x.computed)
+                return y.computed && x.table == y.table && x.parts.size() == y.parts.size() &&
+                       std::ranges::equal(x.parts, y.parts, [&](const int left, const int right) { return Same(state, left, right); });
+            if (!x.IsOwn() || !y.IsOwn() || !x.made != !y.made || x.table != y.table || x.fields != y.fields)
+                return false;
+            if (!x.made || x.made == y.made)
+                return x.parts.size() == y.parts.size() &&
+                       std::ranges::equal(x.parts, y.parts, [&](const int left, const int right) { return Same(state, left, right); });
+            Given given;
+            const auto alike = Alike(state, x, y);
+            for (int which = 0; which < 2; ++which)
+                for (size_t at = 0; at < (which == 0 ? x : y).parts.size(); ++at) {
+                    const int part = (which == 0 ? x : y).parts[at];
+                    const Symbol &symbol = state.symbols[part];
+                    typename Given::One one{
+                        .constant = symbol.constant,
+                        .truth = symbol.truth,
+                        .gives = symbol.gives,
+                        .object = symbol.IsObject(),
+                        .number = symbol.number,
+                        .real = symbol.real,
+                        .calls = Called(symbol)
+                    };
+                    if (one.constant == 0)
+                        one.id = 1 + static_cast<int>(which == 0 ? std::ranges::find(x.parts, part) - x.parts.begin() : alike[at]);
+                    given.values[which].push_back(one);
+                }
+            return Functions(*x.made, *y.made, given);
+        }
+        // what calling it runs, where that takes no variables along
+        static const Function *Called(const Symbol &symbol) {
+            return symbol.made ? (symbol.parts.empty() ? symbol.made : nullptr) : symbol.lent.empty() ? symbol.calls : nullptr;
+        }
+        static std::vector<Place> Lent(const Symbol &symbol) {
+            std::vector<Place> lent = symbol.lent;
+            for (const int part : symbol.made ? symbol.parts : std::vector<int>{})
+                lent.push_back({false, part});
+            return lent;
+        }
+        // all the places a side has, also those of the calls it is in
+        static void EachPlace(Side &side, const auto &visit) {
+            for (auto *places : {&side.registers, &side.upvalues})
+                for (Place &place : *places)
+                    visit(place);
+            for (Caller &caller : side.callers)
+                for (auto *places : {&caller.registers, &caller.upvalues})
+                    for (Place &place : *places)
+                        visit(place);
+        }
+        // which part of the first each part of the second is, no object being two; past them all if none
+        std::vector<std::ptrdiff_t> Alike(const State &state, const Symbol &first, const Symbol &second) {
+            std::vector<std::ptrdiff_t> alike;
+            for (const int part : second.parts) {
+                const auto known = std::ranges::find(second.parts, part) - second.parts.begin();
+                if (known < std::ssize(alike)) {
+                    alike.push_back(alike[static_cast<size_t>(known)]);
+                    continue;
+                }
+                const auto found = std::ranges::find_if(first.parts, [&](const int &other) {
+                    return Same(state, other, part) && !(state.symbols[other].IsOwn() && std::ranges::contains(alike, &other - first.parts.data()));
+                });
+                alike.push_back(found != first.parts.end() ? found - first.parts.begin() : std::ssize(first.parts) + known);
+            }
+            return alike;
+        }
+
+        // Two objects found to be the same are one from here on: others may have got hold of it. What it holds goes with it.
+        // False where one of them is another object of the other program already.
+        bool Unite(State &state, int a, int b) {
+            if (a == b || a < 0 || b < 0 || (!state.symbols[a].IsOwn() && !state.symbols[b].IsOwn()))
+                return true;
+            if (!state.symbols[a].IsOwn() || !state.symbols[b].IsOwn())
+                return false;
+            const Symbol x = state.symbols[a], y = state.symbols[b];
+            for (const auto *cells : {&x.cells, &y.cells})
+                for (const int cell : *cells)
+                    state.cells[cell].given = true;
+            const bool inOrder = x.made == y.made;
+            const auto alike = inOrder ? std::vector<std::ptrdiff_t>{} : Alike(state, x, y);
+            const int one = Fresh(state, {.truth = 1, .gives = x.gives, .calls = x.made ? x.made : x.calls, .lent = Lent(x), .object = true});
+            const auto replace = [&](int &held) {
+                if (held == a || held == b)
+                    held = one;
+            };
+            for (Side &side : state.sides) {
+                EachPlace(side, [&](Place &place) {
+                    if (!place.shared)
+                        replace(place.at);
+                });
+                replace(side.carried);
+                replace(side.tailValue);
+            }
+            for (Cell &cell : state.cells)
+                for (int &held : cell.held)
+                    replace(held);
+            for (Symbol &symbol : state.symbols) {
+                for (int &part : symbol.parts)
+                    replace(part);
+                for (Place &place : symbol.lent)
+                    if (!place.shared)
+                        replace(place.at);
+            }
+            for (int *held : m_alsoHeld)
+                replace(*held);
+            for (size_t at = 0; at < y.parts.size(); ++at) {
+                const size_t like = inOrder ? at : static_cast<size_t>(alike[at]);
+                if (like < x.parts.size() && !Unite(state, state.symbols[a].parts[like], state.symbols[b].parts[at]))
+                    return false;
+            }
+            return true;
+        }
+        static int Read(State &state, int side, int reg) {
+            auto &place = state.sides[side].registers[static_cast<size_t>(reg)];
+            int &held = place.shared ? state.cells[place.at].held[side] : place.at;
+            if (held < 0)
+                held = Fresh(state);
+            return held;
+        }
+        static void Write(State &state, int side, int reg, int symbol) {
+            if (auto &place = state.sides[side].registers[static_cast<size_t>(reg)]; place.shared)
+                Assign(state, side, place.at, symbol);
+            else
+                place.at = symbol;
+        }
+        static void Assign(State &state, int side, int at, int value) {
+            Cell &cell = state.cells[at];
+            if (cell.fixed && cell.held[side] != value) {
+                for (Symbol &symbol : state.symbols)
+                    if (std::ranges::contains(symbol.cells, at)) {
+                        symbol.made = nullptr;
+                        symbol.parts.clear();
+                        symbol.cells.clear();
+                        symbol.object = true;
+                    }
+                if (!cell.given)
+                    cell.held[1 - side] = value;
+            }
+            cell.held[side] = value;
+        }
+
+        // whether `symbol` equals the constant, where that is known
+        std::optional<bool> Equals(const State &state, int symbol, int constant) const {
+            const auto &known = state.symbols[symbol];
+            const auto &asked = m_constants[static_cast<size_t>(constant)];
+            const auto same = [&](int held) {
+                const auto &facts = m_constants[static_cast<size_t>(held)];
+                return facts.number && asked.number ? *facts.number == *asked.number : held == constant;
+            };
+            if (known.constant != 0)
+                return same(known.constant);
+            for (const auto &[held, holds] : known.equals)
+                if (held == constant)
+                    return holds;
+            if ((known.truth >= 0 && (known.truth == 1) == asked.falsy) || (known.number && !asked.number) || known.IsObject())
+                return false;
+            for (const auto &[held, holds] : known.equals)
+                if (holds)
+                    return same(held);
+            return std::nullopt;
+        }
+        // False where it cannot be after what is known already.
+        bool Learn(State &state, int symbol, int constant, bool holds) {
+            auto &known = state.symbols[symbol];
+            if (constant == 0) {
+                known.truth = holds;
+            } else {
+                const auto &facts = m_constants[static_cast<size_t>(constant)];
+                known.equals.emplace_back(constant, holds);
+                std::ranges::sort(known.equals);
+                // -0 equals 0 without being it
+                if (holds && !(facts.number && *facts.number == 0))
+                    known.constant = constant;
+                if (holds) {
+                    known.truth = !facts.falsy;
+                    known.number = facts.number.has_value();
+                }
+            }
+            const bool notNil = std::ranges::contains(known.equals, std::pair{m_nil, false}),
+                       notFalse = std::ranges::contains(known.equals, std::pair{m_false, false});
+            if (known.truth < 0 && notNil && notFalse)
+                known.truth = 1;
+            if (known.truth == 0 && known.constant == 0 && (notNil || notFalse))
+                known.constant = notNil ? m_false : m_nil;
+            return Follows(state);
+        }
+        // What the answers of the comparisons say about the numbers compared. False where they cannot all be.
+        bool Follows(State &state) {
+            for (bool changed = true; changed;) {
+                changed = false;
+                for (Symbol &made : state.symbols)
+                    if (made.computed && made.number && made.constant == 0 && (made.parts.size() == 2 || made.table == "minus")) {
+                        const auto first = NumberOf(state, made.parts[0]), second = made.parts.size() == 2 ? NumberOf(state, made.parts[1]) : first;
+                        if (!first || !second || (made.table != "minus" && std::string_view("+-*/%^").find(made.table[0]) == std::string_view::npos))
+                            continue;
+                        made.constant = Number(made.table == "minus" ? -*first : Calculated(made.table, *first, *second));
+                        changed = true;
+                    }
+                for (const Symbol &answer : state.symbols) {
+                    if (!answer.computed || answer.truth < 0 || answer.parts.size() != 2)
+                        continue;
+                    const auto first = NumberOf(state, answer.parts[0]), second = NumberOf(state, answer.parts[1]);
+                    const bool equality = answer.table == "==";
+                    if (answer.truth == 1 && answer.table.starts_with('<'))
+                        for (const int part : answer.parts)
+                            state.symbols[static_cast<size_t>(part)].real = true;
+                    if (first && second && (equality || answer.table == "<" || answer.table == "<="))
+                        if ((equality ? *first == *second : answer.table == "<" ? *first < *second : *first <= *second) != (answer.truth == 1))
+                            return false;
+                    if (!equality)
+                        continue;
+                    for (int which = 0; which < 2; ++which) {
+                        const Symbol &one = state.symbols[answer.parts[static_cast<size_t>(which)]];
+                        Symbol &other = state.symbols[answer.parts[static_cast<size_t>(1 - which)]];
+                        if (answer.truth == 1 && one.number && !other.number) {
+                            if (other.IsObject() || other.truth == 0 || other.constant != 0)
+                                return false;
+                            other.number = changed = true;
+                            other.truth = 1;
+                        }
+                        if (one.constant != 0 && other.constant == 0 && !std::ranges::contains(other.equals, one.constant, &std::pair<int, bool>::first)) {
+                            other.equals.emplace_back(one.constant, answer.truth == 1);
+                            std::ranges::sort(other.equals);
+                            if (answer.truth == 1 && NumberOf(state, answer.parts[static_cast<size_t>(which)]) != 0.0)
+                                other.constant = one.constant;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        // what a table nobody else has holds under a constant, where that is known
+        std::optional<int> Held(State &state, int table, int key) const {
+            const Symbol &from = state.symbols[table];
+            const auto &facts = m_constants[static_cast<size_t>(state.symbols[key].constant)];
+            if (!from.IsTable() || (!facts.number && !facts.key.starts_with("s:")))
+                return std::nullopt;
+            int held = -1;
+            if (!facts.number) {
+                for (size_t at = 0; at < from.fields; at += 2)
+                    if (state.symbols[from.parts[at]].constant == state.symbols[key].constant)
+                        held = from.parts[at + 1];
+            } else {
+                size_t at = from.fields;
+                for (const auto &[first, count] : from.runs) {
+                    const double index = *facts.number - first;
+                    if (first == 0) {
+                        if (const auto number = NumberOf(state, from.parts[at]); number && *number == *facts.number)
+                            held = from.parts[at + 1];
+                    } else if (index >= 0 && index < count && std::floor(index) == index) {
+                        held = from.parts[at + static_cast<size_t>(index)];
+                    } else if (index >= std::abs(count) - 1 && count < 0) {
+                        return std::nullopt;
+                    } else if (index >= 0 && count < 0 && std::floor(index) == index) {
+                        held = from.parts[at + static_cast<size_t>(index)];
+                    }
+                    at += static_cast<size_t>(std::abs(count));
+                }
+            }
+            return held >= 0 ? held : Known(state, m_nil);
+        }
+
+        // the numbers the compiler has for library functions, by the symbols that stand for them
+        static const std::unordered_map<std::string, int> &Builtins() {
+            static const std::unordered_map<std::string, int> known = [] {
+                std::unordered_map<std::string, int> builtins;
+                const std::unique_ptr<lua_State, void (*)(lua_State *)> owned{luaL_newstate(), lua_close};
+                lua_State *state = owned.get();
+                luaL_openlibs(state);
+                Luau::CompileOptions options;
+                options.optimizationLevel = 1;
+                const auto add = [&](const std::string &symbol, const std::string &spelled) {
+                    const auto chunk = Deserializer{}.Deserialize(Luau::compile("return " + spelled + "(x)", options));
+                    for (const auto &instruction : chunk && chunk->lpMainFunction ? chunk->lpMainFunction->instructions : std::vector<LuauInstruction>{})
+                        if (instruction.GetOpCode() == LOP_FASTCALL || instruction.GetOpCode() == LOP_FASTCALL1) {
+                            builtins.emplace(symbol, LUAU_INSN_A(instruction.instruction));
+                            return;
+                        }
+                };
+                lua_pushvalue(state, LUA_GLOBALSINDEX);
+                for (lua_pushnil(state); lua_next(state, 1) != 0; lua_pop(state, 1)) {
+                    const std::string name = lua_tostring(state, 2);
+                    if (lua_isfunction(state, 3))
+                        add("global s:" + name, name);
+                    if (name != "_G" && lua_istable(state, 3))
+                        for (lua_pushnil(state); lua_next(state, 3) != 0; lua_pop(state, 1))
+                            if (lua_isfunction(state, 5))
+                                add("global s:" + name + " s:" + lua_tostring(state, 4), name + "." + lua_tostring(state, 4));
+                }
+                return builtins;
+            }();
+            return known;
+        }
+        // a field of a library; the libraries can only be read
+        std::optional<int> Field(State &state, int table, int key) {
+            const Symbol &from = state.symbols[table];
+            const auto &name = m_constants[static_cast<size_t>(state.symbols[key].constant)].key;
+            const auto library =
+                from.computed && from.parts.empty() && from.table.starts_with("global ") ? Library().find(from.table.substr(7)) : Library().end();
+            if (library == Library().end() || !library->second || !name.starts_with("s:"))
+                return std::nullopt;
+            return Compute(state, from.table + " " + name, {}, false);
+        }
+
+        int Global(State &state, const std::string &name) {
+            return m_fixed.contains(name) ? Compute(state, "global " + name, {}, false) : Compute(state, "global " + name, {state.world}, false);
+        }
+
+        static void Put(std::string &key, int value) { key.append(reinterpret_cast<const char *>(&value), sizeof value); }
+
+        // what a side holds on its way round a loop, for telling that it comes back the same
+        std::string Around(const State &state, int which, int pc) {
+            std::string key;
+            const auto put = [&](int symbol) {
+                const int constant = symbol < 0 ? 0 : state.symbols[symbol].constant;
+                Put(key, constant ? -constant - 2 : symbol);
+            };
+            Put(key, pc);
+            const Side &side = state.sides[which];
+            Put(key, static_cast<int>(side.callers.size()));
+            const auto &live = CodeOf(*side.function).live[static_cast<size_t>(pc)];
+            for (size_t reg = 0; reg < side.registers.size(); ++reg)
+                if (!side.registers[reg].shared && live[reg])
+                    put(side.registers[reg].at);
+            for (const Cell &cell : state.cells)
+                put(cell.held[which]);
+            return key;
+        }
+
+        static double Calculated(std::string_view op, double a, double b) {
+            switch (op[0]) {
+            case '+':
+                return a + b;
+            case '-':
+                return a - b;
+            case '*':
+                return a * b;
+            case '%':
+                return a - std::floor(a / b) * b;
+            case '^':
+                return std::pow(a, b);
+            default:
+                return op.size() > 1 ? std::floor(a / b) : a / b;
+            }
+        }
+
+        // What a call of a library function gives for constants, as the compiler works it out; it takes the library to be what it is.
+        std::optional<int> Folded(State &state, int which, const Function &function, int pc) {
+            if (const uint32_t insn = CodeOf(function).words[static_cast<size_t>(pc)]; LUAU_INSN_OP(insn) == LOP_CALL || LUAU_INSN_OP(insn) == LOP_CALLFB) {
+                const int callee = Read(state, which, static_cast<int>(LUAU_INSN_A(insn)));
+                const auto known = callee < 0 ? Builtins().end() : Builtins().find(state.symbols[callee].table);
+                if (known == Builtins().end() || LUAU_INSN_B(insn) == 0)
+                    return std::nullopt;
+                std::vector<int> given;
+                for (int at = 1; at < static_cast<int>(LUAU_INSN_B(insn)); ++at)
+                    given.push_back(Read(state, which, static_cast<int>(LUAU_INSN_A(insn)) + at));
+                return Folded(state, known->second, given);
+            }
+            const auto &words = CodeOf(function).words;
+            const uint32_t insn = words[static_cast<size_t>(pc)];
+            const auto call = static_cast<size_t>(pc) + 1 + LUAU_INSN_C(insn);
+            const uint32_t aux = static_cast<size_t>(pc) + 1 < words.size() ? words[static_cast<size_t>(pc) + 1] : 0;
+            if (call >= words.size() || (LUAU_INSN_OP(words[call]) != LOP_CALL && LUAU_INSN_OP(words[call]) != LOP_CALLFB))
+                return std::nullopt;
+            std::vector<int> given;
+            const int first = LUAU_INSN_B(insn);
+            switch (LUAU_INSN_OP(insn)) {
+            case LOP_FASTCALL:
+                if (LUAU_INSN_B(words[call]) == 0)
+                    return std::nullopt;
+                for (int at = 1; at < static_cast<int>(LUAU_INSN_B(words[call])); ++at)
+                    given.push_back(Read(state, which, static_cast<int>(LUAU_INSN_A(words[call])) + at));
+                break;
+            case LOP_FASTCALL1:
+                given = {Read(state, which, first)};
+                break;
+            case LOP_FASTCALL2:
+                given = {Read(state, which, first), Read(state, which, static_cast<int>(aux & 0xFF))};
+                break;
+            case LOP_FASTCALL2K:
+                given = {Read(state, which, first), Known(state, aux < CodeOf(function).constants.size() ? CodeOf(function).constants[aux] : 0)};
+                break;
+            case LOP_FASTCALL3:
+                given = {Read(state, which, first), Read(state, which, static_cast<int>(aux & 0xFF)), Read(state, which, static_cast<int>(aux >> 8 & 0xFF))};
+                break;
+            default:
+                return std::nullopt;
+            }
+            return Folded(state, LUAU_INSN_A(insn), given);
+        }
+        std::optional<int> Folded(State &state, int builtin, const std::vector<int> &given) {
+            std::vector<Luau::Compile::Constant> constants;
+            for (const int symbol : given) {
+                const int id = state.symbols[static_cast<size_t>(symbol)].constant;
+                const auto &facts = m_constants[static_cast<size_t>(id)];
+                auto &constant = constants.emplace_back();
+                if (id == m_nil) {
+                    constant.type = Luau::Compile::Constant::Type_Nil;
+                } else if (id == m_true || id == m_false) {
+                    constant.type = Luau::Compile::Constant::Type_Boolean;
+                    constant.valueBoolean = id == m_true;
+                } else if (facts.number) {
+                    constant.type = Luau::Compile::Constant::Type_Number;
+                    constant.valueNumber = *facts.number;
+                } else if (facts.key.starts_with("s:")) {
+                    constant.type = Luau::Compile::Constant::Type_String;
+                    constant.valueString = facts.key.c_str() + 2;
+                    constant.stringLength = static_cast<unsigned>(facts.key.size() - 2);
+                } else {
+                    return std::nullopt;
+                }
+            }
+            if (!m_names) {
+                m_pages = std::make_unique<Luau::Allocator>();
+                m_names = std::make_unique<Luau::AstNameTable>(*m_pages);
+            }
+            const auto result = Luau::Compile::foldBuiltin(*m_names, builtin, constants.data(), constants.size(), false);
+            switch (result.type) {
+            case Luau::Compile::Constant::Type_Nil:
+                return Known(state, m_nil);
+            case Luau::Compile::Constant::Type_Boolean:
+                return Known(state, result.valueBoolean ? m_true : m_false);
+            case Luau::Compile::Constant::Type_Number:
+                return Known(state, Number(result.valueNumber));
+            case Luau::Compile::Constant::Type_String:
+                return Known(state, Text(std::string(result.valueString, result.stringLength)));
+            default:
+                return std::nullopt;
+            }
+        }
+
+        // Takes a side to the next thing it does that can be noticed, or to a question about a value nothing is known of yet.
+        std::optional<Step> Advance(State &state, int which) {
+            Side &side = state.sides[which];
+            std::set<std::string> passed;
+            for (int steps = 0; steps < kSilentSteps; ++steps) {
+                const Function &function = *side.function;
+                const Code &written = CodeOf(function);
+                const auto &code = written.words;
+                if (side.pc < 0 || static_cast<size_t>(side.pc) >= code.size())
+                    return std::nullopt;
+                const uint32_t insn = code[side.pc];
+                const uint32_t aux = static_cast<size_t>(side.pc) + 1 < code.size() ? code[side.pc + 1] : 0;
+                const auto op = static_cast<LuauOpcode>(LUAU_INSN_OP(insn));
+                const int a = LUAU_INSN_A(insn), b = LUAU_INSN_B(insn), c = LUAU_INSN_C(insn), d = LUAU_INSN_D(insn);
+                const int next = side.pc + Luau::getOpLength(op), target = side.pc + 1 + d;
+                const auto read = [&](int reg) { return Read(state, which, reg); };
+                const auto write = [&](int reg, int symbol) { Write(state, which, reg, symbol); };
+                const auto constant = [&](uint32_t index) { return index < written.constants.size() ? written.constants[index] : 0; };
+                const auto known = [&](uint32_t index) { return Known(state, constant(index)); };
+                const auto text = [&](uint32_t index) { return m_constants[static_cast<size_t>(constant(index))].key; };
+                const auto number = [&](int symbol) { return NumberOf(state, symbol); };
+                const auto ask = [&](int symbol, int about = 0) {
+                    Step step;
+                    step.kind = Step::Split;
+                    step.asked = symbol;
+                    step.constant = about;
+                    return step;
+                };
+                const auto does = [&](Step::Kind kind, std::string key, std::vector<int> operands, bool runsCode = true) {
+                    Step step;
+                    step.kind = kind;
+                    step.key = std::move(key);
+                    step.operands = std::move(operands);
+                    step.next = next;
+                    step.runsCode = runsCode;
+                    return step;
+                };
+                const auto gives = [&](std::string key, std::vector<int> operands, bool runsCode = true) {
+                    auto step = does(Step::Value, std::move(key), std::move(operands), runsCode);
+                    step.results = {{a, 0}};
+                    return step;
+                };
+                const auto tests = [&](std::string key, std::vector<int> operands, int yes, int no, bool runsCode = true) {
+                    auto step = does(Step::Test, std::move(key), std::move(operands), runsCode);
+                    step.next = yes;
+                    step.otherwise = no;
+                    return step;
+                };
+                const auto range = [&](int from, int count) {
+                    std::vector<int> values;
+                    for (int at = 0; at < count; ++at)
+                        values.push_back(read(from + at));
+                    return values;
+                };
+                const bool openList = side.tailCount < 0;
+                // the values from a register up to the open list and the list itself
+                const auto open = [&](int from) {
+                    auto values = range(from, side.tail - from + (std::max)(side.tailCount, 0));
+                    if (openList)
+                        values.push_back(side.tailValue);
+                    return values;
+                };
+                const auto truth = [&](int symbol) { return state.symbols[symbol].truth; };
+                // whether going there is going round for ever: nothing on the way made anything new
+                const auto endless = [&](int to) {
+                    const bool back = to <= side.pc;
+                    side.turned |= back;
+                    side.pc = to;
+                    return back && steps > 40 && !passed.insert(Around(state, which, to)).second;
+                };
+                const auto hangs = [&] {
+                    Step step;
+                    step.kind = Step::Hang;
+                    step.key = "an endless loop";
+                    return step;
+                };
+                const auto calculates = [&](int left, int right) -> std::optional<Step> {
+                    if (const auto x = number(left), y = number(right); x && y) {
+                        write(a, Known(state, Number(Calculated(Arithmetic(op), *x, *y))));
+                        return std::nullopt;
+                    }
+                    if (const char sign = Arithmetic(op)[0]; m_commutes && number(left) && (sign == '+' || sign == '*'))
+                        std::swap(left, right);
+                    if (!state.symbols[left].number || !state.symbols[right].number)
+                        return gives(Arithmetic(op), {left, right});
+                    write(a, Compute(state, Arithmetic(op), {left, right}, true));
+                    return std::nullopt;
+                };
+                // a test nobody can notice; one that a loop comes back to is a step all the same, for the states met there to be told apart
+                const auto decides = [&](const char *key, const std::vector<int> &operands, int yes, int no) -> std::optional<Step> {
+                    const int answer = Compute(state, key, operands, false);
+                    if (truth(answer) < 0 && side.turned)
+                        return tests(key, operands, yes, no, false);
+                    if (truth(answer) < 0)
+                        return ask(answer);
+                    if (endless(truth(answer) == 1 ? yes : no))
+                        return hangs();
+                    return std::nullopt;
+                };
+                const auto compares = [&](const char *key, int left, int right, int yes, int no) -> std::optional<Step> {
+                    if (const auto x = number(left), y = number(right); x && y) {
+                        if (endless((key[1] ? *x <= *y : *x < *y) ? yes : no))
+                            return hangs();
+                        return std::nullopt;
+                    }
+                    if (state.symbols[left].number && state.symbols[right].number)
+                        return decides(key, {left, right}, yes, no);
+                    return tests(key, {left, right}, yes, no);
+                };
+                // puts something into a table nobody else has yet
+                const auto fills = [&](int table, int key, int value) {
+                    Symbol &into = state.symbols[table];
+                    const auto &facts = m_constants[static_cast<size_t>(state.symbols[key].constant)];
+                    if (!into.IsTable() || state.symbols[key].constant == 0 || facts.falsy)
+                        return false;
+                    if (!facts.key.starts_with("s:")) {
+                        into.table += " =";
+                        into.runs.emplace_back(0, 2);
+                        into.parts.insert(into.parts.end(), {key, value});
+                        return true;
+                    }
+                    size_t at = 0;
+                    while (at < into.fields && state.symbols[into.parts[at]].constant < state.symbols[key].constant)
+                        at += 2;
+                    const auto place = into.parts.begin() + static_cast<std::ptrdiff_t>(at);
+                    const bool there = at < into.fields && state.symbols[into.parts[at]].constant == state.symbols[key].constant;
+                    if (state.symbols[value].constant == m_nil) {
+                        if (there)
+                            into.parts.erase(place, place + 2), into.fields -= 2;
+                    } else if (there) {
+                        into.parts[at + 1] = value;
+                    } else {
+                        into.parts.insert(place, {key, value});
+                        into.fields += 2;
+                    }
+                    return true;
+                };
+                if ((b == 0 && (op == LOP_CALL || op == LOP_CALLFB || op == LOP_RETURN)) || (c == 0 && op == LOP_SETLIST))
+                    if (side.tail < 0)
+                        return std::nullopt;
+
+                if (Luau::isFastCall(op)) {
+                    if (const auto folded = Folded(state, which, function, side.pc)) {
+                        side.pc += 1 + c;
+                        const uint32_t call = code[static_cast<size_t>(side.pc)];
+                        const int into = LUAU_INSN_A(call), count = static_cast<int>(LUAU_INSN_C(call)) - 1;
+                        if (count < 0)
+                            side.tail = into, side.tailCount = 1, side.tailValue = -1;
+                        for (int at = 0; at < (count < 0 ? 1 : count); ++at)
+                            write(into + at, at == 0 ? *folded : Known(state, m_nil));
+                        side.pc += Luau::getOpLength(static_cast<LuauOpcode>(LUAU_INSN_OP(call)));
+                        continue;
+                    }
+                    side.pc = next;
+                    continue;
+                }
+                switch (op) {
+                case LOP_NOP:
+                case LOP_PREPVARARGS:
+                case LOP_COVERAGE:
+                case LOP_NATIVECALL:
+                    break;
+                case LOP_LOADNIL:
+                    write(a, Known(state, m_nil));
+                    break;
+                case LOP_LOADB:
+                    write(a, Known(state, b ? m_true : m_false));
+                    side.pc += 1 + c;
+                    continue;
+                case LOP_LOADN:
+                    write(a, Known(state, Number(d)));
+                    break;
+                case LOP_LOADK:
+                case LOP_LOADKX: {
+                    const uint32_t index = op == LOP_LOADK ? static_cast<uint32_t>(d) : aux;
+                    if (constant(index) == 0)
+                        return std::nullopt;
+                    write(a, known(index));
+                    break;
+                }
+                case LOP_MOVE:
+                    write(a, read(b));
+                    break;
+                case LOP_GETUPVAL: {
+                    const auto &place = side.upvalues[static_cast<size_t>(b)];
+                    write(a, place.shared ? state.cells[place.at].held[which] : place.at);
+                    break;
+                }
+                case LOP_SETUPVAL: {
+                    const auto &place = side.upvalues[static_cast<size_t>(b)];
+                    if (!place.shared && place.at == read(a))
+                        break;
+                    if (!place.shared)
+                        return std::nullopt;
+                    Assign(state, which, place.at, read(a));
+                    break;
+                }
+                case LOP_CLOSEUPVALS:
+                    for (size_t reg = static_cast<size_t>(a); reg < side.registers.size(); ++reg)
+                        if (side.registers[reg].shared)
+                            side.registers[reg] = {false, read(static_cast<int>(reg))};
+                    break;
+                case LOP_JUMP:
+                case LOP_JUMPBACK:
+                case LOP_JUMPX:
+                    if (endless(op == LOP_JUMPX ? side.pc + 1 + LUAU_INSN_E(insn) : target))
+                        return hangs();
+                    continue;
+                case LOP_JUMPIF:
+                case LOP_JUMPIFNOT:
+                    if (truth(read(a)) < 0)
+                        return ask(read(a));
+                    if (endless((truth(read(a)) == 1) == (op == LOP_JUMPIF) ? target : next))
+                        return hangs();
+                    continue;
+                case LOP_AND:
+                case LOP_OR:
+                case LOP_ANDK:
+                case LOP_ORK: {
+                    if (truth(read(b)) < 0)
+                        return ask(read(b));
+                    const bool first = (truth(read(b)) == 1) == (op == LOP_OR || op == LOP_ORK);
+                    write(a, first ? read(b) : op == LOP_AND || op == LOP_OR ? read(c) : known(static_cast<uint32_t>(c)));
+                    break;
+                }
+                case LOP_NOT:
+                    if (truth(read(b)) < 0)
+                        return ask(read(b));
+                    write(a, Known(state, truth(read(b)) == 1 ? m_false : m_true));
+                    break;
+                case LOP_JUMPXEQKNIL:
+                case LOP_JUMPXEQKB:
+                case LOP_JUMPXEQKN:
+                case LOP_JUMPXEQKS: {
+                    const int about = op == LOP_JUMPXEQKNIL ? m_nil : op == LOP_JUMPXEQKB ? (aux & 1 ? m_true : m_false) : constant(aux & 0xFFFFFF);
+                    if (about == 0)
+                        return std::nullopt;
+                    const auto equal = Equals(state, read(a), about);
+                    if (!equal)
+                        return ask(read(a), about);
+                    if (endless(*equal != (aux >> 31 != 0) ? target : next))
+                        return hangs();
+                    continue;
+                }
+                case LOP_JUMPIFEQ:
+                case LOP_JUMPIFNOTEQ: {
+                    int left = read(a), right = read(static_cast<int>(aux & 0xFF));
+                    if (state.symbols[left].constant != 0)
+                        std::swap(left, right);
+                    if (const int about = state.symbols[right].constant; about != 0 && !m_constants[static_cast<size_t>(about)].key.starts_with("v:")) {
+                        const auto equal = Equals(state, left, about);
+                        if (!equal)
+                            return ask(left, about);
+                        if (endless(*equal == (op == LOP_JUMPIFEQ) ? target : next))
+                            return hangs();
+                        continue;
+                    }
+                    if (left == right && state.symbols[left].real) {
+                        if (endless(op == LOP_JUMPIFEQ ? target : next))
+                            return hangs();
+                        continue;
+                    }
+                    // a table nobody else has is equal to itself alone
+                    if (const Symbol &x = state.symbols[left], &y = state.symbols[right];
+                        x.IsTable() || y.IsTable() || (x.IsObject() && y.number) || (x.number && y.IsObject())) {
+                        if (endless((left == right) == (op == LOP_JUMPIFEQ) ? target : next))
+                            return hangs();
+                        continue;
+                    }
+                    if (state.symbols[left].number || state.symbols[right].number) {
+                        if (auto step = decides(
+                                "==", {(std::min)(left, right), (std::max)(left, right)}, op == LOP_JUMPIFEQ ? target : next, op == LOP_JUMPIFEQ ? next : target
+                            ))
+                            return step;
+                        continue;
+                    }
+                    return op == LOP_JUMPIFEQ ? tests("==", {left, right}, target, next) : tests("==", {left, right}, next, target);
+                }
+                case LOP_JUMPIFLT:
+                case LOP_JUMPIFNOTLT:
+                case LOP_JUMPIFLE:
+                case LOP_JUMPIFNOTLE: {
+                    const bool straight = op == LOP_JUMPIFLT || op == LOP_JUMPIFLE;
+                    if (auto step = compares(
+                            op == LOP_JUMPIFLT || op == LOP_JUMPIFNOTLT ? "<" : "<=", read(a), read(static_cast<int>(aux & 0xFF)), straight ? target : next,
+                            straight ? next : target
+                        ))
+                        return step;
+                    continue;
+                }
+                case LOP_GETVARARGS:
+                    if (b == 0) {
+                        side.tail = a;
+                        side.tailValue = state.varargs[0];
+                        side.tailCount = -1;
+                    }
+                    for (int at = 0; at < b - 1; ++at)
+                        write(a + at, state.varargs[static_cast<size_t>(at) + 1]);
+                    break;
+                case LOP_GETGLOBAL:
+                    write(a, Global(state, text(aux)));
+                    break;
+                case LOP_SETGLOBAL:
+                    return does(Step::Value, "set global " + text(aux), {read(a)});
+                case LOP_GETIMPORT: {
+                    const int count = static_cast<int>(aux >> 30);
+                    const uint32_t name = aux >> (20 - 10 * side.part) & 1023;
+                    if (side.part == 0) {
+                        const int value = Global(state, text(name));
+                        if (count == 1) {
+                            write(a, value);
+                            break;
+                        }
+                        side.carried = value;
+                        side.part = 1;
+                        continue;
+                    }
+                    if (const auto field = Field(state, side.carried, known(name))) {
+                        side.carried = *field;
+                        if (++side.part < count)
+                            continue;
+                        write(a, *field);
+                        side.part = 0;
+                        side.carried = -1;
+                        break;
+                    }
+                    auto step = gives("index", {side.carried, known(name)});
+                    if (side.part + 1 < count) {
+                        step.results.clear();
+                        step.carries = true;
+                        step.part = side.part + 1;
+                        step.next = side.pc;
+                    }
+                    return step;
+                }
+                case LOP_GETTABLE:
+                case LOP_GETTABLEKS:
+                case LOP_GETTABLEN: {
+                    const int key = op == LOP_GETTABLE ? read(c) : op == LOP_GETTABLEKS ? known(aux) : Known(state, Number(c + 1));
+                    if (const auto held = Held(state, read(b), key)) {
+                        write(a, *held);
+                        break;
+                    }
+                    if (const auto field = Field(state, read(b), key)) {
+                        write(a, *field);
+                        break;
+                    }
+                    // whatever it is, nobody sees it read; it must not be another name for something known by its own
+                    if (const Symbol from = state.symbols[read(b)];
+                        from.IsTable() && std::ranges::none_of(from.parts, [&](const int part) { return state.symbols[part].IsOwn(); })) {
+                        auto parts = from.parts;
+                        parts.push_back(key);
+                        write(a, Compute(state, std::format("in {} {}", from.table, from.fields), parts, false));
+                        break;
+                    }
+                    return gives("index", {read(b), key});
+                }
+                case LOP_SETTABLE:
+                case LOP_SETTABLEKS:
+                case LOP_SETTABLEN: {
+                    const int key = op == LOP_SETTABLE ? read(c) : op == LOP_SETTABLEKS ? known(aux) : Known(state, Number(c + 1));
+                    const int value = read(a), table = read(b);
+                    if (fills(table, key, value))
+                        break;
+                    return does(Step::Value, "store", {value, table, key});
+                }
+                case LOP_NAMECALL: {
+                    if (const auto held = Held(state, read(b), known(aux))) {
+                        write(a + 1, read(b));
+                        write(a, *held);
+                        break;
+                    }
+                    auto step = gives("method", {read(b), known(aux)});
+                    step.copies = read(b);
+                    step.copiedTo = a + 1;
+                    return step;
+                }
+                case LOP_CALL:
+                case LOP_CALLFB: {
+                    // of a list that a call walked into returns, as many values as its caller takes
+                    int count = c - 1;
+                    if (c == 0 && !side.callers.empty() && side.callers.back().count >= 0) {
+                        auto returns = static_cast<size_t>(next);
+                        while (returns < code.size() && LUAU_INSN_OP(code[returns]) == LOP_CLOSEUPVALS)
+                            ++returns;
+                        if (returns < code.size() && LUAU_INSN_OP(code[returns]) == LOP_RETURN && LUAU_INSN_B(code[returns]) == 0)
+                            count = (std::max)(side.callers.back().count - (a - static_cast<int>(LUAU_INSN_A(code[returns]))), 0);
+                    }
+                    if (const auto folded = c == 0 ? std::nullopt : Folded(state, which, function, side.pc)) {
+                        for (int at = 0; at < count; ++at)
+                            write(a + at, at == 0 ? *folded : Known(state, m_nil));
+                        break;
+                    }
+                    const Symbol &callee = state.symbols[read(a)];
+                    const Function *body = callee.made ? callee.made : callee.calls;
+                    const bool enterable = m_countsOut && body && !body->isvararg && side.callers.size() < kCalls && (b != 0 || !openList);
+                    if (std::exchange(side.enters, false) && enterable) {
+                        auto lent = Lent(callee);
+                        const auto given = b == 0 ? open(a) : range(a, b);
+                        // the results are written before they are read
+                        for (int at = 0; at < count; ++at)
+                            if (Place &into = side.registers[static_cast<size_t>(a + at)]; !into.shared)
+                                into.at = -1;
+                        side.callers.push_back({&function, next, a, count, c == 0, std::move(side.registers), std::move(side.upvalues)});
+                        side.function = body;
+                        side.registers.assign(static_cast<size_t>(body->maxstacksize) + 4, {});
+                        side.upvalues = std::move(lent);
+                        for (size_t at = 0; at < body->numparams; ++at)
+                            side.registers[at].at = at + 1 < given.size() ? given[at + 1] : Known(state, m_nil);
+                        side.pc = 0;
+                        side.tail = side.tailValue = side.tailCount = -1;
+                        continue;
+                    }
+                    auto step = does(Step::Value, b == 0 && openList ? "call ..." : "call", b == 0 ? open(a) : range(a, b));
+                    step.usesTail = b == 0;
+                    step.gives = state.symbols[read(a)].gives;
+                    step.known = enterable;
+                    step.counted = count;
+                    if (c == 0)
+                        step.tail = a;
+                    for (int at = 0; at < (count < 0 ? step.gives : count); ++at)
+                        step.results.emplace_back(a + at, at);
+                    return step;
+                }
+                case LOP_RETURN:
+                    if (!side.callers.empty()) {
+                        Caller caller = std::move(side.callers.back());
+                        const bool list = b == 0 && openList;
+                        const auto values = b == 0 ? open(a) : range(a, b - 1);
+                        const int tailValue = list ? side.tailValue : -1, known = static_cast<int>(values.size()) - list;
+                        if (list && caller.count > known)
+                            return std::nullopt;
+                        side.callers.pop_back();
+                        side.function = caller.function;
+                        side.registers = std::move(caller.registers);
+                        side.upvalues = std::move(caller.upvalues);
+                        side.pc = caller.next;
+                        const int count = caller.count < 0 ? known : caller.count;
+                        side.registers.resize((std::max)(side.registers.size(), static_cast<size_t>(caller.into + count)));
+                        for (int at = 0; at < count; ++at)
+                            write(caller.into + at, at < known ? values[static_cast<size_t>(at)] : Known(state, m_nil));
+                        const bool goesOn = caller.count < 0 && list;
+                        side.tail = !caller.open ? -1 : goesOn ? caller.into + known : caller.into;
+                        side.tailValue = goesOn ? tailValue : -1;
+                        side.tailCount = caller.open && !goesOn ? count : -1;
+                        continue;
+                    }
+                    return does(Step::Return, b == 0 && openList ? "return ..." : "return", b == 0 ? open(a) : range(a, b - 1));
+                case LOP_ADD:
+                case LOP_SUB:
+                case LOP_MUL:
+                case LOP_DIV:
+                case LOP_MOD:
+                case LOP_POW:
+                case LOP_IDIV:
+                    if (auto step = calculates(read(b), read(c)))
+                        return step;
+                    break;
+                case LOP_ADDK:
+                case LOP_SUBK:
+                case LOP_MULK:
+                case LOP_DIVK:
+                case LOP_MODK:
+                case LOP_POWK:
+                case LOP_IDIVK:
+                    if (auto step = calculates(read(b), known(static_cast<uint32_t>(c))))
+                        return step;
+                    break;
+                case LOP_SUBRK:
+                case LOP_DIVRK:
+                    if (auto step = calculates(known(static_cast<uint32_t>(b)), read(c)))
+                        return step;
+                    break;
+                // puts the last two together first, as `a .. (b .. c)` does
+                case LOP_CONCAT: {
+                    if (side.part == 0)
+                        side.carried = read(c);
+                    const int left = read(c - 1 - side.part), right = side.carried;
+                    const bool last = c - 1 - side.part == b;
+                    if (const auto first = TextOf(state, left), second = TextOf(state, right); first && second) {
+                        const int whole = Known(state, Text(*first + *second));
+                        if (last) {
+                            write(a, whole);
+                            side.part = 0;
+                            side.carried = -1;
+                            break;
+                        }
+                        side.carried = whole;
+                        ++side.part;
+                        continue;
+                    }
+                    auto step = gives("..", {left, right});
+                    if (!last) {
+                        step.results.clear();
+                        step.carries = true;
+                        step.part = side.part + 1;
+                        step.next = side.pc;
+                    }
+                    return step;
+                }
+                case LOP_MINUS: {
+                    if (const auto value = number(read(b))) {
+                        write(a, Known(state, Number(-*value)));
+                        break;
+                    }
+                    if (!state.symbols[read(b)].number)
+                        return gives("minus", {read(b)});
+                    write(a, Compute(state, "minus", {read(b)}, true));
+                    break;
+                }
+                case LOP_LENGTH:
+                    if (const auto value = TextOf(state, read(b)); value && !number(read(b))) {
+                        write(a, Known(state, Number(static_cast<double>(value->size()))));
+                        break;
+                    }
+                    if (const Symbol of = state.symbols[read(b)]; of.IsTable()) {
+                        write(a, Compute(state, "# " + of.table, {of.parts.begin() + static_cast<std::ptrdiff_t>(of.fields), of.parts.end()}, true));
+                        break;
+                    }
+                    {
+                        // `__len` has to give one as well
+                        auto step = gives("#", {read(b)});
+                        step.numbers = true;
+                        return step;
+                    }
+                // the sizes a table starts with show in the order it is walked in
+                case LOP_NEWTABLE:
+                    write(a, Fresh(state, {.truth = 1, .table = std::format("table {} {}", b, aux)}));
+                    break;
+                case LOP_DUPTABLE: {
+                    std::string key = "table of";
+                    if (const auto &shape = function.constants[static_cast<size_t>(d)]; std::holds_alternative<LuauTable>(shape.constantData)) {
+                        const auto &table = std::get<LuauTable>(shape.constantData);
+                        for (size_t at = 0; at < table.keys.size(); ++at) {
+                            key += " " + (at < table.nonStringKeyConstants.size() && table.nonStringKeyConstants[at] >= 0
+                                              ? text(static_cast<uint32_t>(table.nonStringKeyConstants[at]))
+                                              : table.keys[at]);
+                        }
+                        const int made = Fresh(state, {.truth = 1, .table = std::move(key)});
+                        for (size_t at = 0; at < table.valueConstantIndices.size(); ++at)
+                            if (const int32_t given = table.valueConstantIndices[at]; given >= 0) {
+                                const auto named = at < table.nonStringKeyConstants.size() ? table.nonStringKeyConstants[at] : -1;
+                                const int field = named >= 0 ? known(static_cast<uint32_t>(named)) : Known(state, Text(table.keys[at]));
+                                if (const int value = known(static_cast<uint32_t>(given)); !fills(made, field, value))
+                                    return std::nullopt;
+                            }
+                        write(a, made);
+                        break;
+                    }
+                    write(a, Fresh(state, {.truth = 1, .table = std::move(key)}));
+                    break;
+                }
+                case LOP_SETLIST: {
+                    std::vector<int> operands{read(a)};
+                    const auto values = c == 0 ? open(b) : range(b, c - 1);
+                    std::string key = std::format("list {}{}", aux, c == 0 && openList ? " ..." : "");
+                    if (Symbol &into = state.symbols[operands[0]]; into.IsTable()) {
+                        into.table += std::format(" {} of {}", key, values.size());
+                        into.runs.emplace_back(static_cast<int>(aux), c == 0 && openList ? -static_cast<int>(values.size()) : static_cast<int>(values.size()));
+                        into.parts.insert(into.parts.end(), values.begin(), values.end());
+                        if (c == 0)
+                            side.tail = side.tailValue = side.tailCount = -1;
+                        break;
+                    }
+                    operands.insert(operands.end(), values.begin(), values.end());
+                    auto step = does(Step::Value, std::move(key), std::move(operands), false);
+                    step.usesTail = c == 0;
+                    return step;
+                }
+                case LOP_NEWCLOSURE:
+                case LOP_DUPCLOSURE: {
+                    // whether it is a new object or the one it gave before is up to the compiler
+                    auto step = gives("function", {}, false);
+                    step.kind = Step::Closure;
+                    step.made = Made(function, insn);
+                    if (!step.made)
+                        return std::nullopt;
+                    for (; static_cast<size_t>(step.next) < code.size() && LUAU_INSN_OP(code[step.next]) == LOP_CAPTURE; ++step.next)
+                        step.captures.emplace_back(LUAU_INSN_A(code[step.next]), LUAU_INSN_B(code[step.next]));
+                    if (!side.registers[static_cast<size_t>(a)].shared && !written.live[static_cast<size_t>(step.next)][static_cast<size_t>(a)]) {
+                        if (static_cast<size_t>(step.next) < code.size() &&
+                            (LUAU_INSN_OP(code[step.next]) == LOP_JUMPIF || LUAU_INSN_OP(code[step.next]) == LOP_JUMPIFNOT))
+                            write(a, Fresh(state, {.truth = 1}));
+                        side.pc = step.next;
+                        continue;
+                    }
+                    std::vector<int> parts, cells;
+                    constexpr int kItself = -2;
+                    for (const auto &[kind, reg] : step.captures) {
+                        if (!CodeOf(*step.made).uses.contains(static_cast<int>(parts.size()))) {
+                            parts.push_back(Known(state, m_nil));
+                            continue;
+                        }
+                        const bool changes = CodeOf(*step.made).writes.contains(static_cast<int>(parts.size()));
+                        Place place = kind == LCT_UPVAL ? side.upvalues[static_cast<size_t>(reg)]
+                                      : kind == LCT_REF ? side.registers[static_cast<size_t>(reg)]
+                                                        : Place{};
+                        if (kind == LCT_REF && !place.shared && !StaysAsItIs(function, side.pc, step.next, reg, *step.made, parts.size())) {
+                            if (!side.takes || changes || reg == a)
+                                return step;
+                            const int value = read(reg);
+                            place = {true, static_cast<int>(state.cells.size())};
+                            state.cells.push_back({{value, value}, true});
+                            side.registers[static_cast<size_t>(reg)] = place;
+                        }
+                        if (place.shared && (!side.takes || changes || !state.cells[place.at].fixed))
+                            return step;
+                        if (place.shared)
+                            cells.push_back(place.at);
+                        parts.push_back(
+                            kind != LCT_UPVAL && reg == a ? kItself
+                            : place.shared                ? state.cells[place.at].held[which]
+                            : kind == LCT_UPVAL           ? place.at
+                                                          : read(reg)
+                        );
+                    }
+                    const int made =
+                        Fresh(state, {.truth = 1, .gives = CodeOf(*step.made).gives, .made = step.made, .parts = std::move(parts), .cells = std::move(cells)});
+                    std::ranges::replace(state.symbols[made].parts, kItself, made);
+                    write(a, made);
+                    side.takes = false;
+                    side.pc = step.next;
+                    continue;
+                }
+                case LOP_FORNPREP:
+                case LOP_FORNLOOP: {
+                    const bool enters = op == LOP_FORNPREP;
+                    const int limit = read(a), by = read(a + 1), index = read(a + 2);
+                    if (const auto last = number(limit), stride = number(by), first = number(index); m_countsOut && last && stride && first && side.part == 0) {
+                        const double value = enters ? *first : *first + *stride;
+                        const bool turns = *stride > 0 ? value <= *last : *last <= value;
+                        if (!turns || !enters || (*last - value) / *stride < kTurns) {
+                            if (!enters)
+                                write(a + 2, Known(state, Number(value)));
+                            side.pc = turns == enters ? next : target;
+                            continue;
+                        }
+                    }
+                    // of two numbers; entered with a string it makes one of that, where a comparison raises
+                    const auto numeric = [&](int symbol) { return state.symbols[symbol].number; };
+                    if (const auto stride = number(by); m_countsOut && stride && *stride != 0 && (side.part == 1 || (numeric(limit) && numeric(index)))) {
+                        if (!enters && std::exchange(side.part, 1) == 0) {
+                            const auto from = number(index);
+                            write(a + 2, from ? Known(state, Number(*from + *stride)) : Compute(state, "+", {index, by}, true));
+                        }
+                        const int value = read(a + 2), last = read(a);
+                        if (auto step = *stride > 0 ? compares("<=", value, last, enters ? next : target, enters ? target : next)
+                                                    : compares("<=", last, value, enters ? next : target, enters ? target : next))
+                            return step;
+                        side.part = 0;
+                        continue;
+                    }
+                    auto step = enters ? tests("for", {by, limit, index}, next, target, false) : tests("for again", {by, limit, index}, target, next, false);
+                    step.numbers = true;
+                    if (enters)
+                        step.results = {{a, 0}, {a + 1, 1}, {a + 2, 2}};
+                    else
+                        step.results = {{a + 2, 0}};
+                    return step;
+                }
+                case LOP_FORGPREP:
+                case LOP_FORGPREP_INEXT:
+                case LOP_FORGPREP_NEXT: {
+                    auto step = does(Step::Value, "for in", range(a, 3));
+                    step.results = {{a, 0}, {a + 1, 1}, {a + 2, 2}};
+                    step.next = target;
+                    return step;
+                }
+                case LOP_FORGLOOP: {
+                    auto step = tests("for in again", range(a, 3), target, next);
+                    step.results = {{a + 2, 0}};
+                    for (int at = 0; at < static_cast<int>(aux & 0xFF); ++at)
+                        step.results.emplace_back(a + 3 + at, 1 + at);
+                    return step;
+                }
+                default:
+                    return std::nullopt;
+                }
+                side.pc = next;
+            }
+            return std::nullopt;
+        }
+
+        static const char *Arithmetic(LuauOpcode op) {
+            switch (op) {
+            case LOP_ADD:
+            case LOP_ADDK:
+                return "+";
+            case LOP_SUB:
+            case LOP_SUBK:
+            case LOP_SUBRK:
+                return "-";
+            case LOP_MUL:
+            case LOP_MULK:
+                return "*";
+            case LOP_DIV:
+            case LOP_DIVK:
+            case LOP_DIVRK:
+                return "/";
+            case LOP_MOD:
+            case LOP_MODK:
+                return "%";
+            case LOP_POW:
+            case LOP_POWK:
+                return "^";
+            default:
+                return "//";
+            }
+        }
+
+        // The places of a state in a fixed order: the registers read from here on, then what the variables shared with closures hold.
+        std::vector<int *> Slots(State &state, bool cells = true, int only = -1) {
+            std::vector<int *> slots{&state.world};
+            for (int &vararg : state.varargs)
+                slots.push_back(&vararg);
+            for (int which = 0; which < 2; ++which) {
+                if (only == 1 - which)
+                    continue;
+                Side &side = state.sides[which];
+                const auto hold = [&](const Function &function, int pc, std::vector<Place> &registers, std::vector<Place> &upvalues) {
+                    const auto &live = CodeOf(function).live[static_cast<size_t>(pc)];
+                    for (size_t reg = 0; reg < registers.size(); ++reg)
+                        if (!registers[reg].shared && live[reg])
+                            slots.push_back(&registers[reg].at);
+                    for (auto &place : upvalues)
+                        if (!place.shared)
+                            slots.push_back(&place.at);
+                };
+                hold(*side.function, side.pc, side.registers, side.upvalues);
+                for (Caller &caller : side.callers)
+                    hold(*caller.function, caller.next, caller.registers, caller.upvalues);
+                if (side.part > 0)
+                    slots.push_back(&side.carried);
+                if (side.tail >= 0 && side.tailCount < 0)
+                    slots.push_back(&side.tailValue);
+                for (int reg = side.tail; reg >= 0 && reg < side.tail + side.tailCount; ++reg)
+                    if (Place &place = side.registers[static_cast<size_t>(reg)]; !place.shared)
+                        slots.push_back(&place.at);
+            }
+            for (Cell &cell : cells ? std::span{state.cells} : std::span<Cell>{})
+                for (int which = 0; which < 2; ++which)
+                    if (only != 1 - which)
+                        slots.push_back(&cell.held[which]);
+            return slots;
+        }
+
+        // Drops the shared variables that no register is left in and no closure known has; false where others would find different values.
+        bool SettleCells(State &state) {
+            std::vector<int> renamed(state.cells.size(), -1);
+            std::vector<size_t> order;
+            std::vector<bool> reached(state.symbols.size(), false);
+            std::vector<int> pending;
+            const auto keep = [&](size_t cell) {
+                if (renamed[cell] >= 0)
+                    return;
+                renamed[cell] = static_cast<int>(order.size());
+                order.push_back(cell);
+                pending.insert(pending.end(), state.cells[cell].held.begin(), state.cells[cell].held.end());
+            };
+            for (size_t cell = 0; cell < m_upvalueCells; ++cell)
+                keep(cell);
+            for (Side &side : state.sides)
+                EachPlace(side, [&](const Place &place) {
+                    if (place.shared)
+                        keep(static_cast<size_t>(place.at));
+                });
+            for (const int *slot : Slots(state, false))
+                pending.push_back(*slot);
+            while (!pending.empty()) {
+                const int at = pending.back();
+                pending.pop_back();
+                if (at < 0 || reached[static_cast<size_t>(at)])
+                    continue;
+                reached[static_cast<size_t>(at)] = true;
+                const Symbol &symbol = state.symbols[at];
+                pending.insert(pending.end(), symbol.parts.begin(), symbol.parts.end());
+                for (const int cell : symbol.cells)
+                    keep(static_cast<size_t>(cell));
+                for (const Place &place : symbol.lent)
+                    if (place.shared)
+                        keep(static_cast<size_t>(place.at));
+                    else
+                        pending.push_back(place.at);
+            }
+            const auto rename = [&](Place &place) {
+                if (place.shared)
+                    place.at = renamed[place.at];
+            };
+            for (Side &side : state.sides)
+                EachPlace(side, rename);
+            for (size_t at = 0; at < reached.size(); ++at)
+                if (Symbol &symbol = state.symbols[at]; reached[at]) {
+                    std::ranges::for_each(symbol.lent, rename);
+                } else if (!symbol.lent.empty()) {
+                    symbol.calls = nullptr;
+                    symbol.lent.clear();
+                }
+            for (size_t cell = 0; cell < state.cells.size(); ++cell)
+                if (const auto &held = state.cells[cell].held;
+                    renamed[cell] < 0 && state.cells[cell].given && !(Same(state, held[0], held[1]) && Unite(state, held[0], held[1])))
+                    return false;
+            for (Symbol &symbol : state.symbols)
+                for (int &cell : symbol.cells)
+                    cell = renamed[cell];
+            std::vector<Cell> kept;
+            for (const size_t cell : order)
+                kept.push_back(state.cells[cell]);
+            state.cells = std::move(kept);
+            return true;
+        }
+
+        // Numbers what is still held by where it is met; states told apart by nothing that is read later get one key.
+        std::string Settle(State &state) {
+            std::string key;
+            const auto name = [&](const Function *function) { key.append(reinterpret_cast<const char *>(&function), sizeof function); };
+            for (Side &side : state.sides) {
+                name(side.function);
+                for (const int part : {side.pc, side.part, side.tail, side.tailCount})
+                    Put(key, part);
+                for (const Caller &caller : side.callers) {
+                    name(caller.function);
+                    for (const int part : {caller.next, caller.into, caller.count, static_cast<int>(caller.open)})
+                        Put(key, part);
+                }
+                EachPlace(side, [&](const Place &place) { Put(key, place.shared ? place.at : -1); });
+            }
+            for (const Cell &cell : state.cells)
+                Put(key, cell.given * 4 + cell.fixed * 2 + cell.written);
+            const size_t shape = key.size();
+            std::vector<int> renamed(state.symbols.size(), -1), numbers;
+            std::vector<Symbol> kept;
+            const auto slots = Slots(state);
+            const auto number = [&](const int symbol) {
+                if (symbol >= 0 && renamed[symbol] < 0) {
+                    renamed[symbol] = static_cast<int>(kept.size());
+                    kept.push_back(std::move(state.symbols[symbol]));
+                }
+                return symbol < 0 ? -1 : renamed[symbol];
+            };
+            for (const int *slot : slots) {
+                numbers.push_back(number(*slot));
+                Put(key, numbers.back());
+            }
+            for (size_t at = 0; at < kept.size(); ++at) {
+                for (size_t part = 0; part < kept[at].parts.size(); ++part) {
+                    const int renumbered = number(kept[at].parts[part]);
+                    kept[at].parts[part] = renumbered;
+                }
+                Put(key, static_cast<int>(kept[at].lent.size()));
+                for (size_t place = 0; place < kept[at].lent.size(); ++place) {
+                    const Place lent = kept[at].lent[place];
+                    const int renumbered = lent.shared ? lent.at : number(lent.at);
+                    kept[at].lent[place].at = renumbered;
+                    Put(key, 2 * renumbered + lent.shared);
+                }
+                const Symbol &symbol = kept[at];
+                for (const int fact :
+                     {symbol.constant, symbol.truth, static_cast<int>(symbol.number) + 2 * static_cast<int>(symbol.object) + 4 * static_cast<int>(symbol.real),
+                      symbol.gives, static_cast<int>(symbol.equals.size())})
+                    Put(key, fact);
+                for (const auto &[constant, holds] : symbol.equals)
+                    Put(key, holds ? constant : -constant);
+                name(symbol.calls);
+                if (symbol.IsOwn() || symbol.computed) {
+                    Put(key, static_cast<int>(symbol.fields));
+                    name(symbol.made);
+                    key += symbol.table;
+                    for (const auto *held : {&symbol.parts, &symbol.cells})
+                        for (const int part : *held)
+                            Put(key, part);
+                }
+            }
+            // the other registers are written before they are read
+            for (Side &side : state.sides)
+                EachPlace(side, [](Place &place) {
+                    if (!place.shared)
+                        place.at = -1;
+                });
+            for (size_t at = 0; at < slots.size(); ++at)
+                *slots[at] = numbers[at];
+            state.symbols = std::move(kept);
+            m_shape = key.substr(0, shape);
+            return key;
+        }
+
+        // which program has a symbol: 2 if both or neither
+        std::vector<int> Owners(State &state) {
+            std::vector<int> owners(state.symbols.size(), -1);
+            const auto own = [&](const auto &self, int symbol, int which) -> void {
+                if (symbol < 0 || owners[static_cast<size_t>(symbol)] == which || owners[static_cast<size_t>(symbol)] == 2)
+                    return;
+                owners[static_cast<size_t>(symbol)] = owners[static_cast<size_t>(symbol)] < 0 ? which : 2;
+                for (const int part : state.symbols[static_cast<size_t>(symbol)].parts)
+                    self(self, part, which);
+            };
+            for (int which = 0; which < 2; ++which)
+                for (const int *slot : Slots(state, true, which))
+                    own(own, *slot, which);
+            std::ranges::replace(owners, -1, 2);
+            return owners;
+        }
+
+        // What both states, met at the same places, agree on.
+        State Meet(State &a, State &b) {
+            State both = a;
+            both.symbols.clear();
+            const auto left = Slots(a), right = Slots(b), into = Slots(both);
+            std::map<std::pair<int, int>, int> met;
+            // Where one state has one value for both programs and the other has an object of each, the same but for whose it is, these are
+            // one as well. No object is two of the other program's.
+            const std::array<State *, 2> states{&a, &b};
+            std::array<std::array<std::map<int, int>, 2>, 2> twins;
+            const std::array<std::vector<int>, 2> owners{Owners(a), Owners(b)};
+            std::array<std::vector<int>, 2> leading; // the first symbol of the same constant
+            for (int which = 0; which < 2; ++which) {
+                std::map<int, int> first;
+                for (int at = 0; at < std::ssize(states[which]->symbols); ++at) {
+                    const int constant = states[which]->symbols[at].constant;
+                    leading[which].push_back(constant == 0 ? at : first.try_emplace(constant, at).first->second);
+                }
+            }
+            const auto alike = [&](const Symbol &x, const Symbol &y) {
+                if (x.computed != y.computed || x.made != y.made || x.table != y.table || x.fields != y.fields || x.parts.size() != y.parts.size() ||
+                    x.cells != y.cells)
+                    return false;
+                for (size_t at = 0; at < x.fields; at += 2)
+                    if (a.symbols[x.parts[at]].constant != b.symbols[y.parts[at]].constant)
+                        return false;
+                return true;
+            };
+            std::set<int> shared; // objects of both programs
+            // Nor are a pair of objects told apart from the other program's when both states have them the same, and all that is known of them ends here.
+            const auto counterpart = [&](const std::pair<int, int> &pair) -> std::optional<int> {
+                const Symbol &x = a.symbols[pair.first], &y = b.symbols[pair.second];
+                const int owner = owners[0][pair.first];
+                if (!x.IsOwn() || !y.IsOwn() || owner > 1 || owners[1][pair.second] != owner || alike(x, y))
+                    return std::nullopt;
+                for (const auto &[other, one] : met) {
+                    const std::array<int, 2> mine{pair.first, pair.second}, theirs{other.first, other.second};
+                    if (theirs[0] < 0 || theirs[1] < 0 ||
+                        !std::ranges::all_of(
+                            std::array{0, 1},
+                            [&](const int which) {
+                                return states[which]->symbols[theirs[which]].IsOwn() && owners[which][theirs[which]] == 1 - owner &&
+                                       !twins[which][owner].contains(mine[which]) && !twins[which][1 - owner].contains(theirs[which]) &&
+                                       (owner == 0 ? Same(*states[which], mine[which], theirs[which]) : Same(*states[which], theirs[which], mine[which]));
+                            }
+                        ))
+                        continue;
+                    for (const int which : {0, 1}) {
+                        twins[which][owner].emplace(mine[which], theirs[which]);
+                        twins[which][1 - owner].emplace(theirs[which], mine[which]);
+                    }
+                    shared.insert(one);
+                    return one;
+                }
+                return std::nullopt;
+            };
+            const auto twin = [&](const std::pair<int, int> &pair) -> std::optional<int> {
+                for (int which = 0; which < 2; ++which) {
+                    const auto told = [&](const std::pair<int, int> &one) { return which == 0 ? one.first : one.second; };
+                    const auto common = [&](const std::pair<int, int> &one) { return which == 0 ? one.second : one.first; };
+                    const int object = told(pair), owner = owners[which][object];
+                    if (!states[which]->symbols[object].IsOwn() || owner > 1)
+                        continue;
+                    for (const auto &[other, one] : met) {
+                        if (common(other) != common(pair) || told(other) == object || !states[which]->symbols[told(other)].IsOwn() ||
+                            owners[which][told(other)] != 1 - owner)
+                            continue;
+                        auto &mine = twins[which][owner], &others = twins[which][1 - owner];
+                        const auto known = mine.find(object), back = others.find(told(other));
+                        if (known != mine.end() || back != others.end()
+                                ? known == mine.end() || known->second != told(other)
+                                : !(owner == 0 ? Same(*states[which], object, told(other)) : Same(*states[which], told(other), object)))
+                            continue;
+                        mine.emplace(object, told(other));
+                        others.emplace(told(other), object);
+                        return one;
+                    }
+                }
+                return counterpart(pair);
+            };
+            const auto meet = [&](const auto &self, const int first, const int second) -> int {
+                if (first < 0 || second < 0)
+                    return -1;
+                // one value known in two ways is one where the other state has another
+                const auto pair =
+                    a.symbols[first].constant == b.symbols[second].constant ? std::pair{first, second} : std::pair{leading[0][first], leading[1][second]};
+                if (!met.contains(pair))
+                    if (const auto one = twin(pair)) {
+                        met.emplace(pair, *one);
+                        return *one;
+                    }
+                const auto [found, fresh] = met.try_emplace(pair, static_cast<int>(both.symbols.size()));
+                const int one = found->second;
+                if (fresh) {
+                    both.symbols.emplace_back();
+                    const Symbol &x = a.symbols[first], &y = b.symbols[second];
+                    Symbol symbol{
+                        .constant = x.constant == y.constant ? x.constant : 0,
+                        .truth = x.truth == y.truth ? x.truth : -1,
+                        .number = x.number && y.number,
+                        .real = x.real && y.real,
+                        .gives = x.gives == y.gives ? x.gives : -1,
+                        .calls = x.calls == y.calls ? x.calls : nullptr,
+                        .object = x.IsObject() && y.IsObject()
+                    };
+                    std::ranges::set_intersection(x.equals, y.equals, std::back_inserter(symbol.equals));
+                    if (symbol.calls && !std::ranges::equal(x.lent, y.lent, [](const Place &one, const Place &other) {
+                            return one.shared == other.shared && (!one.shared || one.at == other.at);
+                        }))
+                        symbol.calls = nullptr;
+                    for (size_t place = 0; symbol.calls && place < x.lent.size(); ++place)
+                        symbol.lent.push_back(x.lent[place].shared ? x.lent[place] : Place{false, self(self, x.lent[place].at, y.lent[place].at)});
+                    if ((x.IsOwn() || x.computed) && alike(x, y)) {
+                        symbol.computed = x.computed;
+                        symbol.fields = x.fields;
+                        symbol.made = x.made;
+                        symbol.table = x.table;
+                        symbol.runs = x.runs;
+                        symbol.cells = x.cells;
+                        for (size_t part = 0; part < x.parts.size(); ++part)
+                            symbol.parts.push_back(self(self, x.parts[part], y.parts[part]));
+                    }
+                    both.symbols[static_cast<size_t>(one)] = std::move(symbol);
+                }
+                return one;
+            };
+            for (size_t at = 0; at < into.size(); ++at)
+                *into[at] = meet(meet, *left[at], *right[at]);
+            // One object of a state that is two of the other's is none of its own any more, nor is what an object holds that is not.
+            std::array<std::map<int, std::vector<int>>, 2> becomes;
+            for (const auto &[pair, one] : met)
+                becomes[0][pair.first].push_back(one), becomes[1][pair.second].push_back(one);
+            for (bool changed = true; changed;) {
+                changed = false;
+                for (const auto &[pair, one] : met) {
+                    Symbol &symbol = both.symbols[static_cast<size_t>(one)];
+                    if (symbol.IsOwn() && !shared.contains(one) && becomes[0][pair.first].size() == 1 && becomes[1][pair.second].size() == 1)
+                        continue;
+                    if (symbol.IsOwn()) {
+                        symbol.made = nullptr;
+                        symbol.table.clear();
+                        symbol.parts.clear();
+                        symbol.fields = 0;
+                    }
+                    for (int which = 0; which < 2; ++which) {
+                        const int source = which == 0 ? pair.first : pair.second;
+                        if (const Symbol &object = states[which]->symbols[source]; object.IsOwn())
+                            for (const int part : object.parts)
+                                if (states[which]->symbols[part].IsOwn())
+                                    for (const int held : becomes[which][part])
+                                        if (Symbol &inner = both.symbols[static_cast<size_t>(held)]; inner.IsOwn()) {
+                                            inner.made = nullptr;
+                                            inner.table.clear();
+                                            inner.parts.clear();
+                                            inner.fields = 0;
+                                            changed = true;
+                                        }
+                    }
+                }
+            }
+            // what held them may have been dropped
+            for (Cell &cell : both.cells)
+                cell.given = true;
+            return both;
+        }
+
+        bool Fail(const State &state, std::string reason) {
+            if (m_verdict.reason.empty())
+                m_verdict = {
+                    false, std::move(reason), {state.sides[0].function->bytecodeId, state.sides[1].function->bytecodeId}, {state.sides[0].pc, state.sides[1].pc}
+                };
+            return false;
+        }
+
+        bool Functions(const Function &a, const Function &b, const Given &given) {
+            const std::tuple place{&a, &b, given};
+            if (const auto met = m_proven.find(place); met != m_proven.end())
+                return met->second;
+            const auto functions = std::exchange(m_functions, std::array<const Function *, 2>{&a, &b});
+            const auto comparing = std::exchange(m_comparing, {});
+            const auto upvalueCells = m_upvalueCells;
+            const bool proven = Walk(given);
+            m_functions = functions;
+            m_comparing = comparing;
+            m_upvalueCells = upvalueCells;
+            m_proven.emplace(place, proven);
+            return proven;
+        }
+
+        State Entry(const Given &given) {
+            State state;
+            state.world = Fresh(state);
+            const int parameters = m_functions[0]->numparams;
+            std::vector<int> passed;
+            for (int at = 0; at < parameters; ++at)
+                passed.push_back(Fresh(state));
+            size_t varargs = 1;
+            for (const auto *function : m_functions)
+                for (const uint32_t word : CodeOf(*function).words)
+                    if (LUAU_INSN_OP(word) == LOP_GETVARARGS)
+                        varargs = (std::max)(varargs, static_cast<size_t>(LUAU_INSN_B(word)));
+            for (size_t at = 0; at < varargs; ++at)
+                state.varargs.push_back(Fresh(state));
+            std::map<int, int> shared, held;
+            const auto value = [&](const typename Given::One &one) {
+                return one.constant
+                           ? Known(state, one.constant)
+                           : Fresh(
+                                 state,
+                                 {.truth = one.truth, .number = one.number, .real = one.real, .gives = one.gives, .calls = one.calls, .object = one.object}
+                             );
+            };
+            for (int which = 0; which < 2; ++which) {
+                Side &side = state.sides[which];
+                side.function = m_functions[which];
+                side.registers.resize((std::max)(static_cast<size_t>(m_functions[which]->maxstacksize), static_cast<size_t>(parameters)) + 4);
+                for (int at = 0; at < parameters; ++at)
+                    side.registers[static_cast<size_t>(at)].at = passed[static_cast<size_t>(at)];
+                for (const auto &one : given.values[which]) {
+                    if (one.shared) {
+                        const auto [cell, fresh] = shared.try_emplace(one.id, static_cast<int>(state.cells.size()));
+                        if (fresh) {
+                            const int symbol = one.fixed ? value(one) : Fresh(state);
+                            state.cells.push_back({{symbol, symbol}, one.fixed, !one.fixed, true});
+                        }
+                        side.upvalues.push_back({true, cell->second});
+                    } else if (one.constant) {
+                        side.upvalues.push_back({false, value(one)});
+                    } else {
+                        const auto [symbol, fresh] = held.try_emplace(one.id, 0);
+                        if (fresh)
+                            symbol->second = value(one);
+                        side.upvalues.push_back({false, symbol->second});
+                    }
+                }
+            }
+            m_upvalueCells = state.cells.size();
+            return state;
+        }
+
+        // The capture of the first program's function each of the second's is likely the counterpart of: both use them in one order.
+        std::vector<size_t> Counterparts(const std::array<Step, 2> &steps) {
+            const auto &mine = CodeOf(*steps[0].made).order, &others = CodeOf(*steps[1].made).order;
+            std::vector<size_t> found(steps[1].captures.size(), steps[0].captures.size());
+            for (size_t at = 0; at < (std::min)(mine.size(), others.size()); ++at)
+                if (static_cast<size_t>(others[at]) < found.size() && static_cast<size_t>(mine[at]) < steps[0].captures.size())
+                    found[static_cast<size_t>(others[at])] = static_cast<size_t>(mine[at]);
+            return found;
+        }
+
+        // Marks the variables other code can get at through what it is given now, or was before.
+        static void HandOut(State &state, std::vector<int> pending) {
+            std::vector<bool> reached(state.symbols.size());
+            const auto give = [&](Cell &cell) {
+                cell.given = true;
+                pending.insert(pending.end(), cell.held.begin(), cell.held.end());
+            };
+            for (Cell &cell : state.cells)
+                if (cell.given)
+                    give(cell);
+            while (!pending.empty()) {
+                const int at = pending.back();
+                pending.pop_back();
+                if (at < 0 || reached[static_cast<size_t>(at)])
+                    continue;
+                reached[static_cast<size_t>(at)] = true;
+                const Symbol &symbol = state.symbols[at];
+                pending.insert(pending.end(), symbol.parts.begin(), symbol.parts.end());
+                for (const int cell : symbol.cells)
+                    if (!state.cells[cell].given)
+                        give(state.cells[cell]);
+                for (const Place &place : symbol.lent)
+                    if (!place.shared)
+                        pending.push_back(place.at);
+                    else if (Cell &cell = state.cells[place.at]; !cell.given)
+                        give(cell);
+            }
+        }
+
+        // Puts the variables the functions made next take by reference where both programs find them.
+        bool Share(State &state, const std::array<Step, 2> &steps) {
+            // what the functions do nothing with is no matter
+            std::array<std::vector<std::pair<int, int>>, 2> needed;
+            std::array<std::vector<size_t>, 2> from;
+            for (int which = 0; which < 2; ++which)
+                for (size_t at = 0; at < steps[which].captures.size(); ++at)
+                    if (CodeOf(*steps[which].made).uses.contains(static_cast<int>(at)))
+                        needed[which].push_back(steps[which].captures[at]), from[which].push_back(at);
+            const auto &left = needed[0], &right = needed[1];
+            const auto shares = [&](int which, const std::pair<int, int> &capture) {
+                return capture.first == LCT_REF && !state.sides[which].registers[static_cast<size_t>(capture.second)].shared;
+            };
+            const auto open = [&](int a, int b, bool first, bool second) {
+                Cell cell{{a < 0 ? -1 : Read(state, 0, a), b < 0 ? -1 : Read(state, 1, b)}, first != second, false, first != second};
+                for (int which = 0; which < 2; ++which)
+                    if (cell.held[which] < 0)
+                        cell.held[which] = cell.held[1 - which];
+                const Place place{true, static_cast<int>(state.cells.size())};
+                if (first)
+                    state.sides[0].registers[static_cast<size_t>(a)] = place;
+                if (second)
+                    state.sides[1].registers[static_cast<size_t>(b)] = place;
+                state.cells.push_back(cell);
+            };
+            if (left.size() == right.size()) {
+                // the programs may name them in another order
+                const auto place = [&](int which, const std::pair<int, int> &capture) {
+                    return capture.first == LCT_VAL
+                               ? Place{}
+                               : (capture.first == LCT_UPVAL ? state.sides[which].upvalues : state.sides[which].registers)[static_cast<size_t>(capture.second)];
+                };
+                const auto value = [&](int which, const std::pair<int, int> &capture) {
+                    const Place from = place(which, capture);
+                    return from.shared ? state.cells[from.at].held[which] : capture.first == LCT_UPVAL ? from.at : Read(state, which, capture.second);
+                };
+                std::vector<size_t> order(left.size(), left.size());
+                std::vector<uint8_t> taken(left.size());
+                const auto pairs = [&](size_t one, size_t other) {
+                    if (one == left.size() || order[one] != left.size())
+                        return false;
+                    const Place first = place(0, left[one]), second = place(1, right[other]);
+                    if (taken[other] || (first.shared && second.shared && first.at != second.at) ||
+                        (left[one].first != LCT_VAL && right[other].first != LCT_VAL && first.shared != second.shared) ||
+                        !Same(state, value(0, left[one]), value(1, right[other])))
+                        return false;
+                    order[one] = other;
+                    return static_cast<bool>(taken[other] = 1);
+                };
+                const auto counterparts = Counterparts(steps);
+                for (size_t at = 0; at < right.size(); ++at)
+                    pairs(static_cast<size_t>(std::ranges::find(from[0], counterparts[from[1][at]]) - from[0].begin()), at);
+                for (size_t at = 0; at < left.size(); ++at)
+                    pairs(at, at);
+                for (size_t at = 0; at < left.size(); ++at)
+                    for (size_t other = 0; order[at] == left.size() && other < right.size(); ++other)
+                        pairs(at, other);
+                if (std::ranges::contains(order, left.size()))
+                    std::iota(order.begin(), order.end(), size_t{0});
+                for (size_t at = 0; at < left.size(); ++at) {
+                    const auto &mine = left[at], &others = right[order[at]];
+                    const bool first = shares(0, mine), second = shares(1, others);
+                    if (first != second && (first ? others : mine).first != LCT_VAL)
+                        return false;
+                    if (first || second)
+                        open(mine.second, others.second, first, second);
+                }
+                return true;
+            }
+            // One takes what the other does not need or has as a constant: the rest is told by its value, and what is left over may not change.
+            for (int which = 0; which < 2; ++which)
+                for (const auto &capture : needed[which]) {
+                    if (!shares(which, capture))
+                        continue;
+                    const int value = Read(state, which, capture.second);
+                    int paired = -1;
+                    bool both = false;
+                    for (const auto &other : needed[1 - which]) {
+                        const bool shared = shares(1 - which, other);
+                        if (both || (!shared && (other.first != LCT_VAL || paired >= 0)))
+                            continue;
+                        if (const int held = Read(state, 1 - which, other.second); which == 0 ? Same(state, value, held) : Same(state, held, value)) {
+                            paired = other.second;
+                            both = shared;
+                        }
+                    }
+                    which == 0 ? open(capture.second, paired, true, both) : open(paired, capture.second, both, true);
+                }
+            return true;
+        }
+
+        // Gives both sides the function they make next, once the functions themselves are proven to do the same.
+        bool Closures(State &state, const std::array<Step, 2> &steps) {
+            const int gives = CodeOf(*steps[0].made).gives;
+            const int made = Fresh(state, {.truth = 1, .gives = gives == CodeOf(*steps[1].made).gives ? gives : -1, .object = true});
+            for (int which = 0; which < 2; ++which)
+                Write(state, which, steps[which].results.front().first, made);
+            if (!Share(state, steps))
+                return Fail(state, "closures share different variables");
+            const auto found = [&](int which, const std::pair<int, int> &capture) {
+                const Side &side = state.sides[which];
+                const auto at = static_cast<size_t>(capture.second);
+                return capture.first == LCT_UPVAL ? side.upvalues[at]
+                       : capture.first == LCT_REF ? side.registers[at]
+                                                  : Place{false, Read(state, which, capture.second)};
+            };
+            for (int which = 0; which < 2; ++which)
+                for (const int written : CodeOf(*steps[which].made).writes)
+                    if (static_cast<size_t>(written) < steps[which].captures.size())
+                        if (const Place place = found(which, steps[which].captures[static_cast<size_t>(written)]); place.shared)
+                            state.cells[place.at].written = true;
+            for (int which = 0; which < 2; ++which)
+                for (const auto &capture : steps[which].captures)
+                    if (const Place place = found(which, capture); place.shared && state.cells[place.at].fixed)
+                        state.cells[place.at].given = true;
+            Given given;
+            std::map<std::pair<bool, int>, int> ids;
+            std::vector<std::pair<int, int>> handed;
+            const auto counterparts = Counterparts(steps);
+            for (int which = 0; which < 2; ++which)
+                for (size_t at = 0; at < steps[which].captures.size(); ++at) {
+                    Place source = found(which, steps[which].captures[at]);
+                    for (size_t other = 0; !source.shared && other < steps[1 - which].captures.size(); ++other)
+                        if (const Place place = found(1 - which, steps[1 - which].captures[other]);
+                            place.shared && state.cells[place.at].fixed && Same(state, source.at, state.cells[place.at].held[which]))
+                            source = place;
+                    typename Given::One one{.shared = source.shared};
+                    one.fixed = source.shared && state.cells[source.at].fixed;
+                    if (!source.shared || one.fixed) {
+                        const Symbol &symbol = state.symbols[source.shared ? state.cells[source.at].held[which] : source.at];
+                        one.constant = symbol.constant;
+                        one.truth = symbol.truth;
+                        one.gives = symbol.gives;
+                        one.number = symbol.number;
+                        one.real = symbol.real;
+                        one.object = symbol.IsObject();
+                        one.calls = Called(symbol);
+                    }
+                    if (one.shared || one.constant == 0) {
+                        const auto [id, fresh] = ids.try_emplace({source.shared, source.at}, static_cast<int>(ids.size()));
+                        if (fresh && which == 1 && !source.shared) {
+                            const auto pairs = [&](const std::pair<const std::pair<bool, int>, int> &known) {
+                                const auto &[other, number] = known;
+                                if (other.first || other.second == source.at || !Same(state, other.second, source.at) ||
+                                    (state.symbols[source.at].IsOwn() && std::ranges::contains(handed, other.second, &std::pair<int, int>::first)))
+                                    return false;
+                                id->second = number;
+                                handed.emplace_back(other.second, source.at);
+                                return true;
+                            };
+                            const auto likely =
+                                counterparts[at] < steps[0].captures.size() ? ids.find({false, found(0, steps[0].captures[counterparts[at]]).at}) : ids.end();
+                            if (likely == ids.end() || !pairs(*likely))
+                                for (const auto &known : ids)
+                                    if (pairs(known))
+                                        break;
+                        }
+                        one.id = id->second;
+                    }
+                    given.values[which].push_back(one);
+                }
+            if (!Functions(*steps[0].made, *steps[1].made, given))
+                return Fail(state, "different functions");
+            // either program's body does, since both do the same
+            std::vector<Place> lent;
+            for (const auto &capture : steps[0].captures)
+                lent.push_back(found(0, capture));
+            state.symbols[made].lent = std::move(lent);
+            state.symbols[made].calls = steps[0].made;
+            std::vector<int> taken;
+            for (const auto &[first, second] : handed)
+                taken.insert(taken.end(), {first, second});
+            HandOut(state, std::move(taken));
+            for (auto &[first, second] : handed)
+                m_alsoHeld.insert(m_alsoHeld.end(), {&first, &second});
+            const bool united = std::ranges::all_of(handed, [&](const std::pair<int, int> &both) { return Unite(state, both.first, both.second); });
+            m_alsoHeld.clear();
+            return united || Fail(state, "one object against two");
+        }
+
+        bool Walk(const Given &given) {
+            const auto &[a, b] = m_functions;
+            State start = Entry(given);
+            if (a->numparams != b->numparams || a->isvararg != b->isvararg)
+                return Fail(start, "different parameters");
+            struct Met {
+                std::unordered_set<std::string> keys;
+                std::optional<State> merged;
+            };
+            std::unordered_map<std::string, Met> met;
+            std::vector<State> pending;
+            pending.push_back(std::move(start));
+            for (int walked = 0; !pending.empty(); ++walked) {
+                State state = std::move(pending.back());
+                pending.pop_back();
+                if (walked > kSteps)
+                    return Fail(state, kTooLarge);
+                std::array<Step, 2> steps;
+                const auto advance = [&]() -> std::optional<bool> {
+                    for (int which = 0; which < 2; ++which) {
+                        auto step = Advance(state, which);
+                        if (!step) {
+                            const auto &words = CodeOf(*state.sides[which].function).words;
+                            const auto at = static_cast<size_t>(state.sides[which].pc);
+                            Fail(state, std::format("opcode {} is not followed", at < words.size() ? LUAU_INSN_OP(words[at]) : 0u));
+                            return std::nullopt;
+                        }
+                        if (step->kind == Step::Split) {
+                            State other = state;
+                            if (Learn(state, step->asked, step->constant, false))
+                                pending.push_back(std::move(state));
+                            if (Learn(other, step->asked, step->constant, true))
+                                pending.push_back(std::move(other));
+                            return false;
+                        }
+                        steps[which] = std::move(*step);
+                    }
+                    return true;
+                };
+                auto ready = advance();
+                if (!ready)
+                    return false;
+                if (!*ready || (steps[0].kind == Step::Hang && steps[1].kind == Step::Hang))
+                    continue;
+                if (const bool second = steps[1].kind == Step::Closure; steps[0].kind != steps[1].kind && (second || steps[0].kind == Step::Closure))
+                    if (!std::exchange(state.sides[second].takes, true)) {
+                        pending.push_back(std::move(state));
+                        continue;
+                    }
+                // a call of a function that is known is gone into where the other program does not make it
+                if (steps[0].known || steps[1].known) {
+                    const auto verdict = m_verdict;
+                    if (!Agree(state, steps)) {
+                        m_verdict = verdict;
+                        const bool second = !steps[0].known || (steps[1].known && state.sides[1].callers.size() < state.sides[0].callers.size());
+                        state.sides[second].enters = true;
+                        pending.push_back(std::move(state));
+                        continue;
+                    }
+                }
+                if (!SettleCells(state))
+                    return Fail(state, "a variable closures share is left with different values");
+                const std::string key = Settle(state);
+                if (!std::exchange(state.settled, false)) {
+                    Met &here = met[m_shape];
+                    if (!here.keys.insert(key).second)
+                        continue;
+                    if (here.keys.size() > States()) {
+                        State merged = here.merged ? Meet(*here.merged, state) : std::move(state);
+                        const std::string agreed = Settle(merged);
+                        const bool known = here.merged && agreed != key && here.keys.contains(agreed);
+                        here.keys.insert(agreed);
+                        here.merged = merged;
+                        if (known)
+                            continue;
+                        merged.settled = true;
+                        pending.push_back(std::move(merged));
+                        continue;
+                    }
+                }
+                // the steps name the symbols by number, which have changed
+                if (ready = advance(); !ready || !*ready)
+                    return Fail(state, "not where it was");
+                if (trace)
+                    Print(state, steps);
+                if (steps[0].kind != Step::Closure) {
+                    auto given = steps[0].operands;
+                    given.insert(given.end(), steps[1].operands.begin(), steps[1].operands.end());
+                    HandOut(state, std::move(given));
+                }
+                if (!Matches(state, steps))
+                    return false;
+                for (Side &side : state.sides)
+                    side.turned = false;
+                if (steps[0].runsCode)
+                    state.world = Fresh(state);
+                if (steps[0].runsCode || steps[0].kind == Step::Return)
+                    for (Cell &cell : state.cells) {
+                        if (!cell.given)
+                            continue;
+                        if (!Same(state, cell.held[0], cell.held[1]) || !Unite(state, cell.held[0], cell.held[1]))
+                            return Fail(state, "a variable closures share holds different values");
+                        if (cell.fixed || !cell.written)
+                            continue;
+                        const int value = Fresh(state);
+                        cell.held = {value, value};
+                    }
+                if (steps[0].kind == Step::Return)
+                    continue;
+                if (steps[0].kind == Step::Closure) {
+                    if (!Closures(state, steps))
+                        return false;
+                } else {
+                    Give(state, steps);
+                }
+                if (steps[0].kind == Step::Test) {
+                    // whatever a number can be compared with is one; anything else raises
+                    if (const auto &sides = steps[0].operands;
+                        steps[0].key.starts_with('<') && (state.symbols[sides[0]].number || state.symbols[sides[1]].number)) {
+                        bool raises = false;
+                        for (const auto &step : steps)
+                            for (const int operand : step.operands) {
+                                Symbol &symbol = state.symbols[operand];
+                                raises |= !symbol.number && (symbol.constant != 0 || symbol.IsObject() || symbol.truth == 0);
+                                symbol.number = true;
+                                symbol.truth = 1;
+                            }
+                        if (raises)
+                            continue;
+                    }
+                    State other = state;
+                    if (steps[0].key.starts_with('<'))
+                        for (const auto &step : steps)
+                            for (const int operand : step.operands)
+                                state.symbols[operand].real |= state.symbols[operand].number;
+                    for (int which = 0; which < 2; ++which) {
+                        other.sides[which].pc = steps[which].otherwise;
+                        other.sides[which].part = 0;
+                    }
+                    pending.push_back(std::move(other));
+                }
+                for (int which = 0; which < 2; ++which) {
+                    state.sides[which].pc = steps[which].next;
+                    state.sides[which].part = steps[which].part;
+                }
+                pending.push_back(std::move(state));
+            }
+            return true;
+        }
+
+        std::string Told(const State &state, int symbol, int depth = 0) const {
+            if (symbol < 0)
+                return "-";
+            const Symbol &known = state.symbols[symbol];
+            std::string text = known.constant ? m_constants[static_cast<size_t>(known.constant)].key : std::format("#{}", symbol);
+            if (known.truth >= 0 && !known.constant)
+                text += known.truth ? "+" : "-";
+            if ((known.IsOwn() || known.computed) && depth < 8) {
+                text += std::format("[{}", known.made ? "function" : known.table);
+                for (const int part : known.parts)
+                    text += " " + Told(state, part, depth + 1);
+                text += "]";
+            }
+            return text;
+        }
+        void Print(const State &state, const std::array<Step, 2> &steps) const {
+            for (int which = 0; which < 2; ++which) {
+                std::cout << (which ? "   | " : state.settled ? "== " : "-- ") << state.sides[which].pc << " " << steps[which].key;
+                for (const int operand : steps[which].operands)
+                    std::cout << " " << Told(state, operand);
+                std::cout << " {";
+                const auto &registers = state.sides[which].registers;
+                for (size_t at = 0; at < registers.size(); ++at)
+                    if (registers[at].shared || registers[at].at >= 0)
+                        std::cout << " r" << at << "=" << (registers[at].shared ? "&" + std::to_string(registers[at].at) : Told(state, registers[at].at));
+                std::cout << " }";
+            }
+            std::cout << "\n";
+        }
+        bool Agree(const State &state, const std::array<Step, 2> &steps) {
+            return steps[0].kind == steps[1].kind && steps[0].key == steps[1].key &&
+                   std::ranges::equal(steps[0].operands, steps[1].operands, [&](const int left, const int right) { return Same(state, left, right); });
+        }
+        bool Matches(State &state, std::array<Step, 2> &steps) {
+            auto &[a, b] = steps;
+            if (a.kind != b.kind || a.key != b.key || a.operands.size() != b.operands.size())
+                return Fail(state, std::format("`{}` against `{}`", a.key, b.key));
+            for (size_t at = 0; at < a.operands.size(); ++at)
+                if (!Same(state, a.operands[at], b.operands[at]))
+                    return Fail(state, std::format("`{}` of different values", a.key));
+            for (Step *step : {&a, &b}) {
+                m_alsoHeld.push_back(&step->copies);
+                for (int &operand : step->operands)
+                    m_alsoHeld.push_back(&operand);
+            }
+            bool united = true;
+            for (size_t at = 0; united && at < a.operands.size(); ++at)
+                united = Unite(state, a.operands[at], b.operands[at]);
+            m_alsoHeld.clear();
+            return united || Fail(state, "one object against two");
+        }
+
+        void Give(State &state, const std::array<Step, 2> &steps) const {
+            std::map<int, int> results;
+            const auto result = [&](int index) {
+                const auto [found, fresh] = results.try_emplace(index, 0);
+                if (fresh)
+                    found->second =
+                        steps[0].gives >= 0 && index >= steps[0].gives
+                            ? Known(state, m_nil)
+                            : Fresh(
+                                  state,
+                                  {.truth = steps[0].truthy || steps[0].numbers ? 1 : -1, .number = steps[0].numbers, .real = steps[0].key.starts_with("for")}
+                              );
+                return found->second;
+            };
+            for (int which = 0; which < 2; ++which) {
+                const Step &step = steps[which];
+                Side &side = state.sides[which];
+                if (step.usesTail)
+                    side.tail = side.tailValue = side.tailCount = -1;
+                for (const auto &[reg, index] : step.results)
+                    Write(state, which, reg, result(index));
+                if (step.tail >= 0) {
+                    side.tail = step.tail;
+                    side.tailCount = step.counted >= 0 ? step.counted : step.gives;
+                    side.tailValue = side.tailCount < 0 ? result(-1) : -1;
+                }
+                side.carried = step.carries ? result(0) : -1;
+                if (step.copies >= 0)
+                    Write(state, which, step.copiedTo, step.copies);
+            }
+        }
+
+        Verdict m_verdict;
+        std::string m_shape;
+        bool m_countsOut = false, m_commutes = false;
+        std::set<std::string> m_fixed; // see FixGlobals
+        std::vector<int *> m_alsoHeld; // symbols in hand while objects are united
+        std::vector<std::pair<int, int>> m_comparing;
+        std::vector<Constant> m_constants;
+        std::unordered_map<std::string, int> m_constantIds;
+        int m_nil = 0, m_false = 0, m_true = 0;
+        std::unordered_map<const Function *, Code> m_code;
+        std::unique_ptr<Luau::Allocator> m_pages;
+        std::unique_ptr<Luau::AstNameTable> m_names;
+        std::array<const Function *, 2> m_functions{};
+        std::map<std::tuple<const Function *, int, int>, bool> m_stays;
+        std::map<std::tuple<const Function *, const Function *, Given>, bool> m_proven;
+        size_t m_upvalueCells = 0;
+    };
+} // namespace fuzz

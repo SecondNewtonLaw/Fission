@@ -2,11 +2,13 @@
 #include "FissionAstGenerator.hpp"
 #include "FuzzOracle.hpp"
 #include "LuauAstGenerator.hpp"
+#include "ProofCampaign.hpp"
 #include "SSAOracle.hpp"
 #include "SemanticOracle.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -313,9 +315,52 @@ namespace {
             "  --recover-inline            recover inlined calls\n"
             "  --server-flags              auto-name, vanilla environment, no Fission comments\n"
             "  --optimize-ir               fold and prune as for obfuscated code\n"
+            "  --prove                     prove small programs, then random ones, unchanged by decompiling until stopped; breaks go to\n"
+            "                              <out>/proof by ID; takes --threads, runs at idle priority. Ctrl+C or a file <out>/proof/stop\n"
+            "                              pauses it; started again it goes on from there and proves all it knew anew if Fission changed\n"
+            "  --until-break               pause --prove at the first new break\n"
+            "  --prove-size N              every program of at most N statements first (default 2)\n"
+            "  --prove-parts clhtvenmo     made of closures, loops, an inlined helper, tables, more values, values made of values, functions that\n"
+            "                              take some, lists of values, an object (default clh)\n"
+            "  --prove-once                only those, no random ones\n"
+            "  --minutes M                 stop --prove after that long\n"
+            "  --prove-replay <id>         print a program, its output, the IR of both and where they part\n"
+            "  --prove-file <path>         decompile one source every way and prove each output\n"
+            "  --prove-pair <a> <b>        say whether two sources, each giving a function, do the same (at --opt)\n"
+            "  --prove-trace               with it, tell every step both take\n"
             "  -h, --help                  show this help\n",
             stream
         );
+    }
+
+    // Works its way through programs until stopped; leaves the computer to everything else.
+    std::string ReadText(const fs::path &path) {
+        std::ifstream file(path, std::ios::binary);
+        return {std::istreambuf_iterator<char>(file), {}};
+    }
+
+    // tells this executable from one built from other sources
+    std::string BuildName() {
+        std::error_code failed;
+#ifdef _WIN32
+        std::string path(1024, '\0');
+        path.resize(GetModuleFileNameA(nullptr, path.data(), static_cast<DWORD>(path.size())));
+#else
+        const std::string path = "/proc/self/exe";
+#endif
+        return std::format("{}-{}", fs::file_size(path, failed), fs::last_write_time(path, failed).time_since_epoch().count());
+    }
+
+    int RunProof(fuzz::ProofCampaign::Options options) {
+#ifdef _WIN32
+        SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
+#endif
+        fs::create_directories(options.out);
+        g_breadcrumbDir = options.out.string();
+        g_inFlight.assign(static_cast<size_t>(options.threads), {});
+        std::signal(SIGINT, [](int) { fuzz::ProofCampaign::Pause(); });
+        fuzz::ProofCampaign campaign{std::move(options), [](const int thread, const std::string &id) { g_inFlight[static_cast<size_t>(thread)] = id; }};
+        return campaign.Run() > 0;
     }
 } // namespace
 
@@ -349,6 +394,11 @@ int main(int argc, char **argv) {
     uint32_t mutateSeed = 0;
     bool ssaOracle = false; // --ssa-oracle: compare SSA reaching definitions against VM dataflow (generated or --replay-dir)
     std::string seedDir;    // --emit-seeds <dir>: write compiled generator programs as libFuzzer seed bytecode
+    bool prove = false;     // --prove: prove programs unchanged by decompiling, until stopped
+    fuzz::ProofCampaign::Options proof;
+    std::string proofId;               // --prove-replay <id>
+    std::string pairFirst, pairSecond; // --prove-pair <a> <b>
+    std::string proofFile;             // --prove-file <path>
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -423,6 +473,34 @@ int main(int argc, char **argv) {
                                    DecompilerFlags::OmitFissionComments;
         else if (a == "--optimize-ir")
             fuzz::decompileFlags = fuzz::decompileFlags | DecompilerFlags::OptimizeIR;
+        else if (a == "--prove")
+            prove = true;
+        else if (a == "--prove-size" && i + 1 < argc)
+            proof.grammar.size = std::atoi(argv[++i]);
+        else if (a == "--prove-once")
+            proof.goesOn = false;
+        else if (a == "--prove-file" && i + 1 < argc)
+            proofFile = argv[++i];
+        else if (a == "--until-break")
+            proof.untilBreak = true;
+        else if (a == "--prove-trace")
+            fuzz::BytecodeProof::trace = true;
+        else if (a == "--prove-pair" && i + 2 < argc) {
+            pairFirst = argv[++i];
+            pairSecond = argv[++i];
+        } else if (a == "--prove-parts" && i + 1 < argc) {
+            const auto grammar = fuzz::PatternEnumerator::Grammar::Named(argv[++i]);
+            if (!grammar) {
+                std::fprintf(stderr, "--prove-parts takes letters of `clhtvenmo`\n");
+                return 2;
+            }
+            const int size = proof.grammar.size;
+            proof.grammar = *grammar;
+            proof.grammar.size = size;
+        } else if (a == "--minutes" && i + 1 < argc)
+            proof.minutes = std::atof(argv[++i]);
+        else if (a == "--prove-replay" && i + 1 < argc)
+            proofId = argv[++i];
         else if (a == "--repro-mutate" && i + 2 < argc) {
             mutateFile = argv[++i];
             mutateSeed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
@@ -447,6 +525,23 @@ int main(int argc, char **argv) {
     // route every libassert failure (incl. our out-of-boundary direct stage calls) through a throw
     // so one bad sample is attributed and skipped, not an _Exit that kills the whole campaign.
     Fission::ScopedThrowingAssertHandler guard;
+
+    if (!proofId.empty()) {
+        if (fuzz::ReplayProof(proofId))
+            return 0;
+        std::fprintf(stderr, "not an ID: %s\n", proofId.c_str());
+        return 2;
+    }
+    if (!proofFile.empty())
+        return fuzz::ProveSource(ReadText(proofFile));
+    if (!pairFirst.empty())
+        return fuzz::ProvePair(ReadText(pairFirst), ReadText(pairSecond), fuzz::optimizationLevel);
+    if (prove) {
+        proof.build = BuildName();
+        proof.threads = threads;
+        proof.out = fs::path(out) / "proof";
+        return RunProof(std::move(proof));
+    }
 
     if (!seedDir.empty()) {
         fs::create_directories(seedDir);

@@ -19,6 +19,9 @@ being right later.
 | 9 | Limits | Decision, first set for common shapes only |
 | 10 | Order and effects | Accident |
 | 11 | Cleaning up what the reader did not ask for | Decision |
+| 12 | Code order is taken for time order | Accident |
+| 13 | A kept result forgets what making it did | Decision |
+| 14 | Two passes decide the same thing apart | Accident |
 
 ## 1. A table keyed by position is not moved with the code
 
@@ -41,8 +44,10 @@ threading, routes, block copies, every undo) and handle the table in each. A new
 - Renaming a captured variable was done with debug names and not without them.
 - The operand order of a comparison was read from one of two sets that both decide it.
 - Cause: `1cbccb80` and `b434ff0a` each fixed the handler of the failing sample.
+- Declarations moved out of a scope knew `local a = f()` but not `local a, b = f()`, in four functions of one pass.
+- `v = { v[1] }` was guarded against reading itself, `v = { #v }` was not, and the pass never came back.
 - Tests: "a captured function given two new bodies in one arm", "a loop that ends on a comparison of two calls with side
-  effects".
+  effects", "a list built from its own length".
 
 **Rule.** After fixing a handler, open its twins: field, index and number index; closure and constant closure; `while`,
 `repeat` and both `for`; both arms; with and without debug names. Put the rule in one function that all of them call.
@@ -67,6 +72,8 @@ without naming them.
 - A variable stayed open around a loop, and an inlined call that filled it was given no result.
 - A result that only unreachable code reads was dropped, though that code is kept.
 - Values set on the way out of a loop were read at their old state after it.
+- A cell opened in one arm was written outside that arm, and each write got a variable of its own.
+- A function that holds itself was taken for a new value of the register it sits in.
 - Cause: `a975c94c` found the results of an inlined call by the SSA users of its registers. A cell has none.
 - Tests: "a cell closed by an inlined body, its register taken again before a return inside a loop", "a variable a loop
   shares with its closures, first given by an inlined call", "two ways out of a loop set the values read after it".
@@ -138,6 +145,49 @@ path of the VM. Check `nan`, `inf`, `-0`, strings and tables.
   program printed was then not the program compiled, and a constant changed by hand no longer had its test.
 
 **Rule.** By default everything the bytecode holds is printed. Removal belongs to `--optimize-ir`.
+
+## 12. Code order is taken for time order
+
+Inside a loop, code further up also runs after code further down.
+
+- A write above a capture, in the same loop, writes the variable the function of the turn before holds. It was named as
+  another variable.
+- "This block is in no loop" was read as "it runs before the capture". An arm that returns is in no loop, yet it runs
+  after turns that captured.
+- A write inside a declaring scope was taken to end the value of the scope before it.
+- Tests: the programs of `Fission.Tests/Fixtures/proven.luau` about shared variables in loops.
+
+**Rule.** "Before" means dominates and cannot be reached again. For anything a loop encloses, start at the head of the
+outermost loop, and ask what reaches what, not what comes first.
+
+## 13. A kept result forgets what making it did
+
+- A table's text was kept and used a second time. Its stores were marked as written only when it was made, so the second
+  use printed them again.
+- Cause: the text was kept for speed, and nobody asked what else the function that made it had changed.
+
+**Rule.** What is kept holds the result and every mark that making it set. Using it sets them again.
+
+## 14. Two passes decide the same thing apart
+
+- One pass opens a captured variable, another names it, a third decides whether a write declares or assigns. Each asked a
+  question of its own, and they disagreed for variables written again outside the arm that shared them.
+- An operand order was picked for a condition in one place and assumed in another.
+
+**Rule.** One function answers a question. When a second place needs the answer, it calls that function.
+
+## The prover
+
+`Fission.Fuzzing --prove` counts through all small programs of a grammar, decompiles each at 30 settings, compiles the
+output again and compares both programs step by step: same calls, same operands, same order, for every value the inputs
+can take. Blocks that share no register and no merge cannot disturb each other, so small programs stand for large ones.
+
+- `PROVEN`: the two programs do the same.
+- `BROKEN`: they do not. The line starts with an ID; `--prove-replay <ID>` shows both programs and where they part.
+- `OPEN`: the prover cannot tell. Such programs run in random worlds, where every value is an object that records what is
+  done with it. Read open reasons as well: six wrong outputs were found in a list of 51 that the prover could not decide.
+- `--out DIR` keeps the state. Ctrl+C or a file `DIR/proof/stop` pauses; the same command goes on from there.
+- Programs that were wrong once are in `Fission.Tests/Fixtures/proven.luau`, and the tests prove them at all settings.
 
 ## Why the tests did not catch them
 
