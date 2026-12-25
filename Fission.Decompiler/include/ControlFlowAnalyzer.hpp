@@ -736,8 +736,10 @@ struct AnalyzedFunction {
     bool relaid{false};
     // the first register RouteThroughSelector added; 0 when it added none
     uint8_t selectorsFrom{0};
-    // stores of a dispatcher's state that nothing reads, the dispatcher being gone
-    std::vector<int32_t> idleStates{};
+    // the registers a dispatcher that is gone kept its state in
+    std::bitset<256> dispatchStates{};
+    // the stores of such a state that nothing reads
+    [[nodiscard]] std::vector<int32_t> IdleStates() const;
     // the waiting lift whose names stand in the function now, if any
     int64_t givenAt{-1};
 };
@@ -906,8 +908,7 @@ class ControlFlowAnalyzer {
         m_deferInlineSelects = m_deferredInlineSelect = false;
     }
 
-    // Fills `idleStates` from the SSA form.
-    void NoteIdleStates(AnalyzedFunction &func) const;
+    void NoteDispatchStates(AnalyzedFunction &func) const;
 
     // the program carries a flattened state machine: junk around it is the obfuscator's, not the source's
     [[nodiscard]] bool Flattened() const { return m_flattened; }

@@ -3554,6 +3554,102 @@ TEST_CASE("A dispatcher whose threaded states skip past each other keeps its loo
     CheckTraceWith(source, 2, 1, flags);
 }
 
+TEST_CASE("A numeric loop entered past a state machine that always goes one way still counts", "[Decompiler][CheckPending][Obfuscation]") {
+    const std::string source = R"(local function f(n)
+    local seen = n % 3
+    for i = 1, 4 do
+        local s, steps = 881, 0
+        while s ~= 716 do
+            if s ~= 881 then
+                if s == 798 then s = s - 82 else s = s + 504 end
+            elseif steps > 7 then
+                s = s - 83
+            else
+                s = s - 83
+            end
+        end
+    end
+    return seen
+end
+print(f(5))
+)";
+    const int optimization = GENERATE(0, 1, 2);
+    const auto flags = GENERATE(DecompilerFlags::OmitFissionComments, DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR);
+    CheckTraceWith(source, optimization, 1, flags);
+}
+
+TEST_CASE("Values keep their definitions where a threaded dispatcher shares blocks", "[Decompiler][CheckPending][Obfuscation]") {
+    const std::string source = R"(local function f(n)
+    local acc, mark = n % 7, n % 5
+    for i = 1, 4 do
+        local s = 784
+        local steps = 0
+        while s ~= 47 do
+            if s == 821 then
+                if acc % 2 == 0 then
+                    s = s + -774
+                else
+                    s = s + -774
+                end
+            else
+                if 343 == s then
+                    if mark < 8 then
+                        s = 425
+                    else
+                        s = s + 82
+                    end
+                else
+                    if 784 == s then
+                        if acc % 3 == 0 then
+                            s = 480
+                        else
+                            s = s + -304
+                        end
+                    else
+                        if s == 425 then
+                            if n * i % 3 == 1 then
+                                s = 821
+                            else
+                                s = 153
+                            end
+                        else
+                            if s ~= 480 then
+                                if s ~= 153 then
+                                    if s == 800 then
+                                        steps += 1
+                                        if steps < 4 then
+                                        else
+                                            s = 343
+                                        end
+                                    else
+                                        if steps < 4 then
+                                        else
+                                            s = s + -307
+                                        end
+                                    end
+                                else
+                                    s = 354
+                                end
+                            else
+                                s = s + 320
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return acc, mark
+end
+for k = 0, 7 do
+    print(f(k))
+end
+)";
+    const int optimization = GENERATE(0, 1, 2);
+    const auto flags = GENERATE(DecompilerFlags::OmitFissionComments, DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR);
+    CheckTraceWith(source, optimization, 1, flags);
+}
+
 TEST_CASE("Sibling blocks of captured locals stay scoped past the register limit", "[Decompiler][CheckPending][Semantics]") {
     std::string source = "local fns = {}\nlocal shared = 0\n";
     for (int k = 0; k < 260; ++k)

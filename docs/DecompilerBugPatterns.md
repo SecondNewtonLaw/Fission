@@ -31,6 +31,9 @@ removes instructions has to move all of them.
 - A method call behind a rebuilt inlined call lost all results but the first: the range of a typed local still pointed
   at the old position. The same mistake gave many needless locals.
 - `NormalizeLayout` moved the code but not `inlineLine`.
+- The stores a removed dispatcher leaves behind were listed by position before the lift. A lift that has to share blocks
+  lays the code out again and starts over, and the list then dropped other values' definitions. It holds registers now,
+  and the positions are looked up when a lift begins. Keep no position where it can be asked for.
 - Cause: `202bac8f` dropped local ranges when it laid code out again, and `4db45562` began to read typed ranges one day
   later. `a975c94c` (splicing) was older than both. `df1685a2` added `codeMovedTo` for one mover only.
 - Test: "every result of a method call reaches the call around it after an inlined call".
@@ -46,8 +49,10 @@ threading, routes, block copies, every undo) and handle the table in each. A new
 - Cause: `1cbccb80` and `b434ff0a` each fixed the handler of the failing sample.
 - Declarations moved out of a scope knew `local a = f()` but not `local a, b = f()`, in four functions of one pass.
 - `v = { v[1] }` was guarded against reading itself, `v = { #v }` was not, and the pass never came back.
+- `repeat local c = d until c == f()` was printed as `until d == f()`. `ShouldInline` asks whether `f` can change `d`; the
+  path that folds locals into an `until` did not.
 - Tests: "a captured function given two new bodies in one arm", "a loop that ends on a comparison of two calls with side
-  effects", "a list built from its own length".
+  effects", "a list built from its own length", "a value read ahead of the call it is compared with".
 
 **Rule.** After fixing a handler, open its twins: field, index and number index; closure and constant closure; `while`,
 `repeat` and both `for`; both arms; with and without debug names. Put the rule in one function that all of them call.
@@ -58,6 +63,8 @@ threading, routes, block copies, every undo) and handle the table in each. A new
 - Two inlined functions each had a parameter `x`; both became one variable.
 - A local named like a library table or function hid it from code the decompiler wrote.
 - `64d261c6` renamed one value of a captured variable and left its other values under the old name.
+- Two locals of one name, both open at one time: the second `local f` became `f = nil`, and the functions made before it
+  saw the change.
 - Tests: "two inlined helpers whose parameters share a name, one chosen by a test", "a local hides the library its list
   is made with", "a local function given a new body beside a captured one of its name".
 
@@ -74,6 +81,10 @@ without naming them.
 - Values set on the way out of a loop were read at their old state after it.
 - A cell opened in one arm was written outside that arm, and each write got a variable of its own.
 - A function that holds itself was taken for a new value of the register it sits in.
+- `a = a` was taken for a new value nobody reads, and the call that had made `a` went with it.
+- Asking for a register's name marked the register as declared. A caller that asked too early printed no `local`, and the
+  value went to a global.
+- A call whose result nobody reads was printed without one, though a named local opens with it.
 - Cause: `a975c94c` found the results of an inlined call by the SSA users of its registers. A cell has none.
 - Tests: "a cell closed by an inlined body, its register taken again before a return inside a loop", "a variable a loop
   shares with its closures, first given by an inlined call", "two ways out of a loop set the values read after it".
@@ -116,6 +127,9 @@ check it in code where that is cheap.
 - The compiler folds `x ^ 0.5` with `pow`; the VM uses `sqrt`. They differ for negative zero and minus infinity. Powers of
   2 and 3 differ in the last digit.
 - Swapping `2 * x` to `x * 2` changes which metamethod runs and which error is raised.
+- `acc + f()` reads an upvalue before the call and a local after it. Where the compiler writes a function out in its
+  caller, the upvalue is a local, so the same source does something else at -O2. A call is rebuilt from such a body only
+  if both reads are part of one expression.
 - Tests: "roots of zeros below and above zero", "a function called in place adds a value that is no number".
 
 **Rule.** Before moving a constant into or out of an expression, read both the folding code of the compiler and the fast
@@ -134,6 +148,8 @@ path of the VM. Check `nan`, `inf`, `-0`, strings and tables.
 
 - Stores to a table were put back into its constructor past a call or a metamethod that reads or changes it.
 - One assignment stored into a place its own names had chosen, then changed those names.
+- `local s = G  if f() == s` was printed as `f() == G`. `<` can be turned round so that what was read first stands first;
+  `==` cannot, because `__eq` takes its operands in order. The local has to stay.
 - Tests: "a store of a line is written again by a call or a metamethod after it", "one assignment stores into a place its
   own names chose, then changes them", "a list item computed from a call after a named field".
 
@@ -173,6 +189,9 @@ outermost loop, and ask what reaches what, not what comes first.
 - One pass opens a captured variable, another names it, a third decides whether a write declares or assigns. Each asked a
   question of its own, and they disagreed for variables written again outside the arm that shared them.
 - An operand order was picked for a condition in one place and assumed in another.
+- The start and the end of a numeric loop were matched by the code a pass begins with. Around a state machine that always
+  goes one way a loop is entered past that code: the start became a loop of its own, and the end a test of registers that
+  loop had hidden. The two are now matched by whether one leads to the other, and are spelled out together or not at all.
 
 **Rule.** One function answers a question. When a second place needs the answer, it calls that function.
 
@@ -187,6 +206,10 @@ can take. Blocks that share no register and no merge cannot disturb each other, 
 - `OPEN`: the prover cannot tell. Such programs run in random worlds, where every value is an object that records what is
   done with it. Read open reasons as well: six wrong outputs were found in a list of 51 that the prover could not decide.
 - `--out DIR` keeps the state. Ctrl+C or a file `DIR/proof/stop` pauses; the same command goes on from there.
+- An `OPEN` with the reason "a table starts with another size" can only show in the order `pairs` walks the table.
+- The prover had holes of its own: a merged state that was skipped, table keys that are no number, `1 + m` taken for
+  `m + 1`, a write reached only by a jump. Review rounds in which others try to have a wrong program proven found
+  them. Change the prover only together with a run over altered programs that must stay unproven.
 - Programs that were wrong once are in `Fission.Tests/Fixtures/proven.luau`, and the tests prove them at all settings.
 
 ## Why the tests did not catch them

@@ -1090,6 +1090,20 @@ print(9)
     }
 }
 
+TEST_CASE("Compiler audit: two statements on one line are a loop's copies only where their numbers follow plainly", "[Decompiler][CompilerAudit][LoopReroller]") {
+    using lifting_semantics_test::CountOccurrences;
+    const auto flags = DecompilerFlags::RerollLoops | DecompilerFlags::RecoverInline | DecompilerFlags::OmitFissionComments;
+    const std::string apart = "local t = {}\nt[39] = 91 t[40] = 79\nprint(1, 4) print(2, 9)\nreturn t[40]";
+    const std::string rolled = "local t = {}\nfor i = 3, 4 do t[i] = i * 10 end\nfor i = 1, 2 do print(i, i + 3) end\nreturn t[4]";
+    const auto lines = lifting_semantics_test::DecompileOrFail(apart, 2, flags, 1);
+    const auto loops = lifting_semantics_test::DecompileOrFail(rolled, 2, flags, 1);
+    INFO(lines << "\n" << loops);
+    lifting_semantics_test::CheckSameTrace(apart, lines, 2);
+    lifting_semantics_test::CheckSameTrace(rolled, loops, 2);
+    CHECK(CountOccurrences(lines, "for ") == 0);
+    CHECK(CountOccurrences(loops, "for ") == 2);
+}
+
 TEST_CASE("Compiler audit: a preset on a line of its own stays a statement, a chain over lines stays one value", "[Decompiler][CompilerAudit][ShortCircuit]") {
     using lifting_semantics_test::CountOccurrences;
     const std::string apart = R"(

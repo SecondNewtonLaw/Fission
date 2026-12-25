@@ -923,7 +923,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         }
     }
     if (controlFlowAnalyzer.Flattened())
-        controlFlowAnalyzer.NoteIdleStates(controlFlowAnalyzedFunction);
+        controlFlowAnalyzer.NoteDispatchStates(controlFlowAnalyzedFunction);
     const auto irOptimizationEnd = std::chrono::steady_clock::now();
 
     const auto astStart = std::chrono::steady_clock::now();

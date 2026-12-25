@@ -3706,7 +3706,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
         }
 
         KeepOrderedCompoundAssignments();
-        for (const int32_t store : m_currentFunction->idleStates)
+        for (const int32_t store : m_currentFunction->IdleStates())
             m_emission.MarkEmitted(store);
         m_emission.FreezePrelift();
         boost::unordered_flat_set<uint32_t> visited;

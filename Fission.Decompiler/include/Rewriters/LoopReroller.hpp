@@ -868,8 +868,9 @@ class LoopReroller {
                 values.back().push_back(number->value);
         }
         const auto fit = FitNumbers(values);
-        // any two numbers make a progression; two copies vouch for a loop only when they count by one
-        if (!fit || (trips == 2 && std::fabs(fit->step) != 1))
+        // any two numbers make a progression; two copies vouch for a loop only when they count by one and no number needs both a factor and an offset
+        if (!fit || (trips == 2 && (std::fabs(fit->step) != 1 ||
+                                    std::ranges::any_of(fit->affine, [](const auto &term) { return term && std::fabs(term->alpha) != 1 && term->beta != 0; }))))
             return std::nullopt;
 
         const size_t first = entries[start].first;

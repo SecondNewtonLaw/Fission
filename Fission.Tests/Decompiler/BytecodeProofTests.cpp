@@ -30,7 +30,7 @@ static bool ProvenSame(const std::string &first, const std::string &second, int 
 
 TEST_CASE("Bytecode proof: programs a run can tell apart are not proven the same", "[Fuzzing][Proof]") {
     fuzz::EnableLuauFlags();
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 66> pairs{{
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 78> pairs{{
         {"return p", "return q"},
         {"return f(p)", "return (f(p))"},
         {"return f(p), nil", "return f(p)"},
@@ -110,6 +110,23 @@ TEST_CASE("Bytecode proof: programs a run can tell apart are not proven the same
          "local k = 0 while true do k = k + 1 for i = 1, 5 do keep(function() p = p + 1 return p end) end end"},
         {"for i = 1, 9 do for j = 1, 9 do f(i, j) end end", "for i = 1, 9 do for j = 1, 8 do f(i, j) end end"},
         {"local k = 0 repeat k = k + 1 f(p) until k > q", "repeat f(p) until false"},
+        // a variable only one of the programs shares
+        {"local a = 0 return function() a = step(a) return a end", "return function() return step(0) end"},
+        {"local a = 0 keep(function() a = 2 end) return function() return a end", "keep(function() end) return function() return 0 end"},
+        {"local a = p local function h() return a end a = q return h", "local a = p return function() return a end"},
+        {"local a = 0 return function() a = 1 end, function() return a end", "return function() end, function() return 0 end"},
+        {"local a = p local function h() a = step(a) return a end keep(a) return function() f(1) return (h()) end, function() return a end",
+         "local a = p keep(a) return function() f(1) a = step(a) return a end, function() return p end"},
+        {"local a, b = p, p local function h() a = step(a) return a end return function() f(1) return (h()) end, function() return b end",
+         "local a, b = p, p return function() f(1) a = step(a) return a end, function() return a end"},
+        // one value of an open list, tables of another size or with a metatable
+        {"local function h(...) return (select(2, ...)) end return h(f())", "local function h(...) return (select(1, ...)) end return h(f())"},
+        {"local a = { p } setmetatable(a, q) local b = #a return 1", "local a = { p } setmetatable(a, q) return 1"},
+        {"local a = { p } a[3] = q return a", "return { p, q }"},
+        // what is read before a call and what after it
+        {"return f(p) == G", "local a = G return f(p) == a"},
+        {"local a = f(p) keep(a) return a == f(q)", "keep(f(p)) return f(p) == f(q)"},
+        {"local a = p a = f(p) return a", "f(p) return p"},
     }};
     for (const auto &[first, second] : pairs)
         for (int optimization = 0; optimization < 3; ++optimization) {
@@ -120,7 +137,7 @@ TEST_CASE("Bytecode proof: programs a run can tell apart are not proven the same
 
 TEST_CASE("Bytecode proof: programs written another way are proven the same", "[Fuzzing][Proof]") {
     fuzz::EnableLuauFlags();
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 35> pairs{{
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 37> pairs{{
         {"return p", "local a = p return a"},
         {"return not (p == 1)", "return p ~= 1"},
         {"if p then return 1 else return 2 end", "if not p then return 2 end return 1"},
@@ -158,6 +175,8 @@ TEST_CASE("Bytecode proof: programs written another way are proven the same", "[
         {"local a = function() return p end if a then f(1) end", "f(1)"},
         {"local a = {} while f(p) do a = {} end return a", "local a while true do a = {} if not f(p) then break end end return a"},
         {"local a = p a = a return a", "return p"},
+        {"local a = 0 return function() if 1 then return end a = step(a) end", "return function() end"},
+        {"local a = { p } local b = #a return a[1]", "local a = { p } return a[1]"},
     }};
     for (const auto &[first, second] : pairs)
         for (int optimization = 0; optimization < 3; ++optimization) {

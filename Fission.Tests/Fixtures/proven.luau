@@ -668,3 +668,50 @@ return function(q)
     g = 5
     return g
 end
+--@ a value read ahead of the call it is compared with
+return function(d, p)
+    local function set()
+        d = p
+        g = 5
+        return step()
+    end
+    repeat
+        local before = d
+    until before == set()
+    repeat
+        local a, before = 4, g
+    until set() == before
+    local before = g
+    if set() == before then
+        f(1)
+    end
+    local field = p.x
+    if set() ~= field then
+        f(2)
+    end
+    local limit = g
+    f(set() == limit, set() < limit)
+    f(g == set(), set() == g)
+end
+--@ a function called where the compiler writes out what it does
+return function(p)
+    local function walk(k)
+        if k <= 0 then
+            return
+        end
+        walk(-1)
+    end
+    wrap(function()
+        walk(1)
+    end)
+    local function two(a, b)
+        while more() do
+            p = a
+            break
+        end
+        return b
+    end
+    f(two(f(1)))
+    walk(1)
+    return p
+end

@@ -3533,11 +3533,12 @@ void ASTLifter::DeferIntoCondition(
         (!constructor && !std::ranges::all_of(users->second, [&](const LiftedInstruction *user) { return user == reader || IsFastCall(user->operation); })))
         return;
     if (std::ranges::count_if(
-            reader->operands, [&](const LiftedOperand &operand) {
+            reader->operands,
+            [&](const LiftedOperand &operand) {
                 return operand.type == LiftedOperandType::Register && operand.value.reg == value.regIndex && operand.ssaVersion == value.version;
             }
         ) > 1 ||
-        InliningReordersEffect(&def, reader) || !m_deferToConditionInline.insert(&def).second)
+        InliningReordersEffect(&def, reader) || ReadLocationChanged(&def) || !m_deferToConditionInline.insert(&def).second)
         return;
 
     for (size_t operandIndex = 1; operandIndex < def.operands.size(); ++operandIndex)
@@ -4182,6 +4183,14 @@ static bool ComparedByCondValue(const LiftedInstruction &use, const SSARef &valu
     return false;
 }
 
+// `==` and `~=` keep their operands as they stand, which `__eq` takes in order; the other comparisons can be turned round
+static bool ComparesInOrder(const LiftedInstruction &use) {
+    const auto operation = use.operation == LiftedOperation::CONDVALUE && use.operands.size() > 3
+                               ? static_cast<LiftedOperation>(use.operands[use.operands.size() - 3].value.imm.n)
+                               : use.operation;
+    return operation == LiftedOperation::JUMPIFEQ || operation == LiftedOperation::JUMPIFNOTEQ;
+}
+
 // Evaluation rank of `value` among the inputs of `use`; unknown where rendering may reorder operands.
 static std::optional<int> InputRank(const LiftedInstruction &use, const SSARef &value) {
     switch (use.operation) {
@@ -4191,15 +4200,13 @@ static std::optional<int> InputRank(const LiftedInstruction &use, const SSARef &
     case LiftedOperation::SETLIST:
     case LiftedOperation::CONCAT:
         return value.regIndex;
-    case LiftedOperation::JUMPIFEQ:
-    case LiftedOperation::JUMPIFNOTEQ:
     case LiftedOperation::JUMPIFLT:
     case LiftedOperation::JUMPIFNOTLT:
     case LiftedOperation::JUMPIFLE:
     case LiftedOperation::JUMPIFNOTLE:
         return std::nullopt;
     case LiftedOperation::CONDVALUE:
-        if (ComparedByCondValue(use, value))
+        if (ComparedByCondValue(use, value) && !ComparesInOrder(use))
             return 0;
         break;
     default:
@@ -4347,16 +4354,14 @@ bool ASTLifter::RendersAfter(const LiftedInstruction &inst, const SSARef &value,
     const auto entry = InlinedChainInto(inst, use, depthLimit);
     if (!entry)
         return false;
-    // a comparison of two inlined operands renders them in definition order
+    // a comparison of two inlined operands renders them in definition order where it can
     switch (use->operation) {
     case LiftedOperation::CONDVALUE:
         if (!ComparedByCondValue(*use, value))
             return false;
-        if (!ComparedByCondValue(*use, *entry))
+        if (!ComparedByCondValue(*use, *entry) || ComparesInOrder(*use))
             break;
         [[fallthrough]];
-    case LiftedOperation::JUMPIFEQ:
-    case LiftedOperation::JUMPIFNOTEQ:
     case LiftedOperation::JUMPIFLT:
     case LiftedOperation::JUMPIFNOTLT:
     case LiftedOperation::JUMPIFLE:

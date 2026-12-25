@@ -907,7 +907,36 @@ static bool SpellOutCounters(LiftedFunction &lifted) {
     for (const auto &[place, counter] : counters)
         if (!counter.latches.empty())
             repeated.insert(place.first);
-    std::erase_if(counters, [&](const auto &entry) { return plain(entry.second, entry.first.second); });
+    const auto placeOf = [&](int32_t prep) { return std::pair{settle(prep + 1), baseOf(prep)}; };
+    std::set<std::pair<int32_t, uint8_t>> strange;
+    for (const auto &[place, counter] : counters)
+        if (!plain(counter, place.second))
+            strange.insert(place);
+    // by end: the starts its loop is entered at, which may lead into the middle of a pass
+    std::map<int32_t, std::vector<int32_t>> starts;
+    for (std::vector<std::pair<int32_t, uint8_t>> open(strange.begin(), strange.end()); !open.empty();) {
+        const auto place = open.back();
+        open.pop_back();
+        for (const int32_t latch : counters.at(place).latches) {
+            std::vector<int32_t> pending{latch};
+            boost::unordered_flat_set<int32_t> seen{latch};
+            while (!pending.empty()) {
+                Fission::CheckDecompileDeadline();
+                const int32_t at = pending.back();
+                pending.pop_back();
+                if (prepares(at) && baseOf(at) == place.second) {
+                    starts[latch].push_back(at);
+                    if (strange.insert(placeOf(at)).second)
+                        open.push_back(placeOf(at));
+                    continue;
+                }
+                for (const int32_t from : before[at])
+                    if (seen.insert(from).second)
+                        pending.push_back(from);
+            }
+        }
+    }
+    std::erase_if(counters, [&](const auto &entry) { return !strange.contains(entry.first); });
     AppendedCopies copies;
     bool changed = false;
     // no pass of such a loop reaches its end; where the skip was sent straight on, it names no end either and gets one that nothing runs
@@ -916,6 +945,8 @@ static bool SpellOutCounters(LiftedFunction &lifted) {
         if (entry.second.preps.size() != 1 || first > 253 || repeated.contains(body))
             return false;
         const int32_t prep = entry.second.preps.front(), end = size + static_cast<int32_t>(copies.instructions.size());
+        if (std::ranges::any_of(starts, [&](const auto &entered) { return std::ranges::contains(entered.second, prep); }))
+            return false;
         LiftedOperand base{}, index{}, offset{};
         base.type = index.type = LiftedOperandType::Register;
         base.value.reg = first;
@@ -940,6 +971,11 @@ static bool SpellOutCounters(LiftedFunction &lifted) {
                     up.emplace(at, *direction);
                 else
                     kept.insert(place.first);
+    for (bool more = true; std::exchange(more, false);)
+        for (const auto &[latch, entered] : starts)
+            for (const int32_t prep : entered)
+                if (const int32_t body = settle(targetOf(latch)), begun = placeOf(prep).first; kept.contains(body) != kept.contains(begun))
+                    kept.insert({body, begun}), more = true;
 
     for (const auto &[place, counter] : counters) {
         const uint8_t base = place.second;
@@ -7811,22 +7847,28 @@ bool ControlFlowAnalyzer::ThreadSkippedJumps(AnalyzedFunction &func) {
     return edit.Holds();
 }
 
-void ControlFlowAnalyzer::NoteIdleStates(AnalyzedFunction &func) const {
+void ControlFlowAnalyzer::NoteDispatchStates(AnalyzedFunction &func) const {
     for (auto &inner : func.innerFunctions)
-        NoteIdleStates(inner);
-    const auto found = m_dispatchStates.find(func.lpLiftedFunction);
-    if (found == m_dispatchStates.end())
-        return;
-    auto states = found->second;
-    const auto &code = func.lpLiftedFunction->instructions;
+        NoteDispatchStates(inner);
+    if (const auto found = m_dispatchStates.find(func.lpLiftedFunction); found != m_dispatchStates.end())
+        func.dispatchStates = found->second;
+}
+
+std::vector<int32_t> AnalyzedFunction::IdleStates() const {
+    std::vector<int32_t> idle;
+    if (dispatchStates.none())
+        return idle;
+    auto states = dispatchStates;
+    const auto &code = lpLiftedFunction->instructions;
     for (const auto &inst : code)
         if (inst.operation == LiftedOperation::CAPTURE && inst.operands.size() > 1 && inst.operands[0].value.imm.n != LCT_UPVAL)
             states.reset(inst.operands[1].value.reg);
     for (const auto &inst : code)
         if (inst.operation == LiftedOperation::LOAD && inst.operands.size() > 1 && inst.operands[1].type != LiftedOperandType::Register &&
-            states.test(inst.operands[0].value.reg) && func.UseCount({static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion}) == 0 &&
-            !func.IsConsumedByPhi(inst.operands[0]))
-            func.idleStates.push_back(inst.instructionIndex);
+            states.test(inst.operands[0].value.reg) && UseCount({static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion}) == 0 &&
+            !IsConsumedByPhi(inst.operands[0]))
+            idle.push_back(inst.instructionIndex);
+    return idle;
 }
 
 void ControlFlowAnalyzer::OptimizeGraph(AnalyzedFunction &func) {

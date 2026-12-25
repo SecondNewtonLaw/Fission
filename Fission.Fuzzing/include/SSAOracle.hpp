@@ -59,11 +59,15 @@ namespace fuzz {
         }
 
         inline int MultretTop(const std::vector<uint32_t> &code, const std::vector<int32_t> &opStarts, size_t opIndex) {
+            const auto fast = [&](size_t at) {
+                const auto op = static_cast<LuauOpcode>(LUAU_INSN_OP(code[opStarts[at]]));
+                return op == LOP_FASTPCALL || Luau::isFastCall(op);
+            };
             for (size_t k = opIndex; k-- > 0;) {
                 const uint32_t insn = code[opStarts[k]];
                 const auto op = static_cast<LuauOpcode>(LUAU_INSN_OP(insn));
-                // a method is looked up behind the arguments of its call
-                if (op == LOP_NOP || op == LOP_NAMECALL || Luau::isFastCall(op))
+                // a method is looked up behind the arguments of its call, and so is a function the call goes round
+                if (op == LOP_NOP || op == LOP_NAMECALL || fast(k) || (k > 0 && fast(k - 1)))
                     continue;
                 if ((op == LOP_CALL || op == LOP_CALLFB) && LUAU_INSN_C(insn) == 0)
                     return LUAU_INSN_A(insn);
