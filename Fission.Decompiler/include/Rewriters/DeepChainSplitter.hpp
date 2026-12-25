@@ -6,6 +6,7 @@
 #include "Rewriters/ASTRewriter.hpp"
 #include "Rewriters/ScopedRewriter.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <span>
 #include <string>
@@ -17,6 +18,8 @@ class DeepChainSplitter : public ASTRewriter {
     static constexpr size_t kChunk = 100;
     // Luau's kMaxRegisterCount: a chain one register per level deep plus the locals below it must fit
     static constexpr size_t kRegisters = 255;
+    // what the operands of one level may hold beside it when they are more than a name or a literal
+    static constexpr size_t kSpare = 4;
 
     void Run(std::vector<std::shared_ptr<Statement>> &statements) { Walk(statements, 0); }
 
@@ -26,9 +29,10 @@ class DeepChainSplitter : public ASTRewriter {
   private:
     void Walk(std::vector<std::shared_ptr<Statement>> &stmts, size_t visible, std::span<const std::shared_ptr<Expression>> tail = {}) {
         for (size_t i = 0; i < stmts.size(); ++i) {
-            const size_t inserted = Split(stmts, i, visible, tail);
-            visible += inserted ? 1 : 0;
-            i += inserted;
+            while (const size_t inserted = Split(stmts, i, visible, tail)) {
+                ++visible;
+                i += inserted;
+            }
             const auto statement = stmts[i];
             ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { WalkClosures(expression); });
             if (const auto function = NodeCast<FunctionDeclarationNode>(statement); function && function->lpFunctionBody)
@@ -62,14 +66,13 @@ class DeepChainSplitter : public ASTRewriter {
 
     // hoists the spine of statement `i` when it cannot compile in the registers left; returns the statements inserted
     static size_t Split(std::vector<std::shared_ptr<Statement>> &stmts, size_t i, size_t visible, std::span<const std::shared_ptr<Expression>> tail) {
-        std::shared_ptr<Expression> *slot = FirstEvaluated(stmts[i]);
-        if (!slot || !*slot)
+        std::shared_ptr<Expression> *slot = FirstDeep(stmts[i], visible);
+        if (!slot)
             return 0;
         std::vector<std::shared_ptr<Expression> *> spine{slot};
         while (auto *child = SpineChild(*spine.back()))
             spine.push_back(child);
-        if (spine.size() <= kChunk || spine.size() + visible <= kRegisters)
-            return 0;
+        const size_t chunk = std::clamp<size_t>(kRegisters - (std::min)(kRegisters, visible + kSpare), 8, kChunk);
 
         // the local lives to the end of the block, so no name read from here on may be captured by it
         std::unordered_set<std::string> names;
@@ -80,7 +83,7 @@ class DeepChainSplitter : public ASTRewriter {
         const auto identifier = Fission::MakeShared<Identifier>(name);
 
         std::vector<std::shared_ptr<Statement>> prefix;
-        for (size_t cut = spine.size() - 1 - kChunk; cut > 0 && cut < spine.size(); cut = cut > kChunk ? cut - kChunk : 0) {
+        for (size_t cut = spine.size() - 1 - chunk; cut > 0 && cut<spine.size(); cut = cut> chunk ? cut - chunk : 0) {
             auto &part = *spine[cut];
             if (prefix.empty())
                 prefix.push_back(Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<IdentifierExpressionNode>(identifier), part));
@@ -92,16 +95,98 @@ class DeepChainSplitter : public ASTRewriter {
         return prefix.size();
     }
 
-    // the slot a statement evaluates before anything else
-    static std::shared_ptr<Expression> *FirstEvaluated(const std::shared_ptr<Statement> &statement) {
-        if (const auto ret = NodeCast<ReturnStatementNode>(statement); ret && !ret->returnValues.empty())
-            return &ret->returnValues.front();
-        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
-            return &declaration->value;
-        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement);
-            assignment && assignment->extraLeft.empty() && NodeCast<IdentifierExpressionNode>(assignment->left))
-            return &assignment->right;
-        return nullptr;
+    // the first spine too deep for the registers left that the statement computes once, before it runs any other call
+    static std::shared_ptr<Expression> *FirstDeep(const std::shared_ptr<Statement> &statement, const size_t visible) {
+        if (!statement || statement->nodeKind == ASTNodeKind::WhileStatement || statement->nodeKind == ASTNodeKind::RepeatStatement ||
+            statement->nodeKind == ASTNodeKind::FunctionDeclarationNode)
+            return nullptr;
+        std::shared_ptr<Expression> *found = nullptr;
+        bool stopped = false;
+        size_t taken = visible;
+        const auto look = [&](std::shared_ptr<Expression> &slot) {
+            if (!found && !stopped)
+                stopped = !Look(slot, taken++, 0, true, found);
+        };
+        ForEachStatementExpression(statement, look);
+        if (auto expression = AsExpression(statement);
+            expression && (statement->nodeKind == ASTNodeKind::CallExpression || statement->nodeKind == ASTNodeKind::MethodCallExpression))
+            look(expression);
+        return found;
+    }
+
+    // whether what stands after `slot` still runs with nothing but reads and arithmetic ahead of it
+    static bool Look(std::shared_ptr<Expression> &slot, const size_t taken, const int depth, const bool heads, std::shared_ptr<Expression> *&found) {
+        if (!slot)
+            return true;
+        if (depth > 250)
+            return false;
+        if (heads) {
+            size_t length = 1, spare = 0;
+            for (auto *at = &slot, *child = SpineChild(slot); child; at = child, child = SpineChild(*child)) {
+                ++length;
+                spare = HoldsNothing(*at) ? spare : kSpare;
+            }
+            if (length > 8 && length + taken + spare > kRegisters) {
+                found = &slot;
+                return false;
+            }
+        }
+        const auto next = [&](std::shared_ptr<Expression> &child, const size_t above, const bool head = true) {
+            return Look(child, taken + above, depth + 1, head, found);
+        };
+        switch (slot->nodeKind) {
+        case ASTNodeKind::CallExpression: {
+            auto *call = static_cast<CallExpressionNode *>(slot.get());
+            bool open = next(call->callee, 0);
+            for (size_t at = 0; open && at < call->arguments.size(); ++at)
+                open = next(call->arguments[at], at + 1);
+            return false;
+        }
+        case ASTNodeKind::MethodCallExpression: {
+            auto *call = static_cast<NameCallExpressionNode *>(slot.get());
+            bool open = next(call->calledOn, 0);
+            for (size_t at = 0; open && at < call->arguments.size(); ++at)
+                open = next(call->arguments[at], at + 2);
+            return false;
+        }
+        case ASTNodeKind::BinaryExpression:
+        case ASTNodeKind::TableBinaryExpression: {
+            auto *binary = static_cast<BinaryExpressionNode *>(slot.get());
+            const bool spine = SpineChild(slot) != nullptr;
+            return next(binary->left, 0, !spine) && binary->op != "and" && binary->op != "or" && next(binary->right, 1);
+        }
+        case ASTNodeKind::UnaryExpression:
+            return next(static_cast<UnaryExpressionNode *>(slot.get())->operand, 0, false);
+        case ASTNodeKind::MemberExpression: {
+            auto *member = static_cast<MemberExpressionNode *>(slot.get());
+            return next(member->table, 0, false) && next(member->key, 1);
+        }
+        case ASTNodeKind::IndexExpression: {
+            auto *index = static_cast<IndexExpressionNode *>(slot.get());
+            return next(index->left, 0, false) && next(index->right, 1);
+        }
+        case ASTNodeKind::IfExpression:
+            next(static_cast<IfExpressionNode *>(slot.get())->condition, 0);
+            return false;
+        case ASTNodeKind::LiteralValue: {
+            const auto table = AsLiteral<TableLiteralNode>(slot);
+            for (size_t at = 0; table && at < table->expressions.size(); ++at)
+                if (!next(table->expressions[at], 2))
+                    return false;
+            return true;
+        }
+        default:
+            return true;
+        }
+    }
+
+    // whether what a level of a spine adds to the one below takes no register
+    static bool HoldsNothing(const std::shared_ptr<Expression> &level) {
+        const auto *binary = NodeAs<BinaryExpressionNode>(level);
+        const auto *member = NodeAs<MemberExpressionNode>(level);
+        const auto *index = NodeAs<IndexExpressionNode>(level);
+        const Expression *added = binary ? binary->right.get() : member ? member->key.get() : index ? index->right.get() : nullptr;
+        return !added || added->nodeKind == ASTNodeKind::IdentifierExpression || added->nodeKind == ASTNodeKind::LiteralValue;
     }
 
     // the operand a node evaluates first (left-associative operators, prefix operators, indexed tables)

@@ -700,6 +700,22 @@ struct AnalyzedFunction {
     // Parent-forced register names apply to every version, including method receivers.
     std::unordered_map<uint8_t, std::string> receiverNameOverrides{};
 
+    // what the function making this closure decides about its names
+    struct GivenNames {
+        std::unordered_map<int32_t, std::string> upvalues;
+        std::unordered_map<uint8_t, std::string> receivers;
+        SharedNames enclosing;
+        std::string suffix;
+    };
+    GivenNames Given() const { return {upvalueNameOverrides, receiverNameOverrides, enclosingNames, nameSuffix}; }
+    void Give(const GivenNames &given) {
+        upvalueNameOverrides = given.upvalues;
+        receiverNameOverrides = given.receivers;
+        enclosingNames = given.enclosing;
+        nameSuffix = given.suffix;
+        PopulateNames();
+    }
+
     // Trailing defaults preserve existing positional aggregate initialization.
     std::unordered_set<std::string> globalAutoNameCollisions{};
     std::unordered_set<std::string> reservedDebugNames{};
@@ -722,6 +738,8 @@ struct AnalyzedFunction {
     uint8_t selectorsFrom{0};
     // stores of a dispatcher's state that nothing reads, the dispatcher being gone
     std::vector<int32_t> idleStates{};
+    // the waiting lift whose names stand in the function now, if any
+    int64_t givenAt{-1};
 };
 
 inline std::string BlockTypeToString(BlockType type) {

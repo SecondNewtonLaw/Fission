@@ -188,7 +188,7 @@ class Statement : public ASTNode {
     int32_t inlineSource = -2;
     // source line of originPc, or -1
     int32_t sourceLine = -1;
-    // for the test of a branch and the first arm of an `if`: lines from the last line of its code to the code compiled right behind it, or -1
+    // for a store, the test of a branch and the first arm of an `if`: lines from the last line of its code to the code compiled right behind it, or -1
     int32_t linesBehind = -1;
 };
 class Expression : public Statement {
@@ -499,6 +499,8 @@ class TableLiteralNode : public LiteralNode {
     std::vector<std::shared_ptr<Expression>> expressions;
     // encoded hash size of the NEWTABLE this literal was lifted from; -1 when it came from elsewhere
     int32_t newTableHashSize = -1;
+    // the array items that NEWTABLE makes room for
+    int32_t newTableArraySize = 0;
     // record fields its template names whose stores are not among the entries; a slot left for one holds nil
     std::set<std::string> unfilled;
     // the most keyed fields its NEWTABLE makes room for beside a list: all of them its constructor's where that names the list

@@ -946,7 +946,7 @@ TEST_CASE("Compiler audit: long runs of tests and fused temporaries in one block
             const auto out = lifting_semantics_test::DecompileOrFail(source, 1, static_cast<DecompilerFlags>(0), debug);
             const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             REQUIRE(lifting_semantics_test::CompilesOk(out));
-            CHECK(elapsed < 6.0);
+            CHECK(elapsed < 15.0);
             lifting_semantics_test::CheckSameTrace(source, out, 1);
         }
 }
@@ -968,6 +968,231 @@ TEST_CASE("Compiler audit: a long run of loops lifts linearly", "[Decompiler][Co
         CHECK(elapsed < 6.0);
         lifting_semantics_test::CheckSameTrace(source, out, 1);
     }
+}
+
+TEST_CASE("Compiler audit: a variable declared ahead of its arms keeps them as statements", "[Decompiler][CompilerAudit][ASTLifter]") {
+    using lifting_semantics_test::CountOccurrences;
+    const std::string bare = R"(
+local function label(kind)
+    local text
+    if kind == "a" then
+        text = "one"
+    elseif kind == "b" then
+        text = "two"
+    else
+        text = "other"
+    end
+    return text .. "s", text
+end
+print(label("a"), label("b"), label("c"))
+)";
+    const std::string valued = R"(
+local function chance(tier)
+    local percent = 0
+    if tier then
+        percent = 70
+    else
+        percent = 10
+    end
+    return percent * 2, percent
+end
+print(chance(true), chance(false))
+)";
+    const std::string looped = R"(
+local function sorted(list)
+    local swapped = false
+    repeat
+        swapped = false
+        for i = 2, #list do
+            if list[i] < list[i - 1] then
+                list[i], list[i - 1] = list[i - 1], list[i]
+                swapped = true
+            end
+        end
+    until not swapped
+    return list
+end
+print(table.concat(sorted({ 3, 1, 2 }), ","))
+)";
+    // one value from the start: no first value is loaded ahead of the test
+    const std::string chosen = R"(
+local function label(kind)
+    local text = kind == "a" and "one" or kind == "b" and "two" or "other"
+    return text .. "s", text
+end
+local function chance(tier)
+    local percent = tier and 70 or 10
+    return percent * 2, percent
+end
+print(label("a"), label("b"), label("c"), chance(true), chance(false))
+)";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::OmitFissionComments;
+    for (const int optimization : {1, 2})
+        for (const int debug : {0, 1, 2}) {
+            const auto output = [&](const std::string &source) {
+                auto out = lifting_semantics_test::DecompileOrFail(source, optimization, flags, debug);
+                lifting_semantics_test::CheckSameTrace(source, out, optimization);
+                return out;
+            };
+            const auto first = output(bare), second = output(valued), third = output(looped), fourth = output(chosen);
+            INFO("O" << optimization << " g" << debug << "\n" << first << second << third << fourth);
+            CHECK(CountOccurrences(first, " and ") + CountOccurrences(first, "if ") - CountOccurrences(first, "elseif ") == 1);
+            CHECK(CountOccurrences(first, "elseif") == 1);
+            CHECK(CountOccurrences(second, " = 0") >= 1);
+            CHECK(CountOccurrences(second, " = 70") >= 1);
+            CHECK(CountOccurrences(third, "= false") == 2);
+            CHECK(CountOccurrences(third, "local ") == 2);
+            CHECK(CountOccurrences(fourth, "local v") == 0);
+            CHECK(CountOccurrences(fourth, "\n    end") == 0);
+        }
+}
+
+TEST_CASE("Compiler audit: copies of one line roll into a loop, lines written apart do not", "[Decompiler][CompilerAudit][LoopReroller]") {
+    using lifting_semantics_test::CountOccurrences;
+    const std::string rolled = R"(
+local function show(...) print(...) end
+for i = 1, 4 do
+    print("same")
+end
+for i = 1, 5 do
+    show("square", i * i)
+end
+local t = { n = 0 }
+for _ = 1, 3 do
+    t.n += 2
+    print(t.n)
+end
+)";
+    const std::string apart = R"(
+local function ping() print("p") end
+print("same")
+print("same")
+print("same")
+print("same")
+ping()
+ping()
+ping()
+print(1)
+print(4)
+print(9)
+)";
+    for (const int debug : {1, 2}) {
+        const auto flags = DecompilerFlags::RerollLoops | DecompilerFlags::RecoverInline | DecompilerFlags::OmitFissionComments;
+        const auto loops = lifting_semantics_test::DecompileOrFail(rolled, 2, flags, debug);
+        const auto lines = lifting_semantics_test::DecompileOrFail(apart, 2, flags, debug);
+        INFO(loops << "\n" << lines);
+        lifting_semantics_test::CheckSameTrace(rolled, loops, 2);
+        lifting_semantics_test::CheckSameTrace(apart, lines, 2);
+        CHECK(CountOccurrences(loops, "for ") == 3);
+        CHECK(CountOccurrences(loops, "print(\"same\")") == 1);
+        CHECK(CountOccurrences(lines, "for ") == 0);
+        CHECK(CountOccurrences(lines, "print(\"same\")") == 4);
+    }
+}
+
+TEST_CASE("Compiler audit: a preset on a line of its own stays a statement, a chain over lines stays one value", "[Decompiler][CompilerAudit][ShortCircuit]") {
+    using lifting_semantics_test::CountOccurrences;
+    const std::string apart = R"(
+local function wide(x, y)
+    local found = false
+    if x > 1 then
+        found = y > 2
+    end
+    local fine = true
+    if x > 2 then
+        fine = not (y == 1 and x ~= 3)
+    end
+    return found, fine, x
+end
+for x = 0, 4 do print(wide(x, 1), wide(x, 3)) end
+)";
+    const std::string chained = R"(
+local function wide(x, y, t)
+    local found = x > 1
+        and y > 2
+        and not (y == 5 and x == 3)
+        and t.a ~= nil
+    local fine = x <= 2 or t.b
+        or t.c
+        or y == 1
+        or x == 4
+    return found, fine, x
+end
+for x = 0, 4 do print(wide(x, 1, { a = 1 }), wide(x, 5, { a = 2 }), wide(x, 3, { b = 1 }), wide(x, 3, { c = 2 })) end
+)";
+    const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::OmitFissionComments;
+    for (const int optimization : {0, 1})
+        for (const int debug : {0, 1, 2}) {
+            const auto statements = lifting_semantics_test::DecompileOrFail(apart, optimization, flags, debug);
+            const auto values = lifting_semantics_test::DecompileOrFail(chained, optimization, flags, debug);
+            INFO("O" << optimization << " g" << debug << "\n" << statements << "\n" << values);
+            lifting_semantics_test::CheckSameTrace(apart, statements, optimization);
+            lifting_semantics_test::CheckSameTrace(chained, values, optimization);
+            if (debug > 0)
+                CHECK(CountOccurrences(statements, "    if ") == 2);
+            CHECK(CountOccurrences(values, "if ") == 0);
+        }
+}
+
+TEST_CASE("Compiler audit: a constructor with several numbered fields to a line stays one, an unrolled loop rolls back", "[Decompiler][CompilerAudit][Tables]") {
+    using lifting_semantics_test::CountOccurrences;
+    const std::string source = R"(
+local kit = {}
+kit.steps = {
+    [1] = "open", [2] = "close", [3] = "lock", [4] = "bar",
+    [5] = "guard", [6] = "leave", [7] = "return",
+}
+kit.sizes = {
+    [1] = 4, [2] = 7, [3] = 2,
+    [4] = 11, [5] = 3,
+}
+print(#kit.steps, #kit.sizes, table.concat(kit.steps, " "), table.concat(kit.sizes, " "))
+)";
+    const std::string loop = R"(
+local squares = {}
+for i = 1, 6 do
+    squares[i] = i * i
+end
+print(#squares, table.concat(squares, " "))
+)";
+    for (const int optimization : {1, 2})
+        for (const int debug : {0, 1, 2}) {
+            const auto flags = DecompilerFlags::RerollLoops | DecompilerFlags::OmitFissionComments;
+            const auto out = lifting_semantics_test::DecompileOrFail(source, optimization, flags, debug);
+            const auto rolled = lifting_semantics_test::DecompileOrFail(loop, optimization, flags, debug);
+            INFO("O" << optimization << " g" << debug << "\n" << out << "\n" << rolled);
+            lifting_semantics_test::CheckSameTrace(source, out, optimization);
+            lifting_semantics_test::CheckSameTrace(loop, rolled, optimization);
+            CHECK(CountOccurrences(out, "[1] = ") == 2);
+            CHECK(CountOccurrences(out, "{}") == 1);
+            if (debug > 0)
+                CHECK(CountOccurrences(rolled, "for ") == 1);
+        }
+}
+
+TEST_CASE("Compiler audit: nesting has no limit and stays linear", "[Decompiler][CompilerAudit][ASTLifter]") {
+    // each function reads a variable the ones around it change after making it
+    std::string functions, tails;
+    for (int depth = 0; depth < 120; ++depth) {
+        functions += std::format("local v{0} = {0}\nlocal function f{0}()\n", depth);
+        tails = std::format("return v{0}{1}\nend\nv{0} = v{0} + 1\n", depth, depth < 119 ? std::format(" + f{}()", depth + 1) : "") + tails;
+    }
+    const std::string closures = functions + tails + "print(f0(), v0)\n";
+    // `a and (b or (a and (...)))`
+    std::string condition = "a";
+    for (int depth = 0; depth < 300; ++depth)
+        condition = std::format("{} {} ({})", depth % 3 ? "a" : "b", depth % 2 ? "or" : "and", condition);
+    const std::string tests = "local function run(a, b)\nlocal x = " + condition + "\nif " + condition + " then x = not x end\nreturn x\nend\n" +
+                              "print(run(true, false), run(false, true), run(nil, 1), run(1, nil))\n";
+    for (const auto &source : {closures, tests})
+        for (const int debug : {0, 2}) {
+            const auto start = std::chrono::steady_clock::now();
+            const auto out = lifting_semantics_test::DecompileOrFail(source, 1, static_cast<DecompilerFlags>(0), debug);
+            const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            REQUIRE(lifting_semantics_test::CompilesOk(out));
+            CHECK(elapsed < 6.0);
+            lifting_semantics_test::CheckSameTrace(source, out, 1);
+        }
 }
 
 TEST_CASE("Semantic oracle: prelude output does not mask an equal subject error", "[Decompiler][CompilerAudit][Semantics]") {

@@ -1575,3 +1575,28 @@ for _, p in more do
     print(p[1], p[2])
 end
 print(size, last[1], last[2])
+--@ a function called in place adds a value that is no number
+local function sum(value, count)
+    local total = 0
+    for index = 1, count do
+        total += (function()
+            local held = 1
+            held = value
+            return 1 + held
+        end)()
+    end
+    return total
+end
+local function join(value, count)
+    local total = 0
+    for index = 1, count do
+        total = total + (function()
+            local held = 1
+            held = value
+            return held + 1
+        end)()
+    end
+    return total
+end
+print((pcall(sum, "ab", 3)), (pcall(join, "ab", 3)))
+print(sum(4, 3), join(4, 3), sum("7", 2))

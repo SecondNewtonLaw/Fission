@@ -628,11 +628,12 @@ TEST_CASE("Lift: nested auto names do not shadow visible locals", "[Decompiler][
     const auto out = DecompileVanillaOrFail(Luau::compile(source, opts));
     INFO("decompile:\n" << out);
 
-    const auto start = out.find("function v0.start");
+    const auto start = out.find("function v1.start");
     REQUIRE(start != std::string::npos);
     const auto function = out.substr(start);
-    CHECK_FALSE(std::regex_search(function, std::regex(R"(\blocal\s+v2\b)")));
-    CHECK_FALSE(std::regex_search(function, std::regex(R"(for\s+\w+\s*,\s*v2\s+in)")));
+    CHECK_FALSE(std::regex_search(function, std::regex(R"(\b(local|const)\s+v[123]\b)")));
+    CHECK_FALSE(std::regex_search(function, std::regex(R"(for\s+\w+\s*,\s*v[123]\s+in)")));
+    CHECK_FALSE(Contains(out, "has been suffixed"));
     CHECK(CompilesOk(out));
 
     integration_test::CheckSource(

@@ -61,5 +61,8 @@ void FoldTableFields(LiftedFunction &root, const InlineSourceMap &map);
 bool RestoreTableReads(LiftedFunction &root);
 
 // Rewrites each inlined body proven to do what its callee does into a call of the callee's closure. True when an instruction stream changed, after
-// which the tree's CFA and SSA must be rebuilt.
-bool RecoverInlinedCalls(AnalyzedFunction &root, const InlineSourceMap &map);
+// which the tree's CFA and SSA must be rebuilt. With `apart`, no call goes back into a function some creator shares another's copy of.
+bool RecoverInlinedCalls(AnalyzedFunction &root, const InlineSourceMap &map, bool apart = false);
+
+// Whether a function is created somewhere without a value its lifted copy reads: a call was put back into a copy others share.
+bool LacksCapture(const LiftedFunction &root, const InlineSourceMap &map);

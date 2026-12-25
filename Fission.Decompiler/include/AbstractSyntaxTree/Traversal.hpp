@@ -97,20 +97,20 @@ template <typename Visit> void ForEachStatementExpression(const std::shared_ptr<
     case ASTNodeKind::VariableDeclaration: {
         auto *const declaration = static_cast<VariableDeclarationNode *>(statement.get());
         visit(declaration->identifier);
-        for (const auto &identifier : declaration->extraIdentifiers)
+        for (auto &identifier : declaration->extraIdentifiers)
             visit(identifier);
         visit(declaration->value);
-        for (const auto &value : declaration->extraValues)
+        for (auto &value : declaration->extraValues)
             visit(value);
         break;
     }
     case ASTNodeKind::AssignmentStatement: {
         auto *const assignment = static_cast<AssignmentStatementNode *>(statement.get());
         visit(assignment->left);
-        for (const auto &target : assignment->extraLeft)
+        for (auto &target : assignment->extraLeft)
             visit(target);
         visit(assignment->right);
-        for (const auto &value : assignment->extraRight)
+        for (auto &value : assignment->extraRight)
             visit(value);
         break;
     }

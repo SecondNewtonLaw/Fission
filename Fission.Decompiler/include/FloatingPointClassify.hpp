@@ -5,6 +5,7 @@
 #pragma once
 
 #include <bit>
+#include <cmath>
 #include <cstdint>
 
 namespace Fission {
@@ -16,4 +17,13 @@ namespace Fission {
 
     // -ffast-math flags INFINITY as undefined (an error under -Werror). Spell the bits instead.
     inline constexpr double InfinityDouble = std::bit_cast<double>(0x7ff0000000000000ULL);
+
+    // As the VM raises to a constant: these three exponents round and sign zeros otherwise than `pow`.
+    inline double PowerByConstant(double base, double exponent) {
+        if (exponent == 2.0)
+            return base * base;
+        if (exponent == 0.5)
+            return std::sqrt(base);
+        return exponent == 3.0 ? base * base * base : std::pow(base, exponent);
+    }
 } // namespace Fission

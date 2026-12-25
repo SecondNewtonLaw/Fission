@@ -37,8 +37,6 @@ class IfExpressionToLogical : public ASTRewriter {
             auto &statement = stmts[at];
             const bool branched = statement && statement->nodeKind == ASTNodeKind::IfStatement;
             FoldBooleanBranch(statement);
-            if (m_logical)
-                FoldAssignmentBranch(statement);
             if (branched && at > 0 && Initializes(stmts[at - 1], statement)) {
                 stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(at));
                 --at;
@@ -165,38 +163,6 @@ class IfExpressionToLogical : public ASTRewriter {
         const auto *assignment = NodeAs<AssignmentStatementNode>(statement);
         const auto *name = assignment ? NodeAs<IdentifierExpressionNode>(assignment->left) : nullptr;
         return name && name->identifier && assignment->right && assignment->extraLeft.empty() && assignment->extraRight.empty() ? assignment : nullptr;
-    }
-
-    bool ExtractAssignmentValue(const std::shared_ptr<Statement> &statement, std::shared_ptr<Expression> &target, std::shared_ptr<Expression> &value) const {
-        if (!statement)
-            return false;
-        if (const auto block = NodeCast<BlockStatementNode>(statement))
-            return block->body.size() == 1 && ExtractAssignmentValue(block->body.front(), target, value);
-        if (const auto *assignment = NameStore(statement)) {
-            target = assignment->left;
-            value = assignment->right;
-            return true;
-        }
-        const auto branch = NodeCast<IfStatementNode>(statement);
-        if (!branch || !branch->thenBranch || !branch->elseBranch)
-            return false;
-        std::shared_ptr<Expression> thenTarget, elseTarget, thenValue, elseValue;
-        if (!ExtractAssignmentValue(branch->thenBranch, thenTarget, thenValue) || !ExtractAssignmentValue(branch->elseBranch, elseTarget, elseValue))
-            return false;
-        if (!Fission::Conditions::SameOperand(thenTarget, elseTarget) || !IsTruthyConstant(thenValue))
-            return false;
-        target = thenTarget;
-        value = Fission::MakeShared<IfExpressionNode>(branch->condition, thenValue, elseValue);
-        return true;
-    }
-
-    void FoldAssignmentBranch(std::shared_ptr<Statement> &statement) const {
-        if (!NodeCast<IfStatementNode>(statement))
-            return;
-        std::shared_ptr<Expression> target, value;
-        if (!ExtractAssignmentValue(statement, target, value))
-            return;
-        statement = Fission::MakeShared<AssignmentStatementNode>(target, value);
     }
 
     // A truthy compile-time constant: only then does `C and A or B` compile to the if-expression's own jumps; any other

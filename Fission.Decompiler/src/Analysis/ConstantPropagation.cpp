@@ -420,9 +420,8 @@ namespace Fission::ConstantPropagationDetail {
         case LiftedOperation::POW:
             result = std::pow(*a, *b);
             break;
-        // the VM multiplies out these exponents, which may round otherwise
         case LiftedOperation::POWK:
-            result = *b == 2.0 ? *a * *a : *b == 0.5 ? std::sqrt(*a) : *b == 3.0 ? *a * *a * *a : std::pow(*a, *b);
+            result = PowerByConstant(*a, *b);
             break;
         default:
             return Value::Overdefined();

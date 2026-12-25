@@ -64,3 +64,90 @@ for x = 1, 4 do
 	print(run(x, false, 7))
 	print(run(x, nil, nil))
 end
+--@ a list filled by library calls in a loop is measured in the same loop
+local function spell(left)
+    local parts = {}
+    for _, unit in ipairs({ { 3600, "h" }, { 60, "m" }, { 1, "s" } }) do
+        local size, label = unit[1], unit[2]
+        local count = left // size
+        if count > 0 or (#parts > 0 and size == 1) then
+            table.insert(parts, count .. label)
+            left -= count * size
+        end
+    end
+    return table.concat(parts, " ")
+end
+print(spell(3600), spell(61))
+local function over(s, sizes)
+    local parts = {}
+    for _, size in sizes do
+        if s > size or (#parts > 0 and size == 1) then
+            table.insert(parts, size)
+        end
+    end
+    return #parts
+end
+print(over(9, { 3, 12, 1 }), over(5, { 3, 12, 15 }))
+
+--@ a table filled by stores hands its keys back in the order the stores left them
+local function keys(t)
+    local out = {}
+    for k in pairs(t) do table.insert(out, tostring(k)) end
+    return table.concat(out, " ")
+end
+local function filled(n)
+    local row = {}
+    row.width = n
+    row.color = 2
+    row[12] = 3
+    row.depth = 4
+    row[1] = 5
+    row.label = 6
+    row[2] = 7
+    return row
+end
+local function partly(n, more)
+    local row = {}
+    row.left = n
+    row[9] = 2
+    row.right = 3
+    row[1] = 4
+    if more then row.middle = 5 end
+    return row
+end
+local function written(n)
+    return { width = n, [12] = 3, depth = 4, [n] = 5, label = 6 }, { width = n, [1] = 3, depth = 4, [2] = 5 }
+end
+print(keys(filled(1)), keys(partly(1, true)), keys(partly(1, false)))
+local a, b = written(3)
+print(keys(a), keys(b))
+--@ a local hides the library its list is made with
+local function three()
+    return 1, 2, 3
+end
+local function count(flag, value)
+    local list = { flag and 1 or 2, value or three(), three() }
+    local table = #list
+    return #list, list[1], list[2], list[5], table
+end
+local function shown(flag, value)
+    local list = { flag and 1 or 2, value or three(), three() }
+    local table = #list
+    local function get()
+        return table
+    end
+    do
+        local table = table + 1
+        print(table)
+    end
+    return list[1], get()
+end
+local function plain(...)
+    local table = { ... }
+    return #table, table[1]
+end
+for turn = 1, 2 do
+    print(count(turn == 1, turn == 2 and 4 or nil))
+    print(shown(turn == 1, turn == 2 and 4 or nil))
+    print(plain(turn, 2))
+end

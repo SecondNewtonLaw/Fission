@@ -249,7 +249,9 @@ TEST_CASE("Option: OmitFissionComments drops info comments, keeps warnings", "[D
     const auto withInfo = d1.DecompileTestCode(source, static_cast<DecompilerFlags>(0), opts);
     REQUIRE(withInfo.resultCode == DecompileResult::Success);
     CHECK(Contains(withInfo.decompilationOutput, "Fission ~~ Function Information"));
-    CHECK(Contains(withInfo.decompilationOutput, "Fission: INFO:"));
+    const Luau::CompileOptions bare{2, 0};
+    CHECK(Contains(Decompiler{}.DecompileTestCode(source, static_cast<DecompilerFlags>(0), bare).decompilationOutput, "Fission: INFO:"));
+    CHECK_FALSE(Contains(Decompiler{}.DecompileTestCode(source, DecompilerFlags::OmitFissionComments, bare).decompilationOutput, "Fission: INFO:"));
 
     // With the flag: per-function info blocks and INFO/capture notes are gone.
     Decompiler d2{};

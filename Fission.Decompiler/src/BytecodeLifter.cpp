@@ -2078,7 +2078,7 @@ static void PropagateFrozenUpvalues(LiftedFunction &root) {
     }
 }
 
-LiftedFunction BytecodeLifter::LiftDeserializedBytecode(const DeserializedBytecode &bytecode) {
+LiftedFunction BytecodeLifter::LiftDeserializedBytecode(const DeserializedBytecode &bytecode, bool apart) {
     struct Frame {
         LiftedFunction lifted;
         // Child protos this frame still has to lift.
@@ -2087,13 +2087,22 @@ LiftedFunction BytecodeLifter::LiftDeserializedBytecode(const DeserializedByteco
     };
     std::vector<Frame> stack;
     std::unordered_set<const DeserializedFunction *> onPath;
-    // Every proto is lifted once: the O2 inliner leaves the subfunction graph a DAG, so the same proto
-    // appears in several closure sites (and, because inlining copies code, under several parents). A
-    // child's lifted code depends only on the proto itself, and a NEWCLOSURE/DUPCLOSURE resolves its
-    // target by bytecode id (see ASTLifter), so re-lifting a proto per reference only multiplies
-    // identical copies - exponentially on that DAG. Lift each proto under the parent that reaches it
-    // first and leave later references to resolve it by id.
+    // Every proto is lifted once: the O2 inliner copies code, so one proto can have several parents and the subfunction graph is a DAG,
+    // and a reference resolves by bytecode id to the copy the parent that reaches it first has (see ASTLifter). Lifted `apart`, each
+    // parent gets its own until the copies double the program, for they multiply exponentially on that DAG.
     std::unordered_set<const DeserializedFunction *> lifted;
+    size_t spare = 0;
+    for (const auto &function : bytecode.functions)
+        spare += function.instructions.size();
+    const auto takesCopy = [&](const DeserializedFunction *child) {
+        if (!lifted.contains(child))
+            return true;
+        const size_t size = child->instructions.size();
+        if (!apart || onPath.contains(child) || size > spare)
+            return false;
+        spare -= size;
+        return true;
+    };
     const auto push = [&](const DeserializedFunction *function, bool bIsMain) {
         if (!onPath.insert(function).second)
             throw Fission::DecompilerError("malformed bytecode: function references itself (cycle). Cowardly refusing to decompile!");
@@ -2102,7 +2111,7 @@ LiftedFunction BytecodeLifter::LiftDeserializedBytecode(const DeserializedByteco
         children.reserve(function->subfunctions.size());
         std::unordered_set<const DeserializedFunction *> queued;
         for (const auto *child : function->subfunctions)
-            if (child != nullptr && !lifted.contains(child) && queued.insert(child).second)
+            if (child != nullptr && queued.insert(child).second && takesCopy(child))
                 children.push_back(child);
         stack.push_back({LiftFunctionBytecodeInternal(function, bIsMain), std::move(children), 0});
     };

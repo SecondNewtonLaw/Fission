@@ -254,7 +254,7 @@ class BytecodeLifter {
         ASSERT(lpDecoder != nullptr, "Instruction decoder cannot be nullptr", lpDecoder);
     }
 
-    LiftedFunction LiftDeserializedBytecode(const DeserializedBytecode &bytecode);
+    LiftedFunction LiftDeserializedBytecode(const DeserializedBytecode &bytecode, bool apart = false);
 };
 
 std::string_view OperationToString(LiftedOperation operation);

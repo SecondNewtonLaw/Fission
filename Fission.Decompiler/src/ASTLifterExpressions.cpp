@@ -656,7 +656,11 @@ ASTLifter::LiftCall(const LiftedInstruction &inst, int32_t instructionIndex, boo
                  ++hops)
                 def = m_currentFunction->GetDefinition(def->operands[1]);
             if (def && (def->operation == LiftedOperation::CALL || def->operation == LiftedOperation::CALLFB || def->operation == LiftedOperation::NAMECALL)) {
-                adjustArgCallDef = IsMultretCall(*def, def->instructionIndex) ? def : nullptr;
+                // written out before, one passing on all its results still does
+                const auto &stream = m_currentFunction->lpLiftedFunction->instructions;
+                const auto counts = static_cast<size_t>(def->instructionIndex) + (def->operation == LiftedOperation::NAMECALL ? 2 : 0);
+                const bool spreads = counts < stream.size() && stream[counts].operands.size() > 2 && stream[counts].operands[2].value.imm.n == 0;
+                adjustArgCallDef = !spreads && IsMultretCall(*def, def->instructionIndex) ? def : nullptr;
             } else {
                 adjustArgCallDef = nullptr;
             }
@@ -1010,13 +1014,13 @@ std::shared_ptr<TableLiteralNode> ASTLifter::LiftTableLiteral(const LiftedInstru
         auto names = TemplateKeys(inst, m_currentFunction->lpLiftedFunction->lpDeserialized->constants);
         table->unfilled.insert(names.begin(), names.end());
     }
-    if (inst.operation == LiftedOperation::NEWTABLE && inst.operands.size() > 2 && inst.operands[2].value.imm.n == 0)
-        table->newTableHashSize = inst.operands[1].value.imm.n;
-    else if (
-        const int32_t encoded = inst.operation == LiftedOperation::NEWTABLE && inst.operands.size() > 2 ? inst.operands[1].value.imm.n : 0;
-        encoded > 0 && encoded < 32
-    )
-        table->keyedBesideList = size_t{1} << (encoded - 1);
+    if (inst.operation == LiftedOperation::NEWTABLE && inst.operands.size() > 2) {
+        const int32_t encoded = inst.operands[1].value.imm.n;
+        table->newTableHashSize = encoded;
+        table->newTableArraySize = inst.operands[2].value.imm.n;
+        if (table->newTableArraySize != 0 && encoded > 0 && encoded < 32)
+            table->keyedBesideList = size_t{1} << (encoded - 1);
+    }
     m_renderedTables.emplace(&inst, table);
     return table;
 }
@@ -1836,7 +1840,7 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
         if (stranded == carried.end()) {
             // a constructor reserves its keyed fields in NEWTABLE's hash size, so stores past the longest prefix that
             // size counts came after the constructor
-            if (inst.operation == LiftedOperation::NEWTABLE && !lengthRescue && !plan.stores.empty() && inst.operands.size() > 1) {
+            if (inst.operation == LiftedOperation::NEWTABLE && !lengthRescue && !plan.stores.empty() && inst.operands.size() > 2) {
                 size_t keep = 0, keyed = 0, records = 0;
                 int32_t indices = 0;
                 for (size_t count = 1; count <= plan.stores.size(); ++count) {
@@ -1853,7 +1857,9 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
                             ++records;
                     if (TableArrayStoreIndex(m_currentFunction, stored) == indices + 1)
                         ++indices;
-                    if (EncodeHashSize(count == records + static_cast<size_t>(indices) ? records : count) == inst.operands[1].value.imm.n)
+                    const bool sequential = count == records + static_cast<size_t>(indices);
+                    if (EncodeHashSize(sequential ? records : count) == inst.operands[1].value.imm.n &&
+                        (sequential ? indices : 0) == inst.operands[2].value.imm.n)
                         keep = count;
                 }
                 if (keep < plan.stores.size()) {

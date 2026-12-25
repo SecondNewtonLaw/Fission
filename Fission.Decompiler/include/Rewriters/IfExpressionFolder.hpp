@@ -429,11 +429,39 @@ class IfExpressionFolder {
         return next && WrittenApart(*next);
     }
 
+    // an `elseif` chain with no lines to tell: a variable already there takes its values as statements
+    static bool ChainsUnlined(const IfStatementNode &branch) {
+        return branch.thenBranch && branch.thenBranch->linesBehind < 0 && branch.elseBranch && branch.elseBranch->body.size() == 1 &&
+               NodeAs<IfStatementNode>(branch.elseBranch->body.front());
+    }
+
+    // the later links of such a chain
+    std::unordered_set<std::shared_ptr<Statement>> m_links;
+
+    void KeepLinks(const std::shared_ptr<IfStatementNode> &statement) {
+        const auto &branch = *statement;
+        if (!ChainsUnlined(branch) || branch.thenBranch->body.empty())
+            return;
+        const auto storesWithNext = [&] {
+            // an arm still ending in a choice is yet to fold
+            const auto next = NodeAs<IfStatementNode>(branch.thenBranch->body.back()) ? std::nullopt : AsChoice(branch.elseBranch->body.front(), false);
+            return next && std::ranges::any_of(branch.thenBranch->body, [&](const auto &statement) {
+                       const auto stored = AsStore(statement);
+                       return stored && Fission::Conditions::SameOperand(stored->target, next->target);
+                   });
+        };
+        if (m_links.contains(statement) || storesWithNext())
+            m_links.insert(branch.elseBranch->body.front());
+    }
+
     void FoldLevel(std::vector<std::shared_ptr<Statement>> &stmts) {
         for (size_t i = 0; i < stmts.size(); ++i) {
             Fission::CheckDecompileDeadline();
             auto ifStmt = NodeCast<IfStatementNode>(stmts[i]);
             if (!ifStmt)
+                continue;
+            KeepLinks(ifStmt);
+            if (m_links.contains(ifStmt))
                 continue;
             // Merge with an immediately-preceding bare `local <name>` -> `local <name> = <ifexpr>`.
             const auto decl = i > 0 ? NodeCast<VariableDeclarationNode>(stmts[i - 1]) : nullptr;
@@ -445,7 +473,9 @@ class IfExpressionFolder {
             const auto value = Fission::Conditions::Simplify(choice->value);
             const bool bare = empty && Fission::Conditions::SameOperand(decl->identifier, choice->target);
             const auto *name = bare ? NodeAs<IdentifierExpressionNode>(decl->identifier) : nullptr;
-            const bool held = name && name->identifier->bHeldRegister && AssignsArms(ifStmt);
+            // a value ahead of the arms is the variable's first one
+            const bool valued = decl && decl->value && decl->extraIdentifiers.empty() && Fission::Conditions::SameOperand(decl->identifier, choice->target);
+            const bool held = (valued || (name && name->identifier->bHeldRegister)) && AssignsArms(ifStmt);
             if (name && !held) {
                 const auto &spelled = name->identifier->name;
                 // no instruction loads a hoisted declaration, so what is read under its name ahead of the first store is the one it hides
@@ -464,7 +494,7 @@ class IfExpressionFolder {
             }
             // Standalone diamond -> `<name> = <ifexpr>` (a reassignment expressed as an if-expression); arms that call
             // stay statements, as a chain assigning an existing local reads; a duplicated arm collapsing into and/or was one expression
-            if (held || (NodeCast<IfExpressionNode>(value) && Calls(value)) || WrittenApart(*ifStmt))
+            if (held || (NodeCast<IfExpressionNode>(value) && Calls(value)) || WrittenApart(*ifStmt) || ChainsUnlined(*ifStmt))
                 continue;
             stmts[i] = StandingFor(ifStmt, Fission::MakeShared<AssignmentStatementNode>(choice->target, value));
         }

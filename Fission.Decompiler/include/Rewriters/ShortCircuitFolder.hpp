@@ -85,9 +85,9 @@ class ShortCircuitFolder : public Fission::TailValueRewriter {
         return true;
     }
 
-    // an `if` with one statement and no `else`
+    // an `if` with one statement and no `else`, unless the source put the store ahead of it on a line of its own
     static const IfStatementNode *LoneGuard(const std::vector<std::shared_ptr<Statement>> &stmts, size_t at) {
-        const auto *guard = at < stmts.size() ? NodeAs<IfStatementNode>(stmts[at]) : nullptr;
+        const auto *guard = at < stmts.size() && stmts[at - 1]->linesBehind <= 0 ? NodeAs<IfStatementNode>(stmts[at]) : nullptr;
         const bool lone = guard && guard->thenBranch && guard->thenBranch->body.size() == 1 && (!guard->elseBranch || guard->elseBranch->body.empty());
         return lone ? guard : nullptr;
     }
@@ -107,6 +107,9 @@ class ShortCircuitFolder : public Fission::TailValueRewriter {
   protected:
     // puts `value` in the store at `i` and drops the guard after it
     static void Store(std::vector<std::shared_ptr<Statement>> &stmts, size_t i, const Fission::VariableStore &store, const Expr &value) {
+        int32_t behind = -1;
+        for (const auto *guard = NodeAs<IfStatementNode>(stmts[i + 1]); guard; guard = NodeAs<IfStatementNode>(guard->thenBranch->body.back()))
+            behind = guard->thenBranch->body.back()->linesBehind;
         const auto declaration = NodeCast<VariableDeclarationNode>(stmts[i]);
         if (declaration) {
             declaration->value = value;
@@ -121,6 +124,7 @@ class ShortCircuitFolder : public Fission::TailValueRewriter {
             else
                 stmts[i] = StandingFor(stmts[i], Fission::MakeShared<AssignmentStatementNode>(store.target, value));
         }
+        stmts[i]->linesBehind = behind;
         stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i) + 1);
     }
 
@@ -184,12 +188,15 @@ class ShortCircuitFolder : public Fission::TailValueRewriter {
                 stmts[i] = StandingFor(stmts[i], Fission::MakeShared<AssignmentStatementNode>(store->target, value));
                 return true;
             }
-            const auto rest = Fission::MakeShared<IfStatementNode>();
-            rest->thenBranch = tail;
-            rest->condition = preset->value ? std::shared_ptr<Expression>(Fission::MakeShared<UnaryExpressionNode>("not ", either)) : either;
-            stmts[i] = StandingFor(stmts[i], action->body[0]);
-            stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(i) + 1, rest);
-            return true;
+            // the store goes ahead of the first test
+            if (StoreMayWaitFor(store->target, condition)) {
+                const auto rest = Fission::MakeShared<IfStatementNode>();
+                rest->thenBranch = tail;
+                rest->condition = preset->value ? std::shared_ptr<Expression>(Fission::MakeShared<UnaryExpressionNode>("not ", either)) : either;
+                stmts[i] = StandingFor(stmts[i], action->body[0]);
+                stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(i) + 1, rest);
+                return true;
+            }
         }
         auto &outer = *NodeAs<IfStatementNode>(stmts[i]);
         auto stored = Fission::MakeShared<BlockStatementNode>();
@@ -257,7 +264,7 @@ class GuardedValueFolder : public ShortCircuitFolder {
 
     // `v = true; if A then v = true; if B then v = E end end`: no statement stores a second time what is there, so it is `not A or not B or E`
     bool TryFoldRepeatedPreset(std::vector<std::shared_ptr<Statement>> &stmts, size_t i) {
-        const auto *outer = NodeAs<IfStatementNode>(stmts[i + 1]);
+        const auto *outer = stmts[i]->linesBehind <= 0 ? NodeAs<IfStatementNode>(stmts[i + 1]) : nullptr;
         const auto *arm = outer && (!outer->elseBranch || outer->elseBranch->body.empty()) ? outer->thenBranch.get() : nullptr;
         const auto first = arm && arm->body.size() == 2 ? Fission::AsVariableStore(stmts[i]) : std::nullopt;
         const auto preset = first && !first->call ? AsLiteral<BooleanLiteralNode>(first->value) : nullptr;

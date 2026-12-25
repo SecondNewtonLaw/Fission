@@ -3,7 +3,8 @@
 //
 
 // Luau lets a function have at most 200 locals in scope at once. Where a program has more, stretches of statements whose locals
-// nothing below them names go into `do ... end`, the widest first, until it fits.
+// nothing below them names go into `do ... end`, the widest first, until it fits. Where no block can end, as in tests nested in tests,
+// a local past the limit takes over the variable of one done with.
 
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
@@ -16,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -46,6 +48,8 @@ class LocalLimiter {
             if (auto *body = !node ? &root : node->lpFunctionBody ? &node->lpFunctionBody->body : nullptr)
                 Limit(*body, parameters);
         }
+        if (m_crowded)
+            Reuser{root};
     }
 
   private:
@@ -59,6 +63,8 @@ class LocalLimiter {
     // of the function at hand: the bindings each statement makes, and the most locals in scope at once inside one
     boost::unordered_flat_map<const Statement *, std::vector<uint32_t>> m_opens;
     boost::unordered_flat_map<const Statement *, size_t> m_within;
+    // no block frees enough somewhere
+    bool m_crowded = false;
 
     // how many locals the statement leaves in scope behind it; a loop's variables stay inside
     size_t Opened(const Stmt &statement) const {
@@ -238,6 +244,7 @@ class LocalLimiter {
                     if (!freed && !gain) {
                         if (!declaresAhead)
                             return false;
+                        m_crowded = true;
                         break;
                     }
                     const bool apart = freed * 2 >= gain;
@@ -286,4 +293,103 @@ class LocalLimiter {
         }
         body = std::move(rebuilt);
     }
+
+    class Reuser {
+      public:
+        explicit Reuser(std::vector<Stmt> &root) : m_map(root) {
+            for (uint32_t binding = 0; binding < m_map.Bindings().size(); ++binding)
+                if (const auto *declaration = m_map.Bindings()[binding].declaration)
+                    m_opens[declaration].push_back(binding);
+            std::vector<size_t> parameters(m_map.Functions().size());
+            for (const auto &binding : m_map.Bindings())
+                parameters[binding.function] += !binding.declaration;
+            for (uint32_t function = 0; function < parameters.size(); ++function) {
+                const auto *node = m_map.Functions()[function].node;
+                m_slots.assign(parameters[function], {});
+                if (auto *body = !node ? &root : node->lpFunctionBody ? &node->lpFunctionBody->body : nullptr)
+                    Walk(*body);
+            }
+        }
+
+      private:
+        // a variable in scope, the statement that declares it where another may take it over, and the last place that names it
+        struct Slot {
+            uint32_t binding = ScopeMap::kNone;
+            Stmt declaration;
+            uint32_t last = UINT32_MAX;
+        };
+
+        ScopeMap m_map;
+        boost::unordered_flat_map<const Statement *, std::vector<uint32_t>> m_opens;
+        std::vector<Slot> m_slots;
+
+        void Walk(std::vector<Stmt> &body) {
+            const size_t outer = m_slots.size();
+            for (auto &statement : body) {
+                const auto made = m_opens.find(statement.get());
+                const bool stays = made != m_opens.end() && m_map.Bindings()[made->second.front()].kind != ScopeMap::BindingKind::LoopVariable;
+                if (stays && m_slots.size() >= kLimit && made->second.size() == 1 && TakeOver(statement, made->second.front()))
+                    continue;
+                const size_t inside = m_slots.size();
+                if (made != m_opens.end())
+                    for (const uint32_t binding : made->second)
+                        m_slots.push_back(MayChange(binding) && !StaysInPlace(statement) ? Slot{binding, statement, LastUse(binding)} : Slot{});
+                if (statement && statement->nodeKind != ASTNodeKind::FunctionDeclarationNode)
+                    ForEachChildBlock(statement, [&](std::vector<Stmt> &inner) { Walk(inner); });
+                if (!stays)
+                    m_slots.resize(inside);
+            }
+            m_slots.resize(outer);
+        }
+
+        bool MayChange(const uint32_t binding) const {
+            const auto &variable = m_map.Bindings()[binding];
+            return variable.kind == ScopeMap::BindingKind::Local && !variable.captured && !variable.uncertain && !variable.exported;
+        }
+
+        uint32_t LastUse(const uint32_t binding) const { return m_map.Occurrences()[m_map.Bindings()[binding].occurrences.back()].at; }
+
+        bool TakeOver(Stmt &statement, const uint32_t binding) {
+            if (!MayChange(binding) || StaysInPlace(statement))
+                return false;
+            const auto &variable = m_map.Bindings()[binding];
+            for (size_t at = m_slots.size(); at-- > 0;) {
+                auto &slot = m_slots[at];
+                // a variable older than the loop may be read again on the next pass
+                if (!slot.declaration || slot.last >= variable.begin || m_map.Bindings()[slot.binding].loop != variable.loop)
+                    continue;
+                const std::string name = m_map.Bindings()[slot.binding].name;
+                if (!m_map.Rename(binding, name, true))
+                    continue;
+                slot.last = LastUse(binding);
+                Loosen(slot.declaration);
+                std::vector<Stmt> declared;
+                statement = DeclareAhead(statement, declared);
+                if (!statement)
+                    statement = Fission::MakeShared<AssignmentStatementNode>(
+                        Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name)), Fission::MakeShared<NilLiteralNode>()
+                    );
+                return true;
+            }
+            return false;
+        }
+
+        // the declaration is no longer of one value, nor of one type
+        static void Loosen(const Stmt &statement) {
+            const auto loosen = [](auto &node) {
+                node.bConst = false;
+                node.retTypes.clear();
+            };
+            if (auto *variable = NodeAs<VariableDeclarationNode>(statement)) {
+                variable->bConst = false;
+                variable->type.reset();
+                variable->extraTypes.clear();
+            } else if (const auto *expression = NodeAs<ExpressionStatementNode>(statement)) {
+                if (auto *call = NodeAs<CallExpressionNode>(expression->expression))
+                    loosen(*call);
+                else if (auto *method = NodeAs<NameCallExpressionNode>(expression->expression))
+                    loosen(*method);
+            }
+        }
+    };
 };

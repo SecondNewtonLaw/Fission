@@ -250,3 +250,41 @@ local function run(children)
     return table.concat(out, ",")
 end
 print(run({ { items = { 1 } }, { items = { 1, 2, 3 } } }))
+--@ a variable the source calls `_` is read beside loops and results nothing reads
+local _ = { add = function(a, b) return a + b end, n = 4 }
+local function two(x) return x, x + 1 end
+local function first(x)
+    local a, b = two(x)
+    print(a)
+    return _.add(a, 1)
+end
+local function second(x)
+    local a, b = two(x)
+    return b + _.n
+end
+local function third(list)
+    local n = 0
+    for k, v in list do n = n + _.add(v, 1) end
+    for k, v in list do n = n + _.add(k, 1) end
+    for i = 1, 3 do n = n + _.n end
+    return n
+end
+local function fourth()
+    local s = ""
+    s = s .. _.n
+    s = s .. _.n
+    s = s .. _.n
+    return s
+end
+print(first(1), second(2), third({ 5, 6 }), fourth())
+local ok, err = pcall(function() local x, y = two(3) return _.add(x, _.n) end)
+print(ok, err)
+local function fifth(x)
+    local r, s, t = pcall(two, x)
+    print(r, _.n)
+    if x > 1 then local q, w = two(x) print(w, _.n) end
+    return t
+end
+print(fifth(1), fifth(2))
+for i = 1, 2 do local _ = i print(_) end
+print(_.n)

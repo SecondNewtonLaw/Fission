@@ -5,9 +5,11 @@
 #pragma once
 
 #include "ASTLifter.hpp"
+#include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
 #include "SSABuilder.hpp"
 
+#include <algorithm>
 #include <variant>
 
 inline constexpr uint32_t InvalidBlockId = static_cast<uint32_t>(-1);
@@ -24,6 +26,24 @@ inline std::shared_ptr<Identifier> GlobalIdentifier(std::string name) {
     auto identifier = Fission::MakeShared<Identifier>(std::move(name));
     identifier->bIsGlobal = true;
     return identifier;
+}
+
+// whether a `break` of the loop the statements are the body of stands among them
+inline bool Breaks(const std::vector<std::shared_ptr<Statement>> &body) {
+    return std::ranges::any_of(body, [](const std::shared_ptr<Statement> &statement) {
+        if (NodeAs<BreakStatementNode>(statement))
+            return true;
+        bool found = false;
+        if (NodeAs<IfStatementNode>(statement) || NodeAs<BlockStatementNode>(statement))
+            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &nested) { found = found || Breaks(nested); });
+        return found;
+    });
+}
+
+inline bool EndsInEndlessLoop(const std::shared_ptr<BlockStatementNode> &block) {
+    const auto *loop = block && !block->body.empty() ? NodeAs<WhileStatementNode>(block->body.back()) : nullptr;
+    const auto always = loop && loop->body ? NodeCast<BooleanLiteralNode>(loop->condition) : nullptr;
+    return always && always->value && !Breaks(loop->body->body);
 }
 
 inline const char *BinaryOperatorSymbol(LiftedOperation operation) {

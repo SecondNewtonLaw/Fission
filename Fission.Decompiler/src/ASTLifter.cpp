@@ -533,6 +533,34 @@ static std::string DisambiguateClosureName(
     return unique;
 }
 
+// notes that one by-reference captured cell holds both values in turn
+void ASTLifter::JoinCell(const SSARef &value, const SSARef &other) {
+    const auto cellOf = [&](const SSARef &ref) {
+        const auto [found, fresh] = m_cellOf.try_emplace(ref, static_cast<int32_t>(m_capturedCells.size()));
+        if (fresh)
+            m_capturedCells.push_back({ref});
+        return found->second;
+    };
+    const int32_t cell = cellOf(value), joined = cellOf(other);
+    if (cell == joined)
+        return;
+    for (const auto &ref : m_capturedCells[joined]) {
+        m_cellOf[ref] = cell;
+        m_capturedCells[cell].push_back(ref);
+    }
+    m_capturedCells[joined].clear();
+}
+
+// the values a closure shares with `opening` through one cell follow its name
+void ASTLifter::RenameCell(const SSARef &opening, const std::string &from, const std::string &to) {
+    const auto cell = m_cellOf.find(opening);
+    if (cell == m_cellOf.end())
+        return;
+    for (const auto &value : m_capturedCells[cell->second])
+        if (const auto name = m_currentFunction->ssaOverrides.find(value); name != m_currentFunction->ssaOverrides.end() && name->second == from)
+            m_currentFunction->ssaOverrides.Set(value, to);
+}
+
 // a value read past the innermost loop holding its write outlives one iteration's `local`
 static bool ReadAfterEnclosingLoop(const AnalyzedFunction &function, const LiftedInstruction &definition, const LiftedOperand &output) {
     const int32_t at = definition.instructionIndex;
@@ -685,6 +713,8 @@ struct OriginStamp {
 
 struct PendingChildLift {
     AnalyzedFunction *function;
+    // what the closure's site gave the function; other sites of it give their own before this one is lifted
+    AnalyzedFunction::GivenNames given;
     std::shared_ptr<BlockStatementNode> body;
     FissionDebugNotes *debugNotes;
     std::shared_ptr<const InlineSourceMap> inlineSources;
@@ -692,14 +722,10 @@ struct PendingChildLift {
     std::shared_ptr<Statement> prologue = nullptr;
     bool keepUnreadLocals = true;
     bool shuffled = false;
-    bool done = false;
     bool ownsBox = false;
 };
 static thread_local std::vector<PendingChildLift> *t_pendingChildLifts = nullptr;
-// indices into t_pendingChildLifts per target function, in push order
-static thread_local std::unordered_map<const AnalyzedFunction *, std::vector<size_t>> *t_pendingChildLiftsByFunction = nullptr;
-static thread_local int t_flushDepth = 0;
-// Set only for the retry after a closure-nesting refusal: sharing closure bodies rewrites every
+// Set only for the retry after closures unfolded into too many copies: sharing closure bodies rewrites every
 // emission, so ordinary programs keep the normal path.
 static thread_local bool t_forcedLambdaLift = false;
 static thread_local bool t_containsLiftFailures = false;
@@ -708,9 +734,8 @@ static thread_local size_t t_containedLiftFailures = 0;
 // and every later read becomes a member access, so a hoisted forwarder can share the cell without a
 // shadowing write-back.
 static thread_local std::unordered_set<std::string> t_authoritativeBoxNames;
-// The retry shares bodies, so it must stay linear. A shape the sharing cannot handle would otherwise
-// unfold exponentially until the process is killed; fail fast instead and keep the bounded refusal.
-static thread_local long long t_forcedBodyCount = 0;
+// how many closure bodies one chunk may be written out into
+static thread_local size_t t_closureCopies = 0;
 
 // Captures are passed to the lifted body in a table so that writes inside the body reach the caller's
 // variable: every reference to a captured name becomes __box[k]. Registered per deferred body and
@@ -729,148 +754,57 @@ static std::shared_ptr<Expression> BoxMember(int32_t index) {
     return member;
 }
 
-static void RewriteBoxedExpression(const std::shared_ptr<Expression> &expr, const std::vector<std::string> &names);
-static void RewriteBoxedStatement(const std::shared_ptr<Statement> &stmt, const std::vector<std::string> &names);
-
-static void RewriteBoxedExpressionRef(std::shared_ptr<Expression> &expr, const std::vector<std::string> &names) {
-    if (!expr)
-        return;
-    if (const auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier) {
-        for (size_t k = 0; k < names.size(); ++k)
-            if (id->identifier->name == names[k]) {
-                expr = BoxMember(static_cast<int32_t>(k) + 1);
-                return;
-            }
-        return;
-    }
-    RewriteBoxedExpression(expr, names);
-}
-
-static void RewriteBoxedExpression(const std::shared_ptr<Expression> &expr, const std::vector<std::string> &names) {
-    if (!expr)
-        return;
-    switch (expr->nodeKind) {
-    case ASTNodeKind::BinaryExpression: {
-        const auto bin = std::static_pointer_cast<BinaryExpressionNode>(expr);
-        RewriteBoxedExpressionRef(bin->left, names);
-        RewriteBoxedExpressionRef(bin->right, names);
-        break;
-    }
-    case ASTNodeKind::UnaryExpression:
-        RewriteBoxedExpressionRef(std::static_pointer_cast<UnaryExpressionNode>(expr)->operand, names);
-        break;
-    case ASTNodeKind::CallExpression: {
-        const auto call = std::static_pointer_cast<CallExpressionNode>(expr);
-        RewriteBoxedExpressionRef(call->callee, names);
-        for (auto &argument : call->arguments)
-            RewriteBoxedExpressionRef(argument, names);
-        break;
-    }
-    case ASTNodeKind::MethodCallExpression: {
-        const auto call = std::static_pointer_cast<NameCallExpressionNode>(expr);
-        RewriteBoxedExpressionRef(call->calledOn, names);
-        for (auto &argument : call->arguments)
-            RewriteBoxedExpressionRef(argument, names);
-        break;
-    }
-    case ASTNodeKind::MemberExpression: {
-        const auto member = std::static_pointer_cast<MemberExpressionNode>(expr);
-        RewriteBoxedExpressionRef(member->table, names);
-        RewriteBoxedExpressionRef(member->key, names);
-        break;
-    }
-    case ASTNodeKind::LiteralValue: {
-        if (const auto table = NodeCast<TableLiteralNode>(expr))
-            for (auto &element : table->expressions)
-                RewriteBoxedExpressionRef(element, names);
-        break;
-    }
-    case ASTNodeKind::FunctionDeclarationNode: {
-        const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
-        if (fn->lpFunctionBody)
-            for (const auto &child : fn->lpFunctionBody->body)
-                RewriteBoxedStatement(child, names);
-        break;
-    }
-    default:
-        break;
-    }
-}
-
-static void RewriteBoxedStatement(const std::shared_ptr<Statement> &stmt, const std::vector<std::string> &names) {
-    if (!stmt)
-        return;
-    switch (stmt->nodeKind) {
-    case ASTNodeKind::VariableDeclaration: {
-        const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(stmt);
-        RewriteBoxedExpressionRef(declaration->value, names);
-        break;
-    }
-    case ASTNodeKind::AssignmentStatement: {
-        const auto assignment = std::static_pointer_cast<AssignmentStatementNode>(stmt);
-        RewriteBoxedExpressionRef(assignment->left, names);
-        RewriteBoxedExpressionRef(assignment->right, names);
-        break;
-    }
-    case ASTNodeKind::CompoundAssignment: {
-        const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(stmt);
-        RewriteBoxedExpressionRef(compound->left, names);
-        RewriteBoxedExpressionRef(compound->right, names);
-        break;
-    }
-    case ASTNodeKind::ExpressionStatement:
-        RewriteBoxedExpressionRef(std::static_pointer_cast<ExpressionStatementNode>(stmt)->expression, names);
-        break;
-    case ASTNodeKind::ReturnExpression: {
-        const auto ret = std::static_pointer_cast<ReturnStatementNode>(stmt);
-        for (auto &value : ret->returnValues)
-            RewriteBoxedExpressionRef(value, names);
-        break;
-    }
-    case ASTNodeKind::IfStatement: {
-        const auto branch = std::static_pointer_cast<IfStatementNode>(stmt);
-        RewriteBoxedExpressionRef(branch->condition, names);
-        if (branch->thenBranch)
-            for (const auto &child : branch->thenBranch->body)
-                RewriteBoxedStatement(child, names);
-        if (branch->elseBranch)
-            for (const auto &child : branch->elseBranch->body)
-                RewriteBoxedStatement(child, names);
-        break;
-    }
-    case ASTNodeKind::WhileStatement: {
-        const auto loop = std::static_pointer_cast<WhileStatementNode>(stmt);
-        RewriteBoxedExpressionRef(loop->condition, names);
-        if (loop->body)
-            for (const auto &child : loop->body->body)
-                RewriteBoxedStatement(child, names);
-        break;
-    }
-    case ASTNodeKind::RepeatStatement: {
-        const auto loop = std::static_pointer_cast<RepeatStatementNode>(stmt);
-        RewriteBoxedExpressionRef(loop->condition, names);
-        if (loop->body)
-            for (const auto &child : loop->body->body)
-                RewriteBoxedStatement(child, names);
-        break;
-    }
-    case ASTNodeKind::FunctionDeclarationNode: {
-        const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(stmt);
-        if (fn->lpFunctionBody) {
-            // a nested closure body is deferred; carry the rewrite to it so its own lift resolves the boxed names
-            if (g_pendingClones && g_pendingClones->unfilled.contains(fn->lpFunctionBody.get()))
-                t_lambdaBoxRewrite.try_emplace(fn->lpFunctionBody.get(), names);
-            for (const auto &child : fn->lpFunctionBody->body)
-                RewriteBoxedStatement(child, names);
+// Puts `stands(name)`, where it gives something, in place of every read and assignment of a name below `statements`; `enters` tells
+// which function bodies to go through.
+template <typename Stands, typename Enters>
+static void ReplaceNames(const std::vector<std::shared_ptr<Statement>> &statements, Stands &&stands, Enters &&enters) {
+    std::vector<std::shared_ptr<Statement>> pending(statements.begin(), statements.end());
+    std::vector<std::shared_ptr<Expression> *> slots;
+    const auto queue = [&](std::shared_ptr<Expression> &slot) {
+        if (const auto function = NodeCast<FunctionDeclarationNode>(slot)) {
+            if (function->lpFunctionBody && enters(*function))
+                pending.insert(pending.end(), function->lpFunctionBody->body.begin(), function->lpFunctionBody->body.end());
+        } else {
+            slots.push_back(&slot);
         }
-        break;
-    }
-    case ASTNodeKind::BlockStatement:
-        for (const auto &child : std::static_pointer_cast<BlockStatementNode>(stmt)->body)
-            RewriteBoxedStatement(child, names);
-        break;
-    default:
-        break;
+    };
+    const auto operands = [&](const std::shared_ptr<Expression> &expression) {
+        const auto call = NodeCast<CallExpressionNode>(expression);
+        const auto method = NodeCast<NameCallExpressionNode>(expression);
+        if (!(call && call->bIsLocalDeclaration) && !(method && method->bIsLocalDeclaration))
+            return ForEachSubExpression(expression, queue);
+        // its results are declared here
+        queue(call ? call->callee : method->calledOn);
+        std::ranges::for_each(call ? call->arguments : method->arguments, queue);
+    };
+    while (!pending.empty()) {
+        const auto statement = std::move(pending.back());
+        pending.pop_back();
+        if (!statement)
+            continue;
+        if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
+            if (declaration->value)
+                queue(declaration->value);
+            std::ranges::for_each(declaration->extraValues, queue);
+        } else if (auto expression = AsExpression(statement)) {
+            if (NodeCast<FunctionDeclarationNode>(expression))
+                queue(expression);
+            else
+                operands(expression);
+        } else {
+            ForEachStatementExpression(statement, queue);
+        }
+        ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &body) { pending.insert(pending.end(), body.begin(), body.end()); });
+        while (!slots.empty()) {
+            auto &slot = *slots.back();
+            slots.pop_back();
+            if (const auto name = NodeCast<IdentifierExpressionNode>(slot); name && name->identifier) {
+                if (auto standing = stands(name->identifier->name))
+                    slot = std::move(standing);
+            } else if (slot) {
+                operands(slot);
+            }
+        }
     }
 }
 
@@ -878,148 +812,6 @@ static std::shared_ptr<Expression> BoxedNameMember(const std::string &name) {
     auto member = Fission::MakeShared<MemberExpressionNode>(Fission::MakeShared<NumberLiteralNode>(1));
     member->table = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name));
     return member;
-}
-
-static void BoxNameExpression(const std::shared_ptr<Expression> &expr, const std::string &name);
-
-static void BoxNameExpressionRef(std::shared_ptr<Expression> &expr, const std::string &name) {
-    if (!expr)
-        return;
-    if (const auto id = NodeCast<IdentifierExpressionNode>(expr); id && id->identifier) {
-        if (id->identifier->name == name)
-            expr = BoxedNameMember(name);
-        return;
-    }
-    BoxNameExpression(expr, name);
-}
-
-static void BoxNameExpression(const std::shared_ptr<Expression> &expr, const std::string &name) {
-    if (!expr)
-        return;
-    switch (expr->nodeKind) {
-    case ASTNodeKind::BinaryExpression: {
-        const auto bin = std::static_pointer_cast<BinaryExpressionNode>(expr);
-        BoxNameExpressionRef(bin->left, name);
-        BoxNameExpressionRef(bin->right, name);
-        break;
-    }
-    case ASTNodeKind::UnaryExpression:
-        BoxNameExpressionRef(std::static_pointer_cast<UnaryExpressionNode>(expr)->operand, name);
-        break;
-    case ASTNodeKind::CallExpression: {
-        const auto call = std::static_pointer_cast<CallExpressionNode>(expr);
-        BoxNameExpressionRef(call->callee, name);
-        for (auto &argument : call->arguments)
-            BoxNameExpressionRef(argument, name);
-        break;
-    }
-    case ASTNodeKind::MethodCallExpression: {
-        const auto call = std::static_pointer_cast<NameCallExpressionNode>(expr);
-        BoxNameExpressionRef(call->calledOn, name);
-        for (auto &argument : call->arguments)
-            BoxNameExpressionRef(argument, name);
-        break;
-    }
-    case ASTNodeKind::MemberExpression: {
-        const auto member = std::static_pointer_cast<MemberExpressionNode>(expr);
-        BoxNameExpressionRef(member->table, name);
-        BoxNameExpressionRef(member->key, name);
-        break;
-    }
-    case ASTNodeKind::LiteralValue: {
-        if (const auto table = NodeCast<TableLiteralNode>(expr))
-            for (auto &element : table->expressions)
-                BoxNameExpressionRef(element, name);
-        break;
-    }
-    case ASTNodeKind::FunctionDeclarationNode: {
-        const auto fn = std::static_pointer_cast<FunctionDeclarationNode>(expr);
-        if (fn->lpFunctionBody && !t_generatedForwarders.contains(fn->lpFunctionBody.get()))
-            for (const auto &child : fn->lpFunctionBody->body)
-                (void)child; // statement rewrite handles declarations; expressions cannot
-        break;
-    }
-    default:
-        break;
-    }
-}
-
-static void BoxNameStatement(const std::shared_ptr<Statement> &stmt, const std::string &name);
-
-static void BoxNameFunctionBody(const std::shared_ptr<FunctionDeclarationNode> &fn, const std::string &name) {
-    if (!fn || !fn->lpFunctionBody || t_generatedForwarders.contains(fn->lpFunctionBody.get()))
-        return;
-    for (const auto &child : fn->lpFunctionBody->body)
-        BoxNameStatement(child, name);
-}
-
-static void BoxNameStatement(const std::shared_ptr<Statement> &stmt, const std::string &name) {
-    if (!stmt)
-        return;
-    switch (stmt->nodeKind) {
-    case ASTNodeKind::VariableDeclaration: {
-        const auto declaration = std::static_pointer_cast<VariableDeclarationNode>(stmt);
-        BoxNameExpressionRef(declaration->value, name);
-        break;
-    }
-    case ASTNodeKind::AssignmentStatement: {
-        const auto assignment = std::static_pointer_cast<AssignmentStatementNode>(stmt);
-        BoxNameExpressionRef(assignment->left, name);
-        BoxNameExpressionRef(assignment->right, name);
-        break;
-    }
-    case ASTNodeKind::CompoundAssignment: {
-        const auto compound = std::static_pointer_cast<CompoundBinaryExpressionNode>(stmt);
-        BoxNameExpressionRef(compound->left, name);
-        BoxNameExpressionRef(compound->right, name);
-        break;
-    }
-    case ASTNodeKind::ExpressionStatement:
-        BoxNameExpressionRef(std::static_pointer_cast<ExpressionStatementNode>(stmt)->expression, name);
-        break;
-    case ASTNodeKind::ReturnExpression: {
-        const auto ret = std::static_pointer_cast<ReturnStatementNode>(stmt);
-        for (auto &value : ret->returnValues)
-            BoxNameExpressionRef(value, name);
-        break;
-    }
-    case ASTNodeKind::IfStatement: {
-        const auto branch = std::static_pointer_cast<IfStatementNode>(stmt);
-        BoxNameExpressionRef(branch->condition, name);
-        if (branch->thenBranch)
-            for (const auto &child : branch->thenBranch->body)
-                BoxNameStatement(child, name);
-        if (branch->elseBranch)
-            for (const auto &child : branch->elseBranch->body)
-                BoxNameStatement(child, name);
-        break;
-    }
-    case ASTNodeKind::WhileStatement: {
-        const auto loop = std::static_pointer_cast<WhileStatementNode>(stmt);
-        BoxNameExpressionRef(loop->condition, name);
-        if (loop->body)
-            for (const auto &child : loop->body->body)
-                BoxNameStatement(child, name);
-        break;
-    }
-    case ASTNodeKind::RepeatStatement: {
-        const auto loop = std::static_pointer_cast<RepeatStatementNode>(stmt);
-        BoxNameExpressionRef(loop->condition, name);
-        if (loop->body)
-            for (const auto &child : loop->body->body)
-                BoxNameStatement(child, name);
-        break;
-    }
-    case ASTNodeKind::BlockStatement:
-        for (const auto &child : std::static_pointer_cast<BlockStatementNode>(stmt)->body)
-            BoxNameStatement(child, name);
-        break;
-    case ASTNodeKind::FunctionDeclarationNode:
-        BoxNameFunctionBody(std::static_pointer_cast<FunctionDeclarationNode>(stmt), name);
-        break;
-    default:
-        break;
-    }
 }
 
 // Rewrites every declaration of `name` in the tree into a one-element table and turns the reads that
@@ -1033,8 +825,11 @@ static bool BoxCapturedLocalInBlock(std::vector<std::shared_ptr<Statement>> &bod
                 if (!declaration->value)
                     return false;
                 declaration->value = Fission::MakeShared<TableLiteralNode>(std::vector<std::shared_ptr<Expression>>{declaration->value});
-                for (size_t j = i + 1; j < body.size(); ++j)
-                    BoxNameStatement(body[j], name);
+                ReplaceNames(
+                    {body.begin() + static_cast<std::ptrdiff_t>(i) + 1, body.end()},
+                    [&](const std::string &read) { return read == name ? BoxedNameMember(name) : nullptr; },
+                    [](const FunctionDeclarationNode &function) { return !t_generatedForwarders.contains(function.lpFunctionBody.get()); }
+                );
                 return true;
             }
         }
@@ -1063,7 +858,6 @@ static void DropPendingChildLifts(size_t from) {
     auto &pending = *t_pendingChildLifts;
     for (size_t index = from; index < pending.size(); ++index) {
         const auto *body = pending[index].body.get();
-        std::erase_if((*t_pendingChildLiftsByFunction)[pending[index].function], [&](size_t at) { return at >= from; });
         g_pendingClones->unfilled.erase(body);
         g_pendingClones->mirrors.erase(body);
     }
@@ -1119,15 +913,17 @@ static std::vector<std::shared_ptr<Statement>> LiftChildBody(ASTLifter &child, A
         std::vector<std::shared_ptr<Expression>> reason{
             Fission::MakeShared<StringLiteralNode>(std::format("Fission could not decompile this function: {}", error.what()))
         };
-        auto callee = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>("error"));
+        auto callee = Fission::MakeShared<IdentifierExpressionNode>(GlobalIdentifier("error"));
         return {Fission::MakeShared<CallExpressionNode>(std::move(callee), std::move(reason), std::vector<std::shared_ptr<Expression>>{}, false, false)};
     }
 }
 
 static void RunPendingChildLift(size_t index) {
     auto &pending = *t_pendingChildLifts;
-    pending[index].done = true;
-    const PendingChildLift item = pending[index]; // the lift below can grow `pending`
+    const PendingChildLift item = std::move(pending[index]); // the lift below can grow `pending`
+    if (item.function->givenAt != static_cast<int64_t>(index))
+        item.function->Give(item.given);
+    item.function->givenAt = -1;
     ASTLifter child;
     child.SetDebugNotes(item.debugNotes);
     child.SetInlineSources(item.inlineSources);
@@ -1147,9 +943,22 @@ static void RunPendingChildLift(size_t index) {
     if (item.prologue)
         item.body->body.insert(item.body->body.begin(), item.prologue);
     if (rewrite != t_lambdaBoxRewrite.end()) {
-        for (const auto &statement : item.body->body)
-            RewriteBoxedStatement(statement, rewrite->second);
+        const auto names = std::move(rewrite->second);
         t_lambdaBoxRewrite.erase(rewrite);
+        ReplaceNames(
+            item.body->body,
+            [&](const std::string &read) {
+                const auto boxed = std::ranges::find(names, read);
+                return boxed == names.end() ? nullptr : BoxMember(static_cast<int32_t>(boxed - names.begin()) + 1);
+            },
+            [&](const FunctionDeclarationNode &function) {
+                // a body still to be lifted takes the names along
+                if (!g_pendingClones->unfilled.contains(function.lpFunctionBody.get()))
+                    return true;
+                t_lambdaBoxRewrite.try_emplace(function.lpFunctionBody.get(), names);
+                return false;
+            }
+        );
     }
     for (const auto &[paramIndex, name] : item.params) {
         name->name = item.function->GetVarName(paramIndex, 0);
@@ -1179,26 +988,13 @@ static void RunPendingChildLift(size_t index) {
     }
 }
 
-// A function already waiting to be lifted is lifted before it is prepared again, so every lift sees exactly the
-// state the in-order algorithm gave it. Only functions shared by several closure sites reach the recursion.
-void ASTLifter::FlushChildLifts(AnalyzedFunction &target) {
-    constexpr int kMaxFlushDepth = 32;
-    const auto found = t_pendingChildLiftsByFunction->find(&target);
-    if (found == t_pendingChildLiftsByFunction->end())
-        return;
-    const auto &indices = found->second; // node-based map: stays valid while lifts below add entries
-    for (size_t k = 0; k < indices.size(); ++k) {
-        const size_t i = indices[k];
-        if ((*t_pendingChildLifts)[i].done)
-            continue;
-        if (t_flushDepth >= (t_forcedLambdaLift ? 192 : kMaxFlushDepth))
-            throw Fission::DecompilerError("malformed bytecode: shared closure nesting too deep");
-        ++t_flushDepth;
-        struct Unwind {
-            ~Unwind() { --t_flushDepth; }
-        } unwind;
-        RunPendingChildLift(i);
-    }
+// Names a closure's function afresh for one of its sites.
+void ASTLifter::PrepareChild(AnalyzedFunction &target) {
+    target.givenAt = -1;
+    target.PopulateNames(); // populate to prevent bad usages.
+    SeedEnclosingNames(target);
+    // disambiguate this nested fn's own vN/argN from the upvalues it captures.
+    target.nameSuffix = std::format("_{}", target.lpLiftedFunction->lpDeserialized->bytecodeId);
 }
 
 const std::vector<SSARef> &ASTLifter::UserRefsOfRegister(uint8_t reg) {
@@ -1260,7 +1056,7 @@ const ASTLifterFunctionState::OlderValues &ASTLifter::OlderValuesOf(uint8_t reg)
         if (seenBlocks.insert(there).second)
             older.blocks.emplace_back(position, there);
         if (there >= 0)
-            for (const uint32_t loop : m_loopsOfBlock[there]) {
+            for (const uint32_t loop : LoopsAround(there)) {
                 if (seenLoops.insert(loop).second)
                     older.loops.emplace_back(position, loop);
                 if (std::ranges::contains(older.outlived, loop))
@@ -1273,7 +1069,7 @@ const ASTLifterFunctionState::OlderValues &ASTLifter::OlderValuesOf(uint8_t reg)
                             return false;
                         const int32_t at = merge ? DefinitionBlock(user) : BlockOf(user);
                         const auto *place = !merge ? user : at >= 0 ? m_currentFunction->basicBlocks[at].lpHead : nullptr;
-                        return at >= 0 && place && place->instructionIndex > last && !std::ranges::contains(m_loopsOfBlock[at], loop);
+                        return at >= 0 && place && place->instructionIndex > last && !std::ranges::contains(LoopsAround(at), loop);
                     }))
                     older.outlived.push_back(loop);
             }
@@ -1288,8 +1084,10 @@ const ASTLifterFunctionState::OlderValues &ASTLifter::OlderValuesOf(uint8_t reg)
 }
 
 void ASTLifter::DeferChildLift(AnalyzedFunction &function, const std::shared_ptr<BlockStatementNode> &body) {
-    t_pendingChildLifts->push_back({&function, body, m_debugNotes, m_inlineSources, {}, nullptr, m_keepUnreadLocals});
-    (*t_pendingChildLiftsByFunction)[&function].push_back(t_pendingChildLifts->size() - 1);
+    if (t_pendingChildLifts->size() >= t_closureCopies)
+        throw Fission::DecompilerError("malformed bytecode: closures unfold into too many copies");
+    function.givenAt = static_cast<int64_t>(t_pendingChildLifts->size());
+    t_pendingChildLifts->push_back({&function, function.Given(), body, m_debugNotes, m_inlineSources, {}, nullptr, m_keepUnreadLocals});
     g_pendingClones->unfilled.insert(body.get());
 }
 
@@ -1347,7 +1145,6 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
     if (t_pendingChildLifts)
         return LiftBody(analyzedFunction);
     std::vector<PendingChildLift> pending;
-    std::unordered_map<const AnalyzedFunction *, std::vector<size_t>> pendingByFunction;
     PendingCloneRegistry clones;
     std::unordered_map<uint32_t, AnalyzedFunction *> liftedFunctions;
     std::vector<AnalyzedFunction *> pendingFunctions{&analyzedFunction};
@@ -1359,21 +1156,14 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
         for (auto &inner : function->innerFunctions)
             pendingFunctions.push_back(&inner);
     }
-    if (!t_forcedLambdaLift) {
-        int deepest = 0;
-        std::vector<std::pair<AnalyzedFunction *, int>> stack{{&analyzedFunction, 1}};
-        while (!stack.empty()) {
-            const auto [function, depth] = stack.back();
-            stack.pop_back();
-            deepest = std::max(deepest, depth);
-            for (auto &inner : function->innerFunctions)
-                stack.emplace_back(&inner, depth + 1);
-        }
-        // Only chains the sharing retry can lift are refused here; deeper non-capturing chains stay on
-        // the linear worklist path so the parser-limit check can decide whether the output is usable.
-        if (deepest > 24 && deepest <= 96)
-            throw Fission::DecompilerError("malformed bytecode: closure nesting is too deep");
-    }
+    // the compiler inlines a chain of closures into a graph that unfolds twice a level
+    t_closureCopies = 4096;
+    for (const auto &function : liftedFunctions | std::views::values)
+        t_closureCopies += 8 * static_cast<size_t>(std::ranges::count_if(function->lpLiftedFunction->instructions, [](const LiftedInstruction &instruction) {
+                               return instruction.operation == LiftedOperation::NEWCLOSURE || instruction.operation == LiftedOperation::DUPCLOSURE;
+                           }));
+    if (t_forcedLambdaLift)
+        t_closureCopies = 50000;
     t_lambdaImpl.clear();
     t_lambdaImplNames.clear();
     t_lambdaImplDecls.clear();
@@ -1381,15 +1171,12 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
     t_currentBoxNames.clear();
     t_generatedForwarders.clear();
     t_authoritativeBoxNames.clear();
-    t_forcedBodyCount = 0;
     t_pendingChildLifts = &pending;
-    t_pendingChildLiftsByFunction = &pendingByFunction;
     g_pendingClones = &clones;
     t_liftedFunctionsByBytecodeId = &liftedFunctions;
     struct Reset {
         ~Reset() {
             t_pendingChildLifts = nullptr;
-            t_pendingChildLiftsByFunction = nullptr;
             g_pendingClones = nullptr;
             t_liftedFunctionsByBytecodeId = nullptr;
         }
@@ -1407,8 +1194,7 @@ ASTFunction ASTLifter::Lift(AnalyzedFunction &analyzedFunction) {
     auto result = LiftRouted(*this, analyzedFunction);
     for (size_t i = 0; i < pending.size(); ++i) {
         Fission::CheckDecompileDeadline();
-        if (!pending[i].done)
-            RunPendingChildLift(i);
+        RunPendingChildLift(i);
     }
     for (const auto &item : pending)
         m_hadShuffledRegisters = m_hadShuffledRegisters || item.shuffled;
@@ -1447,21 +1233,6 @@ void ASTLifter::ReleaseRetainedState() {
         m_debugFunction.shrink_to_fit();
     }
 }
-
-// Lifting a closure body re-enters here through FlushChildLifts, one native frame per nesting level. A
-// hostile proto graph chains closures arbitrarily deep (the O2 inliner leaves a DAG a chain of protos
-// can follow), and the frames are large enough that a deep chain overflows the stack - which is not
-// catchable and takes the embedding process with it. Bound the nesting so it reports instead.
-static thread_local int t_liftNesting = 0;
-struct LiftNestingScope {
-    static constexpr int kMaxLiftNesting = 24;
-    LiftNestingScope() {
-        if (t_liftNesting >= (t_forcedLambdaLift ? 96 : kMaxLiftNesting))
-            throw Fission::DecompilerError("malformed bytecode: closure nesting is too deep");
-        ++t_liftNesting;
-    }
-    ~LiftNestingScope() { --t_liftNesting; }
-};
 
 bool ASTLifter::TryLambdaLiftClosure(
     const LiftedInstruction &inst, int32_t siteIndex, AnalyzedFunction &target, const DeserializedFunction &proto,
@@ -1550,7 +1321,7 @@ bool ASTLifter::TryLambdaLiftClosure(
     // end
     const auto identifier = [](const std::string &name) { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(name)); };
     const auto tableMember = [](const std::string &key) {
-        return Fission::MakeShared<MemberExpressionNode>(Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>("table")), key);
+        return Fission::MakeShared<MemberExpressionNode>(Fission::MakeShared<IdentifierExpressionNode>(GlobalIdentifier("table")), key);
     };
     const auto boxMember = [&identifier](int32_t index) {
         auto member = Fission::MakeShared<MemberExpressionNode>(Fission::MakeShared<NumberLiteralNode>(index));
@@ -1680,12 +1451,6 @@ bool ASTLifter::TryLambdaLiftClosure(
 }
 
 ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
-    LiftNestingScope nestingScope;
-    if (t_forcedLambdaLift) {
-        ++t_forcedBodyCount;
-        if (t_forcedBodyCount > 50000)
-            throw Fission::DecompilerError("malformed bytecode: closure sharing did not converge");
-    }
     static_cast<ASTLifterFunctionState &>(*this) = {};
     this->m_currentFunction = &analyzedFunction;
     {
@@ -2298,23 +2063,14 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         closes.push_back(index);
                 std::ranges::sort(closes);
             }
-            // whether a close returns first is asked once each
-            boost::unordered_flat_map<int32_t, bool> endsCell;
-            const auto ends = [&](int32_t close) {
-                const auto [known, fresh] = endsCell.try_emplace(close, false);
-                if (fresh)
-                    known->second = !ClosesBeforeReturn(close, captureIndex);
-                return known->second;
-            };
+            // on its own path a close ends the cell even if a return follows: the register may take another value before that
             const auto firstEnding = [&](int32_t from, int32_t to) -> std::optional<int32_t> {
                 if (!closesSorted) {
-                    for (auto at = std::ranges::lower_bound(closes, from); at != closes.end() && *at < to; ++at)
-                        if (ends(*at))
-                            return *at;
-                    return std::nullopt;
+                    const auto at = std::ranges::lower_bound(closes, from);
+                    return at != closes.end() && *at < to ? std::optional{*at} : std::nullopt;
                 }
                 for (auto close = closesFrom((std::max)(from, static_cast<int32_t>(capturesEnd))); close != upvalueCloses.end() && close->first < to; ++close)
-                    if (close->second <= reg && ends(close->first))
+                    if (close->second <= reg)
                         return close->first;
                 return std::nullopt;
             };
@@ -2810,8 +2566,10 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             sweep.locals.clear();
                         }
                         if (mode == 1 && !held)
-                            for (const int32_t version : capturedVersions)
+                            for (const int32_t version : capturedVersions) {
                                 referenceCaptureNames.try_emplace(SSARef{reg, version}, name);
+                                JoinCell({reg, *capturedVersions.begin()}, {reg, version});
+                            }
                         // a parameter is one local for the whole body; reads before the capture must agree
                         if (cap.operands[1].value.reg < analyzedFunction.lpLiftedFunction->lpDeserialized->numparams && IsValidLuauIdent(name))
                             analyzedFunction.SetGlobalName(cap.operands[1].value.reg, name);
@@ -2900,6 +2658,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                             }
                         for (const int32_t version : capturedVersions) {
                             const SSARef ref{reg, version};
+                            JoinCell({reg, *capturedVersions.begin()}, ref);
                             named.try_emplace(version, name);
                             analyzedFunction.ssaOverrides.Emplace(ref, name);
                             // `local t = {}` overwritten before any read is the same local's declaration
@@ -3055,22 +2814,74 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 upvalueNamesTaken.insert(upName);
             for (const auto &[index, upName] : analyzedFunction.upvalueNames)
                 upvalueNamesTaken.insert(upName);
+            // a value something takes before the local opens was a temporary: the local's own is not written, as when a call gives it and is dropped
+            const auto takenBefore = [&](const int32_t at, const LuauLocalVar &local) {
+                const auto defs = at < 0 ? m_defsByInstruction.end() : m_defsByInstruction.find(&instrs[at]);
+                return defs != m_defsByInstruction.end() && std::ranges::any_of(defs->second, [&](const SSARef &ref) {
+                           const auto users = ref.regIndex == local.reg ? analyzedFunction.users.find(ref) : analyzedFunction.users.end();
+                           return users != analyzedFunction.users.end() && std::ranges::any_of(users->second, [&](const LiftedInstruction *user) {
+                                      return user->instructionIndex > at && user->instructionIndex < local.startpc &&
+                                             (user->operation == LiftedOperation::CALL || user->operation == LiftedOperation::CALLFB) &&
+                                             user->operands[0].value.reg < local.reg;
+                                  });
+                       });
+            };
             const auto lastWriteBefore = [&](const LuauLocalVar &local) {
                 const auto &writes = writesByRegister[static_cast<uint8_t>(local.reg)];
                 const auto position = std::ranges::lower_bound(writes, local.startpc);
-                return position == writes.begin() ? int32_t{-1} : std::max(int32_t{-1}, *(position - 1));
-            };
-            // the named value lives from its initializer, which can precede the local's open by a whole inlined call
-            const auto liveFrom = [&](const LuauLocalVar &local) {
-                const int32_t from = lastWriteBefore(local);
-                return from < 0 ? local.startpc : from;
+                const int32_t last = position == writes.begin() ? int32_t{-1} : std::max(int32_t{-1}, *(position - 1));
+                return takenBefore(last, local) ? int32_t{-1} : last;
             };
             std::unordered_map<uint8_t, std::vector<std::pair<int32_t, SSARef>>> refsByRegister;
+            boost::unordered_flat_map<SSARef, int32_t, std::hash<SSARef>> firstWriteOf, lastReadOf;
+            boost::unordered_flat_map<SSARef, std::vector<SSARef>, std::hash<SSARef>> valuesOf;
+            for (const auto &[ref, users] : analyzedFunction.users)
+                valuesOf[VariableOf(ref)].push_back(ref);
             for (const auto &[ref, definition] : analyzedFunction.definitionMap)
-                if (definition && definition->operation != LiftedOperation::PHI)
+                if (definition && definition->operation != LiftedOperation::PHI) {
                     refsByRegister[ref.regIndex].emplace_back(definition->instructionIndex, ref);
+                    const auto [first, fresh] = firstWriteOf.try_emplace(VariableOf(ref), definition->instructionIndex);
+                    if (!fresh)
+                        first->second = (std::min)(first->second, definition->instructionIndex);
+                }
             for (auto &entry : refsByRegister)
                 std::ranges::sort(entry.second, {}, &std::pair<int32_t, SSARef>::first);
+            // the named value lives from its first initializer, which can precede the local's open by a whole inlined call that returns from several places
+            const auto liveFrom = [&](const LuauLocalVar &local) {
+                const int32_t from = lastWriteBefore(local);
+                if (from < 0)
+                    return local.startpc;
+                const auto written = std::ranges::lower_bound(refsByRegister[static_cast<uint8_t>(local.reg)], from, {}, &std::pair<int32_t, SSARef>::first);
+                return firstWriteOf.at(VariableOf(written->second));
+            };
+            std::optional<std::map<int32_t, DominatorInfo>> dominators;
+            // a variable set on several ways is declared ahead of the branch they part at, and hides what that still reads
+            std::optional<boost::unordered_flat_map<SSARef, int32_t, std::hash<SSARef>>> declaredAt;
+            const auto opensAt = [&](const LuauLocalVar &local) {
+                const int32_t from = liveFrom(local), last = lastWriteBefore(local);
+                if (last < 0)
+                    return from;
+                if (!declaredAt) {
+                    declaredAt.emplace();
+                    dominators = AnalyzeDenominators(analyzedFunction);
+                    const auto &blocks = analyzedFunction.basicBlocks;
+                    for (size_t block = 0; block < blocks.size(); ++block) {
+                        const auto parting = blocks[block].phiNodes.empty() ? dominators->end() : dominators->find(static_cast<int32_t>(block));
+                        if (parting == dominators->end() || parting->second.idom < 0 || !blocks[parting->second.idom].lpTail)
+                            continue;
+                        const int32_t ahead = blocks[parting->second.idom].lpTail->instructionIndex - 1;
+                        for (const auto &phi : blocks[block].phiNodes) {
+                            const auto [known, fresh] =
+                                declaredAt->try_emplace(VariableOf({static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion}), ahead);
+                            if (!fresh)
+                                known->second = (std::min)(known->second, ahead);
+                        }
+                    }
+                }
+                const auto written = std::ranges::lower_bound(refsByRegister[static_cast<uint8_t>(local.reg)], last, {}, &std::pair<int32_t, SSARef>::first);
+                const auto known = declaredAt->find(VariableOf(written->second));
+                return known == declaredAt->end() ? from : (std::min)(from, known->second);
+            };
             // an inlined call's result stays in its local's register past the local's close, read by the call it feeds
             std::unordered_map<size_t, int32_t> liveUntilCache;
             const auto liveUntil = [&](size_t index) {
@@ -3080,11 +2891,16 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 const auto &local = locals[index];
                 const auto &refs = refsByRegister[static_cast<uint8_t>(local.reg)];
                 for (auto it = std::ranges::lower_bound(refs, liveFrom(local), {}, &std::pair<int32_t, SSARef>::first);
-                     it != refs.end() && it->first < static_cast<int32_t>(local.endpc); ++it)
-                    if (const auto users = analyzedFunction.users.find(it->second); users != analyzedFunction.users.end())
-                        for (const LiftedInstruction *user : users->second)
-                            if (user->operation != LiftedOperation::PHI)
-                                cached->second = std::max(cached->second, static_cast<int32_t>(user->instructionIndex) + 1);
+                     it != refs.end() && it->first < static_cast<int32_t>(local.endpc); ++it) {
+                    const SSARef variable = VariableOf(it->second);
+                    const auto [last, unseen] = lastReadOf.try_emplace(variable, -1);
+                    if (const auto values = valuesOf.find(variable); unseen && values != valuesOf.end())
+                        for (const SSARef &value : values->second)
+                            for (const LiftedInstruction *user : analyzedFunction.users.at(value))
+                                if (user->operation != LiftedOperation::PHI)
+                                    last->second = std::max(last->second, EvaluatedBy(*user));
+                    cached->second = std::max(cached->second, last->second);
+                }
                 return cached->second;
             };
             for (const size_t i : openOrder) {
@@ -3108,7 +2924,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 const std::string baseName = analyzedFunction.DebugLocalName(local.varname);
                 std::string name = localName(baseName, static_cast<uint8_t>(local.reg));
                 const auto shadowedBy = [&](size_t j) {
-                    return locals[j].reg != local.reg && liveFrom(locals[j]) < liveUntil(i) && liveFrom(local) < liveUntil(j);
+                    return locals[j].reg != local.reg && opensAt(locals[j]) < liveUntil(i) && opensAt(local) < liveUntil(j);
                 };
                 const auto shadows = [&](const std::string &candidate) {
                     if (!candidate.empty()) {
@@ -3132,13 +2948,24 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     const auto owner = captureNameOwners.find(candidate);
                     return owner != captureNameOwners.end() && owner->second.regIndex != local.reg;
                 };
-                for (int suffix = 2; shadows(name) || upvalueNameTaken(name) || (suffix > 2 && (m_globalNames.contains(name) || capturedElsewhere(name))); ++suffix)
+                // nor may the name be that of a captured value no local is recorded for, set while this one lives
+                const auto hidesCapture = [&](const std::string &candidate) {
+                    const auto recorded = captureNameLocals.find(candidate);
+                    if (!capturedElsewhere(candidate) || (recorded != captureNameLocals.end() && recorded->second))
+                        return false;
+                    const auto &owner = captureNameOwners.at(candidate);
+                    const auto *made = analyzedFunction.GetDefinition({LiftedOperandType::Register, {owner.regIndex}, owner.version});
+                    return made && made->operation != LiftedOperation::PHI && liveFrom(local) <= made->instructionIndex &&
+                           made->instructionIndex < liveUntil(i);
+                };
+                for (int suffix = 2;
+                     shadows(name) || upvalueNameTaken(name) || hidesCapture(name) || (suffix > 2 && (m_globalNames.contains(name) || capturedElsewhere(name)));
+                     ++suffix)
                     name = std::format("{}_{}", baseName, suffix);
                 debugNames[i] = name;
                 holdersOfName[name].push_back(i);
                 analyzedFunction.debugLocalNames.insert_or_assign(std::pair<int32_t, int32_t>{local.reg, local.startpc}, name);
             }
-            std::optional<std::map<int32_t, DominatorInfo>> dominators;
             const auto dominates = [&](int32_t ancestor, int32_t block) {
                 if (ancestor < 0 || block < 0)
                     return false;
@@ -3170,6 +2997,9 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 // nor is a step of a loop that is over when the local opens
                 const int32_t written = BlockOf(&instrs[last]);
                 const int32_t opened = static_cast<size_t>(local.startpc) < instrs.size() ? BlockOf(&instrs[local.startpc]) : -1;
+                // the code laid out ahead of the open need not lead to it (the call written there was inlined, and is one again)
+                if (opened >= 0 && analyzedFunction.basicBlocks[opened].bType != BlockType::Dead && !dominates(written, opened))
+                    continue;
                 if (opened >= 0 &&
                     std::ranges::any_of(m_loopsOfBlock[written], [&](const uint32_t loop) { return !std::ranges::contains(m_loopsOfBlock[opened], loop); }))
                     continue;
@@ -3232,15 +3062,28 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
             };
             const auto root = [&](const SSARef &ref) { return VariableOf(ref); };
             std::unordered_map<SSARef, std::optional<size_t>> componentLocals; // nullopt: two different locals share it
+            std::unordered_set<SSARef> sharedInTurn;
             for (const auto &[ref, definition] : analyzedFunction.definitionMap) {
                 Fission::CheckDecompileDeadline();
                 if (definition && definition->operation != LiftedOperation::PHI && ref.regIndex >= analyzedFunction.lpLiftedFunction->numparams)
                     if (const auto local = debugLocalAt(ref.regIndex, definition->instructionIndex)) {
                         const auto [entry, inserted] = componentLocals.try_emplace(root(ref), local);
-                        if (!inserted && entry->second && debugNames[*entry->second] != debugNames[*local])
+                        if (!inserted && entry->second && debugNames[*entry->second] != debugNames[*local]) {
                             entry->second.reset();
+                            sharedInTurn.insert(root(ref));
+                        }
                     }
             }
+            // a captured cell an inlined body's local held before the one its result went to: with no merge between, each value is its own local's
+            for (const auto &[ref, definition] : analyzedFunction.definitionMap)
+                if (!sharedInTurn.empty() && definition && definition->operation == LiftedOperation::PHI && m_livePhis.contains(definition))
+                    sharedInTurn.erase(root(ref));
+            if (!sharedInTurn.empty())
+                for (const auto &[ref, definition] : analyzedFunction.definitionMap)
+                    if (definition && definition->operation != LiftedOperation::PHI && ref.regIndex >= analyzedFunction.lpLiftedFunction->numparams &&
+                        sharedInTurn.contains(root(ref)))
+                        if (const auto local = debugLocalAt(ref.regIndex, definition->instructionIndex))
+                            analyzedFunction.ssaOverrides.Set(ref, debugNames[*local]);
             // a value read outside its local's scope (an inlined call's result) is not that local; constructor stores precede the open
             const auto populates = [](const LiftedInstruction &user, const SSARef &table) {
                 const size_t operand = user.operation == LiftedOperation::SETLIST ? 0 : 1;
@@ -3369,7 +3212,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 continue;
             if (analyzedFunction.ssaOverrides.contains(ref) || analyzedFunction.variableNames.contains(ref))
                 continue;
-            if (analyzedFunction.IsConsumedByPhi(definition->operands[0]))
+            if (analyzedFunction.IsConsumedByPhi({LiftedOperandType::Register, {ref.regIndex}, ref.version}))
                 continue;
             if ((definition->operation == LiftedOperation::GETIMPORT || definition->operation == LiftedOperation::GETGLOBAL) && !ShouldInline(definition)) {
                 const auto users = analyzedFunction.users.find(ref);
@@ -3401,6 +3244,8 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         }
                     }
                     overlaps = nextInBlock[i] < definitions.size() && definitions[nextInBlock[i]].second->instructionIndex < lastUse;
+                    for (size_t j = i + 1; j < definitions.size() && !overlaps && definitions[j].second->instructionIndex < lastUse; ++j)
+                        overlaps = BlockDominates(block, BlockOf(definitions[j].second));
                 }
             }
             // A temporary with several readers can have one of those readers deferred past the next
@@ -3430,9 +3275,10 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 continue;
             switch (definition->operation) {
             case LiftedOperation::LOAD:
-                // a dead initial local value needs a name apart from the register's later live binding;
-                // a bare nil declaration stays the declaration its later assignment fills
-                if (ref.version != 1 || (definition->operands.size() > 1 && definition->operands[1].type == LiftedOperandType::ImmediateNil))
+                // a local's first value nothing reads stays the declaration its later assignments fill; an allocator
+                // that shuffles hands the register to another
+                if (!m_registersShuffled || ref.version != 1 ||
+                    (definition->operands.size() > 1 && definition->operands[1].type == LiftedOperandType::ImmediateNil))
                     continue;
                 break;
             case LiftedOperation::ADD:
@@ -3721,7 +3567,9 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                 Fission::MakeShared<CommentNode>(std::format("Fission: INFO: Name '{}' propagated from upvalue names.", name), true, true)
             );
 
-        for (const auto &renamed : analyzedFunction.disambiguatedNames)
+        for (const auto &renamed : analyzedFunction.disambiguatedNames) {
+            if (AnalyzedFunction::IsAutoNameShaped(renamed.second))
+                continue;
             ast.statements.insert(
                 ast.statements.begin(),
                 Fission::MakeShared<CommentNode>(
@@ -3729,6 +3577,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     true
                 )
             );
+        }
 
         for (const auto &renamed : analyzedFunction.prefixedLocalRenames)
             ast.statements.insert(
@@ -3873,7 +3722,10 @@ std::shared_ptr<Expression> ASTLifter::LiftTest(const LiftedInstruction *inst) {
                     return false;
                 }
             };
-            if (da && db && evaluatedAt(da) > evaluatedAt(db) && ShouldInline(da) && ShouldInline(db) && !loopVariable(da) && !loopVariable(db)) {
+            const auto standsHere = [&](const LiftedInstruction *definition) {
+                return ShouldInline(definition) || m_deferToConditionInline.contains(definition);
+            };
+            if (da && db && evaluatedAt(da) > evaluatedAt(db) && standsHere(da) && standsHere(db) && !loopVariable(da) && !loopVariable(db)) {
                 auto left = LiftExpression(b);
                 auto right = LiftExpression(a);
                 return Fission::MakeShared<BinaryExpressionNode>(mirrored, left, right);
@@ -5819,8 +5671,17 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     static_cast<int32_t>(mergeIdx), latchJoinsOnlyThisIf ? InvalidBlockId : stopBlockId, currentBlockId,
                     block.lpTail ? block.lpTail->instructionIndex : -1, ifStmt, nodes, definedBeforeBranches
                 );
-                HoistOutlivingLocals(currentBlockId, mergeIdx, *ifStmt, nodes);
+                const bool apart = HoistOutlivingLocals(currentBlockId, mergeIdx, *ifStmt, nodes);
                 nodes.push_back(ifStmt);
+                if (apart) {
+                    if (!EndsInEndlessLoop(ifStmt->thenBranch)) {
+                        std::swap(ifStmt->thenBranch, ifStmt->elseBranch);
+                        ifStmt->condition = InvertCondition(ifStmt->condition);
+                        ifStmt->bFallthroughInElse = false;
+                    }
+                    const auto rest = std::exchange(ifStmt->elseBranch, nullptr);
+                    nodes.insert(nodes.end(), rest->body.begin(), rest->body.end());
+                }
 
                 // Undo the merge mask above (arm-added blocks intentionally stay). The old
                 // copy-then-merge-back excluded mergeIdx the same way.
@@ -5919,7 +5780,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             pastExit = past;
                     }
                     const uint32_t joinExit = pastExit.value_or(*block.loopExit);
-                    if (natural != InvalidBlockId && natural != joinExit && CanReach(natural, joinExit, currentBlockId, {currentBlockId})) {
+                    if (natural != InvalidBlockId && natural != joinExit) {
                         std::string name = std::format("__fission_early_for_{}", currentBlockId);
                         for (int suffix = 2; IsNameTaken(name); ++suffix)
                             name = std::format("__fission_early_for_{}_{}", currentBlockId, suffix);
@@ -6832,18 +6693,26 @@ std::vector<std::shared_ptr<Expression>> ASTLifter::FoldMultiAssignment(
     std::vector<std::shared_ptr<Expression>> targets;
     for (const auto *assign : assigns) {
         m_emission.MarkEmitted(assign->instructionIndex);
-        if (assign->operation != LiftedOperation::MOVE) {
-            targets.push_back(LiftStoreTarget(*assign));
+        targets.push_back(assign->operation == LiftedOperation::MOVE ? nullptr : LiftStoreTarget(*assign));
+    }
+    // the call and the places stored to are read ahead of any store
+    const auto readsFirst = [&](const std::string &name) {
+        return (call && DeclarationHoister::ExpressionMentions(call, name)) || std::ranges::any_of(targets, [&](const auto &target) {
+                   return target && !NodeCast<IdentifierExpressionNode>(target) && DeclarationHoister::ExpressionMentions(target, name);
+               });
+    };
+    for (size_t at = 0; at < assigns.size(); ++at) {
+        const auto *assign = assigns[at];
+        if (targets[at])
             continue;
-        }
         // beside a target declared before, a local still around it takes the value: the call may read what that one held
         const SSARef target{assign->operands[0].value.reg, assign->operands[0].ssaVersion};
         auto name = Fission::MakeShared<Identifier>(ResolveVariableName(assign->operands[0]));
         const bool bare = !declares && !declared(assign) && !(m_definedRegisters.contains(target.regIndex) && OlderLocalEncloses(target, BlockOf(assign))) &&
-                          !(call && DeclarationHoister::ExpressionMentions(call, name->name));
+                          !readsFirst(name->name);
         if (bare)
             statements.push_back(Fission::MakeShared<VariableDeclarationNode>(name));
-        targets.push_back(Fission::MakeShared<IdentifierExpressionNode>(name));
+        targets[at] = Fission::MakeShared<IdentifierExpressionNode>(name);
     }
     return targets;
 }
@@ -6856,9 +6725,27 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
     const auto activeLocalName = [&](const LiftedInstruction &instruction, const LiftedOperand &target) -> std::optional<std::string> {
         for (const auto &local : m_currentFunction->lpLiftedFunction->lpDeserialized->locvars)
             if (local.reg == target.value.reg && local.startpc <= instruction.instructionIndex && instruction.instructionIndex < local.endpc &&
-                !local.varname.empty())
-                return m_currentFunction->DebugLocalName(local.varname);
+                !local.varname.empty()) {
+                const auto chosen = m_currentFunction->debugLocalNames.find({local.reg, local.startpc});
+                return chosen != m_currentFunction->debugLocalNames.end() ? chosen->second : m_currentFunction->DebugLocalName(local.varname);
+            }
         return std::nullopt;
+    };
+
+    // whether a closure is written over a value of the variable that holds its register, read past it or not
+    const auto writesOpenVariable = [&](const LiftedInstruction &closure) {
+        const auto reg = closure.operands[0].value.reg;
+        return m_definedRegisters.contains(reg) && !m_registersShuffled && MergeSpansWrite(static_cast<uint8_t>(reg), BlockOf(&closure));
+    };
+
+    // whether a closure is declared where it is made instead of assigned to a variable already open
+    const auto opensVariable = [&](const LiftedInstruction &closure) {
+        const auto &made = closure.operands[0];
+        if (!m_definedRegisters.contains(made.value.reg) || DeclaresLocal(closure, made))
+            return true;
+        return !activeLocalName(closure, made) && !IsParameterRegister(made.value.reg) &&
+               !m_capturedVariableWrites.contains({made.value.reg, made.ssaVersion}) && !ClassifyRegisterWrite(closure).fills && !writesOpenVariable(closure) &&
+               !ReadAfterEnclosingLoop(*m_currentFunction, closure, made);
     };
 
     // an inlined call copies the closures its callee creates into the caller; a copy nothing reads would lift its whole child tree again
@@ -7207,9 +7094,7 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             //   local __r = table.pack(f()); table.move(__r, 1, __r.n, i, t)
             const bool variadic = inst.operands.size() > 2 && inst.operands[2].value.imm.n == 0;
             const auto globalTable = [&](const std::string &field) {
-                return Fission::MakeShared<MemberExpressionNode>(
-                    Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>("table")), field
-                );
+                return Fission::MakeShared<MemberExpressionNode>(Fission::MakeShared<IdentifierExpressionNode>(GlobalIdentifier("table")), field);
             };
             for (size_t k = 0; k < versions.size(); ++k) {
                 if (k == 0) {
@@ -7481,13 +7366,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 throw Fission::DecompilerError("malformed bytecode: closure refers to its own prototype");
 
             AnalyzedFunction *targetFunc = FindChildFunction(*m_currentFunction, duplicatedFunction->bytecodeId);
-            if (targetFunc) {
-                FlushChildLifts(*targetFunc);
-                targetFunc->PopulateNames(); // populate to prevent bad usages.
-                SeedEnclosingNames(*targetFunc);
-                // disambiguate this nested fn's own vN/argN from the upvalues it captures.
-                targetFunc->nameSuffix = std::format("_{}", duplicatedFunction->bytecodeId);
-            }
+            if (targetFunc)
+                PrepareChild(*targetFunc);
             // as NEWCLOSURE: a malformed closure constant can name a proto with no matching lifted child;
             // the code below dereferences targetFunc, so drop the sample rather than null-deref.
             if (!targetFunc)
@@ -7514,10 +7394,12 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             if (const auto name = m_currentFunction->ssaOverrides.find({inst.operands[0].value.reg, inst.operands[0].ssaVersion});
                 name != m_currentFunction->ssaOverrides.end())
                 funcName = name->second;
+            const std::string spelled = funcName;
             funcName = DisambiguateClosureName(
-                *m_currentFunction, *targetFunc, m_globalNames, inst.operands[0], duplicatedFunction->bytecodeId,
-                !m_definedRegisters.contains(inst.operands[0].value.reg) || DeclaresLocal(inst, inst.operands[0]), std::move(funcName)
+                *m_currentFunction, *targetFunc, m_globalNames, inst.operands[0], duplicatedFunction->bytecodeId, opensVariable(inst), std::move(funcName)
             );
+            if (funcName != spelled)
+                RenameCell({inst.operands[0].value.reg, inst.operands[0].ssaVersion}, spelled, funcName);
 
             const int32_t constantIndex = inst.operands[1].value.imm.k;
 
@@ -7602,7 +7484,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             const bool outlivesLoop = ReadAfterEnclosingLoop(*m_currentFunction, inst, inst.operands[0]);
             const bool fillsDeclaration = m_definedRegisters.contains(inst.operands[0].value.reg) && ClassifyRegisterWrite(inst).fills;
             const bool feedsMerge = FeedsMerge(*m_currentFunction, inst.operands[0]);
-            if (!feedsMerge && !outlivesLoop && !fillsDeclaration)
+            const bool reassigns = writesOpenVariable(inst);
+            if (!feedsMerge && !outlivesLoop && !fillsDeclaration && !reassigns)
                 m_currentFunction->SetVariableName(inst.operands[0].value.reg, inst.operands[0].ssaVersion, funcName);
 
             std::unordered_map<int32_t, std::shared_ptr<FunctionArgumentExpression>> argNames;
@@ -7641,10 +7524,12 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     fnDecl->valueCaptures.insert(capture.upName);
             }
             auto &shared = m_sharedClosures[constantIndex];
-            const auto sharedClosureName = [&](const std::string &base) {
-                if (!m_definedRegisters.contains(inst.operands[0].value.reg))
-                    return base;
-                std::string name = std::format("{}_2", base);
+            auto &saveWhere = inst.operands[0];
+            const SSARef saved{static_cast<uint8_t>(saveWhere.value.reg), saveWhere.ssaVersion};
+            const bool cellValue = m_referenceCapturedValues.contains(saved);
+            const bool storesShared = cellValue || m_currentFunction->IsConsumedByPhi(saveWhere);
+            const auto sharedClosureName = [&] {
+                const std::string base = storesShared ? GetFunctionName(duplicatedFunction) : funcName;
                 const auto occupied = [&](const std::string &candidate) {
                     return m_currentFunction->enclosingNames.contains(candidate) || m_globalNames.contains(candidate) ||
                            std::ranges::any_of(m_currentFunction->variableNames, [&](const auto &entry) { return entry.second == candidate; }) ||
@@ -7652,52 +7537,41 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                            std::ranges::any_of(m_currentFunction->globalRegNames, [&](const auto &entry) { return entry.second == candidate; }) ||
                            std::ranges::any_of(m_currentFunction->upvalueNames, [&](const auto &entry) { return entry.second == candidate; });
                 };
+                if (storesShared ? !occupied(base) : !m_definedRegisters.contains(saveWhere.value.reg))
+                    return base;
+                std::string name = std::format("{}_2", base);
                 for (size_t suffix = 2; occupied(name); ++suffix)
                     name = std::format("{}_{}", base, suffix);
                 return name;
             };
-            if (duplicatedFunction->nups == 0 && shared.count > 1) {
-                if (!shared.declaration) {
-                    shared.name = sharedClosureName(funcName);
+            std::shared_ptr<Expression> stored = fnDecl;
+            const bool sharesDeclaration = shared.count > 1 && (duplicatedFunction->nups == 0 || shared.sameCaptures);
+            if (sharesDeclaration) {
+                if (shared.name.empty())
+                    shared.name = sharedClosureName();
+                const auto cache = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(shared.name));
+                stored = cache;
+                if (duplicatedFunction->nups > 0) {
+                    fnDecl->bAnonymousInline = true;
+                    fnDecl->bIsLocalDeclaration = false;
+                    statements.push_back(Fission::MakeShared<AssignmentStatementNode>(cache, Fission::MakeShared<BinaryExpressionNode>("or", cache, fnDecl)));
+                } else if (!shared.declaration) {
                     fnDecl->functionName = shared.name;
                     shared.declaration = fnDecl;
                 }
-                const auto &output = inst.operands[0];
-                m_valueTermOverrides[{static_cast<uint8_t>(output.value.reg), output.ssaVersion}] =
-                    Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(shared.name));
-                if (m_currentFunction->IsConsumedByPhi(output))
-                    statements.push_back(
-                        Fission::MakeShared<AssignmentStatementNode>(
-                            Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(output))),
-                            Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(shared.name))
-                        )
-                    );
+                // a closure that captured the variable can change it between two reads
+                if (!cellValue)
+                    m_valueTermOverrides[saved] = cache;
                 m_emission.MarkEmitted(i);
-                break;
+                if (!storesShared) {
+                    m_currentFunction->ssaOverrides.Set(saved, shared.name);
+                    break;
+                }
             }
-            if (duplicatedFunction->nups > 0 && shared.count > 1 && shared.sameCaptures) {
-                if (shared.name.empty())
-                    shared.name = sharedClosureName(funcName);
-                fnDecl->bAnonymousInline = true;
-                fnDecl->bIsLocalDeclaration = false;
-                const auto cache = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(shared.name));
-                statements.push_back(Fission::MakeShared<AssignmentStatementNode>(cache, Fission::MakeShared<BinaryExpressionNode>("or", cache, fnDecl)));
-                const auto &output = inst.operands[0];
-                m_valueTermOverrides[{static_cast<uint8_t>(output.value.reg), output.ssaVersion}] = cache;
-                if (m_currentFunction->IsConsumedByPhi(output))
-                    statements.push_back(
-                        Fission::MakeShared<AssignmentStatementNode>(
-                            Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(output))), cache
-                        )
-                    );
-                m_emission.MarkEmitted(i);
-                break;
-            }
-            if (RenderClosureInPlace(inst, fnDecl, !duplicatedFunction->debugName.has_value(), capturesSelf))
+            if (!sharesDeclaration && RenderClosureInPlace(inst, fnDecl, !duplicatedFunction->debugName.has_value(), capturesSelf))
                 break;
 
-            auto &saveWhere = inst.operands[0];
-            if (m_deferToConditionInline.contains(&inst)) {
+            if (!sharesDeclaration && m_deferToConditionInline.contains(&inst)) {
                 fnDecl->bAnonymousInline = true;
                 fnDecl->bIsLocalDeclaration = false;
                 m_inlineableClosures[SSARef{static_cast<uint8_t>(saveWhere.value.reg), saveWhere.ssaVersion}] = fnDecl;
@@ -7714,7 +7588,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // inline map is consumed-and-erased on first lookup, so later
             // emissions resolve to an unbound register name. Emitting as a
             // proper named declaration sidesteps that.
-            if ((IsSingleUseCallArgument(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion) ||
+            if (!sharesDeclaration &&
+                (IsSingleUseCallArgument(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion) ||
                  IsSingleUseClassMemberValue(m_currentFunction, saveWhere.value.reg, saveWhere.ssaVersion)) &&
                 !CapturesStaleAt(inst, SoleUser({static_cast<uint8_t>(saveWhere.value.reg), saveWhere.ssaVersion}))) {
                 fnDecl->bAnonymousInline = true;
@@ -7727,17 +7602,20 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             const auto localName = activeLocalName(inst, saveWhere);
             // a later write into a by-reference capture assigns the captured local whether or not a debug range opened it
             const bool cellWrite = m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion});
-            if (feedsMerge || outlivesLoop || cellWrite || fillsDeclaration ||
+            if (feedsMerge || outlivesLoop || cellWrite || fillsDeclaration || reassigns ||
                 (m_definedRegisters.contains(saveWhere.value.reg) && (localName || IsParameterRegister(saveWhere.value.reg)))) {
-                if (localName) {
+                // the values merges join this one with carry one name
+                if (localName && !JoinsValueFromElsewhere({saveWhere.value.reg, saveWhere.ssaVersion}, BlockOf(&inst), inst.instructionIndex)) {
                     m_currentFunction->SetVariableName(saveWhere.value.reg, saveWhere.ssaVersion, *localName);
                     if (const auto users = m_currentFunction->users.find({saveWhere.value.reg, saveWhere.ssaVersion}); users != m_currentFunction->users.end())
                         for (const auto *user : users->second)
                             if (user->operation == LiftedOperation::PHI && !user->operands.empty())
                                 m_currentFunction->SetVariableName(user->operands[0].value.reg, user->operands[0].ssaVersion, *localName);
                 }
-                fnDecl->bAnonymousInline = true;
-                fnDecl->bIsLocalDeclaration = false;
+                if (!sharesDeclaration) {
+                    fnDecl->bAnonymousInline = true;
+                    fnDecl->bIsLocalDeclaration = false;
+                }
                 // a merged value defined ahead of its merges opens the variable nothing declared yet; inside an arm, the
                 // merge's hoist declares it. `local f = function` would hide a self-reference.
                 if (!cellWrite && !fillsDeclaration && (!m_definedRegisters.contains(saveWhere.value.reg) || RegisterHeldOtherVariable(inst, saveWhere)) &&
@@ -7747,10 +7625,20 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 }
                 const auto assigned = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(saveWhere)));
                 assigned->identifier->bHeldRegister = fillsDeclaration;
-                statements.push_back(Fission::MakeShared<AssignmentStatementNode>(assigned, fnDecl));
+                statements.push_back(Fission::MakeShared<AssignmentStatementNode>(assigned, stored));
                 break;
             }
 
+            if (sharesDeclaration) {
+                m_currentFunction->SetVariableName(saveWhere.value.reg, saveWhere.ssaVersion, funcName);
+                statements.push_back(
+                    Fission::MakeShared<VariableDeclarationNode>(
+                        Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(saveWhere))), stored
+                    )
+                );
+                m_definedRegisters.insert(saveWhere.value.reg);
+                break;
+            }
             statements.push_back(fnDecl);
 
             NameGlobalFunction(inst, *fnDecl);
@@ -7771,14 +7659,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 throw Fission::DecompilerError("malformed bytecode: closure refers to its own prototype");
 
             AnalyzedFunction *targetFunc = FindChildFunction(*m_currentFunction, proto->bytecodeId);
-            if (targetFunc) {
-                FlushChildLifts(*targetFunc);
-                targetFunc->PopulateNames(); // populate to prevent bad usages.
-                SeedEnclosingNames(*targetFunc);
-                // Disambiguate this nested function's own vN/argN names from the
-                // upvalues it captures (which read as the enclosing scope's names).
-                targetFunc->nameSuffix = std::format("_{}", proto->bytecodeId);
-            }
+            if (targetFunc)
+                PrepareChild(*targetFunc);
             // valid bytecode references a NEWCLOSURE proto that is a direct child (lifted into
             // innerFunctions, matched by bytecodeId). A malformed subfunction reference can point at an
             // unrelated proto with no matching inner function; the code below dereferences targetFunc, so
@@ -7807,10 +7689,12 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             if (const auto name = m_currentFunction->ssaOverrides.find({inst.operands[0].value.reg, inst.operands[0].ssaVersion});
                 name != m_currentFunction->ssaOverrides.end())
                 funcName = name->second;
+            const std::string spelled = funcName;
             funcName = DisambiguateClosureName(
-                *m_currentFunction, *targetFunc, m_globalNames, inst.operands[0], proto->bytecodeId,
-                !m_definedRegisters.contains(inst.operands[0].value.reg) || DeclaresLocal(inst, inst.operands[0]), std::move(funcName)
+                *m_currentFunction, *targetFunc, m_globalNames, inst.operands[0], proto->bytecodeId, opensVariable(inst), std::move(funcName)
             );
+            if (funcName != spelled)
+                RenameCell({inst.operands[0].value.reg, inst.operands[0].ssaVersion}, spelled, funcName);
 
             size_t capIdx = 0;
             while (i + 1 + capIdx < m_currentFunction->lpLiftedFunction->instructions.size()) {
@@ -7970,9 +7854,10 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // a later write into a by-reference capture assigns the captured local whether or not a debug range opened it
             const bool cellWrite = m_capturedVariableWrites.contains({saveWhere.value.reg, saveWhere.ssaVersion});
             const bool feedsMerge = FeedsMerge(*m_currentFunction, saveWhere);
-            if (feedsMerge || outlivesLoop || cellWrite || fillsDeclaration ||
+            if (feedsMerge || outlivesLoop || cellWrite || fillsDeclaration || writesOpenVariable(inst) ||
                 (m_definedRegisters.contains(saveWhere.value.reg) && (localName || IsParameterRegister(saveWhere.value.reg)))) {
-                if (localName) {
+                // the values merges join this one with carry one name
+                if (localName && !JoinsValueFromElsewhere({saveWhere.value.reg, saveWhere.ssaVersion}, BlockOf(&inst), inst.instructionIndex)) {
                     m_currentFunction->SetVariableName(saveWhere.value.reg, saveWhere.ssaVersion, *localName);
                     if (const auto users = m_currentFunction->users.find({saveWhere.value.reg, saveWhere.ssaVersion}); users != m_currentFunction->users.end())
                         for (const auto *user : users->second)
@@ -8114,7 +7999,8 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                     symbol && std::string_view(symbol) != "and" && std::string_view(symbol) != "or" && isDefined && inst.operands.size() > 2 &&
                     inst.operands[1].type == LiftedOperandType::Register && inst.operands[1].value.reg == inst.operands[0].value.reg)
                     if (const auto *previous = m_currentFunction->GetDefinition(inst.operands[1]);
-                        previous && !ShouldInline(previous) && !m_splitBindings.contains({inst.operands[1].value.reg, inst.operands[1].ssaVersion})) {
+                        previous && !ShouldInline(previous) && !m_splitBindings.contains({inst.operands[1].value.reg, inst.operands[1].ssaVersion}) &&
+                        !BeginsDebugLocal(inst, inst.operands[0].value.reg)) {
                         const SSARef updated{inst.operands[0].value.reg, inst.operands[0].ssaVersion};
                         auto name = ResolveVariableName(inst.operands[1], false);
                         // a merge reads the update under the name of the variable it joins
@@ -8309,6 +8195,35 @@ std::optional<boost::unordered_flat_set<int32_t>> ASTLifter::JoinedFrom(const SS
     return joined;
 }
 
+// whether live merges join `value` with one written on a path that does not come through instruction `from` of block `here`
+bool ASTLifter::JoinsValueFromElsewhere(const SSARef &value, int32_t here, int32_t from) {
+    boost::unordered_flat_set<int32_t> joined{value.version};
+    std::vector<int32_t> pending{value.version};
+    while (!pending.empty()) {
+        const SSARef at{value.regIndex, pending.back()};
+        pending.pop_back();
+        const auto *written = m_currentFunction->GetDefinition({LiftedOperandType::Register, {at.regIndex}, at.version});
+        const int32_t there = written ? DefinitionBlock(written) : -1;
+        if (there < 0 || at.version <= 0) {
+            if (IsParameterRegister(at.regIndex))
+                return true;
+            continue;
+        }
+        const bool merge = written->operation == LiftedOperation::PHI;
+        if (!BlockDominates(here, there) || (there == here && (merge || written->instructionIndex < from)))
+            return true;
+        if (merge)
+            for (const auto &input : written->operands | std::views::drop(1))
+                if (joined.insert(input.ssaVersion).second)
+                    pending.push_back(input.ssaVersion);
+        if (const auto readers = m_currentFunction->users.find(at); readers != m_currentFunction->users.end())
+            for (const auto *reader : readers->second)
+                if (reader->operation == LiftedOperation::PHI && m_livePhis.contains(reader) && joined.insert(reader->operands[0].ssaVersion).second)
+                    pending.push_back(reader->operands[0].ssaVersion);
+    }
+    return false;
+}
+
 // whether the merged `value` is a local of its own that starts there, in a register a dead local freed
 bool ASTLifter::MergeStartsLocal(const SSARef &value, int32_t here, int32_t from) {
     if (here < 0 || value.regIndex < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams || m_hoistedRegisters.contains(value.regIndex))
@@ -8327,6 +8242,7 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
     if (m_pinnedBindings.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
         return {m_definedRegisters.contains(inst.operands[0].value.reg), false, false, false};
     auto isDefined = m_definedRegisters.contains(inst.operands[0].value.reg);
+    const bool held = isDefined;
     // Without debug locals a recycled register keeps its old name. When the previous
     // value is dead and never captured, a fresh constructor is a new binding, not a
     // write to the old local: declaring it keeps `local t = {}` from becoming `t = {}`
@@ -8491,7 +8407,7 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
             // an older value drove a `for`, or lived in a loop that does not hold this write
             scopeEnded = scopeEnded || reusedDeadLocal || summary.forPrep;
             if (!scopeEnded && here >= 0) {
-                const auto &outer = m_loopsOfBlock[here];
+                const auto &outer = LoopsAround(here);
                 for (const auto &[first, loop] : history.loops) {
                     if (first >= olderCount)
                         break;
@@ -8531,7 +8447,7 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
             startsNewBinding = false;
         // a loop body's local ends with the body: while a value of the register is read past the loop, the enclosing local holds it
         if (startsNewBinding && !shuffledReuse && here >= 0 && !history.outlived.empty() &&
-            std::ranges::any_of(m_loopsOfBlock[here], [&](const uint32_t loop) { return std::ranges::contains(history.outlived, loop); }) &&
+            std::ranges::any_of(LoopsAround(here), [&](const uint32_t loop) { return std::ranges::contains(history.outlived, loop); }) &&
             OlderLocalEncloses(current, here))
             startsNewBinding = false;
         if ((startsNewBinding && scopeEnded) ||
@@ -8573,34 +8489,43 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         }
         const auto *reaching = here >= 0 ? ReachingDefinition(current, here)
                                          : m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, current.version - 1});
+        const auto *initial = UnreadInitializer(reaching);
+        // the callee's local ends with its body
+        if (initial && MayBeInlined(initial) && !MayBeInlined(&inst))
+            initial = nullptr;
         // the bare `local` an unread nil load declared is the variable this write fills
-        if (UnreadNilDeclaration(reaching)) {
+        if (UnreadNilDeclaration(reaching) || UnreadNilDeclaration(initial)) {
             isDefined = true;
             freshLocal = false;
             fillsDeclaration = true;
-        } else if (reaching && reaching->operation == LiftedOperation::LOAD && reaching->operands.size() > 1 &&
-                   reaching->operands[1].type != LiftedOperandType::Register && reaching->operands[1].type != LiftedOperandType::ImmediateNil &&
-                   m_currentFunction->UseCount({reaching->operands[0].value.reg, reaching->operands[0].ssaVersion}) == 0 && !readsOld) {
+        } else if (initial && !readsOld) {
             // a constant local nothing reads or writes compiles to nothing: the store the bytecode kept is one this write reassigns
             isDefined = true;
             freshLocal = false;
-        } else if (reaching && !readsOld && BlockOf(reaching) == here &&
-                   (m_currentFunction->UseCount(current) == 0 || !SoleUser(current) || SoleUser(current)->operation != LiftedOperation::MOVE) &&
-                   m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() &&
-                   current.regIndex >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams && ShouldInline(reaching)) {
+        } else if (
+            reaching && !readsOld && BlockOf(reaching) == here &&
+            (m_currentFunction->UseCount(current) == 0 || !SoleUser(current) || SoleUser(current)->operation != LiftedOperation::MOVE) &&
+            m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() &&
+            current.regIndex >= m_currentFunction->lpLiftedFunction->lpDeserialized->numparams && ShouldInline(reaching)
+        ) {
             // the register held an expression temporary earlier in this block, so no enclosing local owns it: a write not merely copied on declares one,
-            // unless a merge this block does not dominate joins it with the local's other values (a loop-carried local parked a temporary)
+            // unless a merge this block does not dominate joins it, or a later write, with the local's other values (a loop-carried local parked a temporary)
             const auto users = m_currentFunction->users.find({reaching->operands[0].value.reg, reaching->operands[0].ssaVersion});
             const auto readers = m_currentFunction->users.find(current);
-            const bool joined = readers != m_currentFunction->users.end() && std::ranges::any_of(readers->second, [&](const LiftedInstruction *user) {
-                return m_livePhis.contains(user) && (DefinitionBlock(user) < 0 || !BlockDominates(here, DefinitionBlock(user)));
-            });
+            const bool joined = (!m_registersShuffled && MergeSpansWrite(current.regIndex, here)) ||
+                                (readers != m_currentFunction->users.end() && std::ranges::any_of(readers->second, [&](const LiftedInstruction *user) {
+                                     return m_livePhis.contains(user) && (DefinitionBlock(user) < 0 || !BlockDominates(here, DefinitionBlock(user)));
+                                 }));
             if (!joined && (users == m_currentFunction->users.end() ||
                 std::ranges::all_of(users->second, [&](const LiftedInstruction *user) { return user->instructionIndex < inst.instructionIndex; }))) {
                 isDefined = false;
                 freshLocal = true;
             }
         }
+    }
+    if (held && !isDefined && JoinsValueFromElsewhere({inst.operands[0].value.reg, inst.operands[0].ssaVersion}, BlockOf(&inst), inst.instructionIndex)) {
+        isDefined = true;
+        freshLocal = false;
     }
     return {isDefined, freshLocal, fillsDeclaration, freshLocal && reusesDeadLocal};
 }

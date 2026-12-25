@@ -57,7 +57,7 @@ class TableConstructorRebuilder : public ASTRewriter {
                     ++first;
                 const bool joined = first < std::min(before, used + kLeadLimit) && Join(stmts, index, table, *literal);
                 if (!joined && literal->expressions.empty() && (!m_temporaries || PassedOn(stmts, index, table)))
-                    Rebuild(stmts, index, table, literal->newTableHashSize);
+                    Rebuild(stmts, index, table, *literal);
                 if (stmts.size() != before)
                     for (used = index + 1; used < stmts.size() && TemporaryAt(stmts[used]); ++used) {
                     }
@@ -222,26 +222,33 @@ class TableConstructorRebuilder : public ASTRewriter {
     // Luau compiles 1..32 named records as a DUPTABLE template and any other keyed constructor as a NEWTABLE
     // sized by its item count, so a table lifted from a NEWTABLE keeps its stores unless the constructor
     // would compile back to that same NEWTABLE.
-    static bool ReproducesNewTable(const TableLiteralNode &table, int32_t hashSize) {
-        if (hashSize < 0 || std::ranges::none_of(table.expressions, Fission::IsKeyedEntry))
+    static bool ReproducesNewTable(const TableLiteralNode &table, int32_t hashSize, int32_t arraySize) {
+        if (hashSize < 0 || std::ranges::none_of(table.expressions, Fission::IsKeyedEntry) ||
+            (arraySize > 0 && !std::ranges::all_of(table.expressions, Fission::IsKeyedEntry)))
             return true;
-        bool records = true;
+        const size_t count = table.expressions.size();
+        size_t records = 0, indices = 0;
         for (const auto &entry : table.expressions) {
             const auto *keyed = NodeAs<TableBinaryExpressionNode>(entry);
             const auto *field = NodeAs<BinaryExpressionNode>(entry);
-            if (!keyed && field && field->op == "=" && NodeAs<IdentifierExpressionNode>(field->left))
+            if (!keyed && field && field->op == "=" && NodeAs<IdentifierExpressionNode>(field->left)) {
+                ++records;
                 continue;
-            if (!keyed || AsLiteral<NumberLiteralNode>(keyed->left) || AsLiteral<IntegerLiteralNode>(keyed->left))
+            }
+            const auto number = keyed ? AsLiteral<NumberLiteralNode>(keyed->left) : nullptr;
+            if (arraySize == 0 && (!keyed || number || AsLiteral<IntegerLiteralNode>(keyed->left)))
                 return false;
-            records = false;
+            indices += number && number->value == static_cast<double>(indices + 1);
         }
-        const size_t count = table.expressions.size();
-        if (records && count <= 32)
+        if (records == count && count <= 32)
             return false;
-        int32_t encoded = 1;
-        while ((size_t{1} << (encoded - 1)) < count)
+        // keys counting up from 1 beside nothing but named fields are array items
+        const bool counted = indices > 0 && records + indices == count;
+        const size_t hashed = counted ? records : count;
+        int32_t encoded = hashed > 0;
+        while (hashed > 0 && (size_t{1} << (encoded - 1)) < hashed)
             ++encoded;
-        return encoded == hashSize;
+        return encoded == hashSize && static_cast<size_t>(arraySize) == (counted ? indices : 0);
     }
 
     static bool IsPlainLiteral(const std::shared_ptr<Expression> &value) {
@@ -296,6 +303,23 @@ class TableConstructorRebuilder : public ASTRewriter {
             if (copies(stmts[later]))
                 return true;
         return false;
+    }
+
+    // where the stores from `at` on end that a constructor wrote out, `at` for none: strings no loop makes, or keys going on over lines
+    size_t WrittenOut(const std::vector<std::shared_ptr<Statement>> &stmts, size_t at, uint32_t table) {
+        const auto follows = [&](size_t index) {
+            const auto before = AsLiteral<NumberLiteralNode>(KeyOf(stmts[index - 1], table)), key = AsLiteral<NumberLiteralNode>(KeyOf(stmts[index], table));
+            const int32_t lines = stmts[index]->sourceLine - stmts[index - 1]->sourceLine;
+            return before && key && key->value == before->value + 1 && (lines == 0 || lines == 1);
+        };
+        const auto text = [&](size_t index) { return AsLiteral<StringLiteralNode>(static_cast<AssignmentStatementNode *>(stmts[index].get())->right); };
+        bool written = follows(at) && stmts[at]->sourceLine != stmts[at - 1]->sourceLine;
+        size_t end = at + 1;
+        for (; end < stmts.size() && follows(end); ++end) {
+            const auto before = text(end - 1), after = text(end);
+            written = written || stmts[end]->sourceLine != stmts[end - 1]->sourceLine || (before && after && before->value != after->value);
+        }
+        return written ? end : at;
     }
 
     static std::shared_ptr<Expression> Unadjusted(const std::shared_ptr<Expression> &expression) {
@@ -377,7 +401,8 @@ class TableConstructorRebuilder : public ASTRewriter {
             }
             steps -= std::min(steps, passed.size() + waiting.size());
             return steps > 0 && std::ranges::all_of(passed, [&](const auto &effect) { return Fission::MaySwap(effect, moved); }) &&
-                   std::ranges::all_of(waiting, [&](const auto &temporary) { return Fission::MaySwap(model.OfExpression(temporary.second.value), moved); });
+                   std::ranges::all_of(waiting, [&](const auto &temporary) { return Fission::MaySwap(model.OfExpression(temporary.second.value), moved); }) &&
+                   MayStandAbove(stmts[at], stmts[index]);
         };
         std::shared_ptr<CallExpressionNode> tail;
         const auto enter = [&](size_t at, bool item) {
@@ -546,6 +571,31 @@ class TableConstructorRebuilder : public ASTRewriter {
         return true;
     }
 
+    // Whether what `statement` declares hides nothing named from `first` on; a local that would takes another name.
+    bool MayStandAbove(const std::shared_ptr<Statement> &statement, const std::shared_ptr<Statement> &first) {
+        const auto above = Map().SpanOf(first.get()), own = Map().SpanOf(statement.get());
+        if (!above || !own)
+            return false;
+        const auto clears = [&](const std::shared_ptr<Expression> &name) {
+            const uint32_t binding = Map().Of(name);
+            if (binding == ScopeMap::kNone)
+                return false;
+            const std::string old = Map().Bindings()[binding].name;
+            if (!Map().Spells(old, {above->begin, own->begin}))
+                return true;
+            const ScopeMap::Span scope{above->begin, Map().Bindings()[binding].end};
+            for (int number = 2; number < 64; ++number)
+                if (const std::string other = old + "_" + std::to_string(number); !m_map->Spells(other, scope) && m_map->Rename(binding, other))
+                    return true;
+            return false;
+        };
+        if (const auto *declaration = NodeAs<VariableDeclarationNode>(statement))
+            return clears(declaration->identifier) && std::ranges::all_of(declaration->extraIdentifiers, clears);
+        const auto &expression = static_cast<ExpressionStatementNode *>(statement.get())->expression;
+        const auto results = [&](const auto *call) { return !call || !call->bIsLocalDeclaration || std::ranges::all_of(call->rets, clears); };
+        return results(NodeAs<CallExpressionNode>(expression)) && results(NodeAs<NameCallExpressionNode>(expression));
+    }
+
     bool Uses(const std::shared_ptr<Statement> &statement, uint32_t table) {
         const auto span = Map().SpanOf(statement.get());
         return !span || std::ranges::any_of(Map().Bindings()[table].occurrences, [&](uint32_t use) {
@@ -562,19 +612,21 @@ class TableConstructorRebuilder : public ASTRewriter {
         return type == Type::Boolean || type == Type::String || type == Type::Vector || type == Type::Table || type == Type::Function;
     }
 
-    void Rebuild(std::vector<std::shared_ptr<Statement>> &stmts, size_t index, uint32_t table, int32_t hashSize) {
+    void Rebuild(std::vector<std::shared_ptr<Statement>> &stmts, size_t index, uint32_t table, const TableLiteralNode &literal) {
         const auto &model = ModelOf(table);
         const auto built = Fission::MakeShared<TableLiteralNode>();
         auto &entries = built->expressions;
         // how many entries, the first ones, have no key
         size_t items = 0;
-        size_t next = index + 1;
+        size_t next = index + 1, written = next;
         while (next < stmts.size()) {
             // `local v = expr; t.k = v` is the same field as `t.k = expr`
             const bool staged = next + 1 < stmts.size() && NodeAs<VariableDeclarationNode>(stmts[next]);
             const size_t at = staged ? next + 1 : next;
             const auto key = FieldAt(stmts[at], table);
-            if (!key || (!staged && UnrolledCopy(stmts, at, *stmts[index], table)))
+            if (!key)
+                break;
+            if (!staged && at >= written && UnrolledCopy(stmts, at, *stmts[index], table) && (written = WrittenOut(stmts, at, table)) == at)
                 break;
             const auto *store = static_cast<AssignmentStatementNode *>(stmts[at].get());
             auto value = store->right;
@@ -597,7 +649,7 @@ class TableConstructorRebuilder : public ASTRewriter {
             }
             next = at + 1;
         }
-        if (entries.empty() || !ReproducesNewTable(*built, hashSize))
+        if (entries.empty() || !ReproducesNewTable(*built, literal.newTableHashSize, literal.newTableArraySize))
             return;
         // the SETLIST stored one value of a call it ended on; a constructor would spread it
         if (items == entries.size())

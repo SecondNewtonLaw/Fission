@@ -17,12 +17,19 @@
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 // `a, b = b, a` computes each value straight into its local, except a local some later value reads: that one goes
 // through a temporary moved in after every value, which lifts as `local t = b; b = a; a = t`. Folds such runs back.
 class MultipleAssignmentFolder : public ASTRewriter {
+  public:
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) {
+        m_root = &statements;
+        ASTRewriter::Run(statements);
+    }
+
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
         // a scope opened for a list's temporaries can leave the first of them outside
@@ -71,6 +78,67 @@ class MultipleAssignmentFolder : public ASTRewriter {
     }
 
   private:
+    std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
+    // per function, the variables closures made in it hold
+    std::unordered_map<const FunctionDeclarationNode *, std::unordered_set<std::string>> m_held;
+
+    static void Holds(const std::shared_ptr<Expression> &expression, std::unordered_set<std::string> &names) {
+        if (const auto *function = NodeAs<FunctionDeclarationNode>(expression)) {
+            names.insert(function->capturedNames.begin(), function->capturedNames.end());
+            return;
+        }
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { Holds(child, names); });
+    }
+
+    static void Holds(const std::vector<std::shared_ptr<Statement>> &body, std::unordered_set<std::string> &names) {
+        for (const auto &statement : body) {
+            if (const auto *function = NodeAs<FunctionDeclarationNode>(statement)) {
+                names.insert(function->capturedNames.begin(), function->capturedNames.end());
+                continue;
+            }
+            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { Holds(expression, names); });
+            if (const auto expression = AsExpression(statement))
+                Holds(expression, names);
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { Holds(nested, names); });
+        }
+    }
+
+    // code a value runs can read and write such a variable without naming it
+    bool HeldByClosure(const std::string &name) {
+        const auto *function = m_functionStack.empty() ? nullptr : m_functionStack.back();
+        const auto [held, fresh] = m_held.try_emplace(function);
+        if (fresh)
+            Holds(function ? function->lpFunctionBody->body : *m_root, held->second);
+        return held->second.contains(name);
+    }
+
+    static bool RunsCode(const std::shared_ptr<Expression> &expression) {
+        if (!expression)
+            return false;
+        bool runs = false;
+        const auto children = [&] {
+            ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { runs = runs || RunsCode(child); });
+            return runs;
+        };
+        switch (expression->nodeKind) {
+        case ASTNodeKind::IdentifierExpression:
+        case ASTNodeKind::FunctionDeclarationNode:
+        case ASTNodeKind::VarArgExpression:
+            return false;
+        case ASTNodeKind::LiteralValue:
+        case ASTNodeKind::IfExpression:
+            return children();
+        case ASTNodeKind::UnaryExpression:
+            return static_cast<const UnaryExpressionNode *>(expression.get())->op != "not " || children();
+        case ASTNodeKind::BinaryExpression: {
+            const auto &op = static_cast<const BinaryExpressionNode *>(expression.get())->op;
+            return (op != "and" && op != "or" && op != "=") || children();
+        }
+        default:
+            return true;
+        }
+    }
+
     // how many statements from a forward-only cursor on mention each name; built on first use
     struct LaterMentions {
         explicit LaterMentions(std::vector<std::shared_ptr<Statement>> *statements) : stmts(statements) {}
@@ -159,7 +227,7 @@ class MultipleAssignmentFolder : public ASTRewriter {
     }
 
     // `x, y = 1, 2` computes each value straight into its local, as two statements do; standing on one line, it was the one.
-    void JoinLine(std::vector<std::shared_ptr<Statement>> &stmts, const size_t at) const {
+    void JoinLine(std::vector<std::shared_ptr<Statement>> &stmts, const size_t at) {
         const auto assignment = [&](const size_t index) {
             const auto *candidate = index < stmts.size() ? NodeAs<AssignmentStatementNode>(stmts[index]) : nullptr;
             return candidate && candidate->right && candidate->sourceLine >= 0 && candidate->sourceLine == stmts[at]->sourceLine &&
@@ -174,6 +242,13 @@ class MultipleAssignmentFolder : public ASTRewriter {
             // an earlier local read here holds its new value, which no list gives
             if (!next || std::ranges::any_of(assigned, [&](const std::string &name) { return DeclarationHoister::Mentions(stmts[index], name); }))
                 break;
+            if (std::ranges::any_of(assigned, [&](const std::string &name) { return HeldByClosure(name); })) {
+                bool runs = !LocalName(next->left) || RunsCode(next->right) || !next->extraLeft.empty();
+                for (const auto &value : next->extraRight)
+                    runs = runs || RunsCode(value);
+                if (runs)
+                    break;
+            }
             const auto *name = next->extraLeft.empty() ? LocalName(next->left) : nullptr;
             joined.push_back(next);
             // the stores come after every value
@@ -938,6 +1013,9 @@ class MultipleAssignmentFolder : public ASTRewriter {
                                        : nullptr;
                 if (!name)
                     return at;
+                // from here on the name is this local's
+                if (const auto hidden = declared(*name))
+                    return *hidden + 1;
                 entries.push_back({nullptr, declaration->value, *name});
                 continue;
             }
@@ -992,6 +1070,9 @@ class MultipleAssignmentFolder : public ASTRewriter {
                 return DeclarationHoister::ExpressionMentions(later.value, targets[index]);
             });
             if (read == entries[index].temporary.empty())
+                return resume;
+            if (!read && HeldByClosure(targets[index]) &&
+                std::any_of(entries.begin() + static_cast<std::ptrdiff_t>(index + 1), entries.end(), [](const Entry &later) { return RunsCode(later.value); }))
                 return resume;
         }
 

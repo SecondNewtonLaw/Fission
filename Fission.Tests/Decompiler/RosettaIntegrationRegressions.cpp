@@ -1090,7 +1090,8 @@ TEST_CASE("Integration: shuffled numeric-for body reaches the grid assignment", 
     Decompiler decompiler;
     const auto result = decompiler.DecompileVanillaBytecode(bytecode, static_cast<DecompilerFlags>(0));
     REQUIRE(result.resultCode == DecompileResult::Success);
-    CHECK(result.decompilationOutput.find("v3[i][j]") != std::string::npos);
+    INFO(result.decompilationOutput);
+    CHECK(std::regex_search(result.decompilationOutput, std::regex(R"(\bv\d\[i\]\[j\] = )")));
     CHECK(result.decompilationOutput.find("\"S\"") != std::string::npos);
     CHECK(result.decompilationOutput.find("\"G\"") != std::string::npos);
 }

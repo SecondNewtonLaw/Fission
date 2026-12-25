@@ -28,6 +28,7 @@
 #include "Rewriters/DeepChainSplitter.hpp"
 #include "Rewriters/ExitFlagFolder.hpp"
 #include "Rewriters/ExportDeclarationRewriter.hpp"
+#include "Rewriters/FoldedPowerGuard.hpp"
 #include "Rewriters/GetterRenamer.hpp"
 #include "Rewriters/GlobalAssignmentRenamer.hpp"
 #include "Rewriters/GuardedArmOpener.hpp"
@@ -1583,10 +1584,9 @@ Decompiler::CommonDecompilerEntry(const std::string &bytecode, Fission::Instruct
             outcome = std::move(second);
     };
     const bool deepClosures =
-        outcome.result.resultCode != DecompileResult::Success && outcome.result.errorMessage.find("closure nesting is too deep") != std::string::npos;
+        outcome.result.resultCode != DecompileResult::Success && outcome.result.errorMessage.find("closures unfold into too many copies") != std::string::npos;
     if (deepClosures) {
-        // A legitimately deep closure chain is refused by the nesting guard; retry once with closure
-        // body sharing, which collapses the DAG unfolding instead of refusing valid compiler output.
+        // each closure body is written once, with what it captures handed to it
         SetForcedClosureLifting(true);
         struct ResetForced {
             ~ResetForced() { SetForcedClosureLifting(false); }
@@ -1725,7 +1725,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
                           wants(DecompilerFlags::GenerateIRGraph) || wants(DecompilerFlags::GenerateSSAIRGraph) || wants(DecompilerFlags::CaptureCFGGraph);
     auto bytecodeLifter = BytecodeLifter{decoder, irOutput};
     const auto bytecodeLiftStart = std::chrono::steady_clock::now();
-    auto liftedBytecode = bytecodeLifter.LiftDeserializedBytecode(*deserializedBytecode);
+    auto liftedBytecode = bytecodeLifter.LiftDeserializedBytecode(*deserializedBytecode, attempt.recoverApart);
     const auto bytecodeLiftEnd = std::chrono::steady_clock::now();
     m_debugNotes.Add(
         FissionDebugStage::Pipeline, "bytecode lift produced {} root instructions and {} nested functions", liftedBytecode.instructions.size(),
@@ -1774,13 +1774,21 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Recover inlined call sites before any folding: the recovery matches the expanded body against the
     // line table, which constant propagation is free to rewrite.
     // A call recovered inside another inlined body joins that body's region, which the next round recovers.
-    for (int round = 0; round < settings.inlineRecoveryRounds && recoverInline && RecoverInlinedCalls(controlFlowAnalyzedFunction, *inlineSources); ++round) {
+    for (int round = 0;
+         round < settings.inlineRecoveryRounds && recoverInline && RecoverInlinedCalls(controlFlowAnalyzedFunction, *inlineSources, attempt.recoverApart);
+         ++round) {
         std::ignore = controlFlowAnalyzer.TakeDeferredInlineSelect();
         controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
         controlFlowAnalyzer.OptimizeGraph(controlFlowAnalyzedFunction);
         controlFlowAnalyzer.PruneUnreachable(controlFlowAnalyzedFunction);
         controlFlowAnalyzer.IdentifyStructures(controlFlowAnalyzedFunction);
         ssaBuilder.Build(controlFlowAnalyzedFunction);
+    }
+    if (recoverInline && !attempt.recoverApart && LacksCapture(liftedBytecode, *inlineSources)) {
+        m_debugNotes.Add(FissionDebugStage::Pipeline, "a rebuilt call reads a value some closures were never given; recovering again");
+        attempt.recoverApart = true;
+        controlFlowAnalyzer.ForgetDispatchStates();
+        return CommonDecompilerEntryImpl(bytecode, decoder, attempt, targetBytecodeId, rewriterOptions);
     }
     const bool jumpsBack = recoverInline && RestoreTableReads(liftedBytecode);
     controlFlowAnalyzer.DeferInlineSelects(false);
@@ -2026,6 +2034,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     // Hoister 3 promotes loop/branch writes into declarations; fuse those bindings into the
     // expression that consumes them before the block structure is finalized.
     timeRewriter("Local Fusion 3", [&] { LocalFusion{shuffledAllocator}.Run(liftedAST.statements); });
+    // arms that took a temporary apart are single stores now
+    timeRewriter("Guarded Value Folder 3", [&] { GuardedValueFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
     timeRewriter("Scope Block Flattener", [&] {
         ScopeBlockFlattener{}.Run(liftedAST.statements, (flags & DecompilerFlags::OmitFissionComments) == static_cast<DecompilerFlags>(0));
     });
@@ -2110,6 +2120,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     ConstLocalMarker{}.Run(liftedAST.statements);
     timeRewriter("Multiple Assignment Folder", [&] { MultipleAssignmentFolder{}.Run(liftedAST.statements); });
     timeRewriter("Commuted Number Guard", [&] { CommutedNumberGuard{}.Run(liftedAST.statements); });
+    timeRewriter("Folded Power Guard", [&] { FoldedPowerGuard::Run(liftedAST.statements); });
     const auto robloxPropagationEnd = std::chrono::steady_clock::now();
 
     runRewriterExtensions(Fission::RewriterPhase::Final);

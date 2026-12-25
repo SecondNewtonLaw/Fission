@@ -284,7 +284,7 @@ TEST_CASE("Lift: a loop control local a body closure only reads keeps its range"
     )");
 }
 
-TEST_CASE("Lift: a pure first value every path overwrites before reading is dropped", "[Decompiler][DeadLocal]") {
+TEST_CASE("Lift: a pure first value every path overwrites before reading is dropped only when optimizing", "[Decompiler][DeadLocal]") {
     const std::string source = R"(
         local n = select("#", ...)
         local label = "first-0"
@@ -307,9 +307,15 @@ TEST_CASE("Lift: a pure first value every path overwrites before reading is drop
     for (int opt = 0; opt <= 2; ++opt) {
         const auto out = DecompileOrFail(source, opt, flags, 1);
         INFO("O" << opt << " decompile:\n" << out);
-        CHECK_FALSE(Contains(out, "first-0"));
-        CHECK_FALSE(Contains(out, "first-1"));
+        CHECK(Contains(out, "first-0"));
+        CHECK(Contains(out, "first-1"));
         CHECK(Contains(out, "first-2"));
         CheckSameTrace(source, out, opt);
+        const auto optimized = DecompileOrFail(source, opt, flags | DecompilerFlags::OptimizeIR, 1);
+        INFO("optimized:\n" << optimized);
+        CHECK_FALSE(Contains(optimized, "first-0"));
+        CHECK_FALSE(Contains(optimized, "first-1"));
+        CHECK(Contains(optimized, "first-2"));
+        CheckSameTrace(source, optimized, opt);
     }
 }

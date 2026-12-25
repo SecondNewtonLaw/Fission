@@ -85,8 +85,9 @@ struct LiteralValues {
                 return Constant{std::floor(*x / *y)};
             if (op == "%")
                 return Constant{*x - std::floor(*x / *y) * *y};
-            if (op == "^")
-                return Constant{std::pow(*x, *y)};
+            // the VM and the compiler can differ here
+            if (const double power = std::pow(*x, *y); op == "^")
+                return std::bit_cast<uint64_t>(power) == std::bit_cast<uint64_t>(PowerByConstant(*x, *y)) ? std::optional{Constant{power}} : std::nullopt;
         }
         const auto *a = std::get_if<double>(&left), *b = std::get_if<double>(&right);
         const bool orders = op == "<" || op == "<=" || op == ">" || op == ">=", equates = op == "==" || op == "~=";

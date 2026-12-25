@@ -1086,3 +1086,291 @@ local function show(value, depth)
 end
 print(show(view(true, "e"), 0))
 print(show(view(false, 4), 0))
+--@ a call leaves out the parameter only code after a sure return reads
+factor = 3
+local function first(w)
+    for i = 1, 2 do
+        if not 8 ~= 8 then return i + i * factor end
+    end
+    return w * 2
+end
+print("h", first())
+print("h", first(4))
+--@ a call leaves out a parameter that is stepped after a sure return
+local function pick(list, at)
+    for i = 1, 3 do
+        if i > 0 then return list[i] end
+        at += i
+    end
+    return at
+end
+print(pick({ 7 }), pick({ 8, 9 }, 5), pick({}, nil))
+--@ both results of a call are passed on after its first one was tested
+local unit = { mul = 3 }
+local function fold(xs, start)
+    local v = start
+    local used = 0
+    for i = 1, #xs do
+        used = used + 1
+        v = v * unit.mul + xs[i]
+        if v > 50 then break end
+    end
+    return v, used
+end
+local function show(xs, s)
+    local a, ua = fold(xs, s)
+    if a > 1000 then
+        print("big", a, ua)
+    elseif fold(xs, 0) % 2 == 0 and ua ~= 0 then
+        print("even", fold(xs, 0))
+    elseif fold(xs, s) == fold(xs, s) then
+        print("same", a)
+    end
+end
+show({ 1, 2, 3 }, 0)
+show({ 9, 9 }, 1)
+show({}, 2)
+--@ a function handed to an inlined call ends up in the table it stores
+local tasks = {}
+local function spawn(name, body)
+    local co = coroutine.create(body)
+    table.insert(tasks, { name = name, co = co, done = false })
+end
+spawn("a", function(tick)
+    print("in", tick)
+    return "done"
+end)
+spawn("b", function() return 1, 2 end)
+for _, t in ipairs(tasks) do
+    print(t.name, t.done, coroutine.resume(t.co, 5))
+end
+--@ items side by side in a list come from calls giving two results
+local function pair(a, b) return a, b end
+local function three() return 1, 2, 3 end
+local t = { pair(1, 2), pair(3, 4), three() }
+print(#t, t[1], t[2], t[3], t[4], t[5], t[6])
+print(pair(5, 6), pair(7, 8))
+--@ an inlined function's local shares its name with the caller's
+local function rate(from) return nil, "no row " .. from end
+local function convert(amount, from)
+    local r, err = rate(from)
+    if r == nil then return nil, err end
+    local out = amount * r
+end
+for i, job in ipairs({ { 9, "x" } }) do
+    local out, err = convert(job[1], job[2])
+    print(i, "error", err)
+end
+local stock = { { key = "clip", left = 100 } }
+local function find(key)
+    for i, item in ipairs(stock) do return item, i end
+end
+local function restock(key, n)
+    local item = find(key)
+    return true, item.left
+end
+print(select(2, restock("pad", 1)))
+--@ a captured value shares its name with an inlined function's local
+local lines = {}
+local function retry(attempts, fn)
+    for i = 1, attempts do
+        local res, err = fn(i)
+        if res then return res, i end
+    end
+end
+local function process(job)
+    local res, tries = retry(3, function(attempt)
+        lines[#lines + 1] = job.ref .. attempt
+        return { got = job.amount }, nil
+    end)
+    print(res.got .. " after " .. tries)
+end
+process({ ref = "p", amount = 61 })
+print(#lines)
+local function make(n, acc)
+    local read = function() return n % 251 end
+    print("made", read())
+    return 1
+end
+from = 3
+print(make(from % 4, make(1, 2)))
+--@ a local hides a library function only inside its block
+local function run(n)
+    local out = {}
+    for i = 1, n do
+        do
+            local type
+            if i % 2 == 0 then type = function(x) return "e" .. x end end
+            out[#out + 1] = type and type(i) or "-"
+        end
+        out[#out + 1] = type(i)
+    end
+    return table.concat(out, ",")
+end
+print(run(4))
+--@ a plain constant is no call of a function that would give it
+local function bump(v) return v + 1 end
+local calls = 0
+local hook = function(v) return v + 1 end
+local function run(p)
+    bump(p)
+    for v = 1, 3 do hook(v) end
+    p = 1
+    calls += p
+    return p * 3
+end
+for i = 1, 3 do
+    if i == 2 then
+        hook = function(v)
+            calls = calls + v
+            return v * 2
+        end
+    end
+    print(run(i), calls)
+end
+--@ all results of a call go on beside a body put in place of another
+local log = {}
+local function both(v)
+    return v + 2, v * 2
+end
+local function show(...)
+    log[#log + 1] = table.concat({ ... }, " ")
+end
+local function run(p, q)
+    local cells = { 10, 20, 30 }
+    local count = 0
+    local a, b, c, d = p, q, 3, 4
+    p = math.max(select(2, both(a)) + 1, b)
+    for k = 1, 3 do
+        local first, second = count, both(k)
+        cells[1], c = math.max(both(b), count), k
+    end
+    show(p, a, b, c, d, cells[1])
+end
+run(7, 1)
+run(-3, 9)
+local waits = coroutine.wrap(function(from)
+    show("s", both(from % 101))
+    local n = 0
+    while n < 2 do
+        n = n + 1
+        from = n
+    end
+    local first, second = both(from)
+    return first
+end)
+show(waits(5))
+print(table.concat(log, ", "))
+--@ one body after another leaves its value in a register the next takes
+local function make(...)
+    return { ... }
+end
+local function second(t)
+    local r = t[2]
+    if r then
+        r = r .. "b"
+    end
+    local q = r
+    return q or "nil"
+end
+print(second({ "x", "y" }), second({}), second({ 1, 2 }))
+print(second(make("x", "y")), second(make()), second(make(1, 2)))
+local function larger(t)
+    local r = t[1]
+    if t[2] then
+        r = t[2]
+    end
+    return -r
+end
+print(larger({ 1, 2 }), larger({ 3 }), larger(make(4, 5)))
+--@ a captured variable takes the register of a body's own local
+local function mul(x)
+    local p = 1
+    p = p * x
+    return p
+end
+local shared = mul(2)
+local both = function()
+    return shared + mul(1)
+end
+shared = mul(3)
+print(both(), shared)
+local function sum(n)
+    local acc = 0
+    for i = 1, 3 do
+        acc = acc + n
+    end
+    return acc
+end
+local function outer(x)
+    local a = sum(x)
+    local f = function(y)
+        return sum(y) + a
+    end
+    a = sum(x + 1)
+    return f(1), f(a)
+end
+print(outer(1))
+print(outer(2))
+--@ copies of a body share the closure each keeps in a variable of its own
+local saved = {}
+local function show(...) saved[#saved + 1] = table.concat({ ... }, " ") end
+local function byRef(x)
+    local cb = function() return 1 end
+    saved[#saved + 1] = function() return cb and cb() or x end
+    saved[#saved + 1] = function() cb = nil end
+end
+byRef("a")
+byRef("b")
+local function byValue(x)
+    local cb = function() return 2 end
+    saved[#saved + 1] = function() return cb and x end
+end
+byValue("c")
+byValue("d")
+local function merged(x)
+    local cb = function() return 3 end
+    if saved[x] then cb = nil end
+    show("m", tostring(cb and cb()))
+end
+merged(1)
+merged(100)
+local function cleared()
+    local cb = function() return 4 end
+    local clear = function() cb = nil end
+    clear()
+    show("c", tostring(cb))
+end
+cleared()
+cleared()
+local function late(x)
+    local cb
+    if x then cb = function() return 5 end end
+    saved[#saved + 1] = function() return cb and cb() or "none" end
+end
+late(true)
+late(saved.x)
+late(saved[1])
+for round = 1, 2 do
+    for i, s in ipairs(saved) do print(round, i, type(s) == "function" and s() or s) end
+end
+--@ a shared closure stored under a test, returned, and cleared by another closure
+local function make(flag)
+    local v
+    if flag then
+        v = function() return "x" end
+    end
+    return function() return v and v() or "none" end, function() v = nil end
+end
+local get, clear = make(true)
+local other = make(1 == 1)
+local none = make(nil)
+print(get(), other(), none())
+clear()
+print(get(), other(), none())
+for i = 1, 3 do
+    local read, drop = make(i ~= 2)
+    print(i, read())
+    drop()
+    print(i, read())
+end

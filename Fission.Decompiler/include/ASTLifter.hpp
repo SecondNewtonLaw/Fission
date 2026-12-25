@@ -198,6 +198,14 @@ template <typename T> class InstructionMap {
     [[nodiscard]] bool contains(const LiftedInstruction *inst) const { return find(inst) != nullptr; }
     [[nodiscard]] bool empty() const { return m_size == 0; }
     void reserve(size_t) {}
+    void erase(const LiftedInstruction *inst) {
+        if (const auto at = m_slots.Slot(inst); at < m_slots.Count()) {
+            m_size -= m_present[at];
+            m_present[at] = 0;
+        } else {
+            m_size -= m_outside.erase(inst);
+        }
+    }
     void clear() {
         if (m_size == 0)
             return;
@@ -407,6 +415,9 @@ struct ASTLifterFunctionState {
     std::vector<int32_t> m_reachDomOrder;
     // Writes to a by-reference captured local after its capture; without debug locals they reassign that local.
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_capturedVariableWrites;
+    // the values each by-reference captured cell holds in turn, and the cell of each
+    std::vector<std::vector<SSARef>> m_capturedCells;
+    boost::unordered_flat_map<SSARef, int32_t, std::hash<SSARef>> m_cellOf;
     // `target op= rhs`: a store writing back, through the load's own register, an arithmetic op on that load.
     struct CompoundAssignment {
         const LiftedInstruction *operation;
@@ -541,6 +552,13 @@ struct ASTLifterFunctionState {
         boost::unordered_flat_set<uint32_t> path;
     };
     boost::unordered_flat_map<uint32_t, CfPostDominatesWitness> m_cfPostDominatesWitness;
+    // per x: a path from x on, whose last block is `end`; it fails every m off it that leads to `end`
+    struct CfJoinWitness {
+        CfContext context;
+        uint32_t end = static_cast<uint32_t>(-1);
+        boost::unordered_flat_set<uint32_t> path;
+    };
+    boost::unordered_flat_map<uint32_t, CfJoinWitness> m_cfJoinWitness;
     // postDominates' walk for one m, folded bottom-up per block; a block's entry is current when its stamp is the generation's
     struct CfMergeWalk {
         struct Summary {
@@ -685,6 +703,17 @@ struct ASTLifterFunctionState {
     const DeserializedFunction *m_nestedProtosOf = nullptr;
     boost::unordered_flat_map<const LiftedInstruction *, boost::unordered_flat_set<int32_t>> m_unrolledStoreLines;
     InstructionSet m_shouldInlineActive;
+    // the decisions being made, outermost first: one asked about again before it is made reads as kept, and what is decided
+    // meanwhile stands only if it would be decided the same once the answer is known
+    struct OpenDecision {
+        const LiftedInstruction *instruction;
+        // the outermost open decision this one has taken for kept
+        size_t rests;
+        size_t tentativeFrom;
+        bool takenForKept = false;
+    };
+    std::vector<OpenDecision> m_openDecisions;
+    std::vector<const LiftedInstruction *> m_tentativeDecisions;
     // nesting of ShouldInline's worklists; past a small depth a nested query reports its dependency
     // instead of recursing, so a long SSA chain cannot exhaust the native stack
     uint32_t m_inlineResolveDepth = 0;
@@ -729,6 +758,8 @@ struct ASTLifterFunctionState {
     };
     std::vector<LoopBody> m_loops;
     std::vector<std::vector<uint32_t>> m_loopsOfBlock;
+    // the same with the arms that leave a loop, which are written inside it; filled by LoopsAround
+    std::vector<std::vector<uint32_t>> m_loopsAround;
     // Whether any block is a loop latch: the top-level if-wrapper retry (endless-loop bodies)
     // only fires around loop structures, so loop-free functions skip it outright.
     bool m_hasLoopLatch = false;
@@ -833,8 +864,7 @@ class ASTLifter : private ASTLifterFunctionState {
     ASTFunction LiftBody(AnalyzedFunction &analyzedFunction);
     void DeferChildLift(AnalyzedFunction &function, const std::shared_ptr<BlockStatementNode> &body);
     void DeferChildParam(int32_t index, const std::shared_ptr<Identifier> &name);
-    // child protos no closure instruction creates: the compiler kept a function defined in dead code
-    void FlushChildLifts(AnalyzedFunction &target);
+    void PrepareChild(AnalyzedFunction &target);
     std::shared_ptr<Expression> LiftCondition(const LiftedInstruction *inst);
     std::shared_ptr<Expression> LiftTest(const LiftedInstruction *inst);
     int32_t LinesBehind(int32_t last) const;
@@ -1009,6 +1039,8 @@ class ASTLifter : private ASTLifterFunctionState {
     // Resolve a set of decisions together; used by helpers that inspect a whole range.
     void ResolveInlineBatch(const std::vector<const LiftedInstruction *> &instructions);
     void ResolveInlineWorklist(std::span<const LiftedInstruction *const> pending);
+    void TakeForKept(const LiftedInstruction *inst);
+    bool TentativeDecisionsHold(size_t from);
     // Mark the def chain of a value lifted inline so block lifting does not emit it again.
     void ConsumeInlinedDefs(const LiftedOperand &operand);
     void ConsumeInlinedInputs(const LiftedInstruction &def);
@@ -1091,9 +1123,12 @@ class ASTLifter : private ASTLifterFunctionState {
     // or an older named value of the register defined in a block dominating `here`
     bool ReadPastItsLoop(const SSARef &value, int32_t here);
     bool WritesOuterCell(const SSARef &value, int32_t here) const;
+    void JoinCell(const SSARef &value, const SSARef &other);
+    void RenameCell(const SSARef &opening, const std::string &from, const std::string &to);
     bool OlderLocalEncloses(const SSARef &current, int32_t here);
     void EnsureDominatorIntervals();
     bool BlockDominates(int32_t dominator, int32_t block);
+    const std::vector<uint32_t> &LoopsAround(int32_t block);
     int32_t DefinitionBlock(const LiftedInstruction *definition);
     const LiftedInstruction *ReachingDefinition(const SSARef &current, int32_t here);
     std::optional<int32_t> ReachingVersion(const SSARef &current, int32_t here);
@@ -1102,6 +1137,8 @@ class ASTLifter : private ASTLifterFunctionState {
     bool OnlyBoundsNumericFor(const LiftedOperand &target);
     // whether `def` is the nil a bare `local x` loads, read by nothing but merges nothing reads
     bool UnreadNilDeclaration(const LiftedInstruction *def) const;
+    // the constant nothing reads that `reaching` is, or that the merges nothing reads carry down to it: a local holds its register still
+    const LiftedInstruction *UnreadInitializer(const LiftedInstruction *reaching);
     void IndexRegisterWitnesses();
     // whether `object.key` names a builtin of a library alias that no FASTCALL in scope invokes, so the source indexed it with brackets
     bool UnresolvedBuiltinMember(const LiftedInstruction *object, const std::string &key) const;
@@ -1158,6 +1195,7 @@ class ASTLifter : private ASTLifterFunctionState {
     bool TestsClosureCall(const LiftedInstruction &call, const LiftedInstruction &test) const;
     bool ComputedAbove(const LiftedInstruction &reader, int32_t reg);
     bool ClosedBetween(uint8_t reg, const LiftedInstruction *from, const LiftedInstruction *to);
+    int32_t EvaluatedBy(const LiftedInstruction &reader) const;
     bool StartsCellAnew(const LiftedInstruction &inst, const SSARef &value);
     bool DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target);
     // a CLOSEUPVALS that only precedes a return out of a loop ends no cell for the paths that continue
@@ -1224,6 +1262,7 @@ class ASTLifter : private ASTLifterFunctionState {
     bool OnMainLine(int32_t there, int32_t here);
     bool FreedForNewLocal(const SSARef &value, int32_t here);
     std::optional<boost::unordered_flat_set<int32_t>> JoinedFrom(const SSARef &value, int32_t here, int32_t from);
+    bool JoinsValueFromElsewhere(const SSARef &value, int32_t here, int32_t from);
     bool MergeStartsLocal(const SSARef &value, int32_t here, int32_t from);
     bool MergeOpensRecordedLocal(const SSARef &merged, uint32_t header);
     void BuildPostDominators();
@@ -1246,7 +1285,7 @@ class ASTLifter : private ASTLifterFunctionState {
     // makes such a call assign its results, the others declared ahead of it; how many declarations that took
     static size_t AssignResults(std::vector<std::shared_ptr<Statement>> &statements, size_t at, const std::string &name);
     static bool AssignInstead(std::vector<std::shared_ptr<Statement>> &statements, const std::string &name, bool inLoops = false);
-    void HoistOutlivingLocals(uint32_t header, uint32_t join, const IfStatementNode &branch, std::vector<std::shared_ptr<Statement>> &nodes);
+    bool HoistOutlivingLocals(uint32_t header, uint32_t join, const IfStatementNode &branch, std::vector<std::shared_ptr<Statement>> &nodes);
     void HoistPhiLocals(
         int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,
         std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches

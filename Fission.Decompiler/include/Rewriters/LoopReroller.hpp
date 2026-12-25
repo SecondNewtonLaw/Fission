@@ -599,18 +599,23 @@ class LoopReroller {
                 if (delta[slot] == 0 && curve[slot] == 0 && value != values[0][slot])
                     return std::nullopt;
             }
-            varies |= delta[slot] != 0;
+            varies |= delta[slot] != 0 || curve[slot] != 0;
         }
+        // the body does not read the loop variable; two copies could as well be two statements on one line
         if (!varies)
-            return std::nullopt;
+            return trips >= 3 ? std::optional{Fit{1, 1, std::vector<std::optional<Term>>(count)}} : std::nullopt;
         std::optional<Fit> best;
         int bestCost = 0;
-        std::vector<std::pair<double, double>> tried;
-        for (size_t anchor = 0; anchor < count; ++anchor) {
-            if (delta[anchor] == 0 || curve[anchor] != 0 || std::ranges::find(tried, std::pair{values[0][anchor], delta[anchor]}) != tried.end())
-                continue;
-            tried.emplace_back(values[0][anchor], delta[anchor]);
-            Fit fit{values[0][anchor], delta[anchor], {}};
+        std::vector<std::pair<double, double>> counts;
+        for (size_t anchor = 0; anchor < count; ++anchor)
+            if (const std::pair counted{values[0][anchor], delta[anchor]};
+                delta[anchor] != 0 && curve[anchor] == 0 && std::ranges::find(counts, counted) == counts.end())
+                counts.push_back(counted);
+        const bool counted = !counts.empty();
+        if (!counted)
+            counts.emplace_back(1, 1);
+        for (const auto &[from, step] : counts) {
+            Fit fit{from, step, {}};
             int cost = fit.step < 0 ? 1 : 0;
             bool fits = true;
             for (size_t slot = 0; slot < count && fits; ++slot) {
@@ -621,7 +626,7 @@ class LoopReroller {
                 // value(trip) = v0 + d * trip + c * trip (trip - 1) / 2 with trip = (i - from) / step
                 const double c = curve[slot] / 2, d = delta[slot] - c, s = fit.step, f = fit.from;
                 const double square = c / (s * s), alpha = d / s - 2 * c * f / (s * s), beta = values[0][slot] - d * f / s + c * f * f / (s * s);
-                fits = Integral(square) && Integral(alpha) && Integral(beta) && square >= 0;
+                fits = Integral(square) && Integral(alpha) && Integral(beta) && square >= 0 && (counted || (alpha == 0 && beta == 0));
                 cost += (square != 0) + (alpha != 1) + (beta != 0);
                 fit.affine.emplace_back(Term{square, alpha, beta});
             }
@@ -669,7 +674,7 @@ class LoopReroller {
         return value;
     }
 
-    static std::string FreshName(const std::vector<Facts> &facts, const std::vector<Stmt> &copy) {
+    static std::string FreshName(const std::vector<Facts> &facts, const std::vector<Stmt> &copy, const bool read = true) {
         std::unordered_set<std::string> taken;
         const IntoClosures into;
         for (const auto &statement : copy)
@@ -683,8 +688,8 @@ class LoopReroller {
             for (const auto *identifier : group.referenced)
                 taken.insert(identifier->name);
         }
-        for (const char *name : {"i", "j", "k", "index"})
-            if (!taken.contains(name))
+        for (const char *name : {"_", "i", "j", "k", "index"})
+            if (!taken.contains(name) && (!read || std::string_view{name} != "_"))
                 return name;
         for (int suffix = 2;; ++suffix)
             if (const auto name = "i" + std::to_string(suffix); !taken.contains(name))
@@ -870,7 +875,8 @@ class LoopReroller {
         const size_t first = entries[start].first;
         const std::vector<Stmt> copy(body.begin() + static_cast<std::ptrdiff_t>(first),
                                      body.begin() + static_cast<std::ptrdiff_t>(entries[start + width - 1].last) + 1);
-        const auto variable = Fission::MakeShared<Identifier>(FreshName(facts, copy));
+        const bool read = std::ranges::any_of(fit->affine, [](const auto &term) { return term.has_value(); });
+        const auto variable = Fission::MakeShared<Identifier>(FreshName(facts, copy, read));
         const double to = fit->from + static_cast<double>(trips - 1) * fit->step;
         const bool zeroInRange = (fit->from <= 0 && to >= 0) || (fit->from >= 0 && to <= 0);
         auto loopBody = Fission::MakeShared<BlockStatementNode>();

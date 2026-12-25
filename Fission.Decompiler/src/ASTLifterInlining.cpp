@@ -970,14 +970,14 @@ bool ASTLifter::ClosedEachPass(int32_t reg, uint32_t loop) const {
 // whether a value written inside a loop is read once the loop is over: its local is declared ahead of the loop
 bool ASTLifter::ReadPastItsLoop(const SSARef &value, int32_t here) {
     const auto readers = m_currentFunction->users.find(value);
-    if (here < 0 || m_loopsOfBlock[here].empty() || readers == m_currentFunction->users.end())
+    if (here < 0 || LoopsAround(here).empty() || readers == m_currentFunction->users.end())
         return false;
-    return std::ranges::any_of(m_loopsOfBlock[here], [&](const uint32_t loop) {
+    return std::ranges::any_of(LoopsAround(here), [&](const uint32_t loop) {
         // a read laid out before the back edge sits on a path that leaves from inside the body
         const int32_t last = std::get<1>(LoopSpanOf(loop));
         return std::ranges::any_of(readers->second, [&](const LiftedInstruction *reader) {
             const int32_t there = reader->operation == LiftedOperation::PHI ? -1 : BlockOf(reader);
-            return there >= 0 && reader->instructionIndex > last && !std::ranges::contains(m_loopsOfBlock[there], loop);
+            return there >= 0 && reader->instructionIndex > last && !std::ranges::contains(LoopsAround(there), loop);
         });
     });
 }
@@ -996,6 +996,9 @@ bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
             // a write every path to the merge passes first is where that variable starts, not one of its arms
             return m_livePhis.contains(user) && (here < 0 || DefinitionBlock(user) < 0 || !BlockDominates(here, DefinitionBlock(user)));
         }))
+        return true;
+    // the paths around this write rejoin what it or a later one stores: the variable is there on both
+    if (!m_registersShuffled && here >= 0 && MergeSpansWrite(current.regIndex, here))
         return true;
     // no local holds a temporary's register
     if (IsTemporary(current))
@@ -1118,6 +1121,34 @@ bool ASTLifter::BlockDominates(int32_t dominator, int32_t block) {
     const auto [outerIn, outerOut] = m_dominatorIntervals[dominator];
     const auto [innerIn, innerOut] = m_dominatorIntervals[block];
     return outerIn >= 0 && innerIn >= 0 && outerIn <= innerIn && innerOut <= outerOut;
+}
+// the loops whose body `block` is written in: those it is part of, and those whose header it follows from without passing their end
+const std::vector<uint32_t> &ASTLifter::LoopsAround(int32_t block) {
+    if (m_loopsAround.size() != m_loopsOfBlock.size()) {
+        EnsureDominatorIntervals();
+        m_loopsAround = m_loopsOfBlock;
+        boost::unordered_flat_map<uint32_t, uint32_t> followOf;
+        for (const auto &loop : m_currentFunction->loopTable.loops)
+            if (loop.follow)
+                followOf.emplace(loop.header, *loop.follow);
+        std::vector<std::pair<int32_t, int32_t>> outermostFirst;
+        for (const auto &[id, info] : *m_dominators)
+            if (id >= 0 && static_cast<size_t>(id) < m_loopsAround.size() && info.idom >= 0 && info.idom != id && m_dominatorIntervals[id].first >= 0)
+                outermostFirst.emplace_back(m_dominatorIntervals[id].first, id);
+        std::ranges::sort(outermostFirst);
+        std::vector<int32_t> inside(m_loops.size(), -1);
+        for (const auto &[_, id] : outermostFirst) {
+            auto &around = m_loopsAround[id];
+            for (const uint32_t loop : around)
+                inside[loop] = id;
+            for (const uint32_t loop : m_loopsAround[m_dominators->at(id).idom]) {
+                const auto follow = followOf.find(m_loops[loop].header);
+                if (inside[loop] != id && (follow == followOf.end() || follow->second != static_cast<uint32_t>(id)))
+                    around.push_back(loop);
+            }
+        }
+    }
+    return m_loopsAround[block];
 }
 int32_t ASTLifter::DefinitionBlock(const LiftedInstruction *definition) {
     if (definition->operation != LiftedOperation::PHI)
@@ -1308,6 +1339,39 @@ bool ASTLifter::WritesDebugLocal(const LiftedInstruction *inst) const {
     });
 }
 
+// where what `reader` reads is evaluated at the latest: its value, or the constructor it fills, can stand in the one place that takes it
+int32_t ASTLifter::EvaluatedBy(const LiftedInstruction &reader) const {
+    const auto *at = &reader;
+    int32_t latest = at->instructionIndex + 1;
+    for (int depth = 0; at && depth < 64; ++depth) {
+        SSARef made{};
+        if (IsTableStore(*at) && StoredTable(*at).type == LiftedOperandType::Register)
+            made = {static_cast<uint8_t>(StoredTable(*at).value.reg), StoredTable(*at).ssaVersion};
+        else if (const auto defs = m_defsByInstruction.find(at); defs != m_defsByInstruction.end() && defs->second.size() == 1)
+            made = defs->second.front();
+        else
+            break;
+        const auto users = m_currentFunction->users.find(made);
+        if (users == m_currentFunction->users.end())
+            break;
+        const LiftedInstruction *taker = nullptr;
+        for (const auto *user : users->second) {
+            if (IsTableStore(*user) && SameRegisterValue(StoredTable(*user), {LiftedOperandType::Register, {made.regIndex}, made.version})) {
+                latest = (std::max)(latest, user->instructionIndex + 1);
+                continue;
+            }
+            if (taker || user->operation == LiftedOperation::PHI)
+                return latest;
+            taker = user;
+        }
+        if (!taker || taker->instructionIndex < latest - 1)
+            break;
+        latest = taker->instructionIndex + 1;
+        at = taker;
+    }
+    return latest;
+}
+
 // whether every way from the write `from` to `to` runs past a close of the register's cell in one of their two blocks
 bool ASTLifter::ClosedBetween(uint8_t reg, const LiftedInstruction *from, const LiftedInstruction *to) {
     const int32_t there = DefinitionBlock(from), here = BlockOf(to);
@@ -1348,7 +1412,8 @@ bool ASTLifter::DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand
     const SSARef value{static_cast<uint8_t>(target.value.reg), target.ssaVersion};
     if (m_declaredAhead.contains(value))
         return false;
-    if (BeginsDebugLocal(inst, target.value.reg) || DeclaresLoopLocal(inst, target) || StartsCellAnew(inst, value))
+    if ((BeginsDebugLocal(inst, target.value.reg) && !JoinsValueFromElsewhere(value, BlockOf(&inst), inst.instructionIndex)) ||
+        DeclaresLoopLocal(inst, target) || StartsCellAnew(inst, value))
         return true;
     // a closure takes a parameter of an inlined body by value, and that can be a variable other values merge into
     return m_valueCapturedValues.contains(value) && !MergeSpansWrite(value.regIndex, BlockOf(&inst));
@@ -1872,8 +1937,10 @@ bool ASTLifter::ShouldInline(const LiftedInstruction *inst) {
     if (m_inlineResolveDepth > 0) {
         // a query that closes a cycle stays conservative, exactly like the old active-set guard; it is
         // not memoized so the node still receives its final answer after its inputs settle
-        if (m_shouldInlineActive.contains(inst))
+        if (m_shouldInlineActive.contains(inst)) {
+            TakeForKept(inst);
             return false;
+        }
         if (m_inlineResolveDepth >= kInlineResolveNesting)
             throw InlineDependencyBatch{{inst}};
     }
@@ -1882,6 +1949,40 @@ bool ASTLifter::ShouldInline(const LiftedInstruction *inst) {
     ResolveInlineWorklist(pending);
     const auto resolved = m_shouldInlineMemo.find(inst);
     return resolved != m_shouldInlineMemo.end() ? resolved->second : false;
+}
+
+void ASTLifter::TakeForKept(const LiftedInstruction *inst) {
+    const auto found = std::ranges::find(m_openDecisions | std::views::reverse, inst, &OpenDecision::instruction);
+    if (found == std::ranges::rend(m_openDecisions))
+        return;
+    found->takenForKept = true;
+    const auto at = static_cast<size_t>(&*found - m_openDecisions.data());
+    for (size_t inner = at + 1; inner < m_openDecisions.size(); ++inner)
+        m_openDecisions[inner].rests = (std::min)(m_openDecisions[inner].rests, at);
+}
+
+// whether every decision made since `from` on a value taken for kept comes out the same now that the value is known to be inlined
+bool ASTLifter::TentativeDecisionsHold(size_t from) {
+    const std::vector<const LiftedInstruction *> made(m_tentativeDecisions.begin() + static_cast<std::ptrdiff_t>(from), m_tentativeDecisions.end());
+    std::vector<std::pair<bool, uint8_t>> were;
+    for (const auto *inst : made)
+        were.emplace_back(m_shouldInlineMemo[inst], m_inlineBinaryDepth[inst]);
+    bool holds = true;
+    try {
+        for (size_t i = 0; i < made.size() && holds; ++i) {
+            m_shouldInlineMemo.erase(made[i]);
+            holds = ShouldInline(made[i]) == were[i].first;
+        }
+    } catch (const InlineDependencyBatch &) {
+        holds = false;
+    }
+    m_tentativeDecisions.resize(from);
+    m_tentativeDecisions.insert(m_tentativeDecisions.end(), made.begin(), made.end());
+    for (size_t i = 0; i < made.size() && !holds; ++i) {
+        m_shouldInlineMemo[made[i]] = were[i].first;
+        m_inlineBinaryDepth[made[i]] = were[i].second;
+    }
+    return holds;
 }
 
 // Resolve several decisions together. A helper that will inspect a range of instructions calls this
@@ -1905,6 +2006,7 @@ void ASTLifter::ResolveInlineWorklist(std::span<const LiftedInstruction *const> 
         ~ResolvingGuard() { --depth; }
     } resolvingGuard{m_inlineResolveDepth};
     ++m_inlineResolveDepth;
+    const size_t openBefore = m_openDecisions.size(), tentativeBefore = m_tentativeDecisions.size();
 
     struct Frame {
         const LiftedInstruction *instruction;
@@ -1929,6 +2031,7 @@ void ASTLifter::ResolveInlineWorklist(std::span<const LiftedInstruction *const> 
                     continue;
                 }
                 m_shouldInlineActive.insert(current);
+                m_openDecisions.push_back({current, m_openDecisions.size(), m_tentativeDecisions.size()});
                 frame.started = true;
             }
 
@@ -1961,8 +2064,20 @@ void ASTLifter::ResolveInlineWorklist(std::span<const LiftedInstruction *const> 
                 }
 
                 m_shouldInlineActive.erase(current);
+                const OpenDecision made = m_openDecisions.back();
+                m_openDecisions.pop_back();
                 m_shouldInlineMemo[current] = r;
                 m_inlineBinaryDepth[current] = r ? binaryDepth : 0;
+                if (r && made.takenForKept && !TentativeDecisionsHold(made.tentativeFrom)) {
+                    m_shouldInlineMemo[current] = false;
+                    m_inlineBinaryDepth[current] = 0;
+                }
+                if (made.rests < m_openDecisions.size()) {
+                    m_openDecisions.back().rests = (std::min)(m_openDecisions.back().rests, made.rests);
+                    m_tentativeDecisions.push_back(current);
+                } else {
+                    m_tentativeDecisions.resize(made.tentativeFrom);
+                }
                 worklist.pop_back();
             } catch (const InlineDependencyBatch &batch) {
                 // the frame stays active and is retried once its dependencies have answers
@@ -1974,6 +2089,8 @@ void ASTLifter::ResolveInlineWorklist(std::span<const LiftedInstruction *const> 
         for (const auto &frame : worklist)
             if (frame.started)
                 m_shouldInlineActive.erase(frame.instruction);
+        m_openDecisions.resize(openBefore);
+        m_tentativeDecisions.resize(tentativeBefore);
         throw;
     }
 }
@@ -2095,6 +2212,29 @@ bool ASTLifter::UnreadNilDeclaration(const LiftedInstruction *def) const {
            });
 }
 
+const LiftedInstruction *ASTLifter::UnreadInitializer(const LiftedInstruction *reaching) {
+    if (m_registersShuffled)
+        return nullptr;
+    const auto unread = [&](const LiftedInstruction &def) {
+        const auto users = m_currentFunction->users.find({static_cast<uint8_t>(def.operands[0].value.reg), def.operands[0].ssaVersion});
+        return users == m_currentFunction->users.end() || std::ranges::all_of(users->second, [&](const LiftedInstruction *user) {
+                   return user->operation == LiftedOperation::PHI && !m_livePhis.contains(user);
+               });
+    };
+    for (int hops = 0; reaching && reaching->operation == LiftedOperation::PHI && !m_livePhis.contains(reaching) && hops < 8; ++hops) {
+        const int32_t merge = DefinitionBlock(reaching);
+        const LiftedInstruction *above = nullptr;
+        for (const auto &input : reaching->operands | std::views::drop(1))
+            if (const auto *def = m_currentFunction->GetDefinition(input); def && DefinitionBlock(def) != merge && BlockDominates(DefinitionBlock(def), merge))
+                above = def;
+        reaching = above;
+    }
+    return reaching && reaching->operation == LiftedOperation::LOAD && reaching->operands.size() > 1 &&
+                   reaching->operands[1].type != LiftedOperandType::Register && unread(*reaching)
+               ? reaching
+               : nullptr;
+}
+
 void ASTLifter::IndexRegisterWitnesses() {
     if (m_registerWitnessesOf == m_currentFunction)
         return;
@@ -2145,11 +2285,6 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
         return true;
     }
 
-    if (WritesDebugLocal(inst)) {
-        ExplainKeep(inst, "a recorded local holds it");
-        return true;
-    }
-
     // every temporary is read: a value nobody reads is a local's initializer, and dropping it would drop its evaluation
     if (inst->operation != LiftedOperation::PHI && inst->operation != LiftedOperation::CALL && inst->operation != LiftedOperation::CALLFB &&
         inst->operation != LiftedOperation::NAMECALL && inst->operands[0].type == LiftedOperandType::Register && inst->operands[0].ssaVersion > 0 &&
@@ -2165,6 +2300,11 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
                 m_unreadValueDefs.insert(inst);
             return true;
         }
+
+    if (WritesDebugLocal(inst)) {
+        ExplainKeep(inst, "a recorded local holds it");
+        return true;
+    }
 
     // loop-cond consumer from another block: inlining would move this call into the loop
     if (m_forcedMaterialization.contains(inst))
@@ -3718,9 +3858,6 @@ bool ASTLifter::InputRebound(const LiftedInstruction *def, const LiftedInstructi
         const auto outputs = m_defsByInstruction.find(&inst);
         if (outputs == m_defsByInstruction.end() || ShouldInline(&inst))
             return false;
-        // call results always declare a fresh local, which the renamer keeps apart from the input
-        const bool declaresFresh =
-            inst.operation == LiftedOperation::CALL || inst.operation == LiftedOperation::CALLFB || inst.operation == LiftedOperation::NAMECALL;
         for (size_t n = 0; n < reads.registers.size(); ++n) {
             // what runs before a constructor's member is read leaves it the value it then holds
             if (inst.instructionIndex > def->instructionIndex && inst.instructionIndex < reads.registers[n].at)
@@ -3736,6 +3873,8 @@ bool ASTLifter::InputRebound(const LiftedInstruction *def, const LiftedInstructi
                 inputDef && inputDef != def && inputDef->operation != LiftedOperation::PHI && ShouldInline(inputDef))
                 continue;
             const auto inputName = m_currentFunction->GetVarName(input.value.reg, input.ssaVersion);
+            const auto &reader = m_currentFunction->lpLiftedFunction->instructions[static_cast<size_t>(reads.registers[n].at)];
+            const bool readAtUse = n >= reads.directRegisters && !IsTableStore(reader) && ShouldInline(&reader);
             for (const auto &output : outputs->second) {
                 LiftedOperand written{};
                 written.type = LiftedOperandType::Register;
@@ -3743,8 +3882,7 @@ bool ASTLifter::InputRebound(const LiftedInstruction *def, const LiftedInstructi
                 written.ssaVersion = output.version;
                 // a reused register keeps its name, so a same-named assignment rebinds an operand read at the use;
                 // inputs of operands that stay statements only matter through a phi-merged binding
-                if (!sameRegister && (n >= reads.directRegisters || declaresFresh) &&
-                    !m_phiConsumers.contains({written.value.reg, written.ssaVersion}))
+                if (!sameRegister && n >= reads.directRegisters && !readAtUse && !m_phiConsumers.contains({written.value.reg, written.ssaVersion}))
                     continue;
                 if ((sameRegister && output.regIndex == input.value.reg) || m_currentFunction->GetVarName(output.regIndex, output.version) == inputName) {
                     barrier = &inst;
@@ -3780,6 +3918,7 @@ void ASTLifter::ComputeLoopBodies() {
     m_closesBeforeReturnOf = nullptr;
     m_loopSpansOf = nullptr;
     m_loopsOfBlock.assign(blocks.size(), {});
+    m_loopsAround.clear();
     // latches grouped by header in first-seen order, so one header's floods run back to back and share visited marks
     boost::unordered_flat_map<uint32_t, size_t> byHeader;
     std::vector<std::vector<uint32_t>> latchesByLoop;
@@ -4329,6 +4468,16 @@ bool ASTLifter::InliningReordersEffect(const LiftedInstruction *def, const Lifte
         } else if (const auto defs = m_defsByInstruction.find(def); defs != m_defsByInstruction.end() && std::ranges::any_of(defs->second, inArm))
             return true;
     }
+    // a return may read locals where they stand: one ahead of `def` in the list must still see what `def` writes
+    if (use->operation == LiftedOperation::RETURN && !def->operands.empty() && def->operands[0].type == LiftedOperandType::Register)
+        if (const auto returned = m_currentFunction->implicitUses.find(use); returned != m_currentFunction->implicitUses.end()) {
+            const int32_t base = use->operands[0].value.reg, landed = reaching ? reaching->regIndex : def->operands[0].value.reg;
+            for (int32_t at = 0; at < landed - base && static_cast<size_t>(at) < returned->second.size(); ++at)
+                if (SharesCell({static_cast<uint8_t>(base + at), returned->second[at]}) && TreeRunsCode(def)) {
+                    ExplainKeep(def, "a local returned ahead of it is read after it", use, use);
+                    return true;
+                }
+        }
     const int32_t defIdx = def->instructionIndex;
     const int32_t useIdx = use->instructionIndex;
     if (useIdx <= defIdx + 1)

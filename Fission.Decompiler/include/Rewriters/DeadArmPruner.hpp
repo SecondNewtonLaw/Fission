@@ -141,6 +141,7 @@ class DeadArmPruner : Fission::LiteralValues {
             return nullptr;
         // locals the body builds and fills with constants, which nothing returned reads
         std::vector<std::string> junk;
+        boost::unordered_flat_set<std::string> tables;
         std::shared_ptr<ReturnStatementNode> ret;
         std::vector<std::shared_ptr<Statement>> statements{function->lpFunctionBody};
         while (!statements.empty()) {
@@ -156,14 +157,20 @@ class DeadArmPruner : Fission::LiteralValues {
                 return nullptr;
             if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
                 const auto *name = NameOf(declaration->identifier);
-                if (!name || (declaration->value && !Inert(declaration->value)))
+                if (!name || !declaration->extraIdentifiers.empty() || !declaration->extraValues.empty() || (declaration->value && !Inert(declaration->value)))
                     return nullptr;
                 junk.push_back(*name);
+                if (AsLiteral<TableLiteralNode>(declaration->value))
+                    tables.insert(*name);
+                else
+                    tables.erase(*name);
                 continue;
             }
             if (const auto store = NodeCast<AssignmentStatementNode>(statement)) {
                 std::shared_ptr<Expression> base, key;
-                if (!Access(store->left, base, key) || !NameOf(base) || !std::ranges::contains(junk, *NameOf(base)) || !Inert(key) || !Inert(store->right))
+                if (!store->extraLeft.empty() || !Access(store->left, base, key) || !NameOf(base) || !tables.contains(*NameOf(base)) || !Inert(store->right))
+                    return nullptr;
+                if (const auto stored = Evaluate(key); !stored || !IsKey(*stored))
                     return nullptr;
                 continue;
             }
@@ -286,6 +293,8 @@ class DeadArmPruner : Fission::LiteralValues {
         Statements straight;
         const std::vector<std::shared_ptr<Statement>> *body;
         std::shared_ptr<const boost::unordered_flat_set<std::string>> loopWrites = nullptr;
+        // locals whose table some pass of the loop hands to other code
+        std::shared_ptr<const boost::unordered_flat_set<std::string>> loopReleases = nullptr;
     };
     mutable std::vector<Enclosing> m_enclosing;
     mutable const std::vector<std::shared_ptr<Statement>> *m_walking = nullptr;
@@ -1037,8 +1046,8 @@ class DeadArmPruner : Fission::LiteralValues {
         std::shared_ptr<TableLiteralNode> table;
         if (m_deep)
             Forward(*m_straight, name, &table);
-        if (!table && m_deep && m_walking && !m_enclosing.empty() && m_enclosing.back().arm == m_walking &&
-            !(m_testWrites && m_testWrites->contains(name))) {
+        if (!table && m_deep && m_walking && !m_enclosing.empty() && m_enclosing.back().arm == m_walking && !(m_testWrites && m_testWrites->contains(name)) &&
+            std::ranges::none_of(m_enclosing, [&](const Enclosing &outer) { return outer.loopReleases && outer.loopReleases->contains(name); })) {
             const auto enclosing = m_enclosing.back();
             if (!enclosing.loopWrites || !enclosing.loopWrites->contains(name))
                 ForwardBeyond(name, &table);
@@ -1072,7 +1081,7 @@ class DeadArmPruner : Fission::LiteralValues {
                 return std::nullopt;
             const auto *number = std::get_if<double>(&*key);
             // a table takes neither nil nor NaN for a key
-            if (std::holds_alternative<std::monostate>(*key) || (number && std::isnan(*number)))
+            if (std::holds_alternative<std::monostate>(*key) || (number && Fission::IsNaNDouble(*number)))
                 return std::nullopt;
             if (!number || *number < 1 || *number != std::floor(*number))
                 continue;
@@ -1290,6 +1299,22 @@ class DeadArmPruner : Fission::LiteralValues {
         if (std::shared_ptr<Expression> base, key; Access(expression, base, key) && NameOf(base))
             return EscapingNames(key, names);
         ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { EscapingNames(child, names); });
+    }
+
+    static void EscapingNames(const std::vector<std::shared_ptr<Statement>> &body, boost::unordered_flat_set<std::string> &names) {
+        for (const auto &statement : body) {
+            if (HasNestedClosure(statement)) {
+                if (const auto mentioned = DeclarationHoister::MentionedNames(statement))
+                    names.insert(mentioned->begin(), mentioned->end());
+                continue;
+            }
+            const auto visit = [&](const std::shared_ptr<Expression> &slot) { EscapingNames(slot, names); };
+            if (const auto expression = AsExpression(statement))
+                visit(expression);
+            else
+                ForEachStatementExpression(statement, visit);
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &inner) { EscapingNames(inner, names); });
+        }
     }
 
     static bool EscapesFrom(const std::vector<std::shared_ptr<Statement>> &body, const std::string &name) {
@@ -3664,7 +3689,9 @@ class DeadArmPruner : Fission::LiteralValues {
                     AllWrites(statement, *loopWrites);
                     if (const auto *name = NameOf(loop->loopVariable))
                         loopWrites->insert(*name);
-                    const EnterArm arm{m_enclosing, {&loop->lpLoopBody->body, Statements{kept}, &body, std::move(loopWrites)}};
+                    auto loopReleases = std::make_shared<boost::unordered_flat_set<std::string>>();
+                    EscapingNames(loop->lpLoopBody->body, *loopReleases);
+                    const EnterArm arm{m_enclosing, {&loop->lpLoopBody->body, Statements{kept}, &body, std::move(loopWrites), std::move(loopReleases)}};
                     WalkBlock(loop->lpLoopBody->body);
                 }
                 PopScope();
@@ -3703,7 +3730,12 @@ class DeadArmPruner : Fission::LiteralValues {
                     for (const auto &variable : loop->loopVariables)
                         if (const auto *name = NameOf(variable))
                             loopWrites->insert(*name);
-                    const EnterArm arm{m_enclosing, {loop->body ? &loop->body->body : nullptr, Statements{kept}, &body, std::move(loopWrites)}};
+                    auto loopReleases = std::make_shared<boost::unordered_flat_set<std::string>>();
+                    if (loop->body)
+                        EscapingNames(loop->body->body, *loopReleases);
+                    const EnterArm arm{
+                        m_enclosing, {loop->body ? &loop->body->body : nullptr, Statements{kept}, &body, std::move(loopWrites), std::move(loopReleases)}
+                    };
                     WalkScoped(loop->body, loop->loopVariables);
                 }
                 TrimContinue(loop->body);

@@ -57,7 +57,7 @@ class DeadLocalEliminator {
                 if (!span || declaration->bExported || variable.uncertain || m_gone[variable.occurrences.front()])
                     continue;
                 const bool unnamed = NextLive(id, span->end) == Map::kNone;
-                if (unnamed ? declaration->bRetain : !declaration->value || !StoredBeforeRead(id, *declaration, *span))
+                if (declaration->bRetain || (!unnamed && (!declaration->value || !StoredBeforeRead(id, *declaration, *span))))
                     continue;
                 if (declaration->value && !(IsLeftover(declaration->value) && m_model.OfExpression(declaration->value).Unnoticed()))
                     continue;

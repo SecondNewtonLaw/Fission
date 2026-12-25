@@ -342,3 +342,296 @@ for k = 3, 6 do
     fuel = 9
     print(pcall(run, k) and #list)
 end
+--@ a value worked out right before leaving the loop is read after it
+local function balanced(next)
+    local bad = false
+    while true do
+        local c, d = next()
+        if c == "end" then
+            bad = bad or d ~= 0
+            break
+        end
+        if d < 0 then bad = true end
+    end
+    return not bad
+end
+local function from(list)
+    local i = 0
+    return function()
+        i += 1
+        return table.unpack(list[i])
+    end
+end
+print(balanced(from({ { "a", 1 }, { "end", 1 } })))
+print(balanced(from({ { "a", -1 }, { "end", 0 } })))
+print(balanced(from({ { "a", 1 }, { "end", 0 } })))
+--@ two ways out of a loop set the values read after it
+local function first(next, x)
+    local r, seen = 0, 1
+    for i = 1, 5 do
+        local c = next()
+        if c == "end" then
+            r = x and i or 7
+            break
+        elseif c == "stop" then
+            seen = r == 0 and c or "late"
+            break
+        end
+        seen += 1
+    end
+    return r + 1, seen
+end
+local function from(list)
+    local i = 0
+    return function()
+        i += 1
+        return list[i]
+    end
+end
+print(first(from({ "a", "end" }), true))
+print(first(from({ "a", "end" }), false))
+print(first(from({ "stop" }), 1))
+print(first(from({}), 1))
+--@ a counted loop that runs out goes on elsewhere than one it breaks out of
+local function run(cut)
+    local state, list, turns = "run", {}, 0
+    while state ~= "stop" do
+        if state == "run" then
+            for j = 1, 4 do
+                if j == cut then
+                    state = "pause"
+                    break
+                end
+                list[#list + 1] = j
+            end
+            if state == "run" then state = "stop" end
+        elseif state == "pause" then
+            turns += 1
+            list[#list + 1] = "p"
+            state = turns < 3 and "run" or "stop"
+        end
+    end
+    return table.concat(list, "|")
+end
+print(run(3))
+print(run(9))
+--@ a loop over a list that runs out goes on elsewhere than one it breaks out of
+local function find(rows, key)
+    local tries, state = 0, 1
+    while true do
+        if state == 1 then
+            state = 3
+            for _, row in ipairs(rows) do
+                if row == key then
+                    state = 2
+                    break
+                end
+            end
+        elseif state == 2 then
+            tries += 1
+            key = rows[tries]
+            state = tries > 2 and 3 or 1
+        else
+            break
+        end
+    end
+    return tries, key
+end
+print(find({ 1, 2, 3 }, 2))
+print(find({ 1, 2, 3 }, 9))
+print(find({}, 1))
+--@ the last pass of an unrolled loop sets a value read after the loop around it
+local function push(stack, v)
+    v = v + #stack
+    return v
+end
+local function walk(n)
+    local stack = {}
+    local last = 0
+    for i = 1, n do
+        for j = 1, 2 do
+            last = push(stack, i + j)
+            if last % 4 == 0 then break end
+        end
+        stack[#stack + 1] = i
+    end
+    return last, #stack
+end
+print(walk(6))
+print(walk(0))
+--@ sums of two inlined loops are both read by one call
+@native
+local function squares(n)
+    local s = 0
+    for i = 1, n do
+        s = s + i * i
+    end
+    return s
+end
+@native
+local function steps(n)
+    local t = 0
+    local i = 0
+    while i < n do
+        i = i + 1
+        t = t + i
+    end
+    return t
+end
+local inputs = { 3, 10 }
+for i = 1, #inputs do
+    print("sums", squares(inputs[i]), steps(inputs[i]))
+end
+--@ three results of one inlined function are read together
+local function shift(p, d)
+    p = p + d
+    if p < 0 then print("neg") end
+    return p
+end
+local pos = { x = 8, y = 1 }
+local function step(dx)
+    pos.x = shift(pos.x, dx)
+    local a = shift(pos.y, pos.x)
+    return a
+end
+print(step(1), step(3), step(-9))
+--@ two inlined loops count under one name and are joined later
+local function run(s)
+    local n = 0
+    local i = 1
+    while i <= #s do
+        if string.sub(s, i, i) ~= "a" then break end
+        n = n + 1
+        i = i + 1
+    end
+    return n, i
+end
+print(run("aaaaa") .. "|" .. run("ab"))
+print(run("ab") .. run("aab") .. run("b"))
+--@ a list built by an inlined loop is walked by the next one
+local function cons(h, t)
+    return function(i)
+        if i == 1 then return h end
+        return t and t(i - 1) or nil
+    end
+end
+local function build(n)
+    local list = nil
+    for i = 1, n do
+        list = cons(i * 2, list)
+    end
+    return list
+end
+local function sum(n, want)
+    local l = build(n)
+    local hits = 0
+    for i = 1, want do
+        local v = l(i)
+        if v == nil then break end
+        hits = hits + v
+    end
+    return hits
+end
+print(sum(4, 2))
+print(sum(3, 9))
+--@ a flag set at the end of each pass is tested by the next
+local log = {}
+local function note(v)
+    log[#log + 1] = tostring(v)
+    return v
+end
+local function run(n)
+    local seen = false
+    local out = {}
+    local i = 0
+    while true do
+        i = i + 1
+        if i > n then break end
+        if seen and note(i) then out[#out + 1] = "s" .. i else out[#out + 1] = "f" .. i end
+        if note(i) and false then out[#out + 1] = "never" end
+        if note(seen) or true then out[#out + 1] = "o" end
+        seen = true
+    end
+    return table.concat(out, " ")
+end
+print(run(3))
+print(table.concat(log, ","))
+--@ one assignment stores into a place its own names chose, then changes them
+local function pick(step)
+    return step * 10, step % 3 + 1, step % 2 + 1
+end
+local function fill(rows, step)
+    local row, column = 1, 2
+    local seen = {}
+    rows[row][column], row, column = pick(step)
+    seen[row or 0], seen.last = column, row
+    return rows[1][2], row, column, seen[row], seen.last
+end
+for step = 1, 4 do
+    print(fill({ { 0, 0 }, { 0, 0 } }, step))
+end
+local function shift(rows, step)
+    local at = 2
+    rows[at], at = pick(step)
+    return rows[2], at
+end
+print(shift({}, 4), shift({}, 5))
+--@ a loop trades a variable with a field through the register it leaves dead
+local box = { n = 0 }
+local first, second = 0, 0
+for i = 1, 3 do
+    first, second = box.n + i, first
+    box.n, second = second, box.n
+end
+print(box.n, first, second)
+local function turn(limit)
+    local state = { n = 1 }
+    local older, newest = 5, 7
+    local i = 0
+    while i < limit do
+        i += 1
+        older, newest = newest, state.n + i
+        state.n, older = older, state.n
+        if i == 2 then
+            older, newest = newest, older
+        end
+    end
+    return state.n, older, newest
+end
+print(turn(0), turn(1))
+print(turn(2), turn(4))
+--@ a test reads what the arm behind it overwrites
+local function cleared(v, w)
+    local out = {}
+    if v then
+        v = false
+        if w > 3 then
+            v = 7
+            out[#out + 1] = tostring(v)
+        end
+    else
+        v = 7
+        out[#out + 1] = tostring(v)
+    end
+    out[#out + 1] = tostring(v)
+    return table.concat(out, ",")
+end
+local function raised(v, w)
+    local out = {}
+    if v then
+        v = true
+        if not (w > 3) then
+            v = 7
+            out[#out + 1] = tostring(v)
+        end
+    else
+        v = 7
+        out[#out + 1] = tostring(v)
+    end
+    out[#out + 1] = tostring(v)
+    return table.concat(out, ",")
+end
+for _, v in { true, false, 0 } do
+    print(cleared(v, 1), cleared(v, 5), raised(v, 1), raised(v, 5))
+end
+print(cleared(nil, 1), raised(nil, 5))

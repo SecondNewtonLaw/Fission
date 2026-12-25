@@ -285,7 +285,8 @@ class CommutedNumberGuard {
                                                                            !DeclarationHoister::ExpressionMentions(declaration->value, *name))
                     m_splits[*name].emplace_back(declaration->value, [&statements, declaration] {
                         const auto at = std::ranges::find(statements, std::static_pointer_cast<Statement>(declaration));
-                        if (at == statements.end())
+                        // a body reached twice is split once
+                        if (at == statements.end() || !declaration->value)
                             return;
                         const auto target = NodeCast<IdentifierExpressionNode>(declaration->identifier);
                         auto store = Fission::MakeShared<AssignmentStatementNode>(Fission::MakeShared<IdentifierExpressionNode>(target->identifier), declaration->value);

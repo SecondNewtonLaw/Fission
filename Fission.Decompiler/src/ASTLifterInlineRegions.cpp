@@ -6,6 +6,8 @@
 #include "FissionAllocator.hpp"
 
 #include "AbstractSyntaxTree/Traversal.hpp"
+#include "Rewriters/Conditions.hpp"
+#include "Rewriters/ScopedRewriter.hpp"
 
 // Whether a statement can be of the body: what the caller does with a call's value next carries the callee's line, its tests and the
 // constants they choose among them.
@@ -55,6 +57,8 @@ void ASTLifter::StampInlineSources(std::vector<std::shared_ptr<Statement>> &stat
             statement->sourceLine = at(lifted.recoveredCallAt, statement->originPc, -1) >= 0
                                         ? -1
                                         : lifted.lpDeserialized->LineAt(statement->originPc).value_or(statement->sourceLine);
+            if (Fission::AsVariableStore(statement))
+                statement->linesBehind = LinesBehind(statement->originPc);
             if (const auto list = m_listStores.find(statement->originPc); list != m_listStores.end())
                 if (auto *store = NodeAs<AssignmentStatementNode>(statement)) {
                     store->listStore = list->second.first;
@@ -67,5 +71,16 @@ void ASTLifter::StampInlineSources(std::vector<std::shared_ptr<Statement>> &stat
                 }
         }
         ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &body) { StampInlineSources(body); });
+    }
+    // a chain over several lines puts an outcome in place ahead of each of its later links, on the line before
+    for (size_t at = 1; at < statements.size(); ++at) {
+        const auto *branch = NodeAs<IfStatementNode>(statements[at]);
+        const auto first = branch ? Fission::AsVariableStore(statements[at - 1]) : std::nullopt;
+        if (!first)
+            continue;
+        for (const auto &arm : {branch->thenBranch, branch->elseBranch})
+            if (const auto next = arm && !arm->body.empty() ? Fission::AsVariableStore(arm->body.front()) : std::nullopt;
+                next && AsLiteral<BooleanLiteralNode>(next->value) && Fission::Conditions::SameOperand(next->target, first->target))
+                arm->body.front()->linesBehind = 0;
     }
 }

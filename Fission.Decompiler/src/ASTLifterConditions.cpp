@@ -213,48 +213,31 @@ size_t ASTLifter::AssignResults(std::vector<std::shared_ptr<Statement>> &stateme
     return others.size();
 }
 
-// whether a `break` of the loop the statements are the body of stands among them
-static bool Breaks(const std::vector<std::shared_ptr<Statement>> &body) {
-    return std::ranges::any_of(body, [](const std::shared_ptr<Statement> &statement) {
-        if (NodeAs<BreakStatementNode>(statement))
-            return true;
-        bool found = false;
-        if (NodeAs<IfStatementNode>(statement) || NodeAs<BlockStatementNode>(statement))
-            ForEachChildBlock(statement, [&](std::vector<std::shared_ptr<Statement>> &nested) { found = found || Breaks(nested); });
-        return found;
-    });
-}
-
-// whether what follows the block's statements can run after them
-static bool RunsOn(const std::shared_ptr<BlockStatementNode> &block) {
-    if (!block || block->body.empty())
-        return true;
-    const auto &last = block->body.back();
-    if (NodeAs<ReturnStatementNode>(last) || NodeAs<BreakStatementNode>(last) || NodeAs<ContinueStatementNode>(last))
-        return false;
-    if (const auto *branch = NodeAs<IfStatementNode>(last))
-        return RunsOn(branch->thenBranch) || RunsOn(branch->elseBranch);
-    const auto *loop = NodeAs<WhileStatementNode>(last);
-    const auto always = loop && loop->body ? NodeCast<BooleanLiteralNode>(loop->condition) : nullptr;
-    return !always || !always->value || Breaks(loop->body->body);
-}
-
-// a local written inside the branch, on every way to the join, and read from the join on is declared ahead of the branch
-void ASTLifter::HoistOutlivingLocals(uint32_t header, uint32_t join, const IfStatementNode &branch, std::vector<std::shared_ptr<Statement>> &nodes) {
+// A captured local written inside the branch, on every way to the join, and read from the join on is declared ahead of the branch. True
+// when another value goes past the join and one arm never ends: the other one then belongs behind the branch.
+bool ASTLifter::HoistOutlivingLocals(uint32_t header, uint32_t join, const IfStatementNode &branch, std::vector<std::shared_ptr<Statement>> &nodes) {
     const auto &blocks = m_currentFunction->basicBlocks;
     const auto test = static_cast<int32_t>(header), past = static_cast<int32_t>(join);
     if (join >= blocks.size() || !BlockDominates(test, past))
-        return;
+        return false;
+    const bool endless = branch.thenBranch && branch.elseBranch && EndsInEndlessLoop(branch.thenBranch) != EndsInEndlessLoop(branch.elseBranch);
+    bool apart = false;
     const auto consider = [&](const SSARef &value) {
+        const bool captured = m_valueCapturedValues.contains(value) || m_referenceCapturedValues.contains(value);
         const auto readers = m_currentFunction->users.find(value);
-        if (readers == m_currentFunction->users.end() || std::ranges::none_of(readers->second, [&](const LiftedInstruction *reader) {
+        if ((!captured && (!endless || apart)) || readers == m_currentFunction->users.end() ||
+            std::ranges::none_of(readers->second, [&](const LiftedInstruction *reader) {
                 return (reader->operation != LiftedOperation::PHI || m_livePhis.contains(reader)) && BlockDominates(past, DefinitionBlock(reader));
             }))
             return;
+        if (endless) {
+            apart = true;
+            return;
+        }
         const std::string name = m_currentFunction->GetVarName(value.regIndex, value.version);
         bool found = false;
         for (const auto &arm : {branch.thenBranch, branch.elseBranch})
-            if (arm && RunsOn(arm))
+            if (arm)
                 found |= AssignInstead(arm->body, name);
         if (!found)
             return;
@@ -271,6 +254,7 @@ void ASTLifter::HoistOutlivingLocals(uint32_t header, uint32_t join, const IfSta
                 std::ranges::for_each(defs->second, consider);
         at = m_dominators->find(at->second.idom);
     }
+    return apart;
 }
 
 void ASTLifter::HoistPhiLocals(
@@ -375,7 +359,8 @@ void ASTLifter::HoistPhiLocals(
             // the arms store to a bare `local` declared ahead of the test
             const auto fillsDeclaration = [&] {
                 const auto held = ReachingVersion({merged.regIndex, std::numeric_limits<int32_t>::max()}, static_cast<int32_t>(headerBlockId));
-                return held && UnreadNilDeclaration(m_currentFunction->GetDefinition({LiftedOperandType::Register, {static_cast<uint8_t>(reg)}, *held}));
+                const auto *standing = held ? m_currentFunction->GetDefinition({LiftedOperandType::Register, {static_cast<uint8_t>(reg)}, *held}) : nullptr;
+                return UnreadNilDeclaration(standing) || UnreadInitializer(standing);
             };
             // without debug locals the slot's earlier values say whether a binding still holds it
             if (untracked)
@@ -802,11 +787,20 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
         return entered.second;
     };
 
+    const auto flowsForward = [&](uint32_t from, auto &&add) {
+        for (const uint32_t succ : blocks[from].successors)
+            if (succ > from)
+                add(succ);
+    };
     const auto witnessFails = [&](uint32_t m, uint32_t x) {
         if (m == x || x == loopExit)
             return false;
-        const auto witness = m_cfPostDominatesWitness.find(x);
-        return witness != m_cfPostDominatesWitness.end() && witness->second.context == context && !witness->second.path.contains(m);
+        if (const auto witness = m_cfPostDominatesWitness.find(x);
+            witness != m_cfPostDominatesWitness.end() && witness->second.context == context && !witness->second.path.contains(m))
+            return true;
+        const auto joined = m_cfJoinWitness.find(x);
+        return m < blocks.size() && joined != m_cfJoinWitness.end() && joined->second.context == context && !joined->second.path.contains(m) &&
+               m_forwardReach.try_emplace(m, m).first->second.Contains(joined->second.end, flowsForward);
     };
     // true iff every forward path from x hits M before an exit (back-edges skipped to stay acyclic). The
     // merge must post-dominate both branches; a non-post-dominator causes exponential shared-tail re-lift.
@@ -852,11 +846,7 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
         const auto mergeReaches = [&](uint32_t target) {
             if (!mergeReach)
                 mergeReach = &m_forwardReach.try_emplace(m, m).first->second;
-            return mergeReach->Contains(target, [&](uint32_t id, auto &&add) {
-                for (const uint32_t succ : blocks[id].successors)
-                    if (succ > id)
-                        add(succ);
-            });
+            return mergeReach->Contains(target, flowsForward);
         };
         // the walk below folded bottom-up, shared by every x asked against this m once walks against it have covered the
         // graph's size; walks that fail early stay cheaper, and a failing x still walks for its witness. Repeated
@@ -960,8 +950,30 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             ++fold.walked;
             const auto &block = blocks[cur];
             // flow that reaches M's own continuation without passing M joins past it, whatever exit it takes later
-            if (cur != x && m < blocks.size() && block.bType != BlockType::Return && mergeReaches(cur))
+            if (cur != x && m < blocks.size() && block.bType != BlockType::Return && mergeReaches(cur)) {
+                // the walk could go on from here to the region's end, and any m off that way leading there fails as well
+                auto &witness = m_cfJoinWitness[x];
+                witness.context = context;
+                witness.path.clear();
+                for (uint32_t id = cur; id != InvalidBlockId; id = m_cfFloodParents[id])
+                    witness.path.insert(id);
+                witness.end = cur;
+                for (uint32_t at = cur; at != InvalidBlockId;) {
+                    const auto &from = blocks[at];
+                    uint32_t furthest = InvalidBlockId;
+                    for (const uint32_t succ : from.successors)
+                        if (succ > at && succ < blocks.size() && blocks[succ].bType != BlockType::Return && !startsNextPass(from, succ) &&
+                            !continuesLoop(from, succ) && succ != loopExit && !jumpsToSharedReturn(from, succ) &&
+                            (furthest == InvalidBlockId || succ > furthest))
+                            furthest = succ;
+                    if (furthest != InvalidBlockId) {
+                        witness.path.insert(furthest);
+                        witness.end = furthest;
+                    }
+                    at = furthest;
+                }
                 return finish(false);
+            }
             for (const uint32_t succ : block.successors) {
                 // block ids follow instruction order, so a backward edge continues a loop (bridges and latches alike)
                 if (startsNextPass(block, succ)) {
@@ -2500,8 +2512,9 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                     }
                 }
                 if (!RendersInline(inst)) {
-                    // the test's operand computed ahead of the term renders ahead of it too: `(b % 4 == 0) == (b ~= 255 and c)`
-                    if (id == entryId && (leadsTest(inst, test, phiOut) || leadsValue(inst, block, testId))) {
+                    // the test's operand computed ahead of the term renders ahead of it too: `(b % 4 == 0) == (b ~= 255 and c)`;
+                    // a function kept in a local needs its declaration
+                    if (id == entryId && !makesClosure(written(inst)) && (leadsTest(inst, test, phiOut) || leadsValue(inst, block, testId))) {
                         term.leading.push_back(inst);
                         continue;
                     }

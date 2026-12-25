@@ -59,15 +59,22 @@ TEST_CASE("Behaviour corpus: every program runs as it did", "[Decompiler][Behavi
         int optimization, debug;
         // print the calls the compiler inlined as they are in the bytecode
         bool inlined = false;
+        bool optimized = false;
     };
-    constexpr std::array<Level, 9> kLevels{{{0, 0}, {1, 0}, {1, 1}, {1, 2}, {2, 0}, {2, 1}, {2, 2}, {2, 1, true}, {2, 2, true}}};
+    constexpr std::array<Level, 11> kLevels{
+        {{0, 0}, {1, 0}, {1, 1}, {1, 2}, {2, 0}, {2, 1}, {2, 2}, {2, 1, true}, {2, 2, true}, {0, 0, false, true}, {2, 2, false, true}}
+    };
     // one decompiler for all of them: a program must not see what an earlier one left
     Decompiler decompiler;
     for (const auto &[name, source] : programs)
-        for (const auto &[optimization, debug, inlined] : kLevels) {
-            INFO(file.filename().string() << ": " << name << " at O" << optimization << " g" << debug << (inlined ? " inlined" : "") << "\n" << source);
+        for (const auto &[optimization, debug, inlined, optimized] : kLevels) {
+            INFO(
+                file.filename().string() << ": " << name << " at O" << optimization << " g" << debug << (inlined ? " inlined" : "")
+                                         << (optimized ? " optimized" : "") << "\n" << source
+            );
             const Luau::CompileOptions options{optimization, debug};
-            const auto flags = DecompilerFlags::AutoNameVariables | DecompilerFlags::RerollLoops;
+            const auto common = DecompilerFlags::AutoNameVariables | DecompilerFlags::RerollLoops;
+            const auto flags = optimized ? common | DecompilerFlags::OptimizeIR : common;
             const auto result = decompiler.DecompileTestCode(source, inlined ? flags : flags | DecompilerFlags::RecoverInline, options);
             REQUIRE(result.resultCode == DecompileResult::Success);
             INFO("decompiled:\n" << result.decompilationOutput);
@@ -3057,7 +3064,7 @@ TEST_CASE("A parameter kept in one field is named after it", "[Decompiler][Namin
         std::pair{"local M = {}\nfunction M.new(store, now)\nlocal o = make()\no.store = store\no.clock = now or 5\nreturn o\nend\nreturn M\n", "module.new(store, clock)"},
         std::pair{"return function(id, size)\nreturn { id = id, Size = size, 5 }\nend\n", "function(id, size)"},
         // what a call makes is named by what follows the verb, `newest` is no verb
-        std::pair{"return function(f)\nlocal a, b, c = make_door(1), newCart(2), newest(3)\nlocal d = a.x + b.x + c.x\nf(a, b, c, d)\nf(c, b, a, d)\nend\n", "const door, cart, v3 ="},
+        std::pair{"return function(f)\nlocal a, b, c = make_door(1), newCart(2), newest(3)\nlocal d = a.x + b.x + c.x\nf(a, b, c, d)\nf(c, b, a, d)\nend\n", "const door, cart, v1 ="},
         std::pair{"return function(a, b)\nb.ROOT_DIR = a\nb.HTTPPort = b\nend\n", "function(rootDir, httpPort)"},
         // two fields, a metamethod's or an indexed store tell nothing
         std::pair{"return function(a, b, c)\nx.first = a\nx.second = a\nx.__index = b\nx[b] = c\nend\n", "function(arg0, arg1, arg2)"},
@@ -3106,4 +3113,104 @@ TEST_CASE("Without lines, many helpers of one shape are told apart quickly", "[D
         source, DecompilerFlags::AutoNameVariables | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops, Luau::CompileOptions{1, 0}
     );
     REQUIRE(result.resultCode == DecompileResult::Success);
+}
+
+// What the program prints, and what the decompiled one does at each level that can compile the program.
+static void RunsAlike(const std::string &source) {
+    fuzz::EnableLuauFlags();
+    const auto prelude = Luau::compile("");
+    const int optimization = GENERATE(0, 1, 2);
+    const int debug = GENERATE(0, 2);
+    Luau::CompileOptions options;
+    options.optimizationLevel = optimization;
+    options.debugLevel = debug;
+    const auto original = Luau::compile(source, options);
+    if (original.front() == 0)
+        return;
+    Decompiler decompiler;
+    const auto result = decompiler.DecompileTestCode(source, DecompilerFlags::AutoNameVariables | DecompilerFlags::OmitFissionComments, {optimization, debug});
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    options.optimizationLevel = 1;
+    const auto compiled = Luau::compile(result.decompilationOutput, options);
+    INFO(optimization << debug << (compiled.front() ? std::string{} : compiled));
+    REQUIRE(compiled.front() != 0);
+    CHECK(fuzz::RunLuauTrace(compiled, prelude).trace == fuzz::RunLuauTrace(original, prelude).trace);
+}
+
+TEST_CASE("A long sum passed to a call fits the registers beside many locals", "[Decompiler][Behaviour]") {
+    std::string source = "local function same(value) return value end\nlocal function run(input)\n", steps, fields;
+    for (int at = 0; at < 130; ++at) {
+        source += std::format("    local k{0} = input + {0}\n", at);
+        steps += std::format("    total = total + k{}\n", at);
+    }
+    source += "    local total = 0\n" + steps + "    print(same(total))\n    if total > 5 then print(\"above\", total) end\nend\nfor turn = 1, 2 do run(turn) end\n";
+    RunsAlike(source);
+}
+
+TEST_CASE("Tests nested past the locals Luau allows take over the variables of those done with", "[Decompiler][Behaviour]") {
+    std::string any, all;
+    for (int at = 1; at <= 210; ++at) {
+        any += std::format("{}(probe(list[{}]) == 1)", at > 1 ? " or " : "", at);
+        all += std::format("{}(probe(list[{}]) ~= 1)", at > 1 ? " and " : "", at);
+    }
+    RunsAlike(std::format(R"LUA(
+local seen = 0
+local function probe(value)
+    seen = seen + 1
+    return value
+end
+local function look(list)
+    if {} then print("some") end
+    if {} then print("none") end
+    print(seen)
+end
+for turn = 0, 3 do
+    local list = {{}}
+    for at = 1, 210 do list[at] = at == turn * 70 and 1 or 0 end
+    look(list)
+end
+)LUA", any, all));
+}
+
+TEST_CASE("A variable another takes over is not read again", "[Decompiler][Scopes]") {
+    using Expr = std::shared_ptr<Expression>;
+    const auto name = [](const std::string &text) -> Expr { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(text)); };
+    const auto print = [&](const std::string &local) {
+        return Fission::MakeShared<ExpressionStatementNode>(
+            Fission::MakeShared<CallExpressionNode>(name("print"), std::vector<Expr>{name(local)}, std::vector<Expr>{}, false, false)
+        );
+    };
+    // every third local is read again inside all the others, the last one is only declared
+    std::vector<std::shared_ptr<Statement>> statements;
+    auto *body = &statements;
+    std::string expected;
+    constexpr int kDepth = 260;
+    for (int at = 0; at < kDepth; ++at) {
+        const auto local = std::format("v{}", at);
+        body->push_back(Fission::MakeShared<VariableDeclarationNode>(name(local), Fission::MakeShared<NumberLiteralNode>(at)));
+        static_cast<VariableDeclarationNode *>(body->back().get())->bConst = true;
+        body->push_back(print(local));
+        expected += std::format("{}\n", at);
+        auto inner = Fission::MakeShared<IfStatementNode>();
+        inner->condition = name(local);
+        inner->thenBranch = Fission::MakeShared<BlockStatementNode>();
+        body->push_back(inner);
+        body = &inner->thenBranch->body;
+    }
+    body->push_back(Fission::MakeShared<VariableDeclarationNode>(name("last"), nullptr));
+    body->push_back(print("last"));
+    expected += "nil\n";
+    for (int at = 0; at < kDepth; at += 3) {
+        body->push_back(print(std::format("v{}", at)));
+        expected += std::format("{}\n", at);
+    }
+    const Fission::ScopeMap names{statements};
+    LocalLimiter{names}.Run(statements);
+    RootNode root{statements};
+    const auto output = SourceGenerator{}.GenerateSource(&root);
+    INFO(output);
+    const auto compiled = Luau::compile(output);
+    INFO((compiled.front() ? std::string{} : compiled));
+    REQUIRE(compiled.front() != 0);
+    CHECK(fuzz::RunLuauTrace(compiled, Luau::compile("")).trace == expected);
 }

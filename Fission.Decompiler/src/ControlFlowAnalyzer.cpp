@@ -1577,6 +1577,7 @@ bool ControlFlowAnalyzer::NormalizeLayout(AnalyzedFunction &func, bool force) {
         table = std::move(permuted);
     };
     permute(lifted->inlineOrigin);
+    permute(lifted->inlineLine);
     permute(lifted->recoveredCallAt);
     for (auto &close : lifted->upvalueCloses)
         if (close.first >= 0 && close.first < size)
@@ -1587,6 +1588,9 @@ bool ControlFlowAnalyzer::NormalizeLayout(AnalyzedFunction &func, bool force) {
     auto *deserialized = lifted->lpDeserialized;
     ReencodeLines(*deserialized, origin, size);
     deserialized->locvars.clear();
+    // a range of code is no range any more, for the typed locals either
+    if (!deserialized->typeinfo.empty())
+        deserialized->codeMovedTo.assign(static_cast<size_t>(size) + 1, INT32_MAX);
 
     instructions = std::move(rebuilt);
     if (!edit.Holds())
@@ -2599,10 +2603,12 @@ void ControlFlowAnalyzer::DetermineBasicBlocksInternalAdvanced(AnalyzedFunction 
         auto *deserialized = lifted->lpDeserialized;
         auto instructions = lifted->instructions;
         auto inlineOrigin = lifted->inlineOrigin;
+        auto inlineLine = lifted->inlineLine;
         auto recoveredCallAt = lifted->recoveredCallAt;
         auto upvalueCloses = lifted->upvalueCloses;
         auto lineinfo = deserialized->lineinfo;
         auto locvars = deserialized->locvars;
+        auto codeMovedTo = deserialized->codeMovedTo;
         const auto abslineinfoOffset = deserialized->abslineinfoOffset;
         const auto linegaplog2 = deserialized->linegaplog2;
         const bool flattened = m_flattened;
@@ -2637,10 +2643,12 @@ void ControlFlowAnalyzer::DetermineBasicBlocksInternalAdvanced(AnalyzedFunction 
             Explain(func.basicBlocks.front(), "optimize: threading left part of the dispatcher live; undone");
             lifted->instructions = std::move(instructions);
             lifted->inlineOrigin = std::move(inlineOrigin);
+            lifted->inlineLine = std::move(inlineLine);
             lifted->recoveredCallAt = std::move(recoveredCallAt);
             lifted->upvalueCloses = std::move(upvalueCloses);
             deserialized->lineinfo = std::move(lineinfo);
             deserialized->locvars = std::move(locvars);
+            deserialized->codeMovedTo = std::move(codeMovedTo);
             deserialized->abslineinfoOffset = abslineinfoOffset;
             deserialized->linegaplog2 = linegaplog2;
             func.basicBlocks = this->PartitionBlocks(lifted);
@@ -2863,6 +2871,21 @@ bool ControlFlowAnalyzer::FoldConditionValues(AnalyzedFunction &func) {
                inst->operands[1].type == LiftedOperandType::ImmediateBool;
     };
 
+    // `local x [= constant]` ahead of the test, never read: its arms are statements storing to it, as one value would be its initializer
+    const auto declaredAhead = [](const BasicBlock &header, const uint8_t reg) {
+        for (const auto *inst = header.lpTail; inst >= header.lpHead; --inst) {
+            const bool names = std::ranges::any_of(inst->operands, [&](const LiftedOperand &operand) {
+                return operand.type == LiftedOperandType::Register && operand.value.reg == reg;
+            });
+            if (names)
+                return inst->operation == LiftedOperation::LOAD && inst->operands.size() > 1 && inst->operands[1].type != LiftedOperandType::Register;
+            if (inst->operation == LiftedOperation::CALL || inst->operation == LiftedOperation::CALLFB || inst->operation == LiftedOperation::CONCAT ||
+                inst->operation == LiftedOperation::SETLIST || inst->operation == LiftedOperation::GETVARARGS)
+                return false;
+        }
+        return false;
+    };
+
     bool changed = false;
     for (auto &header : blocks) {
         auto *branch = header.lpTail;
@@ -2918,7 +2941,7 @@ bool ControlFlowAnalyzer::FoldConditionValues(AnalyzedFunction &func) {
             if (join.lpHead != taken.lpTail + 1 ||
                 std::ranges::count_if(join.predecessors, [&](uint32_t pred) { return pred < blocks.size() && blocks[pred].lpHead < join.lpHead; }) != 2)
                 continue;
-        } else if (!ConstantSelect(func, header, falseLoad, falseJump, trueLoad)) {
+        } else if (!ConstantSelect(func, header, falseLoad, falseJump, trueLoad) || declaredAhead(header, falseLoad->operands[0].value.reg)) {
             continue;
         }
 
@@ -2940,6 +2963,11 @@ bool ControlFlowAnalyzer::FoldConditionValues(AnalyzedFunction &func) {
         changed = true;
     }
     return changed;
+}
+
+// whether a test settled as `decision` goes to `succ`; both its ways can lead to one block
+static bool EdgeTaken(const std::vector<BasicBlock> &blocks, const BasicBlock &block, uint32_t succ, const LiftedInstruction *takenHead, bool decision) {
+    return (blocks[succ].lpHead == takenHead) == decision || std::ranges::all_of(block.successors, [&](const uint32_t other) { return other == succ; });
 }
 
 // The VM nils every frame slot above the parameters on entry, so a register can be known before any write.
@@ -3128,6 +3156,9 @@ static std::optional<FoldValue> FoldKnownArithmetic(LiftedOperation operation, c
             return MakeNumber(1.0);
         if (!rhsInf && rhs.number == 0.0)
             return MakeNumber(1.0);
+        const bool root = operation == LiftedOperation::POWK && !rhsInf && rhs.number == 0.5;
+        if (root && lhsInf && IsNegative(lhs))
+            return MakeNaN();
         if (lhsInf || rhsInf) {
             if (!lhsInf && lhs.number == -1.0)
                 return MakeNumber(1.0);
@@ -3142,14 +3173,12 @@ static std::optional<FoldValue> FoldKnownArithmetic(LiftedOperation operation, c
             }
             if (lhsInf && !rhsInf) {
                 const bool reciprocal = rhs.number < 0;
-                if (reciprocal)
-                    return MakeNumber(0.0);
-                const bool odd = std::floor(rhs.number) == rhs.number && std::fmod(rhs.number, 2.0) != 0.0;
-                return MakeInfinity(odd && IsNegative(lhs));
+                const bool negative = std::floor(rhs.number) == rhs.number && std::fmod(rhs.number, 2.0) != 0.0 && IsNegative(lhs);
+                return reciprocal ? MakeNumber(negative ? -0.0 : 0.0) : MakeInfinity(negative);
             }
-            return MakeNaN();
+            return IsNegative(rhs) ? MakeNumber(0.0) : MakeInfinity(false);
         }
-        return MakeNumber(std::pow(lhs.number, rhs.number));
+        return MakeNumber(operation == LiftedOperation::POWK ? Fission::PowerByConstant(lhs.number, rhs.number) : std::pow(lhs.number, rhs.number));
     }
     default:
         return std::nullopt;
@@ -5169,7 +5198,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             for (const uint32_t succ : block.successors) {
                 if (succ >= blocks.size() || (!summarized.empty() && suppressed(id, succ)))
                     continue;
-                if (decision && (blocks[succ].lpHead == takenHead) != *decision)
+                if (decision && !EdgeTaken(blocks, block, succ, takenHead, *decision))
                     continue;
                 State withFact;
                 if (fact && blocks[succ].lpHead == fact->head) {
@@ -5317,7 +5346,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
         const auto edgeFor = [&](const BasicBlock &block, bool decision) {
             const auto *takenHead = block.lpTail + GetJumpOffset(block.lpTail);
             const auto it = std::ranges::find_if(block.successors, [&](uint32_t succ) {
-                return succ < blocks.size() && (blocks[succ].lpHead == takenHead) == decision;
+                return succ < blocks.size() && EdgeTaken(blocks, block, succ, takenHead, decision);
             });
             return it == block.successors.end() ? UINT32_MAX : *it;
         };
@@ -5524,7 +5553,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                         break;
                     const auto *takenHead = tail + GetJumpOffset(tail);
                     const auto it = std::ranges::find_if(block.successors, [&](uint32_t succ) {
-                        return succ < blocks.size() && (blocks[succ].lpHead == takenHead) == *decision;
+                        return succ < blocks.size() && EdgeTaken(blocks, block, succ, takenHead, *decision);
                     });
                     if (it == block.successors.end())
                         break;
@@ -5692,7 +5721,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                         return testsAmong(block, stateRegisters) ? std::nullopt : landed(head);
                     const auto *takenHead = tail + GetJumpOffset(tail);
                     const auto it = std::ranges::find_if(block.successors, [&](uint32_t succ) {
-                        return succ < blocks.size() && (blocks[succ].lpHead == takenHead) == *decision;
+                        return succ < blocks.size() && EdgeTaken(blocks, block, succ, takenHead, *decision);
                     });
                     if (it == block.successors.end())
                         return std::nullopt;
@@ -5963,7 +5992,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             continue;
         if (!effective.empty())
             std::erase_if(effective[id], [&](const uint32_t succ) {
-                return succ < blocks.size() && (blocks[succ].lpHead == block.lpTail + GetJumpOffset(block.lpTail)) != *decision;
+                return succ < blocks.size() && !EdgeTaken(blocks, block, succ, block.lpTail + GetJumpOffset(block.lpTail), *decision);
             });
         stateFolded |= stateTest;
         auto *branch = block.lpTail;

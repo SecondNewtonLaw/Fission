@@ -627,8 +627,8 @@ class ProvenEdit {
             return;
         const auto &lifted = *m_func.lpLiftedFunction;
         const auto &debug = *lifted.lpDeserialized;
-        m_before = State{lifted.instructions, lifted.inlineOrigin, lifted.inlineLine,       lifted.recoveredCallAt, lifted.upvalueCloses,
-                         debug.lineinfo,      debug.locvars,       debug.abslineinfoOffset, debug.linegaplog2};
+        m_before = State{lifted.instructions, lifted.inlineOrigin, lifted.inlineLine, lifted.recoveredCallAt,  lifted.upvalueCloses,
+                         debug.lineinfo,      debug.locvars,       debug.codeMovedTo, debug.abslineinfoOffset, debug.linegaplog2};
         const auto *base = lifted.instructions.data();
         for (const auto &block : m_func.basicBlocks)
             m_spans.emplace_back(block.lpHead ? block.lpHead - base : -1, block.lpTail ? block.lpTail - base : -1);
@@ -661,6 +661,7 @@ class ProvenEdit {
         std::vector<std::pair<int32_t, uint8_t>> upvalueCloses;
         decltype(DeserializedFunction::lineinfo) lineinfo;
         decltype(DeserializedFunction::locvars) locvars;
+        decltype(DeserializedFunction::codeMovedTo) codeMovedTo;
         decltype(DeserializedFunction::abslineinfoOffset) abslineinfoOffset;
         decltype(DeserializedFunction::linegaplog2) linegaplog2;
     };
@@ -679,6 +680,7 @@ class ProvenEdit {
         lifted.upvalueCloses = std::move(m_before->upvalueCloses);
         debug.lineinfo = std::move(m_before->lineinfo);
         debug.locvars = std::move(m_before->locvars);
+        debug.codeMovedTo = std::move(m_before->codeMovedTo);
         debug.abslineinfoOffset = m_before->abslineinfoOffset;
         debug.linegaplog2 = m_before->linegaplog2;
         m_before.reset();

@@ -146,6 +146,8 @@ class Decompiler {
         bool settleTests = false;
         // leave loops that dispatch on a state as they are
         bool keepDispatchers = false;
+        // give each place that creates a function its own copy, and put no call back into one places still share
+        bool recoverApart = false;
         // set by the run: its source does not say what its tree does
         bool faulty = false;
     };

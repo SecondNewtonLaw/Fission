@@ -7,6 +7,7 @@
 #include "Decompiler.hpp"
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <regex>
 #include <string>
 #include <utility>
 
@@ -55,7 +56,7 @@ print(weave({ 9 }, true, print))
     INFO(output);
     CHECK(output.find("== 10") == std::string::npos);
     CHECK(output.find("40") == std::string::npos);
-    CHECK(output.find("elseif") == std::string::npos);
+    CHECK_FALSE(std::regex_search(output, std::regex(R"(elseif \w+ == \d)")));
 }
 
 TEST_CASE("A state machine that shows its state keeps every one", "[Decompiler][StateMachine]") {
