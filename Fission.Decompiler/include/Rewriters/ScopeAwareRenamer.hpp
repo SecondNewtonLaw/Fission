@@ -171,6 +171,15 @@ class ScopeAwareRenamer {
         }
     }
 
+    // what a test asks about: `x`, `x ~= nil`, `type(x) == "table"`
+    static std::shared_ptr<Expression> TestedIn(const std::shared_ptr<Expression> &test) {
+        const auto comparison = NodeCast<BinaryExpressionNode>(test);
+        const auto asked = comparison ? comparison->left : test;
+        const auto call = comparison ? NodeCast<CallExpressionNode>(asked) : nullptr;
+        const std::string function = call && call->arguments.size() == 1 ? PathOf(call->callee) : std::string{};
+        return function == "type" || function == "typeof" ? call->arguments.front() : asked;
+    }
+
     // What a variable given `value` holds unless that is missing: `value or fallback`, `owner and owner.field`.
     static std::shared_ptr<Expression> Held(std::shared_ptr<Expression> value) {
         while (const auto binary = NodeCast<BinaryExpressionNode>(value)) {
@@ -182,10 +191,19 @@ class ScopeAwareRenamer {
                 value = binary->left;
                 continue;
             }
-            const std::string owner = PathOf(binary->left);
-            const bool guards = NodeCast<CallExpressionNode>(binary->right) || NodeCast<NameCallExpressionNode>(binary->right) ||
-                                (!owner.empty() && PathOf(Held(binary->right)).starts_with(owner + "."));
-            if (binary->op != "and" || !guards)
+            if (binary->op != "and")
+                break;
+            bool guards = NodeCast<CallExpressionNode>(binary->right) || NodeCast<NameCallExpressionNode>(binary->right);
+            const std::string held = guards ? std::string{} : PathOf(Held(binary->right));
+            // any test ahead of it may be the one for its owner: `owner and owner:IsA(kind) and owner.field`
+            for (auto tested = binary->left; tested && !guards && !held.empty();) {
+                const auto both = NodeCast<BinaryExpressionNode>(tested);
+                const bool chained = both && both->op == "and";
+                const std::string owner = PathOf(TestedIn(chained ? both->right : tested));
+                guards = !owner.empty() && held.starts_with(owner + ".");
+                tested = chained ? both->left : nullptr;
+            }
+            if (!guards)
                 break;
             value = binary->right;
         }

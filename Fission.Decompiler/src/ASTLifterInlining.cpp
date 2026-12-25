@@ -936,6 +936,33 @@ bool ASTLifter::WritesOuterCell(const SSARef &value, int32_t here) const {
 }
 
 // whether a close is on the way from the loop's head back to it; an arm that leaves the loop can be laid out inside it
+// whether an unread value written `here` is the first of a variable a loop writes on every pass and a closure shares
+bool ASTLifter::OpensOuterCell(const SSARef &value, int32_t here) {
+    return std::ranges::any_of(OlderValuesOf(value.regIndex).versions, [&](const int32_t version) {
+        const SSARef write{value.regIndex, version};
+        const auto *definition = version != value.version && m_referenceCapturedValues.contains(write)
+                                     ? m_currentFunction->GetDefinition({LiftedOperandType::Register, {write.regIndex}, version})
+                                     : nullptr;
+        const int32_t there = definition && definition->operation != LiftedOperation::PHI ? BlockOf(definition) : -1;
+        if (there < 0 || !BlockDominates(here, there) || !WritesOuterCell(write, there))
+            return false;
+        std::vector<int32_t> pending{ReachingVersion(write, there).value_or(-1)};
+        boost::unordered_flat_set<int32_t> seen{version};
+        while (!pending.empty() && seen.size() < 32) {
+            const int32_t at = pending.back();
+            pending.pop_back();
+            if (at == value.version)
+                return true;
+            const auto *merge =
+                at >= 0 && seen.insert(at).second ? m_currentFunction->GetDefinition({LiftedOperandType::Register, {write.regIndex}, at}) : nullptr;
+            if (merge && merge->operation == LiftedOperation::PHI && !m_livePhis.contains(merge))
+                for (const auto &input : merge->operands | std::views::drop(1))
+                    pending.push_back(input.ssaVersion);
+        }
+        return false;
+    });
+}
+
 bool ASTLifter::ClosesInPass(int32_t closeIndex, uint32_t loop) const {
     const auto &stream = m_currentFunction->lpLiftedFunction->instructions;
     const auto &blocks = m_currentFunction->basicBlocks;
@@ -950,9 +977,15 @@ bool ASTLifter::ClosesInPass(int32_t closeIndex, uint32_t loop) const {
     }
     if (block < 0 || static_cast<size_t>(block) >= m_loopsOfBlock.size())
         return false;
-    // a block that only jumps back is the end of the pass, member or not
-    const auto &next = blocks[block].successors;
-    return std::ranges::contains(m_loopsOfBlock[block], loop) || (next.size() == 1 && next[0] == m_loops[loop].header);
+    if (std::ranges::contains(m_loopsOfBlock[block], loop))
+        return true;
+    // blocks that only lead back are the end of the pass, members or not
+    for (int hops = 0; hops < 8 && blocks[block].successors.size() == 1; ++hops) {
+        block = static_cast<int32_t>(blocks[block].successors[0]);
+        if (static_cast<uint32_t>(block) == m_loops[loop].header)
+            return true;
+    }
+    return false;
 }
 
 // whether every pass of the loop ends the cell in `reg`: a local of its body
@@ -1905,6 +1938,7 @@ void ASTLifter::KeepOrderedCompoundAssignments() {
             if (instructions[k].operation != LiftedOperation::NOP)
                 m_compoundInlined.insert(&instructions[k]);
     m_shouldInlineMemo.clear();
+    m_revisedDecisions = 0;
     m_valueReads.clear();
     m_inlineBinaryDepth.clear();
     m_olderLocals.clear();
@@ -1983,6 +2017,45 @@ bool ASTLifter::TentativeDecisionsHold(size_t from) {
         m_inlineBinaryDepth[made[i]] = were[i].second;
     }
     return holds;
+}
+
+// Whether `inst` is inlined still once everything decided since `from` on it being kept is decided anew on it being inlined. Leaves all
+// of them as they come out then, or as they were.
+bool ASTLifter::SettlesInlined(const LiftedInstruction *inst, size_t from) {
+    constexpr size_t kMostRevised = 4096;
+    const std::vector<const LiftedInstruction *> made(m_tentativeDecisions.begin() + static_cast<std::ptrdiff_t>(from), m_tentativeDecisions.end());
+    if ((m_revisedDecisions += made.size() + 1) > kMostRevised)
+        return false;
+    std::vector<std::pair<bool, uint8_t>> were;
+    for (const auto *decided : made) {
+        were.emplace_back(m_shouldInlineMemo[decided], m_inlineBinaryDepth[decided]);
+        m_shouldInlineMemo.erase(decided);
+    }
+    std::vector<const LiftedInstruction *> log;
+    auto *const outer = std::exchange(m_decisionLog, &log);
+    bool settles = false;
+    try {
+        for (const auto *decided : made)
+            ShouldInline(decided);
+        settles = ShouldInlineImpl(inst);
+    } catch (const InlineDependencyBatch &) {
+    }
+    m_decisionLog = outer;
+    m_tentativeDecisions.resize(from);
+    if (settles) {
+        m_tentativeDecisions.insert(m_tentativeDecisions.end(), log.begin(), log.end());
+        if (outer)
+            outer->insert(outer->end(), log.begin(), log.end());
+        return true;
+    }
+    for (const auto *decided : log)
+        m_shouldInlineMemo.erase(decided);
+    m_tentativeDecisions.insert(m_tentativeDecisions.end(), made.begin(), made.end());
+    for (size_t i = 0; i < made.size(); ++i) {
+        m_shouldInlineMemo[made[i]] = were[i].first;
+        m_inlineBinaryDepth[made[i]] = were[i].second;
+    }
+    return false;
 }
 
 // Resolve several decisions together. A helper that will inspect a range of instructions calls this
@@ -2068,7 +2141,9 @@ void ASTLifter::ResolveInlineWorklist(std::span<const LiftedInstruction *const> 
                 m_openDecisions.pop_back();
                 m_shouldInlineMemo[current] = r;
                 m_inlineBinaryDepth[current] = r ? binaryDepth : 0;
-                if (r && made.takenForKept && !TentativeDecisionsHold(made.tentativeFrom)) {
+                if (m_decisionLog)
+                    m_decisionLog->push_back(current);
+                if (r && made.takenForKept && !TentativeDecisionsHold(made.tentativeFrom) && !SettlesInlined(current, made.tentativeFrom)) {
                     m_shouldInlineMemo[current] = false;
                     m_inlineBinaryDepth[current] = 0;
                 }
@@ -2233,6 +2308,13 @@ const LiftedInstruction *ASTLifter::UnreadInitializer(const LiftedInstruction *r
                    reaching->operands[1].type != LiftedOperandType::Register && unread(*reaching)
                ? reaching
                : nullptr;
+}
+
+// whether a local declared there is still in scope in block `here`, as far as loops go
+bool ASTLifter::OutlivesItsLoops(const LiftedInstruction *declaration, int32_t here) {
+    const int32_t there = declaration ? DefinitionBlock(declaration) : -1;
+    return there < 0 || here < 0 ||
+           std::ranges::all_of(m_loopsOfBlock[there], [&](const uint32_t loop) { return std::ranges::contains(LoopsAround(here), loop); });
 }
 
 void ASTLifter::IndexRegisterWitnesses() {
@@ -2655,16 +2737,28 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
                 const int32_t defBlock = BlockOf(inst), useBlock = BlockOf(user);
                 if (defBlock < 0 || useBlock < 0)
                     continue;
-                // a copy of a local the loop never writes reads the same value on every iteration
-                const bool invariantCopy =
-                    inst->operation == LiftedOperation::MOVE && inst->operands.size() > 1 && inst->operands[1].type == LiftedOperandType::Register;
+                // a copy of a local the loop never writes reads the same value on every iteration, one of a call's result makes the call
+                const auto invariantCopy = [&](const uint32_t loop) {
+                    const LiftedInstruction *copy = inst;
+                    for (int hops = 0; hops < 32; ++hops) {
+                        if (copy->operation != LiftedOperation::MOVE || copy->operands.size() < 2 || copy->operands[1].type != LiftedOperandType::Register)
+                            return copy->operation == LiftedOperation::LOAD;
+                        if (m_loops[loop].writes.test(copy->operands[1].value.reg))
+                            return false;
+                        const auto *source = m_currentFunction->GetDefinition(copy->operands[1]);
+                        if (!source || source->operation == LiftedOperation::PHI || !ShouldInline(source))
+                            return true;
+                        copy = source;
+                    }
+                    return false;
+                };
                 // both loop lists are ascending, so one merge finds the use's loops the def is outside of
                 const auto &defLoops = m_loopsOfBlock[defBlock];
                 auto defIt = defLoops.begin();
                 const bool repeats = std::ranges::any_of(m_loopsOfBlock[useBlock], [&](uint32_t index) {
                     while (defIt != defLoops.end() && *defIt < index)
                         ++defIt;
-                    return (defIt == defLoops.end() || *defIt != index) && !(invariantCopy && !m_loops[index].writes.test(inst->operands[1].value.reg));
+                    return (defIt == defLoops.end() || *defIt != index) && !invariantCopy(index);
                 });
                 if (!repeats)
                     continue;
@@ -2727,7 +2821,8 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
                                              reader->operation == LiftedOperation::JUMPIFNOT;
                                   }));
         const bool beforeCell = operandOnly && first != m_firstReferenceCapture.end() && inst->instructionIndex < first->second && block >= 0 &&
-                                m_loopsOfBlock[static_cast<size_t>(block)].empty() && !m_referenceCaptureStarts.contains(defRef);
+                                m_loopsOfBlock[static_cast<size_t>(block)].empty() && !m_referenceCaptureStarts.contains(defRef) &&
+                                !PastCapture(defRef.regIndex, block);
         if (m_referenceCapturedValues.contains(defRef) && !beforeCell)
             return true;
         if (auto it = m_currentFunction->users.find(defRef); it != m_currentFunction->users.end()) {
@@ -3744,12 +3839,12 @@ const ASTLifter::ValueReads &ASTLifter::CollectReads(const LiftedInstruction *de
                         return users != m_currentFunction->users.end() && std::ranges::any_of(users->second, [&](const LiftedInstruction *user) {
                                    const int32_t userBlock = BlockOf(user);
                                    return user->operation == LiftedOperation::PHI || user->instructionIndex >= first->second || userBlock < 0 ||
-                                          !m_loopsOfBlock[static_cast<size_t>(userBlock)].empty();
+                                          !m_loopsOfBlock[static_cast<size_t>(userBlock)].empty() || PastCapture(first->first, userBlock);
                                });
                     });
                 };
                 if (first == m_firstReferenceCapture.end() || at >= first->second || block < 0 || !m_loopsOfBlock[static_cast<size_t>(block)].empty() ||
-                    usedPastCapture()) {
+                    PastCapture(first->first, block) || usedPastCapture()) {
                     reads.capturedLocal = true;
                     reads.sharedCell = reads.sharedCell || SharesCell({input.value.reg, input.ssaVersion});
                 }
@@ -3919,6 +4014,7 @@ void ASTLifter::ComputeLoopBodies() {
     m_loopSpansOf = nullptr;
     m_loopsOfBlock.assign(blocks.size(), {});
     m_loopsAround.clear();
+    m_writtenLoops.clear();
     // latches grouped by header in first-seen order, so one header's floods run back to back and share visited marks
     boost::unordered_flat_map<uint32_t, size_t> byHeader;
     std::vector<std::vector<uint32_t>> latchesByLoop;
@@ -4284,6 +4380,26 @@ bool ASTLifter::EvaluatesAfter(const LiftedInstruction &inst, const LiftedInstru
         return false;
     const auto callee = InlinedChainInto(inst, reader, kChainLimit);
     return callee && callee->regIndex == reader->operands[0].value.reg;
+}
+
+bool ASTLifter::PastCapture(uint8_t reg, int32_t block) {
+    const auto &blocks = m_currentFunction->basicBlocks;
+    auto &reached = m_pastCapture[reg];
+    if (reached.empty()) {
+        reached.assign(blocks.size(), 0);
+        std::vector<int32_t> pending;
+        for (const int32_t capture : m_referenceCaptures[reg])
+            pending.push_back(BlockOf(&m_currentFunction->lpLiftedFunction->instructions[static_cast<size_t>(capture)]));
+        while (!pending.empty()) {
+            const int32_t at = pending.back();
+            pending.pop_back();
+            if (at >= 0)
+                for (const uint32_t next : blocks[static_cast<size_t>(at)].successors)
+                    if (next < blocks.size() && !std::exchange(reached[next], uint8_t{1}))
+                        pending.push_back(static_cast<int32_t>(next));
+        }
+    }
+    return block >= 0 && static_cast<size_t>(block) < reached.size() && reached[static_cast<size_t>(block)];
 }
 
 bool ASTLifter::SharesCell(const SSARef &value) {

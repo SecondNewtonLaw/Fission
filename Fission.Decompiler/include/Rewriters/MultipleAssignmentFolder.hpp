@@ -384,11 +384,7 @@ class MultipleAssignmentFolder : public ASTRewriter {
         if (!m_folded.contains(whole[folded].get()))
             return FoldLists(body, true);
         // the scope keeps what it still declares, the list now inside it
-        size_t from = folded, to = folded + 1;
-        while (from > 0 && std::ranges::contains(body, whole[from - 1]))
-            --from;
-        while (to < whole.size() && std::ranges::contains(body, whole[to]))
-            ++to;
+        const size_t from = (std::min)(at, folded), to = whole.size() - (stmts.size() - at - 1);
         const auto first = whole.begin() + static_cast<std::ptrdiff_t>(from), last = whole.begin() + static_cast<std::ptrdiff_t>(to);
         if (std::any_of(first, last, Declares)) {
             auto scope = Fission::MakeShared<BlockStatementNode>();
@@ -428,6 +424,33 @@ class MultipleAssignmentFolder : public ASTRewriter {
         // the target prefixes and values, nearest the stores first
         size_t start = at;
         std::vector<std::string> declared;
+        // a local taken back may name another value later, which then declares it
+        std::vector<std::pair<size_t, std::shared_ptr<Statement>>> redeclared;
+        const auto free = [&](const std::string &name, const bool declares) {
+            if (m_tailScopeExpr && DeclarationHoister::ExpressionMentions(m_tailScopeExpr, name))
+                return false;
+            if (!mentions.From(at + count, name))
+                return true;
+            const auto later = std::find_if(stmts.begin() + static_cast<std::ptrdiff_t>(at + count), stmts.end(), [&](const auto &statement) {
+                return DeclarationHoister::Mentions(statement, name);
+            });
+            if (later == stmts.end() || DeclaresName(*later, name))
+                return true;
+            const auto write = NodeCast<AssignmentStatementNode>(*later);
+            const auto *written = write && write->extraLeft.empty() ? LocalName(write->left) : nullptr;
+            if (!written || *written != name || DeclarationHoister::ExpressionMentions(write->right, name))
+                return false;
+            if (declares)
+                redeclared.emplace_back(static_cast<size_t>(later - stmts.begin()), Fission::MakeShared<VariableDeclarationNode>(write->left, write->right));
+            return true;
+        };
+        // a variable from further out may be read where this block ends
+        const auto reusable = [&](const std::string &name) {
+            return free(name, false) && (std::ranges::contains(declared, name) ||
+                                         std::any_of(stmts.begin(), stmts.begin() + static_cast<std::ptrdiff_t>(start - 1), [&](const auto &statement) {
+                                             return DeclaresName(statement, name);
+                                         }));
+        };
         std::vector<std::shared_ptr<Expression>> values;
         while (start > 0) {
             const auto made = AsListValue(stmts[start - 1]);
@@ -438,6 +461,11 @@ class MultipleAssignmentFolder : public ASTRewriter {
             const auto &name = made->names.front();
             const auto slot =
                 std::ranges::find_if(slots, [&](const Slot &candidate) { return candidate.owned && !candidate.taken && IsName(candidate.value, name); });
+            if (!made->declared && !reusable(name)) {
+                if (slot != slots.end())
+                    slot->owned = false;
+                break;
+            }
             if (slot == slots.end()) {
                 if (!TakesPrefix(slots, *made))
                     break;
@@ -476,24 +504,8 @@ class MultipleAssignmentFolder : public ASTRewriter {
         };
         if (!partial && std::ranges::any_of(slots, missing))
             return at;
-        // a local taken back may name another value later, which then declares it
-        std::vector<std::pair<size_t, std::shared_ptr<Statement>>> redeclared;
-        for (const auto &name : declared) {
-            if (m_tailScopeExpr && DeclarationHoister::ExpressionMentions(m_tailScopeExpr, name))
-                return at;
-            if (!mentions.From(at + count, name))
-                continue;
-            const auto later = std::find_if(stmts.begin() + static_cast<std::ptrdiff_t>(at + count), stmts.end(), [&](const auto &statement) {
-                return DeclarationHoister::Mentions(statement, name);
-            });
-            if (later == stmts.end() || DeclaresName(*later, name))
-                continue;
-            const auto write = NodeCast<AssignmentStatementNode>(*later);
-            const auto *written = write && write->extraLeft.empty() ? LocalName(write->left) : nullptr;
-            if (!written || *written != name || DeclarationHoister::ExpressionMentions(write->right, name))
-                return at;
-            redeclared.emplace_back(static_cast<size_t>(later - stmts.begin()), Fission::MakeShared<VariableDeclarationNode>(write->left, write->right));
-        }
+        if (!std::ranges::all_of(declared, [&](const std::string &name) { return free(name, true); }))
+            return at;
         for (auto &[index, declaration] : redeclared) {
             declaration->originPc = stmts[index]->originPc;
             declaration->sourceLine = stmts[index]->sourceLine;

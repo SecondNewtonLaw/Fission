@@ -281,6 +281,9 @@ struct ASTLifterFunctionState {
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_referenceCapturedValues;
     // per register, the first by-reference capture: no closure can write the cell before it
     boost::unordered_flat_map<uint8_t, int32_t> m_firstReferenceCapture;
+    // by register, where closures take it by reference, and the blocks past that
+    std::map<uint8_t, std::vector<int32_t>> m_referenceCaptures;
+    std::map<uint8_t, std::vector<uint8_t>> m_pastCapture;
     // The versions that define a by-reference captured cell (the capture and the phi inputs feeding it).
     boost::unordered_flat_set<SSARef, std::hash<SSARef>> m_referenceCaptureStarts;
     // SSA values a closure captures by copy; Luau copies only a local never written after its declaration.
@@ -495,7 +498,11 @@ struct ASTLifterFunctionState {
     // parked node instead of emitting an unbound name.
     std::unordered_map<SSARef, std::shared_ptr<FunctionDeclarationNode>> m_renderedInlineClosures;
     // A constructor block walked again reuses its first literal instead of re-reading consumed element defs.
-    std::unordered_map<const LiftedInstruction *, std::shared_ptr<TableLiteralNode>> m_renderedTables;
+    struct RenderedTable {
+        std::shared_ptr<TableLiteralNode> literal;
+        std::vector<int32_t> stores;
+    };
+    std::unordered_map<const LiftedInstruction *, RenderedTable> m_renderedTables;
     struct SharedClosure {
         size_t count = 0;
         bool sameCaptures = true;
@@ -714,6 +721,8 @@ struct ASTLifterFunctionState {
     };
     std::vector<OpenDecision> m_openDecisions;
     std::vector<const LiftedInstruction *> m_tentativeDecisions;
+    std::vector<const LiftedInstruction *> *m_decisionLog = nullptr;
+    size_t m_revisedDecisions = 0;
     // nesting of ShouldInline's worklists; past a small depth a nested query reports its dependency
     // instead of recursing, so a long SSA chain cannot exhaust the native stack
     uint32_t m_inlineResolveDepth = 0;
@@ -760,6 +769,7 @@ struct ASTLifterFunctionState {
     std::vector<std::vector<uint32_t>> m_loopsOfBlock;
     // the same with the arms that leave a loop, which are written inside it; filled by LoopsAround
     std::vector<std::vector<uint32_t>> m_loopsAround;
+    boost::unordered_flat_map<int32_t, std::vector<uint32_t>> m_writtenLoops; // by block, the outer ones first
     // Whether any block is a loop latch: the top-level if-wrapper retry (endless-loop bodies)
     // only fires around loop structures, so loop-free functions skip it outright.
     bool m_hasLoopLatch = false;
@@ -1041,6 +1051,7 @@ class ASTLifter : private ASTLifterFunctionState {
     void ResolveInlineWorklist(std::span<const LiftedInstruction *const> pending);
     void TakeForKept(const LiftedInstruction *inst);
     bool TentativeDecisionsHold(size_t from);
+    bool SettlesInlined(const LiftedInstruction *inst, size_t from);
     // Mark the def chain of a value lifted inline so block lifting does not emit it again.
     void ConsumeInlinedDefs(const LiftedOperand &operand);
     void ConsumeInlinedInputs(const LiftedInstruction &def);
@@ -1124,11 +1135,20 @@ class ASTLifter : private ASTLifterFunctionState {
     bool ReadPastItsLoop(const SSARef &value, int32_t here);
     bool WritesOuterCell(const SSARef &value, int32_t here) const;
     void JoinCell(const SSARef &value, const SSARef &other);
+    // whether the variable `opening` opens is also written where the scope of `here` is over
+    bool CellOutlivesScope(const SSARef &opening, int32_t here);
+    // whether control gets to the block from where a closure takes the register by reference
+    bool PastCapture(uint8_t reg, int32_t block);
     void RenameCell(const SSARef &opening, const std::string &from, const std::string &to);
     bool OlderLocalEncloses(const SSARef &current, int32_t here);
     void EnsureDominatorIntervals();
     bool BlockDominates(int32_t dominator, int32_t block);
     const std::vector<uint32_t> &LoopsAround(int32_t block);
+    // Tells each statement writing a variable that closures share how many loops around it that variable outlives.
+    const std::vector<uint32_t> &WrittenLoopsAround(int32_t block);
+    bool EndsWithPass(int32_t reg, uint32_t loop);
+    bool EndsWithArm(const SSARef &value, int32_t block, uint32_t loop);
+    void MarkSharedWrites(const std::vector<std::shared_ptr<Statement>> &statements);
     int32_t DefinitionBlock(const LiftedInstruction *definition);
     const LiftedInstruction *ReachingDefinition(const SSARef &current, int32_t here);
     std::optional<int32_t> ReachingVersion(const SSARef &current, int32_t here);
@@ -1139,6 +1159,7 @@ class ASTLifter : private ASTLifterFunctionState {
     bool UnreadNilDeclaration(const LiftedInstruction *def) const;
     // the constant nothing reads that `reaching` is, or that the merges nothing reads carry down to it: a local holds its register still
     const LiftedInstruction *UnreadInitializer(const LiftedInstruction *reaching);
+    bool OutlivesItsLoops(const LiftedInstruction *declaration, int32_t here);
     void IndexRegisterWitnesses();
     // whether `object.key` names a builtin of a library alias that no FASTCALL in scope invokes, so the source indexed it with brackets
     bool UnresolvedBuiltinMember(const LiftedInstruction *object, const std::string &key) const;
@@ -1196,6 +1217,11 @@ class ASTLifter : private ASTLifterFunctionState {
     bool ComputedAbove(const LiftedInstruction &reader, int32_t reg);
     bool ClosedBetween(uint8_t reg, const LiftedInstruction *from, const LiftedInstruction *to);
     int32_t EvaluatedBy(const LiftedInstruction &reader) const;
+    void KeepNamesApart(AnalyzedFunction &function);
+    bool UnreadValue(const SSARef &value) const;
+    bool OpensOuterCell(const SSARef &value, int32_t here);
+    bool OperandFromTop(const SSARef &value) const;
+    bool TakenFromTop(const LiftedInstruction *value, const SSARef &written) const;
     bool StartsCellAnew(const LiftedInstruction &inst, const SSARef &value);
     bool DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target);
     // a CLOSEUPVALS that only precedes a return out of a loop ends no cell for the paths that continue
@@ -1299,6 +1325,28 @@ class ASTLifter : private ASTLifterFunctionState {
     // Collapse a matching LOADB diamond into a boolean expression.
     // Without `build` only the diamond's shape is checked and nothing is lifted.
     std::optional<BoolMaterialization> DetectBooleanMaterialization(uint32_t headerId, bool build = true);
+
+    // The tests and values between a header and the join of one variable, written by one `and`/`or` expression.
+    struct ValueChain {
+        struct Term {
+            const LiftedOperand *value = nullptr;    // a leaf holding a value
+            const LiftedInstruction *test = nullptr; // a leaf comparing
+            bool written = false;                    // the value is computed here, not read from another variable
+            bool isAnd = false, inverted = false;
+            std::vector<size_t> last; // of an inner term, the last one first
+        };
+        uint32_t header = 0, join = 0;
+        std::vector<Term> terms;
+        size_t root = 0;
+        std::vector<uint32_t> blocks;                        // past the header
+        std::vector<const LiftedInstruction *> headerValues; // the header's own writes of the variable
+        const LiftedInstruction *write = nullptr;            // any write of the variable
+    };
+    // Only for a chain with a block several of its tests come to: nested `if`s would copy it.
+    std::optional<ValueChain> DetectValueChain(uint32_t headerId);
+    std::shared_ptr<Expression> LiftValueChain(const ValueChain &chain);
+    // The statement giving the variable the chain's value, bound as one of its writes is.
+    std::vector<std::shared_ptr<Statement>> BindValueChain(const ValueChain &chain);
 
     // Short-circuit OR chain whose headers share one body.
     struct OrChainInfo {

@@ -116,9 +116,10 @@ class ShortCircuitFolder : public Fission::TailValueRewriter {
         } else {
             // the variable is no longer the temporary its flags describe
             auto *target = NodeAs<IdentifierExpressionNode>(store.target);
-            const bool copied = target->identifier->bCopiedMerge;
-            target->identifier = Fission::MakeShared<Identifier>(target->identifier->name);
-            target->identifier->bCopiedMerge = copied;
+            const auto written = target->identifier;
+            target->identifier = Fission::MakeShared<Identifier>(written->name);
+            target->identifier->bCopiedMerge = written->bCopiedMerge;
+            target->identifier->outlivedLoops = written->outlivedLoops;
             if (store.declares)
                 stmts[i] = StandingFor(stmts[i], Fission::MakeShared<VariableDeclarationNode>(store.target, value));
             else

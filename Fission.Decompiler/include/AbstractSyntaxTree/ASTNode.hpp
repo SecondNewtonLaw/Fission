@@ -225,6 +225,8 @@ class Identifier : public Declaration {
     bool bTemporary = false;
     // where a declaration by the lifter names a local: its register
     int16_t reg = -1;
+    // where a write names a variable that closures share: how many of the loops around it the variable outlives
+    int16_t outlivedLoops = -1;
     explicit Identifier(std::string name) : name(std::move(name)) { this->nodeKind = ASTNodeKind::Identifier; }
     void Accept(Visitor *visitor) override { visitor->Visit(this); }
 };

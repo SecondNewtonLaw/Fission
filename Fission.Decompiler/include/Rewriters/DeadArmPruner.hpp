@@ -1690,8 +1690,14 @@ class DeadArmPruner : Fission::LiteralValues {
             const auto *table = NameOf(base);
             const auto *binding = table ? Find(*table) : nullptr;
             auto literal = table ? TableOf(*table, binding) : nullptr;
-            const auto key = literal ? Evaluate(index) : std::nullopt;
-            return key ? Field(*literal, *key) : std::nullopt;
+            // `v = { v[1] }` takes the entry from the table before
+            if (!literal || std::ranges::contains(m_reading, literal.get()))
+                return std::nullopt;
+            const auto key = Evaluate(index);
+            m_reading.push_back(literal.get());
+            auto value = key ? Field(*literal, *key) : std::nullopt;
+            m_reading.pop_back();
+            return value;
         }
         if (const auto unary = NodeCast<UnaryExpressionNode>(expression)) {
             // a constructor of constant, non-nil, positional entries has no border but its count
@@ -1704,11 +1710,16 @@ class DeadArmPruner : Fission::LiteralValues {
                 if (table)
                     straight = nullptr;
             }
+            // `v = { #v }` counts the table before
+            if (table && std::ranges::contains(m_reading, table.get()))
+                return std::nullopt;
             if (table) {
                 const auto *outer = std::exchange(m_straight, straight);
                 auto *env = straight ? m_env : nullptr;
                 std::swap(env, m_env);
+                m_reading.push_back(table.get());
                 const auto border = Border(*table, written);
+                m_reading.pop_back();
                 m_straight = outer;
                 m_env = env;
                 return border ? std::optional{Constant{*border}} : std::nullopt;
@@ -1743,6 +1754,7 @@ class DeadArmPruner : Fission::LiteralValues {
     mutable std::unordered_map<const Expression *, bool> m_mentionsClass;
     mutable bool m_replaying = false;
     mutable const boost::unordered_flat_set<std::string> *m_replayUnknown = nullptr;
+    mutable std::vector<const TableLiteralNode *> m_reading; // the constructors being evaluated
     static constexpr size_t kReplaySpan = 256;
     static constexpr int kClassSteps = 512;
 

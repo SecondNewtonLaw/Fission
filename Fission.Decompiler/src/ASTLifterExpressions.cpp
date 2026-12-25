@@ -937,8 +937,11 @@ static std::unordered_set<std::string> TemplateKeys(const LiftedInstruction &ins
 }
 
 std::shared_ptr<TableLiteralNode> ASTLifter::LiftTableLiteral(const LiftedInstruction &inst) {
-    if (const auto cached = m_renderedTables.find(&inst); cached != m_renderedTables.end())
-        return std::static_pointer_cast<TableLiteralNode>(CloneExpression(cached->second));
+    if (const auto cached = m_renderedTables.find(&inst); cached != m_renderedTables.end()) {
+        for (const int32_t store : cached->second.stores)
+            m_emission.MarkEmitted(store);
+        return std::static_pointer_cast<TableLiteralNode>(CloneExpression(cached->second.literal));
+    }
     if (inst.operation == LiftedOperation::NEWTABLE) {
         std::vector<std::pair<const LiftedInstruction *, const LiftedInstruction *>> chain;
         const LiftedInstruction *current = &inst;
@@ -1021,7 +1024,11 @@ std::shared_ptr<TableLiteralNode> ASTLifter::LiftTableLiteral(const LiftedInstru
         if (table->newTableArraySize != 0 && encoded > 0 && encoded < 32)
             table->keyedBesideList = size_t{1} << (encoded - 1);
     }
-    m_renderedTables.emplace(&inst, table);
+    std::vector<int32_t> stores;
+    if (plan && !table->expressions.empty())
+        for (const auto &store : plan->stores)
+            stores.push_back(store.index);
+    m_renderedTables.emplace(&inst, RenderedTable{table, std::move(stores)});
     return table;
 }
 
@@ -1361,6 +1368,11 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
             return it->second;
         readsTableMemo.emplace(key, false); // seed false first so a self-referential cycle terminates
         const auto *def = m_currentFunction->GetDefinition(op);
+        // what is there before the table each time cannot hold it, only the one a loop's last pass built
+        if (const int32_t block = def ? DefinitionBlock(def) : -1; block >= 0 && tableBlock >= 0)
+            if (block == tableBlock ? def->operation == LiftedOperation::PHI || def->instructionIndex < inst.instructionIndex
+                                    : BlockDominates(block, tableBlock))
+                return false;
         bool result = false;
         if (def && (def->operation == LiftedOperation::NEWTABLE || def->operation == LiftedOperation::DUPTABLE)) {
             if (const auto users = m_currentFunction->users.find(key); users != m_currentFunction->users.end()) {

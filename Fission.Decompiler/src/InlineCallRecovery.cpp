@@ -820,6 +820,19 @@ static std::optional<int32_t> SoleCreation(const LiftedFunction &owner, const De
     return creations.size() == 1 ? std::optional{creations.front()} : std::nullopt;
 }
 
+// Where control may go from `pc`; -1 for nowhere.
+static std::array<int32_t, 2> Successors(const std::vector<LiftedInstruction> &instructions, int32_t pc) {
+    const auto &instruction = instructions[pc];
+    if (instruction.operation == LiftedOperation::RETURN)
+        return {-1, -1};
+    const auto size = static_cast<int32_t>(instructions.size());
+    const auto within = [&](int32_t at) { return at >= 0 && at < size ? at : -1; };
+    const auto jump = ControlFlowAnalyzer::JumpOperand(instruction.operation);
+    if (!jump || instruction.operands.size() <= jump->first)
+        return {within(pc + 1), -1};
+    return {within(Fission::JumpTargetOf(instruction, pc)), JumpsAlways(instruction.operation) ? -1 : within(pc + 1)};
+}
+
 // Every path from the function's entry to `to` passes through `from`.
 static bool Dominates(const LiftedFunction &function, int32_t from, int32_t to, RecoveryState &state) {
     const auto &instructions = function.instructions;
@@ -835,31 +848,14 @@ static bool Dominates(const LiftedFunction &function, int32_t from, int32_t to, 
         while (!pending.empty()) {
             const int32_t pc = pending.back();
             pending.pop_back();
-            const auto &instruction = instructions[pc];
-            if (instruction.operation == LiftedOperation::RETURN)
-                continue;
-            const auto target = JumpTarget(instruction);
-            for (const int32_t next : {target.value_or(-1), !target || !JumpsAlways(instruction.operation) ? pc + 1 : -1})
-                if (next >= 0 && next < size && next != from && !seen[next]) {
+            for (const int32_t next : Successors(instructions, pc))
+                if (next >= 0 && next != from && !seen[next]) {
                     seen[next] = true;
                     pending.push_back(next);
                 }
         }
     }
     return !seen[static_cast<size_t>(to)];
-}
-
-// Where control may go from `pc`; -1 for nowhere.
-static std::array<int32_t, 2> Successors(const std::vector<LiftedInstruction> &instructions, int32_t pc) {
-    const auto &instruction = instructions[pc];
-    if (instruction.operation == LiftedOperation::RETURN)
-        return {-1, -1};
-    const auto size = static_cast<int32_t>(instructions.size());
-    const auto within = [&](int32_t at) { return at >= 0 && at < size ? at : -1; };
-    const auto jump = ControlFlowAnalyzer::JumpOperand(instruction.operation);
-    if (!jump || instruction.operands.size() <= jump->first)
-        return {within(pc + 1), -1};
-    return {within(Fission::JumpTargetOf(instruction, pc)), JumpsAlways(instruction.operation) ? -1 : within(pc + 1)};
 }
 
 static RecoveryState::FlowFacts &FactsOf(const LiftedFunction &function, RecoveryState &state) {
@@ -5007,7 +5003,10 @@ static std::vector<bool> RunsGiven(const std::vector<const LiftedInstruction *> 
         if (target && taken[at] != 0)
             enter(
                 static_cast<size_t>(
-                    std::ranges::lower_bound(body, *target, {}, [](const LiftedInstruction *instruction) { return instruction->instructionIndex; }) -
+                    std::ranges::lower_bound(
+                        body, *target + Fission::LatchBias(body[at]->operation), {},
+                        [](const LiftedInstruction *instruction) { return instruction->instructionIndex; }
+                    ) -
                     body.begin()
                 )
             );
@@ -5684,7 +5683,8 @@ static std::optional<Recovery> TryRegion(
             // the call a shortcut stands for reads the same registers
             if (matchOf[c] < 0 && IsFastCall(consumer.operation))
                 continue;
-            if (const auto target = JumpsAlways(consumer.operation) ? JumpTarget(consumer) : std::nullopt) {
+            if (const auto target =
+                    consumer.operation == LiftedOperation::JUMP || consumer.operation == LiftedOperation::LOADNJUMP ? JumpTarget(consumer) : std::nullopt) {
                 const auto next = std::ranges::lower_bound(calleeBody, *target, {}, &LiftedInstruction::instructionIndex) - calleeBody.begin();
                 if (static_cast<size_t>(next) <= c)
                     return std::nullopt;

@@ -903,7 +903,33 @@ static bool SpellOutCounters(LiftedFunction &lifted) {
         return true;
     };
 
+    std::set<int32_t> repeated; // bodies some end goes back to
+    for (const auto &[place, counter] : counters)
+        if (!counter.latches.empty())
+            repeated.insert(place.first);
     std::erase_if(counters, [&](const auto &entry) { return plain(entry.second, entry.first.second); });
+    AppendedCopies copies;
+    bool changed = false;
+    // no pass of such a loop reaches its end; where the skip was sent straight on, it names no end either and gets one that nothing runs
+    std::erase_if(counters, [&](const auto &entry) {
+        const auto &[body, first] = entry.first;
+        if (entry.second.preps.size() != 1 || first > 253 || repeated.contains(body))
+            return false;
+        const int32_t prep = entry.second.preps.front(), end = size + static_cast<int32_t>(copies.instructions.size());
+        LiftedOperand base{}, index{}, offset{};
+        base.type = index.type = LiftedOperandType::Register;
+        base.value.reg = first;
+        index.value.reg = static_cast<uint8_t>(first + 2);
+        offset.type = LiftedOperandType::ImmediateInteger;
+        LiftedInstruction latch{LiftedOperation::FORNLOOP, end, {base, offset, index}}, leave{LiftedOperation::JUMP, end + 1, {offset}};
+        Fission::PointJumpAt(latch, end, prep + 1);
+        Fission::PointJumpAt(leave, end + 1, targetOf(prep));
+        copies.instructions.push_back(std::move(latch));
+        copies.instructions.push_back(std::move(leave));
+        copies.origin.insert(copies.origin.end(), {prep, prep});
+        Fission::PointJumpAt(code[prep], prep, end);
+        return changed = true;
+    });
     // which way each end counts; the ends around one body are spelled out together or not at all
     std::map<int32_t, bool> up;
     boost::unordered_flat_set<int32_t> kept;
@@ -915,8 +941,6 @@ static bool SpellOutCounters(LiftedFunction &lifted) {
                 else
                     kept.insert(place.first);
 
-    AppendedCopies copies;
-    bool changed = false;
     for (const auto &[place, counter] : counters) {
         const uint8_t base = place.second;
         if (kept.contains(place.first))

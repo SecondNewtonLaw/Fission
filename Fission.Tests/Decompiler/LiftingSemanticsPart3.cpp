@@ -643,3 +643,72 @@ TEST_CASE("Lift: nested auto names do not shadow visible locals", "[Decompiler][
         "print(nextCallback(),nextScreen==nil,nextVisible==other)"
     );
 }
+
+TEST_CASE("AST lifting: a value chosen by many pairs of tests stays one expression", "[Decompiler][AST][Conditions]") {
+    const auto chain = [](std::string_view inner, std::string_view outer, auto &&left, auto &&right) {
+        std::string value;
+        for (int i = 0; i < 40; ++i)
+            value += std::format("{}({} {} {})", i == 0 ? "" : std::format(" {} ", outer), left(i), inner, right(i));
+        return value;
+    };
+    const auto number = [](const char *form) { return [form](int i) { return std::vformat(form, std::make_format_args(i)); }; };
+    const std::string values[] = {
+        chain("or", "and", number("a == {}"), number("b == {}")),
+        chain("and", "or", number("a == {}"), number("b < {}")),
+        chain("or", "and", number("a.x{}"), number("b.x{}")),
+        chain("and", "or", number("a.x{}"), number("b(a, {})")),
+        chain("and", "or", number("a == {}"), number("b.x{}")),
+    };
+    for (const auto &value : values)
+        for (const auto &form : {"local x = {}\nprint(x, x)\n", "return {}\n"})
+            for (const int optimization : {0, 1, 2}) {
+                const std::string source = "local function f(a, b)\n" + std::vformat(form, std::make_format_args(value)) + "end\nreturn f\n";
+                const auto out = DecompileOrFail(source, optimization, static_cast<DecompilerFlags>(0), 1);
+                INFO("optimization " << optimization << "\n" << out);
+                CHECK_FALSE(Contains(out, "if "));
+                CHECK(std::ranges::count(out, '\n') < 30);
+                CHECK(CompilesOk(out));
+            }
+}
+
+TEST_CASE("AST lifting: a value chain reads a tested local by its name", "[Decompiler][AST][Conditions]") {
+    const auto out = DecompileOrFail(R"(
+        local function f(rows, id, fallback)
+            local row = rows[id or ""]
+            local bonus = (row or fallback) and (row and row.bonus or fallback.bonus) or 0
+            return bonus, row
+        end
+        return f
+    )", 1, static_cast<DecompilerFlags>(0), 1);
+    INFO(out);
+    CHECK(out.find("or \"\"]") == out.rfind("or \"\"]"));
+}
+
+TEST_CASE("AST lifting: a chosen value is one expression next to what it was chosen by", "[Decompiler][AST][Conditions]") {
+    for (const int optimization : {0, 1, 2}) {
+        const auto chosen = DecompileOrFail(R"(
+            return function(p, q)
+                local first, second = two(q)
+                local value = if second then f(1) else second
+                local result = f(value)
+                return result
+            end
+        )", optimization, static_cast<DecompilerFlags>(0), 1);
+        INFO(chosen);
+        CHECK(Contains(chosen, "= if "));
+        CHECK_FALSE(Contains(chosen, " then\n"));
+
+        const auto built = DecompileOrFail(R"(
+            return function(p, a)
+                while more() do
+                    local value = if a == 1 then { a, k = f(a) } else 1
+                    a = p[value]
+                    keep(function() value = step(value) return value end)
+                end
+            end
+        )", optimization, static_cast<DecompilerFlags>(0), 1);
+        INFO(built);
+        CHECK(Contains(built, "= if "));
+        CHECK_FALSE(Contains(built, " then\n"));
+    }
+}

@@ -229,3 +229,176 @@ local function run(x, y, z)
     return total
 end
 print(run(9, 5, 7), run(2, 2, 5), run(5, -3, 2))
+
+--@ a local every pass makes afresh, fed by a sum that passed through its register before the loop
+local kept, amount = {}, tonumber("3")
+amount = -(amount / 5) / 4
+local turn = 0
+repeat
+    turn = turn + 1
+    local held = 1 * (amount - 0)
+    kept[turn] = function()
+        held = held + 1
+        return held
+    end
+until turn >= 3
+for _, step in ipairs(kept) do
+    print(step(), step())
+end
+
+--@ a variable ahead of the loop goes on holding what its passes write
+local kept, amount = {}, tonumber("3")
+local held = amount / 5
+local turn = 0
+repeat
+    turn = turn + 1
+    held = held * 2 + amount
+    kept[turn] = function()
+        held = held + 1
+        return held
+    end
+until turn >= 3
+for _, step in ipairs(kept) do
+    print(step(), step())
+end
+
+--@ two loops each have a local of one name, the second one's kept by closures
+local kept, turn = {}, 0
+repeat
+    turn = turn + 1
+    local keep = 1
+until turn >= 2
+turn = 0
+repeat
+    turn = turn + 1
+    local keep = (turn < 2 and 1 or 2)
+    kept[turn] = function()
+        keep = keep + 1
+        return keep
+    end
+until turn >= 2
+turn = 0
+while turn < 2 do
+    turn = turn + 1
+    local keep
+    if turn == 1 then
+        keep = 10
+    else
+        keep = 20
+    end
+    kept[#kept + 1] = function()
+        keep = keep + 1
+        return keep
+    end
+end
+for _, step in ipairs(kept) do
+    print(step(), step())
+end
+
+--@ a captured local is stored to right before its register takes a result nothing reads
+local kept = {}
+local function pair(x)
+    return x, 7
+end
+do
+    local first, second = pair(limit)
+    kept[1] = function()
+        return second
+    end
+    second = limit
+end
+local third, fourth = pair(limit)
+for _, get in kept do
+    print(get())
+end
+
+--@ a parameter of a function made at several places shares its name with one of an inlined function
+local function show(v)
+    print(v)
+end
+local function times(a, b)
+    local z = a * b
+    return z
+end
+local function run(p, q)
+    local factor = p
+    local function value(v, a)
+        show(times(1, 1))
+        show(times(times(2, times(3, times(7, v))), factor))
+        return 4
+    end
+    local value = q + value(6, 2)
+    return value
+end
+for a = 1, 3 do
+    show(run(a, 2))
+end
+
+--@ values chosen by ten pairs of tests, each pair entered from two sides
+local names = { "one", "two", nil, "four", false, "six", nil, "eight", "nine" }
+local calls = 0
+local function seen(id, passes)
+    calls = calls * 31 % 65521 + id
+    return passes and id
+end
+local function every(a, b)
+    local x = (a == 0 or b == 0) and (a == 1 or b == 1) and (a == 2 or b == 2) and (a == 3 or b == 3) and (a == 4 or b == 4) and (a == 5 or b == 5) and (a == 6 or b == 6) and (a == 7 or b == 7) and (a == 8 or b == 8) and (a == 9 or b == 9)
+    return x
+end
+local function some(a, b)
+    return (a == 0 and b < 0) or (a == 1 and b < 1) or (a == 2 and b < 2) or (a == 3 and b < 3) or (a == 4 and b < 4) or (a == 5 and b < 5) or (a == 6 and b < 6) or (a == 7 and b < 7) or (a == 8 and b < 8) or (a == 9 and b < 9)
+end
+local function pick(a, b)
+    local x = (a == 0 and names[b + 0]) or (a == 1 and names[b + 1]) or (a == 2 and names[b + 2]) or (a == 3 and names[b + 3]) or (a == 4 and names[b + 4]) or (a == 5 and names[b + 5]) or (a == 6 and names[b + 6]) or (a == 7 and names[b + 7]) or (a == 8 and names[b + 8]) or (a == 9 and names[b + 9])
+    return x
+end
+local function ordered(a, b)
+    local x = (seen(0, a > 0) or seen(20, b > 0)) and (seen(1, a > 1) or seen(21, b > 1)) and (seen(2, a > 2) or seen(22, b > 2)) and (seen(3, a > 3) or seen(23, b > 3)) and (seen(4, a > 4) or seen(24, b > 4)) and (seen(5, a > 5) or seen(25, b > 5)) and (seen(6, a > 6) or seen(26, b > 6)) and (seen(7, a > 7) or seen(27, b > 7)) and (seen(8, a > 8) or seen(28, b > 8)) and (seen(9, a > 9) or seen(29, b > 9))
+    print(x, calls)
+end
+for a = -1, 11 do
+    for b = -1, 11 do
+        print(a, b, every(a, b), some(a, b), pick(a, b))
+        ordered(a, b)
+    end
+end
+
+--@ pairs of tests that end in a constant, a table or nothing
+local function shape(a, b, c)
+    local size = (a or b) and (b or c) and "big" or (a or c) and "small" or nil
+    local list = (a or b) and (b or c) and { a, b } or {}
+    local flag = (a == 1 or b == 1) and (b == 2 or c == 2) and true or false
+    local negated = (a ~= 1 or b ~= 1) and not (b == 2 or c == 2)
+    return size, #list, flag, negated
+end
+for _, a in { 1, 2, false } do
+    for _, b in { 1, 2, false } do
+        for _, c in { 1, 2, false } do
+            print(shape(a, b, c))
+        end
+    end
+end
+
+--@ the same tests as statements: every step of the variable can be seen
+local value
+local function show()
+    print(value)
+    return value
+end
+local function stepped(a, b, c)
+    value = false
+    if a == 1 or b == 1 then
+        value = b == 2
+        if show() or c == 2 then
+            value = c
+        end
+    end
+    show()
+end
+for a = 1, 2 do
+    for b = 1, 2 do
+        for c = 1, 3 do
+            stepped(a, b, c)
+        end
+    end
+end

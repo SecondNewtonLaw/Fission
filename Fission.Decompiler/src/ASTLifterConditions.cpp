@@ -10,9 +10,10 @@
 
 #include <algorithm>
 #include <functional>
-#include <map>
 #include <limits>
+#include <map>
 #include <queue>
+#include <ranges>
 #include <set>
 
 #ifndef NDEBUG
@@ -147,6 +148,318 @@ std::optional<ASTLifter::BoolMaterialization> ASTLifter::DetectBooleanMaterializ
     return BoolMaterialization{assignment, mIdx};
 }
 
+std::optional<ASTLifter::ValueChain> ASTLifter::DetectValueChain(uint32_t headerId) {
+    const auto &blocks = m_currentFunction->basicBlocks;
+    const auto &table = m_currentFunction->loopTable;
+    const auto &header = blocks[headerId];
+    if (header.bTerminator != BlockTerminator::Conditional || !Decides(header) || !header.lpTail)
+        return std::nullopt;
+    const int32_t merge = FindMergeBlock(*header.ifStatementTrue, *header.ifStatementFalse);
+    if (merge <= static_cast<int32_t>(headerId) || static_cast<size_t>(merge) >= blocks.size())
+        return std::nullopt;
+    ValueChain chain;
+    chain.header = headerId;
+    chain.join = static_cast<uint32_t>(merge);
+    const auto &join = blocks[chain.join];
+    const LiftedInstruction *joined = nullptr;
+    for (const auto &phi : join.phiNodes)
+        if (m_livePhis.contains(&phi)) {
+            if (joined || phi.operands[0].type != LiftedOperandType::Register)
+                return std::nullopt;
+            joined = &phi;
+        }
+    if (!joined)
+        return std::nullopt;
+
+    // where an edge goes besides a block: out of the chain with a truthy value, with a falsy one, or never
+    constexpr uint32_t kTruthy = InvalidBlockId - 1, kFalsy = InvalidBlockId - 2, kNever = InvalidBlockId - 3;
+    struct Node {
+        uint32_t yes, no;
+        size_t term;
+    };
+    std::map<uint32_t, Node> nodes;
+    boost::unordered_flat_map<uint32_t, uint32_t> entries;
+    std::vector<uint32_t> pending;
+    const auto valueInto = [&](uint32_t from) -> const LiftedOperand * {
+        const auto at = std::ranges::find(join.predecessors, from);
+        const auto input = static_cast<size_t>(at - join.predecessors.begin()) + 1;
+        return at != join.predecessors.end() && input < joined->operands.size() && joined->operands[input].type == LiftedOperandType::Register
+                   ? &joined->operands[input]
+                   : nullptr;
+    };
+    // the write of `value` in block `id` when only the join and the block's own test read it
+    const auto writeIn = [&](const LiftedOperand &value, uint32_t id) -> const LiftedInstruction * {
+        const auto *write = m_currentFunction->GetDefinition(value);
+        if (!write || write->operation == LiftedOperation::PHI || BlockOf(write) != static_cast<int32_t>(id) || write->operands.empty() ||
+            write->operation == LiftedOperation::NEWCLOSURE || write->operation == LiftedOperation::DUPCLOSURE || write->operation == LiftedOperation::NEWCLASS)
+            return nullptr;
+        const SSARef ref{static_cast<uint8_t>(value.value.reg), value.ssaVersion};
+        const auto made = m_defsByInstruction.find(write);
+        const auto users = m_currentFunction->users.find(ref);
+        if (made == m_defsByInstruction.end() || made->second.size() != 1 || m_referenceCapturedValues.contains(ref) ||
+            users == m_currentFunction->users.end() || !std::ranges::all_of(users->second, [&](const LiftedInstruction *user) {
+                return user == joined || user == blocks[id].lpTail || (user->operation == LiftedOperation::PHI && !m_livePhis.contains(user));
+            }))
+            return nullptr;
+        return write;
+    };
+    const auto joins = [&](const LiftedInstruction &write) {
+        return std::ranges::contains(m_currentFunction->users.find(m_defsByInstruction.at(&write).front())->second, joined);
+    };
+    const auto constantOf = [](const LiftedInstruction &write) -> std::optional<bool> {
+        if ((write.operation != LiftedOperation::LOAD && write.operation != LiftedOperation::LOADNJUMP) || write.operands.size() < 2)
+            return std::nullopt;
+        return write.operands[1].type == LiftedOperandType::ImmediateBool ? std::optional{write.operands[1].value.imm.b} : std::nullopt;
+    };
+    const auto jumpsOn = [&](const BasicBlock &block) { return block.bTerminator != BlockTerminator::Conditional && block.successors.size() == 1; };
+    bool jumps = false, shortens = false;
+    std::set<uint32_t> region{headerId};
+    // Everything a block does is the value it writes or part of its test. The header may do more ahead of its value.
+    const auto onlyWrites = [&](uint32_t id, const LiftedInstruction *write) {
+        const auto &block = blocks[id];
+        for (const auto *inst = block.lpHead; inst && inst <= block.lpTail; ++inst) {
+            const bool ends = inst == block.lpTail && (block.bTerminator == BlockTerminator::Conditional || inst->operation == LiftedOperation::JUMP);
+            if (ends || inst == write || inst->operation == LiftedOperation::NOP || inst->operation == LiftedOperation::PHI || RendersInline(inst))
+                continue;
+            if (id != headerId || (write && inst > write && !constantOf(*write)))
+                return false;
+        }
+        if (write && id == headerId)
+            chain.headerValues.push_back(write);
+        if (write && joins(*write)) {
+            // the plainest write is lifted a second time for its variable
+            const auto plainness = [](const LiftedInstruction &at) {
+                return at.operation == LiftedOperation::LOAD || at.operation == LiftedOperation::LOADNJUMP ? 2 : at.operation == LiftedOperation::MOVE;
+            };
+            if (!chain.write || plainness(*write) > plainness(*chain.write))
+                chain.write = write;
+        }
+        return true;
+    };
+    // blocks whose constant is a term of its own: `a and false`
+    std::set<uint32_t> spelled;
+    std::map<uint32_t, bool> constants;
+    // the block an edge comes to, or how it leaves the chain
+    const auto follow = [&](uint32_t from, uint32_t target, bool truthy, bool compares, const LiftedInstruction *&write) -> std::optional<uint32_t> {
+        // a comparison is the boolean it leaves with; another value is one only once negated
+        const auto leaves = [&](bool constant) { return compares || constant != truthy; };
+        if (target == chain.join) {
+            shortens = true;
+            const auto *value = valueInto(from);
+            if (!value)
+                return std::nullopt;
+            const auto &tested = blocks[from].lpTail->operands[0];
+            if (!compares && tested.value.reg == value->value.reg && tested.ssaVersion == value->ssaVersion)
+                return truthy ? kTruthy : kFalsy;
+            write = writeIn(*value, from);
+            const auto constant = write ? constantOf(*write) : std::nullopt;
+            if (!constant || !leaves(*constant))
+                return std::nullopt;
+            return *constant ? kTruthy : kFalsy;
+        }
+        if (target <= from || target > chain.join)
+            return std::nullopt;
+        if (jumpsOn(blocks[target]) && blocks[target].successors.front() == chain.join)
+            if (const auto *value = valueInto(target))
+                if (const auto *made = writeIn(*value, target))
+                    if (const auto constant = constantOf(*made); constant && !leaves(*constant))
+                        spelled.insert(target);
+        if (++entries[target] == 1)
+            pending.push_back(target);
+        return target;
+    };
+    pending.push_back(headerId);
+    while (!pending.empty()) {
+        const uint32_t id = pending.back();
+        pending.pop_back();
+        const auto &block = blocks[id];
+        if (id != headerId) {
+            if ((block.bType != BlockType::Standard && block.bType != BlockType::IfHeader) || !block.lpHead || !block.lpTail || EndsOpenPass(id) ||
+                table.LoopOf(id) != table.LoopOf(headerId) || std::ranges::any_of(block.phiNodes, [&](const auto &phi) { return m_livePhis.contains(&phi); }))
+                return std::nullopt;
+            region.insert(id);
+        }
+        const LiftedInstruction *write = nullptr;
+        ValueChain::Term term;
+        Node node{kTruthy, kFalsy, chain.terms.size()};
+        if (jumpsOn(block)) {
+            const auto *value = block.successors.front() == chain.join ? valueInto(id) : nullptr;
+            write = value ? writeIn(*value, id) : nullptr;
+            if (!write)
+                return std::nullopt;
+            jumps |= block.lpTail->operation == LiftedOperation::JUMP;
+            term.value = value;
+            term.written = true;
+            if (const auto constant = constantOf(*write))
+                constants.emplace(id, *constant);
+            if (write->operation == LiftedOperation::NEWTABLE || write->operation == LiftedOperation::DUPTABLE)
+                node.no = kNever;
+            else if (write->operation == LiftedOperation::LOAD || write->operation == LiftedOperation::LOADNJUMP) {
+                const bool falsy = write->operands[1].type == LiftedOperandType::ImmediateNil || constantOf(*write) == std::optional{false};
+                (falsy ? node.yes : node.no) = kNever;
+            }
+        } else {
+            if (!Decides(block))
+                return std::nullopt;
+            uint32_t yes = *block.ifStatementTrue, no = *block.ifStatementFalse;
+            const auto operation = block.lpTail->operation;
+            const bool compares = operation != LiftedOperation::JUMPIF && operation != LiftedOperation::JUMPIFNOT;
+            if (compares && operation != LiftedOperation::JUMPIFEQ && operation != LiftedOperation::JUMPIFLE && operation != LiftedOperation::JUMPIFLT &&
+                operation != LiftedOperation::JUMPIFNOTEQ && operation != LiftedOperation::JUMPIFNOTLE && operation != LiftedOperation::JUMPIFNOTLT &&
+                operation != LiftedOperation::JUMPXEQK)
+                return std::nullopt;
+            if (compares) {
+                term.test = block.lpTail;
+            } else {
+                term.value = &block.lpTail->operands[0];
+                if (term.value->type != LiftedOperandType::Register)
+                    return std::nullopt;
+                if (operation == LiftedOperation::JUMPIFNOT)
+                    std::swap(yes, no);
+                write = writeIn(*term.value, id);
+                // one the program kept in a local is read from there
+                if (write && !joins(*write) && !ShouldInline(write))
+                    write = nullptr;
+                term.written = write != nullptr;
+            }
+            const LiftedInstruction *constant = nullptr;
+            // the body laid out next is looked at first: one with statements ends the walk
+            const bool yesFirst = yes > no;
+            const auto first = follow(id, yesFirst ? yes : no, yesFirst, compares, constant);
+            const auto second = first ? follow(id, yesFirst ? no : yes, !yesFirst, compares, constant) : std::nullopt;
+            if (!second || (constant && write && constant != write))
+                return std::nullopt;
+            node.yes = yesFirst ? *first : *second;
+            node.no = yesFirst ? *second : *first;
+            if (constant)
+                write = constant;
+        }
+        if (!onlyWrites(id, write))
+            return std::nullopt;
+        // `a and b` jumps on the test failed
+        if (term.test && NegatedJump(*term.test)) {
+            term.inverted = true;
+            std::swap(node.yes, node.no);
+        }
+        chain.terms.push_back(std::move(term));
+        nodes.emplace(id, node);
+    }
+    for (const auto &[id, constant] : constants)
+        if (!spelled.contains(id)) {
+            for (auto &[_, node] : nodes)
+                for (uint32_t *way : {&node.yes, &node.no})
+                    if (*way == id)
+                        *way = constant ? kTruthy : kFalsy;
+            nodes.erase(id);
+            entries.erase(id);
+        }
+    // what a test leaves with tells which way round it is written
+    for (auto &[_, node] : nodes)
+        if (node.yes == kFalsy || node.no == kTruthy) {
+            chain.terms[node.term].inverted = !chain.terms[node.term].inverted;
+            std::swap(node.yes, node.no);
+        }
+    // arms that all jump to the join are the ones of an `if` statement
+    if (!chain.write || (jumps && !shortens) || std::ranges::none_of(entries, [](const auto &entry) { return entry.second > 1; }))
+        return std::nullopt;
+    for (const uint32_t id : region)
+        if (id != headerId && std::ranges::any_of(blocks[id].predecessors, [&](uint32_t pred) {
+                return !region.contains(pred) && (pred >= blocks.size() || blocks[pred].bType != BlockType::Dead);
+            }))
+            return std::nullopt;
+    // a variable that opens inside is one of its own: `local x = a; if x then x = b end`
+    const int32_t opens = header.lpTail->instructionIndex, closes = join.lpHead ? join.lpHead->instructionIndex : opens;
+    if (std::ranges::any_of(m_currentFunction->lpLiftedFunction->lpDeserialized->locvars, [&](const LuauLocalVar &local) {
+            return local.reg == joined->operands[0].value.reg && opens < static_cast<int32_t>(local.startpc) && static_cast<int32_t>(local.startpc) < closes;
+        }))
+        return std::nullopt;
+
+    // A block one test comes to, which shares one of that test's ways out, is the right side of an `and` or `or`. What follows a test
+    // is folded before it.
+    const auto combine = [&](Node &x, size_t y, bool isAnd, bool invert) {
+        const auto nests = [&](size_t at) { return chain.terms[at].last.empty() || chain.terms[at].inverted || chain.terms[at].isAnd != isAnd; };
+        if (invert)
+            chain.terms[x.term].inverted = !chain.terms[x.term].inverted;
+        if (nests(y)) {
+            chain.terms.push_back({nullptr, nullptr, false, isAnd, false, {y}});
+            y = chain.terms.size() - 1;
+        }
+        auto &terms = chain.terms[y].last;
+        if (nests(x.term))
+            terms.push_back(x.term);
+        else
+            terms.insert(terms.end(), chain.terms[x.term].last.begin(), chain.terms[x.term].last.end());
+        x.term = y;
+    };
+    const auto fold = [&](Node &x, bool onYes) {
+        const uint32_t next = onYes ? x.yes : x.no, other = onYes ? x.no : x.yes;
+        const auto found = nodes.find(next);
+        if (found == nodes.end() || entries[next] != 1)
+            return false;
+        const Node y = found->second;
+        // `x and y` fails where either does, `x or y` holds where either does
+        const uint32_t same = onYes ? y.no : y.yes, opposite = onYes ? y.yes : y.no;
+        const bool plain = same == other || same == kNever;
+        if (!plain && opposite != other && opposite != kNever)
+            return false;
+        if ((plain ? same : opposite) != kNever && entries.contains(other))
+            --entries[other];
+        combine(x, y.term, plain == onYes, !plain);
+        const uint32_t past = plain ? opposite : same;
+        // with `x` negated, its two ways trade places
+        const bool otherIsNo = plain == onYes;
+        x.yes = otherIsNo ? past : other;
+        x.no = otherIsNo ? other : past;
+        nodes.erase(found);
+        return true;
+    };
+    for (auto it = nodes.end(); it != nodes.begin();) {
+        --it;
+        const uint32_t id = it->first;
+        while (fold(it->second, true) || fold(it->second, false)) {
+        }
+        it = nodes.find(id);
+    }
+    if (nodes.size() != 1)
+        return std::nullopt;
+    const auto &whole = nodes.begin()->second;
+    const bool straight = (whole.yes == kTruthy || whole.yes == kNever) && (whole.no == kFalsy || whole.no == kNever);
+    if (!straight && (whole.yes != kFalsy || whole.no != kTruthy))
+        return std::nullopt;
+    chain.root = whole.term;
+    if (!straight)
+        chain.terms[chain.root].inverted = !chain.terms[chain.root].inverted;
+    region.erase(headerId);
+    chain.blocks.assign(region.begin(), region.end());
+    return chain;
+}
+
+std::shared_ptr<Expression> ASTLifter::LiftValueChain(const ValueChain &chain) {
+    std::vector<std::shared_ptr<Expression>> built(chain.terms.size());
+    std::vector<size_t> pending{chain.root};
+    while (!pending.empty()) {
+        const size_t at = pending.back();
+        const auto &term = chain.terms[at];
+        if (term.last.empty()) {
+            built[at] = term.test ? LiftCondition(term.test) : LiftExpression(*term.value, term.written);
+        } else {
+            const auto size = pending.size();
+            // the first term is lifted first
+            for (const size_t inner : term.last)
+                if (!built[inner])
+                    pending.push_back(inner);
+            if (pending.size() != size)
+                continue;
+            for (auto inner = term.last.rbegin(); inner != term.last.rend(); ++inner)
+                built[at] = built[at] ? Fission::MakeShared<BinaryExpressionNode>(term.isAnd ? "and" : "or", built[at], built[*inner]) : built[*inner];
+        }
+        if (term.inverted)
+            built[at] = InvertCondition(built[at]);
+        pending.pop_back();
+    }
+    return built[chain.root];
+}
+
 // `name` is the rendered spelling a debug local bound to `rendered` can take: the name itself, or the
 // name with the pass's numeric shadow suffix (`n5_2`).
 static bool RendersAsDebugLocal(std::string_view name, std::string_view rendered) {
@@ -191,6 +504,173 @@ static std::pair<std::vector<std::shared_ptr<Expression>> *, bool *> CallResults
 static bool NamesVariable(const std::shared_ptr<Expression> &expression, const std::string &name) {
     const auto variable = NodeCast<IdentifierExpressionNode>(expression);
     return variable && variable->identifier && variable->identifier->name == name;
+}
+
+std::vector<std::shared_ptr<Statement>> ASTLifter::BindValueChain(const ValueChain &chain) {
+    BasicBlock block = m_currentFunction->basicBlocks[BlockOf(chain.write)];
+    block.lpHead = block.lpTail = &m_currentFunction->lpLiftedFunction->instructions[chain.write->instructionIndex];
+    auto bound = EmitBlockInstructions(block, true);
+    // what another walk or the write just lifted rendered is rendered again
+    const auto reopen = [&](const LiftedInstruction *from, const LiftedInstruction *to) {
+        for (; from && from <= to; ++from)
+            m_emission.Reopen(from->instructionIndex);
+    };
+    const auto &header = m_currentFunction->basicBlocks[chain.header];
+    for (const auto *inst = header.lpHead; inst && inst <= header.lpTail; ++inst)
+        if (std::ranges::contains(chain.headerValues, inst) || RendersInline(inst))
+            reopen(inst, inst);
+    for (const uint32_t id : chain.blocks)
+        reopen(m_currentFunction->basicBlocks[id].lpHead, m_currentFunction->basicBlocks[id].lpTail);
+    if (bound.empty())
+        throw Fission::DecompilerError("the value of an and/or chain has no variable");
+    const auto value = LiftValueChain(chain);
+    auto &statement = bound.back();
+    // the variable is not the temporary the flags of the one write describe
+    const auto renewed = [](const std::shared_ptr<Expression> &target) {
+        if (const auto variable = NodeCast<IdentifierExpressionNode>(target)) {
+            const auto written = variable->identifier;
+            variable->identifier = Fission::MakeShared<Identifier>(written->name);
+            variable->identifier->bCopiedMerge = written->bCopiedMerge;
+            variable->identifier->outlivedLoops = written->outlivedLoops;
+        }
+    };
+    if (const auto declaration = NodeCast<VariableDeclarationNode>(statement)) {
+        declaration->value = value;
+        renewed(declaration->identifier);
+    } else if (const auto assignment = NodeCast<AssignmentStatementNode>(statement)) {
+        assignment->right = value;
+        renewed(assignment->left);
+    } else if (const auto [results, declares] = CallResults(statement); results && results->size() == 1) {
+        if (*declares)
+            statement = Fission::MakeShared<VariableDeclarationNode>(results->front(), value);
+        else
+            statement = Fission::MakeShared<AssignmentStatementNode>(results->front(), value);
+    } else {
+        throw Fission::DecompilerError("the value of an and/or chain has no variable");
+    }
+    return bound;
+}
+
+// The loops a block is written in, the outer ones first. An arm that leaves a loop is written inside it.
+const std::vector<uint32_t> &ASTLifter::WrittenLoopsAround(int32_t block) {
+    static const std::vector<uint32_t> none;
+    EnsureDominatorIntervals();
+    const auto &table = m_currentFunction->loopTable;
+    std::vector<int32_t> pending;
+    while (block >= 0 && !m_writtenLoops.contains(block)) {
+        pending.push_back(block);
+        const auto info = m_dominators->find(block);
+        block = info == m_dominators->end() || info->second.idom == block ? -1 : info->second.idom;
+    }
+    for (; !pending.empty(); pending.pop_back()) {
+        std::vector<uint32_t> around;
+        if (block >= 0)
+            for (const uint32_t loop : m_writtenLoops.at(block))
+                if (table.loops[loop].follow != static_cast<uint32_t>(pending.back()))
+                    around.push_back(loop);
+        block = pending.back();
+        // an arm that leaves a loop is no part of it for the table, so a loop there has another parent
+        std::vector<uint32_t> entered;
+        for (uint32_t loop = table.LoopOf(static_cast<uint32_t>(block)); loop != Fission::LoopTable::kNone;
+             loop = table.loops[loop].parent.value_or(Fission::LoopTable::kNone))
+            if (!std::ranges::contains(around, loop))
+                entered.push_back(loop);
+        around.insert(around.end(), entered.rbegin(), entered.rend());
+        m_writtenLoops.emplace(block, std::move(around));
+    }
+    return block < 0 ? none : m_writtenLoops.at(block);
+}
+
+// whether a pass of this loop, and not of one within it, ends the variable in `reg`
+bool ASTLifter::EndsWithPass(int32_t reg, uint32_t loop) {
+    const auto &table = m_currentFunction->loopTable;
+    const uint32_t header = table.loops[loop].header;
+    const auto merged = std::ranges::find(m_loops, header, &LoopBody::header);
+    if (merged == m_loops.end())
+        return false;
+    const auto index = static_cast<uint32_t>(merged - m_loops.begin());
+    const auto &closes = m_currentFunction->lpLiftedFunction->upvalueCloses;
+    for (auto close = ClosesFrom(std::get<0>(LoopSpanOf(index))); close != closes.end(); ++close) {
+        if (m_closesSorted && close->first > PassEndOf(index))
+            break;
+        if (close->second > reg || !ClosesInPass(close->first, index))
+            continue;
+        // `while` within `repeat` may share its header
+        const auto &around = WrittenLoopsAround(BlockOf(&m_currentFunction->lpLiftedFunction->instructions[static_cast<size_t>(close->first)]));
+        const auto own = std::ranges::find_if(around.rbegin(), around.rend(), [&](const uint32_t other) { return table.loops[other].header == header; });
+        if (own == around.rend() || *own == loop)
+            return true;
+    }
+    return false;
+}
+
+// whether a write in an arm that leaves the loop opens a variable that is over before the arm gets out
+bool ASTLifter::EndsWithArm(const SSARef &value, int32_t block, uint32_t loop) {
+    const auto &blocks = m_currentFunction->basicBlocks;
+    if (block < 0 || !m_referenceCaptureStarts.contains(value))
+        return false;
+    const auto &table = m_currentFunction->loopTable;
+    for (uint32_t at = table.LoopOf(static_cast<uint32_t>(block)); at != Fission::LoopTable::kNone;
+         at = table.loops[at].parent.value_or(Fission::LoopTable::kNone))
+        if (at == loop)
+            return false;
+    if (const auto older = ReachingVersion(value, block); older && m_referenceCapturedValues.contains({value.regIndex, *older}))
+        return false;
+    std::vector<int32_t> pending{block};
+    boost::unordered_flat_set<int32_t> seen{block};
+    while (!pending.empty()) {
+        const auto &at = blocks[static_cast<size_t>(pending.back())];
+        pending.pop_back();
+        const int32_t from = at.lpHead ? at.lpHead->instructionIndex : 0, to = at.lpTail ? at.lpTail->instructionIndex : -1;
+        const auto &closes = m_currentFunction->lpLiftedFunction->upvalueCloses;
+        if (std::any_of(ClosesFrom(from), closes.end(), [&](const auto &close) {
+                return close.first >= from && close.first <= to && close.second <= value.regIndex;
+            }))
+            continue;
+        for (const uint32_t next : at.successors) {
+            if (next >= blocks.size() || !std::ranges::contains(WrittenLoopsAround(static_cast<int32_t>(next)), loop))
+                return false;
+            if (seen.insert(static_cast<int32_t>(next)).second)
+                pending.push_back(static_cast<int32_t>(next));
+        }
+    }
+    return true;
+}
+
+void ASTLifter::MarkSharedWrites(const std::vector<std::shared_ptr<Statement>> &statements) {
+    if (m_referenceCapturedValues.empty())
+        return;
+    const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+    for (const auto &statement : statements) {
+        if (!statement || statement->originPc < 0 || static_cast<size_t>(statement->originPc) >= instructions.size())
+            continue;
+        std::vector<std::shared_ptr<Expression>> targets;
+        if (const auto assignment = NodeCast<AssignmentStatementNode>(statement))
+            targets = {assignment->left};
+        else if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
+            targets = {declaration->identifier};
+        else if (const auto results = CallResults(statement).first)
+            targets = *results;
+        const auto *write = &instructions[static_cast<size_t>(statement->originPc)];
+        const auto made = targets.empty() ? m_defsByInstruction.end() : m_defsByInstruction.find(write);
+        if (made == m_defsByInstruction.end())
+            continue;
+        for (const auto &value : made->second) {
+            if (!m_referenceCapturedValues.contains(value))
+                continue;
+            const auto around = WrittenLoopsAround(BlockOf(write));
+            int16_t outlived = 0;
+            for (const uint32_t loop : around | std::views::reverse) {
+                if (EndsWithPass(value.regIndex, loop) || EndsWithArm(value, BlockOf(write), loop))
+                    break;
+                ++outlived;
+            }
+            const std::string name = ResolveVariableName({LiftedOperandType::Register, {value.regIndex}, value.version}, false);
+            for (const auto &target : targets)
+                if (NamesVariable(target, name))
+                    NodeAs<IdentifierExpressionNode>(target)->identifier->outlivedLoops = outlived;
+        }
+    }
 }
 
 bool ASTLifter::ResultNamed(const std::shared_ptr<Statement> &statement, const std::string &name) {
@@ -360,7 +840,7 @@ void ASTLifter::HoistPhiLocals(
             const auto fillsDeclaration = [&] {
                 const auto held = ReachingVersion({merged.regIndex, std::numeric_limits<int32_t>::max()}, static_cast<int32_t>(headerBlockId));
                 const auto *standing = held ? m_currentFunction->GetDefinition({LiftedOperandType::Register, {static_cast<uint8_t>(reg)}, *held}) : nullptr;
-                return UnreadNilDeclaration(standing) || UnreadInitializer(standing);
+                return (UnreadNilDeclaration(standing) || UnreadInitializer(standing)) && OutlivesItsLoops(standing, static_cast<int32_t>(headerBlockId));
             };
             // without debug locals the slot's earlier values say whether a binding still holds it
             if (untracked)
@@ -384,6 +864,18 @@ void ASTLifter::HoistPhiLocals(
         if (!hoist && untracked && !definedBeforeBranches.contains(reg) && mergeIdx != static_cast<int32_t>(stopBlockId) &&
             std::ranges::any_of(branches, [&](const auto *body) { return assigns(assigns, *body); }))
             hoist = JoinedFrom(merged, static_cast<int32_t>(headerBlockId), afterTest).has_value();
+        // the arms write a local that is recorded from the merge on
+        if (!hoist && !untracked && !mergesPriorValue && mergeIdx != static_cast<int32_t>(stopBlockId) && !declaredInBlock().contains(name) &&
+            std::ranges::any_of(branches, [&](const auto *body) { return assigns(assigns, *body); })) {
+            const auto ofName = [&](const LuauLocalVar &local) {
+                return local.reg == reg && !local.varname.empty() && RendersAsDebugLocal(name, m_currentFunction->DebugLocalName(local.varname));
+            };
+            const auto &locals = m_currentFunction->lpLiftedFunction->lpDeserialized->locvars;
+            hoist = std::ranges::any_of(locals, ofName) && JoinedFrom(merged, static_cast<int32_t>(headerBlockId), afterTest) &&
+                    std::ranges::none_of(locals, [&](const LuauLocalVar &local) {
+                        return ofName(local) && local.startpc <= headerIndex && headerIndex < local.endpc;
+                    });
+        }
         // a value only some of the routed paths wrote starts here; the tests after the merge decide which of them read it
         const bool starts = !definedBeforeBranches.contains(reg) && mergeIdx != static_cast<int32_t>(stopBlockId) &&
                             mergeBlock.bType != BlockType::LoopHeader && std::ranges::any_of(phi.operands, [](const LiftedOperand &operand) {
@@ -2172,30 +2664,35 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         const auto *definition = operand.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(operand) : nullptr;
         return definition && (definition->operation == LiftedOperation::NEWCLOSURE || definition->operation == LiftedOperation::DUPCLOSURE);
     };
-    // the value read as an expression; a function is not built here, so it stands as `true` where only that is asked of it
-    const auto valueAt = [&](const LiftedOperand &operand, bool build) -> std::optional<Expr> {
+    // the value read as an expression; a function is not built here, so it stands as `true` where only that is asked of it.
+    // What the term does not make itself is printed where it was made, unless that leaves it to its reader
+    const auto valueAt = [&](const ValueTerm &term, const LiftedOperand &operand, bool build) -> std::optional<Expr> {
         if (makesClosure(operand)) {
             if (!UsedOnlyAsTruthiness(SSARef{static_cast<uint8_t>(operand.value.reg), operand.ssaVersion}))
                 return std::nullopt;
             return build ? Expr(Fission::MakeShared<BooleanLiteralNode>(true)) : Expr{};
         }
-        return build ? LiftExpression(operand, true) : Expr{};
+        if (!build)
+            return Expr{};
+        const auto *definition = operand.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(operand) : nullptr;
+        const int32_t made = definition ? DefinitionBlock(definition) : -1;
+        return LiftExpression(operand, made >= 0 && term.region.contains(static_cast<uint32_t>(made)));
     };
     // rebuilds the value flowing from `x` into `join`; with build == false it only checks the shape
     std::map<std::pair<uint32_t, uint32_t>, Expr> valueMemo;
     std::function<std::optional<Expr>(const ValueTerm &, uint32_t, uint32_t, bool)> valueOf;
-    const auto edgeValue = [&](uint32_t from, uint32_t join, bool build) -> std::optional<Expr> {
+    const auto edgeValue = [&](const ValueTerm &term, uint32_t from, uint32_t join, bool build) -> std::optional<Expr> {
         const auto &target = blocks[join];
         const auto at = std::ranges::find(target.predecessors, from);
         const auto index = static_cast<size_t>(at - target.predecessors.begin()) + 1;
         if (at == target.predecessors.end() || target.phiNodes.size() != 1 || index >= target.phiNodes.front().operands.size())
             return std::nullopt;
-        return valueAt(target.phiNodes.front().operands[index], build);
+        return valueAt(term, target.phiNodes.front().operands[index], build);
     };
     const auto diamond = [&](const ValueTerm &term, uint32_t x, uint32_t join, bool build) -> std::optional<Expr> {
         const auto &block = blocks[x];
         const uint32_t yesArm = *block.ifStatementTrue, noArm = *block.ifStatementFalse;
-        const auto arm = [&](uint32_t target) { return target == join ? edgeValue(x, join, build) : valueOf(term, target, join, build); };
+        const auto arm = [&](uint32_t target) { return target == join ? edgeValue(term, x, join, build) : valueOf(term, target, join, build); };
         const auto *tail = block.lpTail;
         // `r = a; JUMPIF(NOT) r -> join` keeps `a` as the value on that edge: `a or rest` / `a and rest`
         if ((tail->operation == LiftedOperation::JUMPIF || tail->operation == LiftedOperation::JUMPIFNOT) && !tail->operands.empty() &&
@@ -2208,7 +2705,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                 if (input.type == LiftedOperandType::Register && input.value.reg == tail->operands[0].value.reg &&
                     input.ssaVersion == tail->operands[0].ssaVersion) {
                     const bool truthyToJoin = (tail->operation == LiftedOperation::JUMPIF) == (yesArm == join);
-                    const auto left = valueAt(tail->operands[0], build);
+                    const auto left = valueAt(term, tail->operands[0], build);
                     const auto rest = left ? arm(yesArm == join ? noArm : yesArm) : std::nullopt;
                     if (!rest)
                         return std::nullopt;
@@ -2292,7 +2789,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
             if (block.successors.size() != 1)
                 return std::nullopt;
             const uint32_t next = block.successors.front();
-            result = next == join ? edgeValue(x, join, build) : valueOf(term, next, join, build);
+            result = next == join ? edgeValue(term, x, join, build) : valueOf(term, next, join, build);
         }
         if (build && result)
             valueMemo[{x, join}] = *result;
@@ -2554,7 +3051,7 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         while (!pending.empty()) {
             const auto id = pending.back();
             pending.pop_back();
-            if (id >= blocks.size() || id < headerId || headers.size() > 24)
+            if (id >= blocks.size() || id < headerId || headers.size() > 2048)
                 return Walk::Rejected;
             if (leaves.size() > 2)
                 return Walk::TooManyExits;
