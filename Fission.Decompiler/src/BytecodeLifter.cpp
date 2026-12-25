@@ -581,6 +581,10 @@ LiftedFunction BytecodeLifter::LiftFunctionBytecodeInternal(const DeserializedFu
             break;
         }
         case LOP_MOVE: {
+            if (instruction.GetABCOperand(LuauInstruction::LuauOperand::A) == instruction.GetABCOperand(LuauInstruction::LuauOperand::B)) {
+                liftedFunction.instructions.emplace_back(LiftedOperation::NOP).instructionRemarks = "INFO: Copies a register to itself.";
+                break;
+            }
             auto &instr = liftedFunction.instructions.emplace_back(LiftedOperation::MOVE);
             instr.operands.resize(2);
             instr.operands[0].type = LiftedOperandType::Register;

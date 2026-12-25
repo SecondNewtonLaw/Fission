@@ -1186,6 +1186,8 @@ class ASTLifter : private ASTLifterFunctionState {
     bool BeginsDebugLocal(const LiftedInstruction &inst, int32_t reg) const;
     const std::vector<RecordedLocal> &LocalsOf(int32_t reg) const;
     bool WritesDebugLocal(const LiftedInstruction *inst) const;
+    // whether `inst` writes the first value of a variable closures share
+    bool OpensCell(const LiftedInstruction &inst);
     // A later write to a captured variable whose declaration was never emitted; assigns instead.
     bool AssignsCapturedOrphan(const LiftedInstruction &inst);
     // True if `inst`'s write to `target` declares a local although its register was used before.

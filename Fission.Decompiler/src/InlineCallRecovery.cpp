@@ -2482,6 +2482,7 @@ class InlinedCallProof {
     std::vector<Cell> m_cells;
     std::bitset<256> m_fixed;
     int32_t m_base = 0, m_count = 0, m_steps = 0, m_endsFrom = 256;
+    bool m_readsLate = false; // whether what was compared last matched only by what the caller's local held before
     std::bitset<256> m_needed;
     std::vector<Term> m_terms;
     std::unordered_map<std::string, int32_t> m_named;
@@ -2667,9 +2668,30 @@ class InlinedCallProof {
     // earlier, so with `x.k = f()` the inlined body finds what `f` left in `x`; the lines tell it is the callee's all the same.
     bool Stands(const Pair &pair, int32_t called, int32_t inlined) {
         for (int32_t value = Resolve(pair, inlined); value != kUnknown; value = m_terms[value].before)
-            if (value == Resolve(pair, called))
+            if (value == Resolve(pair, called)) {
+                m_readsLate |= value != Resolve(pair, inlined);
                 return true;
+            }
         return false;
+    }
+    // whether all the callee does from loading an upvalue to reading it at `reader` is part of what `reader` works on; a statement there
+    // has the upvalue in a local of the callee's
+    bool ReadsInPlace(const LiftedInstruction &reader) const {
+        const auto &instructions = m_code[kCallee]->instructions;
+        auto direct = Fission::RegistersRead(reader), wanted = direct;
+        bool whole = true;
+        for (int32_t pc = reader.instructionIndex - 1; pc >= 0 && direct.any(); --pc) {
+            const auto &instruction = instructions[static_cast<size_t>(pc)];
+            if (instruction.operation == LiftedOperation::NOP || JumpTarget(instruction))
+                continue;
+            const auto written = Writes(instruction);
+            if (!whole && instruction.operation == LiftedOperation::GETUPVAL && (written & direct).any())
+                return false;
+            whole &= (written & wanted).any();
+            direct &= ~written;
+            wanted = (wanted & ~written) | Fission::RegistersRead(instruction);
+        }
+        return true;
     }
 
     Pair Start(std::span<const InlineArgument> arguments) {
@@ -3405,6 +3427,10 @@ class InlinedCallProof {
     }
 
     bool Meets(const Pair &pair, const Stop &called, const Stop &inlined) {
+        m_readsLate = false;
+        return WorksAlike(pair, called, inlined) && (!m_readsLate || !called.at || ReadsInPlace(*called.at));
+    }
+    bool WorksAlike(const Pair &pair, const Stop &called, const Stop &inlined) {
         if (called.kind != inlined.kind || called.operation != inlined.operation)
             return false;
         if (called.kind == Stop::Kind::End)
@@ -4591,9 +4617,34 @@ static std::optional<Recovery> ProveCall(const InlinedRegion &region, const std:
         }
     }
 
+    // a named local opens with what was written to its register last: by the body, it is what the call gave
+    for (const auto &local : function.lpDeserialized->locvars)
+        if (local.startpc > hi && local.startpc < hi + 512 && !local.varname.empty() && bodyWrites.test(local.reg) &&
+            std::none_of(
+                instructions.begin() + hi + 1, instructions.begin() + local.startpc,
+                [&](const LiftedInstruction &between) { return JumpTarget(between) || Writes(between).test(local.reg); }
+            ))
+            results.set(local.reg);
+    // a function that returns nothing leaves nil on its own last line for each value the caller wants
+    const auto leavesNil = [&] {
+        const auto line = function.lpDeserialized->LineAt(hi);
+        auto wanted = results;
+        int32_t pc = hi;
+        for (; line && pc >= lo && wanted.any(); --pc) {
+            const auto &load = instructions[static_cast<size_t>(pc)];
+            if (load.operation == LiftedOperation::NOP)
+                continue;
+            if (load.operation != LiftedOperation::LOAD || load.operands[1].type != LiftedOperandType::ImmediateNil ||
+                function.lpDeserialized->LineAt(pc) != line)
+                return false;
+            wanted.reset(load.operands[0].value.reg);
+        }
+        return line && wanted.none() && pc >= lo && function.lpDeserialized->LineAt(pc) == line;
+    };
+
     int32_t first = 0, last = -1, lowest = 0;
     if (results.any()) {
-        if (bodyWrites.none() || mostReturned < 1)
+        if (bodyWrites.none() || (mostReturned < 1 && !leavesNil()))
             return std::nullopt;
         while (!results.test(static_cast<size_t>(first)))
             ++first;

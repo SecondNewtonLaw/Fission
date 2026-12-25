@@ -124,3 +124,20 @@ TEST_CASE("Numeric for preserves SSA versions above 255", "[Decompiler][LoopOper
     CHECK(decompiled.status == original.status);
     CHECK(decompiled.trace == original.trace);
 }
+
+TEST_CASE("A call's values stand in the loop header they end", "[Decompiler][LoopOperand]") {
+    fuzz::EnableLuauFlags();
+    const auto header = [](const std::string &source) {
+        const auto result = fuzz::FullDecompile(source);
+        REQUIRE(result.code == DecompileResult::Success);
+        INFO(result.output);
+        const size_t at = result.output.find("\nfor ") + 1;
+        REQUIRE(at != 0);
+        return result.output.substr(at, result.output.find('\n', at) - at);
+    };
+    CHECK(header("for k, v in next, list(3) do print(k, v) end").ends_with("in next, list(3) do"));
+    CHECK(header("local walk = ... for item in walk.step, walk:start() do print(item) end").ends_with(":start() do"));
+    // values another place names stay named
+    CHECK_FALSE(header("local first, last = list(3) for k in next, last, first do print(k) end").contains("list("));
+    CHECK_FALSE(header("local first, last = list(3) for k in next, first, last do print(k) end print(first)").contains("list("));
+}

@@ -572,3 +572,99 @@ return function(p)
         end
     until a
 end
+--@ loops whose header ends in a call's values
+return function(p, ...)
+    for k, v in next, f(p) do
+        f(k)
+    end
+    for k in p.x, ... do
+        f(k)
+    end
+    for k in f(1), (f(2)) do
+        f(k)
+    end
+    local a, b = f(p)
+    for k in next, a, b do
+        f(k)
+    end
+    for k in next, b, a do
+        f(k)
+    end
+end
+--@ the value of a call that gives none
+return function(p, q)
+    local acc = p
+    local function add()
+        local function set()
+            acc = q
+        end
+        acc = acc + set()
+    end
+    add()
+    local function gen()
+        step()
+    end
+    local a = gen()
+    a, r = two(p)
+    local b, c = gen()
+    c, r = two(b)
+    f(a, c)
+end
+--@ a call is given more than its function takes
+return function(p, q)
+    local acc = p
+    local function add()
+        local function set()
+            acc = q
+            return q
+        end
+        acc = acc + set(f(p))
+    end
+    add()
+    f(acc)
+end
+--@ a variable set to itself after its value was made
+return function(p)
+    local a = 1
+    a = f(9) * 2
+    a = a
+    local b = p
+    b = b + 1
+    b = b
+    if p then
+        b = b
+    end
+    return 4
+end
+--@ two variables of one name, each declared ahead of the functions that share it
+return function(q)
+    local g
+    keep(function()
+        return g()
+    end)
+    function g()
+        f(1)
+    end
+    local g
+    keep(function()
+        return g()
+    end)
+    function g()
+        f(2)
+    end
+    for i = 1, 3 do
+        local g
+        keep(function()
+            return g()
+        end)
+        function g()
+            f(i)
+        end
+    end
+    local g = q
+    keep(function()
+        g += 1
+    end)
+    g = 5
+    return g
+end

@@ -10,12 +10,14 @@
 #include "Rewriters/DeepChainSplitter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 class LocalFusion : public ASTRewriter {
@@ -459,7 +461,8 @@ class LocalFusion : public ASTRewriter {
         return results ? results : of(NodeAs<NameCallExpressionNode>(expression->expression));
     }
 
-    // `local a, b = f(); g(x, a, b)` for a `g` rebuilt from its inlined body that takes no more than those: `g(x, f())`
+    // `local a, b = f(); g(x, a, b)` for a `g` rebuilt from its inlined body that takes no more than those: `g(x, f())`; and
+    // `for k in x, a, b do`, whose header takes three values: `for k in x, f() do`
     bool TrySpreadAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t index, const std::optional<Span> &block) {
         const auto *results = ResultsOf(stmts[index]);
         const auto consumer = stmts[index + 1];
@@ -478,6 +481,22 @@ class LocalFusion : public ASTRewriter {
             taken.insert(taken.end(), {stored, reached->read});
         }
         const auto place = PlaceOf(consumer, taken[1]->node);
+        if (auto *loop = const_cast<ForGeneralNode *>(NodeAs<ForGeneralNode>(consumer)); place && loop) {
+            const std::array header{&loop->generator, &loop->state, &loop->index};
+            if (results->size() > header.size() || place->slot != header[header.size() - results->size()])
+                return false;
+            for (size_t at = 0; at < results->size(); ++at)
+                if (header[header.size() - results->size() + at]->get() != taken[at * 2 + 1]->node)
+                    return false;
+            const auto value = OpenValueOf(stmts[index]);
+            if (!FitsIn({results->front(), value, false, true}, value, consumer, *place, taken[0]->function))
+                return false;
+            for (size_t at = header.size() - results->size(); at < header.size(); ++at)
+                m_removed.push_back(std::exchange(*header[at], nullptr));
+            *place->slot = value;
+            Forget(stmts, index, taken);
+            return true;
+        }
         if (!place || !place->argumentOf || place->argumentOf->recoveredFrom < 0)
             return false;
         auto &arguments = const_cast<CallExpressionNode *>(place->argumentOf)->arguments;
@@ -488,19 +507,29 @@ class LocalFusion : public ASTRewriter {
         for (size_t at = 0; at < results->size(); ++at)
             if (arguments[first + at].get() != taken[at * 2 + 1]->node)
                 return false;
-        const auto &expression = static_cast<ExpressionStatementNode *>(stmts[index].get())->expression;
-        const auto *call = NodeAs<CallExpressionNode>(expression);
-        const std::shared_ptr<Expression> value = call && call->bSpreadsVarArgs ? Fission::MakeShared<VarArgExpression>() : Fission::WithoutResults(expression);
+        const auto value = OpenValueOf(stmts[index]);
         if (!FitsIn({results->front(), value, false, true}, value, consumer, *place, taken[0]->function))
             return false;
-        for (const auto *occurrence : taken)
-            m_gone[static_cast<size_t>(occurrence - map.Occurrences().data())] = true;
-        m_removed.push_back(stmts[index]);
         m_removed.insert(m_removed.end(), arguments.begin() + static_cast<std::ptrdiff_t>(first), arguments.end());
         arguments.resize(first);
         arguments.push_back(value);
-        stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));
+        Forget(stmts, index, taken);
         return true;
+    }
+
+    // all the values of a statement ResultsOf() takes
+    static std::shared_ptr<Expression> OpenValueOf(const std::shared_ptr<Statement> &statement) {
+        const auto &expression = static_cast<ExpressionStatementNode *>(statement.get())->expression;
+        const auto *call = NodeAs<CallExpressionNode>(expression);
+        return call && call->bSpreadsVarArgs ? Fission::MakeShared<VarArgExpression>() : Fission::WithoutResults(expression);
+    }
+
+    // drops the statement at `index`, whose values and their reads `taken` names
+    void Forget(std::vector<std::shared_ptr<Statement>> &stmts, size_t index, const std::vector<const ScopeMap::Occurrence *> &taken) {
+        for (const auto *occurrence : taken)
+            m_gone[static_cast<size_t>(occurrence - Map().Occurrences().data())] = true;
+        m_removed.push_back(stmts[index]);
+        stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(index));
     }
 
     bool TryFuseAt(std::vector<std::shared_ptr<Statement>> &stmts, size_t index, const std::optional<Span> &block) {

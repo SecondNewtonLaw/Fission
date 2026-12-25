@@ -90,8 +90,12 @@ namespace fuzz {
         // false if the program does not compile
         bool Take(const std::string &source, int optimization, int debug) {
             m_optimization = optimization;
+            m_runner.Commutes(optimization == 2);
+            m_source = source;
             m_bytecode = CompilePattern(source, optimization, debug);
             m_original.reset();
+            for (auto &level : m_levels)
+                level.reset();
             m_runs.reset();
             m_worlds.clear();
             m_met.clear();
@@ -132,54 +136,84 @@ namespace fuzz {
                 m_original = Deserializer{}.Deserialize(m_bytecode);
         }
 
+        // whether the output as -O1 compiles it, which inlines nothing, does what the source does compiled so or what the given program does
+        bool AgreeBelow(const std::string &output) {
+            const auto written = CompilePattern(output, 1, 1);
+            const auto runs = m_runner.Run(written);
+            const auto worlds = m_runner.Wander(written, 0, 120);
+            const auto alike = [&](const std::string &program) {
+                return !PatternRunner::Parting(m_runner.Run(program), runs) && !m_runner.Apart(program, written, m_runner.Wander(program, 0, 120), worlds);
+            };
+            return alike(CompilePattern(m_source, 1, 1)) || alike(m_bytecode);
+        }
+
         ProofResult CheckOutput(const std::string &output) {
             std::string compiled = CompilePattern(output, m_optimization, 1);
             if (compiled.empty() || compiled[0] == '\0')
                 return {ProofResult::Broken, "the output does not compile: " + WithoutNumbers(compiled.substr(compiled.empty() ? 0 : 1))};
             Read();
-            // compiled at any level, it does the same
+            // the output compiled at any level does what the program does
             BytecodeProof::Verdict verdict;
-            for (int turn = 0; turn < 3 && !verdict.proven; ++turn) {
-                const auto recompiled = Deserializer{}.Deserialize(turn == 0 ? compiled : CompilePattern(output, (m_optimization + turn) % 3, 1));
-                auto next = m_original && recompiled ? BytecodeProof::Compare(*m_original, *recompiled, m_optimization == 2)
-                                                     : BytecodeProof::Verdict{false, "unreadable"};
-                if (turn == 0 || next.proven)
+            std::array<std::string, 3> outputs;
+            outputs[static_cast<size_t>(m_optimization)] = compiled;
+            const auto compare = [&](const std::optional<DeserializedBytecode> &original, int level) {
+                auto &bytecode = outputs[static_cast<size_t>(level)];
+                if (bytecode.empty())
+                    bytecode = CompilePattern(output, level, 1);
+                const auto recompiled = Deserializer{}.Deserialize(bytecode);
+                auto next = original && recompiled ? BytecodeProof::Compare(*original, *recompiled) : BytecodeProof::Verdict{false, "unreadable"};
+                if (verdict.reason.empty() || next.proven)
                     verdict = std::move(next);
-            }
+            };
+            for (int turn = 0; turn < 3 && !verdict.proven; ++turn)
+                compare(m_original, (m_optimization + turn) % 3);
             // now and then a proof is checked by a run as well
             if (verdict.proven && ++m_proofs % 32 != 0)
                 return {ProofResult::Proven, {}, {}, {}, std::move(verdict)};
+            // Or it says the same: compiled at a lower level both do. Where the compiler inlines a function, a caller's local is read after the
+            // calls beside it, and it puts the number of `1 + a` last where `a` once held one: each program can get its own share of that.
+            for (int level = m_optimization - 1; level >= 0 && !verdict.proven; --level) {
+                auto &original = m_levels[static_cast<size_t>(level)];
+                if (!original)
+                    original = Deserializer{}.Deserialize(CompilePattern(m_source, level, 1));
+                compare(original, level);
+                if (verdict.proven)
+                    return {ProofResult::Proven, {}, {}, {}, std::move(verdict)};
+            }
             if (!m_runs)
                 m_runs = m_runner.Run(m_bytecode);
+            const auto compilersOwn = [&] { return !verdict.proven && m_optimization == 2 && AgreeBelow(output); };
+            const auto onlyInlined = [&] { return ProofResult{ProofResult::Open, "inlined it differs: " + verdict.reason, {}, {}, verdict}; };
             if (auto parting = PatternRunner::Parting(*m_runs, m_runner.Run(compiled)))
-                return {
-                    ProofResult::Broken,
-                    verdict.proven ? "PROVEN THE SAME, yet it runs differently" : "runs differently: " + verdict.reason,
-                    std::move(*parting),
-                    {},
-                    verdict
-                };
+                return compilersOwn() ? onlyInlined()
+                                      : ProofResult{
+                                            ProofResult::Broken,
+                                            verdict.proven ? "PROVEN THE SAME, yet it runs differently" : "runs differently: " + verdict.reason,
+                                            std::move(*parting),
+                                            {},
+                                            verdict
+                                        };
             const int worlds = verdict.proven ? 6 : 60;
             if (std::ssize(m_worlds) < worlds)
-                std::ranges::copy(
-                    m_runner.Wander(m_bytecode, m_worlds.size(), worlds - static_cast<int>(m_worlds.size()), m_optimization == 2), std::back_inserter(m_worlds)
-                );
-            if (auto parting =
-                    PatternRunner::Parting({m_worlds.begin(), m_worlds.begin() + worlds}, m_runner.Wander(compiled, 0, worlds, m_optimization == 2), true))
-                return {
-                    ProofResult::Broken,
-                    verdict.proven ? "PROVEN THE SAME, yet it does something else in some world" : "does something else in some world: " + verdict.reason,
-                    std::move(*parting),
-                    {},
-                    verdict
-                };
+                std::ranges::copy(m_runner.Wander(m_bytecode, m_worlds.size(), worlds - static_cast<int>(m_worlds.size())), std::back_inserter(m_worlds));
+            if (auto parting = m_runner.Apart(m_bytecode, compiled, m_worlds, m_runner.Wander(compiled, 0, worlds)))
+                return compilersOwn() ? onlyInlined()
+                                      : ProofResult{
+                                            ProofResult::Broken,
+                                            verdict.proven ? "PROVEN THE SAME, yet it does something else in some world"
+                                                           : "does something else in some world: " + verdict.reason,
+                                            std::move(*parting),
+                                            {},
+                                            verdict
+                                        };
             return {verdict.proven ? ProofResult::Proven : ProofResult::Open, verdict.reason, {}, {}, verdict};
         }
 
         PatternRunner m_runner;
         int m_optimization = 0;
-        std::string m_bytecode;
+        std::string m_source, m_bytecode;
         std::optional<DeserializedBytecode> m_original;
+        std::array<std::optional<DeserializedBytecode>, 3> m_levels; // the source compiled at each
         std::optional<std::vector<PatternRunner::Outcome>> m_runs;
         std::vector<PatternRunner::Outcome> m_worlds;
         std::unordered_map<std::string, ProofResult> m_met; // by output: many settings give the same one
@@ -202,13 +236,12 @@ namespace fuzz {
         if (bytecodes[0] == bytecodes[1] || std::ranges::any_of(bytecodes, [](const std::string &bytecode) { return bytecode.empty() || bytecode[0] == '\0'; }))
             return std::nullopt;
         const std::array chunks{Deserializer{}.Deserialize(bytecodes[0]), Deserializer{}.Deserialize(bytecodes[1])};
-        if (!chunks[0] || !chunks[1] || !BytecodeProof::Compare(*chunks[0], *chunks[1], optimization == 2).proven)
+        if (!chunks[0] || !chunks[1] || !BytecodeProof::Compare(*chunks[0], *chunks[1]).proven)
             return std::nullopt;
         PatternRunner runner;
         auto parting = PatternRunner::Parting(runner.Run(bytecodes[0]), runner.Run(bytecodes[1]));
         if (!parting)
-            parting =
-                PatternRunner::Parting(runner.Wander(bytecodes[0], 0, 40, optimization == 2), runner.Wander(bytecodes[1], 0, 40, optimization == 2), true);
+            parting = runner.Apart(bytecodes[0], bytecodes[1], runner.Wander(bytecodes[0], 0, 40), runner.Wander(bytecodes[1], 0, 40));
         if (!parting)
             return std::nullopt;
         return std::format("-- proven the same at -O{}, yet they part: {}\n{}-- against\n{}", optimization, *parting, program.source, changed.source);
@@ -708,14 +741,13 @@ namespace fuzz {
         }
         if (!chunks[0] || !chunks[1])
             return 3;
-        const auto verdict = BytecodeProof::Compare(*chunks[0], *chunks[1], optimization == 2);
+        const auto verdict = BytecodeProof::Compare(*chunks[0], *chunks[1]);
         std::printf("%s%s\n", verdict.proven ? "PROVEN the same" : "NOT proven: ", verdict.reason.c_str());
         PatternRunner runner;
         const auto runs = runner.Run(bytecodes[0]);
         const auto parting = PatternRunner::Parting(runs, runner.Run(bytecodes[1]));
         std::printf("runs: %s\n", parting ? parting->c_str() : runs.empty() ? "neither chunk gives a function" : "agree on three inputs");
-        const auto apart =
-            PatternRunner::Parting(runner.Wander(bytecodes[0], 0, 300, optimization == 2), runner.Wander(bytecodes[1], 0, 300, optimization == 2), true);
+        const auto apart = runner.Apart(bytecodes[0], bytecodes[1], runner.Wander(bytecodes[0], 0, 300), runner.Wander(bytecodes[1], 0, 300));
         std::printf("worlds: %s\n", apart ? apart->c_str() : "agree on 300");
         return parting || apart ? 2 : verdict.proven ? 0 : 1;
     }

@@ -481,3 +481,41 @@ return value, read()
     CHECK(reconstructed.status == original.status);
     CHECK(reconstructed.trace == original.trace);
 }
+
+TEST_CASE("Two locals of one name keep their own closures", "[Decompiler][ForwardDeclaration][Closure]") {
+    const std::string source = R"LUA(return function()
+    local step
+    keep(function() step() end)
+    function step() print(1) end
+    local step
+    keep(function() step() end)
+    function step() print(2) end
+end)LUA";
+    fuzz::EnableLuauFlags();
+    for (const int optimization : {0, 1, 2}) {
+        Decompiler decompiler{};
+        const auto result = decompiler.DecompileTestCode(source, static_cast<DecompilerFlags>(0), Luau::CompileOptions{optimization, 1});
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        INFO(result.decompilationOutput);
+        const auto first = result.decompilationOutput.find("local step\n");
+        REQUIRE(first != std::string::npos);
+        CHECK(result.decompilationOutput.find("local step\n", first + 1) != std::string::npos);
+        CHECK(result.decompilationOutput.find("step = nil") == std::string::npos);
+    }
+}
+
+TEST_CASE("Captured locals of one statement are declared by one", "[Decompiler][ForwardDeclaration][Closure]") {
+    const auto text = [](const std::string &declarations) {
+        fuzz::EnableLuauFlags();
+        Decompiler decompiler{};
+        const auto result = decompiler.DecompileTestCode(
+            "local ui = make()\nui.parent = root\n" + declarations +
+                "\nlocal function set(a, b) current, holding = a, b end\nlocal function get() return current, holding end\nreturn set, get",
+            static_cast<DecompilerFlags>(0), Luau::CompileOptions{2, 1}
+        );
+        REQUIRE(result.resultCode == DecompileResult::Success);
+        return result.decompilationOutput;
+    };
+    CHECK(text("local current, holding").find("local v2, v3\n") != std::string::npos);
+    CHECK(text("local current\nlocal holding").find("local v2\nlocal v3\n") != std::string::npos);
+}

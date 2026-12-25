@@ -866,6 +866,9 @@ namespace fuzz {
         PatternRunner(const PatternRunner &) = delete;
         PatternRunner &operator=(const PatternRunner &) = delete;
 
+        // whether made-up worlds take `1 + x` and `x + 1` for one, as code compiled at -O2 has to where x once held a number
+        void Commutes(bool commutes) { m_commutes = commutes; }
+
         struct Outcome {
             std::string log;
             int steps = 0;
@@ -948,11 +951,33 @@ namespace fuzz {
             return outcomes;
         }
 
+        // Whether a program does something else in one world when its objects lie elsewhere in memory: `next` goes by where they are.
+        bool Unsteady(const std::string &bytecode, uint64_t world) {
+            const auto first = Wander(bytecode, world, 1);
+            for (int turn = 1; turn <= 6; ++turn) {
+                m_padding = turn;
+                const auto again = Wander(bytecode, world, 1);
+                m_padding = 0;
+                if (first.front().log != again.front().log)
+                    return true;
+            }
+            return false;
+        }
+
+        // Where two programs part in the made-up worlds from `first` on, but for those that tell where objects lie.
+        std::optional<std::string>
+        Apart(const std::string &source, const std::string &output, const std::vector<Outcome> &a, const std::vector<Outcome> &b, uint64_t first = 0) {
+            for (size_t at = 0; at < (std::min)(a.size(), b.size()); ++at)
+                if (auto parting = Parting({a[at]}, {b[at]}, true, at))
+                    if (!Unsteady(source, first + at) && !Unsteady(output, first + at))
+                        return parting;
+            return std::nullopt;
+        }
+
         // One outcome for each made-up world. There, whatever the program did not make itself answers at random, tells which operation it is
         // used in, and may call what the program gave away at any time.
-        std::vector<Outcome> Wander(const std::string &bytecode, uint64_t first, int count, bool commutes) {
+        std::vector<Outcome> Wander(const std::string &bytecode, uint64_t first, int count) {
             std::vector<Outcome> outcomes;
-            m_commutes = commutes;
             for (int at = 0; at < count; ++at) {
                 const uint64_t world = first + static_cast<uint64_t>(at);
                 m_log.clear();
@@ -963,6 +988,12 @@ namespace fuzz {
                 m_often = 1 + static_cast<int>(world / 6 % 5);
                 lua_State *thread = lua_newthread(m_state);
                 luaL_sandboxthread(thread);
+                lua_createtable(thread, m_padding, 0);
+                for (int item = 1; item <= m_padding; ++item) {
+                    lua_createtable(thread, 0, item & 1);
+                    lua_rawseti(thread, -2, item);
+                }
+                lua_setfield(thread, LUA_REGISTRYINDEX, "padding");
                 for (const char *name : {"kept", "ids", "seen", "asked"}) {
                     lua_newtable(thread);
                     lua_setfield(thread, LUA_REGISTRYINDEX, name);
@@ -996,6 +1027,9 @@ namespace fuzz {
                 } else {
                     Invent(thread);
                     Invent(thread);
+                    // it may be called again, while it runs too
+                    if (world % 4 == 3)
+                        Hand(thread, base);
                     if (lua_pcall(thread, 2, LUA_MULTRET, 0) != 0)
                         m_log += "error;";
                     else
@@ -1029,7 +1063,8 @@ namespace fuzz {
         }
 
         // where two runs of one input part, if they do; a run cut short agrees with what the other did up to there
-        static std::optional<std::string> Parting(const std::vector<Outcome> &source, const std::vector<Outcome> &output, bool worlds = false) {
+        static std::optional<std::string>
+        Parting(const std::vector<Outcome> &source, const std::vector<Outcome> &output, bool worlds = false, size_t world = 0) {
             if (source.size() != output.size())
                 return "the output gives no function";
             for (size_t input = 0; input < source.size(); ++input) {
@@ -1039,7 +1074,7 @@ namespace fuzz {
                 const bool oneEnds = a.endless != b.endless && (std::min)(a.steps, b.steps) < (worlds ? kFar : kSteps) / 2;
                 if (!same || oneEnds)
                     return std::format(
-                        "{} {}\n--   source {}{}\n--   output {}{}", worlds ? "world" : "input", input + 1, a.log, a.endless ? " ..." : "", b.log,
+                        "{} {}\n--   source {}{}\n--   output {}{}", worlds ? "world" : "input", world + input + 1, a.log, a.endless ? " ..." : "", b.log,
                         b.endless ? " ..." : ""
                     );
             }
@@ -1064,6 +1099,11 @@ namespace fuzz {
             lua_newtable(state);
             lua_getfield(state, LUA_REGISTRYINDEX, Random(3) ? "tracer" : "other tracer");
             lua_setmetatable(state, -2);
+            lua_getfield(state, LUA_REGISTRYINDEX, "ids");
+            lua_pushvalue(state, -2);
+            lua_pushinteger(state, ++m_ids);
+            lua_rawset(state, -3);
+            lua_pop(state, 1);
             lua_getfield(state, LUA_REGISTRYINDEX, "seen");
             lua_pushvalue(state, -2);
             lua_rawseti(state, -2, lua_objlen(state, -2) + 1);
@@ -1236,7 +1276,7 @@ namespace fuzz {
             const int id = lua_isnil(state, -1) ? m_ids : lua_tointeger(state, -1);
             lua_pop(state, 2);
             m_log += std::format(" #{}", id);
-            if (depth > 2)
+            if (depth > 4)
                 return;
             m_log += '{';
             // in an order that neither the size of the table nor where an object lies has a part in
@@ -1251,10 +1291,27 @@ namespace fuzz {
                     spelled = std::format("{:024.6f}", lua_tonumber(state, -1));
                 } else if (kind == LUA_TSTRING) {
                     spelled += lua_tostring(state, -1);
+                } else if (kind == LUA_TBOOLEAN) {
+                    spelled += lua_toboolean(state, -1) ? '1' : '0';
                 } else if (kind == LUA_TTABLE) {
                     lua_pushvalue(state, -1);
                     lua_rawget(state, ids);
                     spelled += lua_isnil(state, -1) ? "s" : std::format("{:06}", lua_tointeger(state, -1));
+                    lua_pop(state, 1);
+                    // of tables met here first, what each stands for tells which comes ahead
+                    lua_pushvalue(state, -1);
+                    lua_rawget(state, at);
+                    spelled += lua_typename(state, lua_type(state, -1));
+                    if (const auto held = lua_type(state, -1); held == LUA_TNUMBER) {
+                        spelled += std::format("{:024.6f}", lua_tonumber(state, -1));
+                    } else if (held == LUA_TSTRING) {
+                        spelled += lua_tostring(state, -1);
+                    } else if (held == LUA_TTABLE) {
+                        lua_pushvalue(state, -1);
+                        lua_rawget(state, ids);
+                        spelled += lua_isnil(state, -1) ? "" : std::format("{:06}", lua_tointeger(state, -1));
+                        lua_pop(state, 1);
+                    }
                     lua_pop(state, 1);
                 }
                 keys.emplace_back(std::move(spelled), lua_gettop(state));
@@ -1274,13 +1331,17 @@ namespace fuzz {
         }
         // where an object lies in memory is no difference
         void WriteText(std::string text) {
-            for (size_t from = 0; (from = text.find("0x", from)) != std::string::npos; from += 2)
-                if (const size_t past = (std::min)(text.find_first_not_of("0123456789abcdef", from + 2), text.size()); past - from >= 18)
-                    text.erase(from + 2, 16);
-            // the chunk is named `p`
-            for (size_t from = 0; (from = text.find("p:", from)) != std::string::npos; from += 2)
-                if (const size_t past = (std::min)(text.find_first_not_of("0123456789", from + 2), text.size()); past < text.size() && text[past] == ':')
-                    text.erase(from + 2, past - from - 2);
+            for (size_t from = 0; (from = text.find(": 0x", from)) != std::string::npos; from += 4)
+                if (const size_t past = (std::min)(text.find_first_not_of("0123456789abcdef", from + 4), text.size()); past - from >= 20)
+                    text.erase(from + 4, 16);
+            // the chunk is named `p`, and says so only where it has line numbers
+            for (size_t from = 0; (from = text.find("p:", from)) != std::string::npos;) {
+                const size_t past = (std::min)(text.find_first_not_of("0123456789", from + 2), text.size());
+                if (text.substr(past).starts_with(": "))
+                    text.erase(from, past + 2 - from);
+                else
+                    from += 2;
+            }
             m_log += " '" + text + "'";
         }
         void WriteOne(lua_State *state, int at, int depth) {
@@ -1387,12 +1448,13 @@ namespace fuzz {
         }
 
         lua_State *m_state;
+        bool m_commutes = false;
+        int m_padding = 0; // objects made ahead of a made-up world
         std::string m_log;
         int m_steps = 0, m_calls = 0;
         // of a made-up world: 0 outside of one
         uint64_t m_random = 0, m_world = 0;
         int m_kinds = 0, m_often = 0, m_depth = 0, m_ids = 0;
-        bool m_commutes = false;
         size_t m_cut = std::string::npos; // how much was told when a run was stopped
     };
 

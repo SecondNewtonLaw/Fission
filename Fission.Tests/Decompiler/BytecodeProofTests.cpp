@@ -30,7 +30,7 @@ static bool ProvenSame(const std::string &first, const std::string &second, int 
 
 TEST_CASE("Bytecode proof: programs a run can tell apart are not proven the same", "[Fuzzing][Proof]") {
     fuzz::EnableLuauFlags();
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 63> pairs{{
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 66> pairs{{
         {"return p", "return q"},
         {"return f(p)", "return (f(p))"},
         {"return f(p), nil", "return f(p)"},
@@ -59,6 +59,10 @@ TEST_CASE("Bytecode proof: programs a run can tell apart are not proven the same
         {"local a = {} return function() return a end", "return function() return {} end"},
         {"for i = 1, 2 do local a = {} keep(function() return a end) end", "local a = {} for i = 1, 2 do keep(function() return a end) end"},
         {"local a = function() return p end return a, a", "return function() return p end, function() return p end"},
+        // a key no table takes
+        {"local a = {} a[0 / 0] = p return 1", "return 1"},
+        {"return #{ [0 / 0] = p }", "return #{}"},
+        {"local a = {} a[nil] = p return 1", "return 1"},
         // one shared variable against two or none
         {"local a = 1 keep(function() a = step(a) return a end) return a", "local a = 1 keep(function() a = step(a) return a end) return 1"},
         {"local a = 1 keep(function() return a end) a = 2", "local a = 1 keep(function() return a end)"},
@@ -66,8 +70,7 @@ TEST_CASE("Bytecode proof: programs a run can tell apart are not proven the same
         {"local a = 1 keep(function() a = step(a) return a end) keep(function() return a end)",
          "local a, b = 1, 1 keep(function() a = step(a) return a end) keep(function() return b end)"},
         {"local a for i = 1, 2 do a = i keep(function() return a end) end", "for i = 1, 2 do local a = i keep(function() return a end) end"},
-        {"for i = 1, 2 do local a = i keep(function() a = step(a) return a end) end",
-         "for i = 1, 2 do local a = i keep(function() return step(a) end) end"},
+        {"for i = 1, 2 do local a = i keep(function() a = step(a) return a end) end", "for i = 1, 2 do local a = i keep(function() return step(a) end) end"},
         {"keep(function() p = q end) return p", "local a = p keep(function() p = q end) return a"},
         // loops
         {"for i = 1, 2 do f(i) end", "for i = 1, 3 do f(i) end"},

@@ -1657,6 +1657,18 @@ bool ASTLifter::DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOpe
     return true;
 }
 
+// whether every other value of the captured cell comes after this one, within its scope: writing it declares the variable
+bool ASTLifter::OpensCell(const LiftedInstruction &inst) {
+    const SSARef value{static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion};
+    const int32_t here = BlockOf(&inst);
+    const auto cell = m_cellOf.find(value);
+    return here >= 0 && cell != m_cellOf.end() && !WritesOuterCell(value, here) && std::ranges::all_of(m_capturedCells[cell->second], [&](const SSARef &other) {
+               const auto *write = m_currentFunction->GetDefinition({LiftedOperandType::Register, {other.regIndex}, other.version});
+               return write == &inst || (write && write->operation != LiftedOperation::PHI && write->instructionIndex > inst.instructionIndex &&
+                                         BlockDominates(here, DefinitionBlock(write)));
+           });
+}
+
 // A later write to a captured variable whose declaration was never emitted (a multret-empty
 // value leaves no defining instruction) assigns the binding the hoister will declare for the
 // capture. Declaring here would shadow it per scope (a loop body re-runs the declaration) and
@@ -1673,7 +1685,7 @@ bool ASTLifter::AssignsCapturedOrphan(const LiftedInstruction &inst) {
             for (const SSARef &value : *values)
                 m_capturedVariables->insert(VariableOf(value));
     }
-    return m_capturedVariables->contains(VariableOf({inst.operands[0].value.reg, inst.operands[0].ssaVersion}));
+    return m_capturedVariables->contains(VariableOf({inst.operands[0].value.reg, inst.operands[0].ssaVersion})) && !OpensCell(inst);
 }
 
 // Does `load` read the location `store` writes?

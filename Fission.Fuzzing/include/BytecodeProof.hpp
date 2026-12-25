@@ -51,12 +51,10 @@ namespace fuzz {
             std::array<int, 2> at{-1, -1};
         };
 
-        // `commutes`: the compiler was free to write `1 + x` as `x + 1` where it takes x for a number, by an annotation for one
-        static Verdict Compare(const DeserializedBytecode &a, const DeserializedBytecode &b, bool commutes = false) {
+        static Verdict Compare(const DeserializedBytecode &a, const DeserializedBytecode &b) {
             if (!a.lpMainFunction || !b.lpMainFunction)
                 return {false, "no main function"};
             BytecodeProof proof;
-            proof.m_commutes = commutes;
             proof.FixGlobals({&a, &b});
             if (proof.Functions(*a.lpMainFunction, *b.lpMainFunction, {}))
                 return {true};
@@ -66,7 +64,13 @@ namespace fuzz {
             proof.m_countsOut = true;
             if (proof.Functions(*a.lpMainFunction, *b.lpMainFunction, {}))
                 return {true};
-            return proof.m_verdict.reason == kTooLarge ? first : proof.m_verdict;
+            Verdict second = std::exchange(proof.m_verdict, {});
+            // or uses the value it gave a call where the other uses what came back
+            proof.m_proven.clear();
+            proof.m_entersAll = true;
+            if (proof.Functions(*a.lpMainFunction, *b.lpMainFunction, {}))
+                return {true};
+            return second.reason == kTooLarge ? first : second;
         }
 
         // tells what both programs do next, step by step
@@ -194,7 +198,7 @@ namespace fuzz {
             bool carries = false;                 // the result goes to the next part
             int gives = -1;                       // results the callee has at all
             int counted = -1;                     // those of the result list that are used
-            bool known = false;                   // a call of a function that can be gone into
+            bool known = false, again = false;    // a call of a function that can be gone into, and one it is in already
             int copies = -1, copiedTo = -1;
             // a split: the symbol asked about, and the constant if not its truth
             int asked = -1, constant = 0;
@@ -210,7 +214,16 @@ namespace fuzz {
                 bool object = false;
                 bool number = false, real = false;
                 const Function *calls = nullptr;
-                auto operator<=>(const One &) const = default;
+                std::vector<One> lent{}; // what that function takes along, where it is told first
+                bool operator==(const One &) const = default;
+                std::weak_ordering operator<=>(const One &other) const {
+                    const auto told = [](const One &one) {
+                        return std::tuple{one.shared, one.fixed, one.id, one.constant, one.truth, one.gives, one.object, one.number, one.real, one.calls};
+                    };
+                    if (const auto order = told(*this) <=> told(other); order != 0)
+                        return order;
+                    return std::lexicographical_compare_three_way(lent.begin(), lent.end(), other.lent.begin(), other.lent.end());
+                }
             };
             std::array<std::vector<One>, 2> values;
             auto operator<=>(const Given &) const = default;
@@ -297,6 +310,11 @@ namespace fuzz {
                     pending.push_back(to);
             }
             std::set<int> given;
+            std::set<int32_t> joined; // reached from elsewhere than what stands before
+            for (size_t at = 0; at < starts.size(); ++at)
+                for (const int32_t to : ssa_oracle::Successors(code.words, starts[at]))
+                    if (at + 1 >= starts.size() || to != starts[at + 1])
+                        joined.insert(to);
             code.live = ssa_oracle::LiveBefore(code.words, starts);
             for (size_t at = 0; at < starts.size(); ++at) {
                 const uint32_t word = code.words[starts[at]];
@@ -305,7 +323,8 @@ namespace fuzz {
                 // `n = n`
                 if (const uint32_t after = at + 1 < starts.size() ? code.words[starts[at + 1]] : 0;
                     LUAU_INSN_OP(word) == LOP_GETUPVAL && LUAU_INSN_OP(after) == LOP_SETUPVAL && LUAU_INSN_A(word) == LUAU_INSN_A(after) &&
-                    LUAU_INSN_B(word) == LUAU_INSN_B(after) && at + 2 < starts.size() && !code.live[static_cast<size_t>(starts[at + 2])][LUAU_INSN_A(word)]) {
+                    LUAU_INSN_B(word) == LUAU_INSN_B(after) && at + 2 < starts.size() && !joined.contains(starts[at + 1]) &&
+                    !code.live[static_cast<size_t>(starts[at + 2])][LUAU_INSN_A(word)]) {
                     ++at;
                     continue;
                 }
@@ -316,8 +335,8 @@ namespace fuzz {
                         code.order.push_back(LUAU_INSN_B(word));
                     // not where it only puts back what it is
                     const uint32_t before = at > 0 ? code.words[starts[at - 1]] : 0;
-                    if (LUAU_INSN_OP(word) == LOP_SETUPVAL &&
-                        !(LUAU_INSN_OP(before) == LOP_GETUPVAL && LUAU_INSN_A(before) == LUAU_INSN_A(word) && LUAU_INSN_B(before) == LUAU_INSN_B(word)))
+                    if (LUAU_INSN_OP(word) == LOP_SETUPVAL && !(!joined.contains(starts[at]) && LUAU_INSN_OP(before) == LOP_GETUPVAL &&
+                                                                LUAU_INSN_A(before) == LUAU_INSN_A(word) && LUAU_INSN_B(before) == LUAU_INSN_B(word)))
                         code.writes.insert(LUAU_INSN_B(word));
                 } else if (const Function *made = Made(function, word)) {
                     const auto &inner = CodeOf(*made);
@@ -337,8 +356,12 @@ namespace fuzz {
                 }
             }
             code.gives = given.size() == 1 ? *given.begin() : -1;
-            // what a function that is never used, or only tested, takes along is not needed for it
+            // what a function that is never used, or only tested, takes along is not needed for it; one in a variable others share is used by them
             auto words = code.words;
+            std::set<uint32_t> variables;
+            for (const auto start : starts)
+                if (const uint32_t word = words[static_cast<size_t>(start)]; LUAU_INSN_OP(word) == LOP_CAPTURE && LUAU_INSN_A(word) == LCT_REF)
+                    variables.insert(LUAU_INSN_B(word));
             std::set<int32_t> targets;
             for (const auto start : starts)
                 for (const int32_t to : ssa_oracle::Successors(code.words, start))
@@ -346,7 +369,7 @@ namespace fuzz {
                         targets.insert(to);
             for (const auto start : starts) {
                 auto past = static_cast<size_t>(start) + 1;
-                if (!Made(function, words[static_cast<size_t>(start)]))
+                if (!Made(function, words[static_cast<size_t>(start)]) || variables.contains(LUAU_INSN_A(words[static_cast<size_t>(start)])))
                     continue;
                 while (past < words.size() && LUAU_INSN_OP(words[past]) == LOP_CAPTURE)
                     ++past;
@@ -363,7 +386,7 @@ namespace fuzz {
                 bool dropped = false;
                 for (const auto start : starts) {
                     auto past = static_cast<size_t>(start) + 1;
-                    if (!Made(function, words[static_cast<size_t>(start)]))
+                    if (!Made(function, words[static_cast<size_t>(start)]) || variables.contains(LUAU_INSN_A(words[static_cast<size_t>(start)])))
                         continue;
                     while (past < words.size() && LUAU_INSN_OP(words[past]) == LOP_CAPTURE)
                         ++past;
@@ -401,6 +424,13 @@ namespace fuzz {
                 if (const Symbol &symbol = state.symbols[at]; symbol.computed && symbol.table == key && std::ranges::equal(symbol.parts, parts, alike))
                     return static_cast<int>(at);
             return Fresh(state, {.truth = number ? 1 : -1, .number = number, .table = key, .parts = parts, .computed = true});
+        }
+        // where types make both numbers the compiler puts the constant of a sum or a product second
+        void PutConstantsLast(State &state) const {
+            for (Symbol &made : state.symbols)
+                if (made.computed && made.number && made.parts.size() == 2 && (made.table == "+" || made.table == "*") && NumberOf(state, made.parts[0]) &&
+                    !NumberOf(state, made.parts[1]))
+                    std::swap(made.parts[0], made.parts[1]);
         }
         // whether nothing writes the variable `made` takes from a register at `pc` any more, so that it may as well be a copy
         bool StaysAsItIs(const Function &function, int pc, int next, int reg, const Function &made, size_t capture) {
@@ -967,13 +997,11 @@ namespace fuzz {
                     step.key = "an endless loop";
                     return step;
                 };
-                const auto calculates = [&](int left, int right) -> std::optional<Step> {
+                const auto calculates = [&](const int left, const int right) -> std::optional<Step> {
                     if (const auto x = number(left), y = number(right); x && y) {
                         write(a, Known(state, Number(Calculated(Arithmetic(op), *x, *y))));
                         return std::nullopt;
                     }
-                    if (const char sign = Arithmetic(op)[0]; m_commutes && number(left) && (sign == '+' || sign == '*'))
-                        std::swap(left, right);
                     if (!state.symbols[left].number || !state.symbols[right].number)
                         return gives(Arithmetic(op), {left, right});
                     write(a, Compute(state, Arithmetic(op), {left, right}, true));
@@ -1004,7 +1032,7 @@ namespace fuzz {
                 const auto fills = [&](int table, int key, int value) {
                     Symbol &into = state.symbols[table];
                     const auto &facts = m_constants[static_cast<size_t>(state.symbols[key].constant)];
-                    if (!into.IsTable() || state.symbols[key].constant == 0 || facts.falsy)
+                    if (!into.IsTable() || state.symbols[key].constant == 0 || facts.falsy || (facts.number && std::isnan(*facts.number)))
                         return false;
                     if (!facts.key.starts_with("s:")) {
                         into.table += " =";
@@ -1316,6 +1344,7 @@ namespace fuzz {
                         if (Luau::Compile::getBuiltinInfo(known->second).results == 1)
                             step.gives = 1;
                     step.known = enterable;
+                    step.again = side.function == body || std::ranges::contains(side.callers, body, &Caller::function);
                     step.counted = count;
                     if (c == 0)
                         step.tail = a;
@@ -2030,29 +2059,32 @@ namespace fuzz {
                                  {.truth = one.truth, .number = one.number, .real = one.real, .gives = one.gives, .calls = one.calls, .object = one.object}
                              );
             };
+            const auto put = [&](const auto &self, const typename Given::One &one) -> Place {
+                if (!one.shared && one.constant)
+                    return {false, value(one)};
+                auto &known = one.shared ? shared : held;
+                const auto [place, fresh] = known.try_emplace(one.id, one.shared ? static_cast<int>(state.cells.size()) : 0);
+                const int at = one.shared ? place->second : fresh ? value(one) : place->second;
+                place->second = at;
+                if (fresh) {
+                    const int symbol = !one.shared ? at : one.fixed ? value(one) : Fresh(state);
+                    if (one.shared)
+                        state.cells.push_back({{symbol, symbol}, one.fixed, !one.fixed, true});
+                    std::vector<Place> lent;
+                    for (const auto &taken : one.lent)
+                        lent.push_back(self(self, taken));
+                    state.symbols[symbol].lent = std::move(lent);
+                }
+                return {one.shared, at};
+            };
             for (int which = 0; which < 2; ++which) {
                 Side &side = state.sides[which];
                 side.function = m_functions[which];
                 side.registers.resize((std::max)(static_cast<size_t>(m_functions[which]->maxstacksize), static_cast<size_t>(parameters)) + 4);
                 for (int at = 0; at < parameters; ++at)
                     side.registers[static_cast<size_t>(at)].at = passed[static_cast<size_t>(at)];
-                for (const auto &one : given.values[which]) {
-                    if (one.shared) {
-                        const auto [cell, fresh] = shared.try_emplace(one.id, static_cast<int>(state.cells.size()));
-                        if (fresh) {
-                            const int symbol = one.fixed ? value(one) : Fresh(state);
-                            state.cells.push_back({{symbol, symbol}, one.fixed, !one.fixed, true});
-                        }
-                        side.upvalues.push_back({true, cell->second});
-                    } else if (one.constant) {
-                        side.upvalues.push_back({false, value(one)});
-                    } else {
-                        const auto [symbol, fresh] = held.try_emplace(one.id, 0);
-                        if (fresh)
-                            symbol->second = value(one);
-                        side.upvalues.push_back({false, symbol->second});
-                    }
-                }
+                for (const auto &one : given.values[which])
+                    side.upvalues.push_back(put(put, one));
             }
             m_upvalueCells = state.cells.size();
             return state;
@@ -2188,6 +2220,70 @@ namespace fuzz {
             return true;
         }
 
+        // whether all that is done with the function a step makes is calling it
+        bool OnlyCalled(const Side &side, const Step &step) {
+            const auto &words = CodeOf(*side.function).words;
+            const auto starts = ssa_oracle::OperationStarts(words);
+            const auto described = [&](int32_t at) {
+                return ssa_oracle::Describe(words, starts, static_cast<size_t>(std::ranges::lower_bound(starts, at) - starts.begin()));
+            };
+            const int reg = step.results.front().first;
+            std::vector<uint8_t> seen(words.size());
+            for (std::vector<int32_t> pending{step.next}; !pending.empty();) {
+                const int32_t at = pending.back();
+                pending.pop_back();
+                if (at < 0 || static_cast<size_t>(at) >= words.size() || std::exchange(seen[static_cast<size_t>(at)], uint8_t{1}))
+                    continue;
+                const uint32_t word = words[static_cast<size_t>(at)];
+                const auto operation = described(at);
+                if (std::ranges::contains(operation.reads, reg)) {
+                    if (LUAU_INSN_OP(word) != LOP_MOVE)
+                        return false;
+                    const auto callee = LUAU_INSN_A(word);
+                    auto next = std::ranges::upper_bound(starts, at);
+                    for (; next != starts.end(); ++next)
+                        if (const uint32_t later = words[static_cast<size_t>(*next)];
+                            ((LUAU_INSN_OP(later) == LOP_CALL || LUAU_INSN_OP(later) == LOP_CALLFB) && LUAU_INSN_A(later) == callee) ||
+                            std::ranges::contains(described(*next).reads, static_cast<int>(callee)))
+                            break;
+                    if (next == starts.end() || LUAU_INSN_A(words[static_cast<size_t>(*next)]) != callee ||
+                        (LUAU_INSN_OP(words[static_cast<size_t>(*next)]) != LOP_CALL && LUAU_INSN_OP(words[static_cast<size_t>(*next)]) != LOP_CALLFB))
+                        return false;
+                }
+                if (std::ranges::contains(operation.writes, reg))
+                    continue;
+                for (const int32_t to : ssa_oracle::Successors(words, at))
+                    pending.push_back(to);
+            }
+            return true;
+        }
+        // Gives one side a function the other does not make. It can be gone into, but not handed out: nothing there is the same.
+        void MakeAlone(State &state, int which, const Step &step) {
+            const auto &code = CodeOf(*step.made);
+            const int made = Fresh(state, {.truth = 1, .gives = code.gives, .calls = step.made, .object = true});
+            Write(state, which, step.results.front().first, made);
+            std::vector<Place> lent;
+            for (const auto &[kind, from] : step.captures) {
+                Side &side = state.sides[which];
+                if (!code.uses.contains(static_cast<int>(lent.size()))) {
+                    lent.push_back({false, Known(state, m_nil)});
+                    continue;
+                }
+                Place place = kind == LCT_UPVAL ? side.upvalues[static_cast<size_t>(from)] : Place{false, Read(state, which, from)};
+                if (kind == LCT_REF) {
+                    if (Place &held = side.registers[static_cast<size_t>(from)];
+                        !held.shared && !StaysAsItIs(*side.function, side.pc, step.next, from, *step.made, lent.size())) {
+                        held = {true, static_cast<int>(state.cells.size())};
+                        state.cells.push_back({{place.at, place.at}, true});
+                    }
+                    if (side.registers[static_cast<size_t>(from)].shared)
+                        place = side.registers[static_cast<size_t>(from)];
+                }
+                lent.push_back(place);
+            }
+            state.symbols[made].lent = std::move(lent);
+        }
+
         // Gives both sides the function they make next, once the functions themselves are proven to do the same.
         bool Closures(State &state, const std::array<Step, 2> &steps) {
             const int gives = CodeOf(*steps[0].made).gives;
@@ -2216,6 +2312,53 @@ namespace fuzz {
             std::map<std::pair<bool, int>, int> ids;
             std::vector<std::pair<int, int>> handed;
             const auto counterparts = Counterparts(steps);
+            using One = typename Given::One;
+            const auto tell = [&](const auto &self, int which, Place source, const std::optional<Place> &counterpart, int depth) -> One {
+                One one{.shared = source.shared};
+                one.fixed = source.shared && state.cells[source.at].fixed;
+                if (!source.shared || one.fixed) {
+                    const Symbol &symbol = state.symbols[source.shared ? state.cells[source.at].held[which] : source.at];
+                    one.constant = symbol.constant;
+                    one.truth = symbol.truth;
+                    one.gives = symbol.gives;
+                    one.number = symbol.number;
+                    one.real = symbol.real;
+                    one.object = symbol.IsObject();
+                    one.calls = Called(symbol);
+                }
+                bool first = false;
+                if (one.shared || one.constant == 0) {
+                    const auto [id, fresh] = ids.try_emplace({source.shared, source.at}, static_cast<int>(ids.size()));
+                    if (fresh && which == 1 && !source.shared) {
+                        const auto pairs = [&](const std::pair<const std::pair<bool, int>, int> &known) {
+                            const auto &[other, number] = known;
+                            if (other.first || other.second == source.at || !Same(state, other.second, source.at) ||
+                                (state.symbols[source.at].IsOwn() && std::ranges::contains(handed, other.second, &std::pair<int, int>::first)))
+                                return false;
+                            id->second = number;
+                            handed.emplace_back(other.second, source.at);
+                            return true;
+                        };
+                        const auto likely = counterpart ? ids.find({false, counterpart->at}) : ids.end();
+                        if (likely == ids.end() || !pairs(*likely))
+                            for (const auto &known : ids)
+                                if (pairs(known))
+                                    break;
+                    }
+                    first = fresh && id->second == static_cast<int>(ids.size()) - 1;
+                    one.id = id->second;
+                }
+                // a function goes with what it takes along itself, so that it can be gone into there
+                if ((!one.shared || one.fixed) && one.constant == 0 && first && depth < 3 && ids.size() < 24) {
+                    const Symbol &symbol = state.symbols[source.shared ? state.cells[source.at].held[which] : source.at];
+                    if (const Function *body = symbol.made ? symbol.made : symbol.calls; body && !one.calls) {
+                        one.calls = body;
+                        for (const Place &place : Lent(symbol))
+                            one.lent.push_back(self(self, which, place, std::nullopt, depth + 1));
+                    }
+                }
+                return one;
+            };
             for (int which = 0; which < 2; ++which)
                 for (size_t at = 0; at < steps[which].captures.size(); ++at) {
                     Place source = found(which, steps[which].captures[at]);
@@ -2223,40 +2366,10 @@ namespace fuzz {
                         if (const Place place = found(1 - which, steps[1 - which].captures[other]);
                             place.shared && state.cells[place.at].fixed && Same(state, source.at, state.cells[place.at].held[which]))
                             source = place;
-                    typename Given::One one{.shared = source.shared};
-                    one.fixed = source.shared && state.cells[source.at].fixed;
-                    if (!source.shared || one.fixed) {
-                        const Symbol &symbol = state.symbols[source.shared ? state.cells[source.at].held[which] : source.at];
-                        one.constant = symbol.constant;
-                        one.truth = symbol.truth;
-                        one.gives = symbol.gives;
-                        one.number = symbol.number;
-                        one.real = symbol.real;
-                        one.object = symbol.IsObject();
-                        one.calls = Called(symbol);
-                    }
-                    if (one.shared || one.constant == 0) {
-                        const auto [id, fresh] = ids.try_emplace({source.shared, source.at}, static_cast<int>(ids.size()));
-                        if (fresh && which == 1 && !source.shared) {
-                            const auto pairs = [&](const std::pair<const std::pair<bool, int>, int> &known) {
-                                const auto &[other, number] = known;
-                                if (other.first || other.second == source.at || !Same(state, other.second, source.at) ||
-                                    (state.symbols[source.at].IsOwn() && std::ranges::contains(handed, other.second, &std::pair<int, int>::first)))
-                                    return false;
-                                id->second = number;
-                                handed.emplace_back(other.second, source.at);
-                                return true;
-                            };
-                            const auto likely =
-                                counterparts[at] < steps[0].captures.size() ? ids.find({false, found(0, steps[0].captures[counterparts[at]]).at}) : ids.end();
-                            if (likely == ids.end() || !pairs(*likely))
-                                for (const auto &known : ids)
-                                    if (pairs(known))
-                                        break;
-                        }
-                        one.id = id->second;
-                    }
-                    given.values[which].push_back(one);
+                    std::optional<Place> counterpart;
+                    if (which == 1 && counterparts[at] < steps[0].captures.size())
+                        counterpart = found(0, steps[0].captures[counterparts[at]]);
+                    given.values[which].push_back(tell(tell, which, source, counterpart, 0));
                 }
             if (!Functions(*steps[0].made, *steps[1].made, given))
                 return Fail(state, "different functions");
@@ -2325,9 +2438,14 @@ namespace fuzz {
                     if (Side &maker = state.sides[second]; !std::exchange(maker.takes, true)) {
                         pending.push_back(std::move(state));
                         continue;
+                    } else if (steps[!second].known) {
+                        state.sides[!second].enters = true;
+                        maker.takes = false;
+                        pending.push_back(std::move(state));
+                        continue;
                     } else if (state.lone < kLoneFunctions) {
                         // one that nobody gets to see: the other program has nothing it is the same as
-                        Write(state, second, steps[second].results.front().first, Fresh(state, {.truth = 1, .object = true}));
+                        MakeAlone(state, second, steps[second]);
                         maker.pc = steps[second].next;
                         maker.part = 0;
                         maker.takes = maker.turned = false;
@@ -2335,6 +2453,13 @@ namespace fuzz {
                         pending.push_back(std::move(state));
                         continue;
                     }
+                }
+                PutConstantsLast(state);
+                if (m_entersAll && steps[0].known && steps[1].known && !steps[0].again && !steps[1].again) {
+                    for (Side &side : state.sides)
+                        side.enters = true;
+                    pending.push_back(std::move(state));
+                    continue;
                 }
                 // a call of a function that is known is gone into where the other program does not make it
                 if (steps[0].known || steps[1].known) {
@@ -2402,6 +2527,8 @@ namespace fuzz {
                     for (Cell &cell : state.cells) {
                         if (!cell.given)
                             continue;
+                        if (trace)
+                            std::cout << "   &" << &cell - state.cells.data() << " " << Told(state, cell.held[0]) << " | " << Told(state, cell.held[1]) << "\n";
                         if (!Same(state, cell.held[0], cell.held[1]) || !Unite(state, cell.held[0], cell.held[1]))
                             return Fail(state, "a variable closures share holds different values");
                         if (cell.fixed || !cell.written)
@@ -2412,8 +2539,24 @@ namespace fuzz {
                 if (steps[0].kind == Step::Return)
                     continue;
                 if (steps[0].kind == Step::Closure) {
-                    if (!Closures(state, steps))
-                        return false;
+                    const auto verdict = m_verdict;
+                    State before = state;
+                    if (!Closures(state, steps)) {
+                        // one may be a function the other program has written out where it is called
+                        const std::array called{OnlyCalled(before.sides[0], steps[0]), OnlyCalled(before.sides[1], steps[1])};
+                        if (called[0] == called[1] || before.lone >= kLoneFunctions)
+                            return false;
+                        m_verdict = verdict;
+                        const int which = !called[0];
+                        MakeAlone(before, which, steps[which]);
+                        Side &maker = before.sides[which];
+                        maker.pc = steps[which].next;
+                        maker.part = 0;
+                        maker.takes = maker.turned = false;
+                        ++before.lone;
+                        pending.push_back(std::move(before));
+                        continue;
+                    }
                 } else {
                     Give(state, steps);
                 }
@@ -2538,7 +2681,7 @@ namespace fuzz {
 
         Verdict m_verdict;
         std::string m_shape;
-        bool m_countsOut = false, m_commutes = false;
+        bool m_countsOut = false, m_entersAll = false;
         std::set<std::string> m_fixed; // see FixGlobals
         std::vector<int *> m_alsoHeld; // symbols in hand while objects are united
         std::vector<std::pair<int, int>> m_comparing;

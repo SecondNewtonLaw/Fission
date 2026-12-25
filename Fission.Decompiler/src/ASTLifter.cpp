@@ -6997,11 +6997,12 @@ std::vector<std::shared_ptr<Expression>> ASTLifter::FoldMultiAssignment(
             continue;
         // beside a target declared before, a local still around it takes the value: the call may read what that one held
         const SSARef target{assign->operands[0].value.reg, assign->operands[0].ssaVersion};
-        auto name = Fission::MakeShared<Identifier>(ResolveVariableName(assign->operands[0]));
+        auto name = Fission::MakeShared<Identifier>(ResolveVariableName(assign->operands[0], false));
         const bool bare = !declares && !declared(assign) && !readsFirst(name->name) &&
                           (!m_definedRegisters.contains(target.regIndex) || !OlderLocalEncloses(target, BlockOf(assign)) || overTemporary(target, assign));
         if (bare)
             statements.push_back(Fission::MakeShared<VariableDeclarationNode>(name));
+        m_definedRegisters.insert(target.regIndex);
         targets[at] = Fission::MakeShared<IdentifierExpressionNode>(name);
     }
     return targets;
