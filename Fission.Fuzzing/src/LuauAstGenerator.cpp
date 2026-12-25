@@ -16,6 +16,7 @@
 #include <regex>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -665,10 +666,13 @@ namespace {
         Builder &b;
         std::string out;
         // names in scope by what they hold; a maybe is a number or nil
-        std::vector<std::string> numbers, flags, maybes, closures;
+        std::vector<std::string> numbers, flags, maybes, closures, boxes;
         std::vector<std::string> numberHelpers, maybeHelpers;
         int made = 0, budget = 0;
         bool returnsNumber = true;
+        // few names used again and again, statements packed on a line, metamethods and closures writing locals in the middle of
+        // expressions, several results: what a tidy program never shows
+        bool messy = false;
 
         struct Loop {
             bool breaks = false, canContinue = true, continues = false;
@@ -676,10 +680,36 @@ namespace {
 
         std::string text(int value) { return std::to_string(value); }
         const std::string &any(const std::vector<std::string> &from) { return from[b.rnd(static_cast<int>(from.size()))]; }
-        std::string fresh(const std::vector<std::string> &like) { return !like.empty() && b.chance(12) ? any(like) : "v" + text(++made); }
-        void line(const std::string &s) { out += s + "\n"; }
+        std::string fresh(const std::vector<std::string> &like) {
+            static const std::array<const char *, 9> common = {"_", "x", "y", "i", "v", "v1", "arg0", "f", "value"};
+            if (messy && b.chance(75))
+                return common[b.rnd(static_cast<int>(common.size()))];
+            return !like.empty() && b.chance(12) ? any(like) : "v" + text(++made);
+        }
+        // `kind` gets the name; whatever else spelled it is out of sight
+        void declare(std::vector<std::string> &kind, const std::string &name) {
+            for (auto *names : {&numbers, &flags, &maybes, &closures, &boxes})
+                std::erase(*names, name);
+            kind.push_back(name);
+        }
+        void line(const std::string &s) { out += s + (messy && b.chance(40) ? " " : "\n"); }
+
+        // `(function() ... return e end)()`
+        std::string inPlace(int depth) {
+            const auto outer = names();
+            const std::string before = std::exchange(out, {});
+            for (int left = b.rnd(3); left > 0; --left)
+                statement(0, nullptr);
+            line("return " + number(depth - 1));
+            const std::string body = std::exchange(out, before);
+            leaveScope(outer);
+            return "(function()\n" + body + "\nend)()";
+        }
 
         std::string number(int depth) {
+            if (messy && depth > 0 && b.chance(14))
+                return !boxes.empty() && b.chance(70) ? (b.chance(60) ? any(boxes) + "[" + number(depth - 1) + "]" : "(" + any(boxes) + " + " + number(0) + ")")
+                                                      : inPlace(depth);
             const int kind = b.rnd(depth <= 0 ? 6 : 16);
             if (kind < 2 || (kind < 5 && numbers.empty()))
                 return text(b.rnd(12));
@@ -749,7 +779,12 @@ namespace {
             return "if " + test(depth) + " then " + number(depth) + " else nil";
         }
 
-        std::string result() { return returnsNumber || b.chance(70) ? number(1) : maybe(1); }
+        std::string result() {
+            std::string values = returnsNumber || b.chance(70) ? number(1) : maybe(1);
+            for (int more = messy && !numbers.empty() ? b.rnd(3) : 0; more > 0; --more)
+                values = b.chance(60) ? any(numbers) + ", " + values : values + ", " + any(numbers);
+            return values;
+        }
 
         void leave(Loop *loop) {
             if (loop && b.chance(45)) {
@@ -763,12 +798,13 @@ namespace {
             }
         }
 
-        std::array<size_t, 4> names() const { return {numbers.size(), flags.size(), maybes.size(), closures.size()}; }
-        void leaveScope(const std::array<size_t, 4> &outer) {
-            numbers.resize(outer[0]);
-            flags.resize(outer[1]);
-            maybes.resize(outer[2]);
-            closures.resize(outer[3]);
+        std::array<std::vector<std::string>, 5> names() const { return {numbers, flags, maybes, closures, boxes}; }
+        void leaveScope(const std::array<std::vector<std::string>, 5> &outer) {
+            numbers = outer[0];
+            flags = outer[1];
+            maybes = outer[2];
+            closures = outer[3];
+            boxes = outer[4];
         }
 
         // whether the block's end can be reached
@@ -847,24 +883,27 @@ namespace {
                 spend(loop, !endless);
                 block(depth - 1, &loop, 3, false);
                 // a `continue` may not jump over a local the test reads
-                line(endless ? "until false" : loop.continues ? "until fuel < 0" : "until fuel < 0 or " + test(1));
+                // nor may a local of the body stand for the outer one the test means
+                line(endless ? "until false" : loop.continues || messy ? "until fuel < 0" : "until fuel < 0 or " + test(1));
                 return !endless || loop.breaks;
             }
             case 4: {
-                const std::string name = "i" + text(++made);
+                const auto outer = names();
+                const std::string name = messy ? fresh(numbers) : "i" + text(++made);
                 line("for " + name + " = " + (b.chance(80) ? "1, " + text(1 + b.rnd(4)) : text(3 + b.rnd(4)) + ", 1, -" + text(1 + b.rnd(2))) + " do");
-                numbers.push_back(name);
+                declare(numbers, name);
                 block(depth - 1, &loop, 3);
-                numbers.pop_back();
+                leaveScope(outer);
                 line("end");
                 return true;
             }
             default: {
-                const std::string name = "e" + text(++made);
-                line("for k" + text(made) + ", " + name + (b.chance(50) ? " in ipairs(t) do" : " in { 4, 7, " + number(0) + " } do"));
-                numbers.push_back(name);
+                const auto outer = names();
+                const std::string name = messy ? fresh(numbers) : "e" + text(++made);
+                line("for k" + text(++made) + ", " + name + (b.chance(50) ? " in ipairs(t) do" : " in { 4, 7, (" + number(0) + ") } do"));
+                declare(numbers, name);
                 block(depth - 1, &loop, 3);
-                numbers.pop_back();
+                leaveScope(outer);
                 line("end");
                 return true;
             }
@@ -923,28 +962,72 @@ namespace {
             line(repeats ? "until " + state + " == " + text(states[arms]) : "end");
         }
 
+        void mess() {
+            switch (b.rnd(5)) {
+            case 0: {
+                // a table that counts in a local whenever it is read, added or written
+                const std::string name = "box" + text(++made), held = numbers.empty() ? "count" : any(numbers);
+                line("local " + name + " = setmetatable({}, {");
+                line("__index = function(self, key) " + held + " = (" + held + " + 1) % 997 return key + " + held + " end,");
+                line("__add = function(self, other) " + held + " = (" + held + " * 2 + 1) % 997 return other end,");
+                line("__newindex = function(self, key, given) " + held + " = given % 997 end })");
+                declare(boxes, name);
+                return;
+            }
+            case 1:
+                // assignments on one line are not one list when a value runs code
+                for (int left = 2 + b.rnd(3); left > 0 && !numbers.empty(); --left)
+                    out += any(numbers) + " = " + number(left == 1 ? 2 : 1) + " % 997" + (left == 1 ? "\n" : " ");
+                return;
+            case 2:
+                if (!boxes.empty())
+                    line(any(boxes) + "[" + number(1) + "] = " + number(1));
+                return;
+            case 3: {
+                // `local t = a local t = b`
+                const std::string value = number(1), name = fresh(numbers);
+                line("local " + name + " = " + value);
+                declare(numbers, name);
+                line("local " + name + " = " + number(1));
+                return;
+            }
+            default: {
+                const std::string held = numbers.empty() ? "count" : any(numbers);
+                const std::string step = number(0);
+                for (int left = b.chance(10) ? 120 + b.rnd(60) : 3 + b.rnd(4); left > 0; --left)
+                    line(held + " = " + held + " + " + step);
+                line(held + " %= 997");
+                return;
+            }
+            }
+        }
+
         // whether control goes on behind the statement
         bool statement(int depth, Loop *around) {
             --budget;
+            if (messy && b.chance(22)) {
+                mess();
+                return true;
+            }
             const int kind = b.rnd(depth <= 0 ? 12 : 20);
             switch (kind) {
             case 0:
             case 1: {
                 const std::string value = number(2), name = fresh(numbers);
                 line("local " + name + " = " + value);
-                numbers.push_back(name);
+                declare(numbers, name);
                 return true;
             }
             case 2: {
                 const std::string value = test(2), name = fresh(flags);
                 line("local " + name + " = " + value);
-                flags.push_back(name);
+                declare(flags, name);
                 return true;
             }
             case 3: {
                 const std::string value = b.chance(20) ? "" : " = " + maybe(1), name = fresh(maybes);
                 line("local " + name + value);
-                maybes.push_back(name);
+                declare(maybes, name);
                 return true;
             }
             case 4:
@@ -979,15 +1062,22 @@ namespace {
                 }
                 return true;
             case 11: {
-                const std::string name = "g" + text(++made), param = "p" + text(made);
                 const std::string held = numbers.empty() ? "count" : any(numbers);
+                const std::string name = messy ? fresh(closures) : "g" + text(++made);
+                std::string param = messy ? fresh(numbers) : "p" + text(++made);
+                if (param == held || param == "count" || name == held)
+                    param = "p" + text(++made);
+                if (name == held) {
+                    line(held + " += 1");
+                    return true;
+                }
                 line("local function " + name + "(" + param + ")");
                 if (b.chance(50))
                     line(held + " = (" + held + " + " + param + ") % 997");
-                line("return " + held + " + " + param + "\nend");
+                line("return " + held + " + " + param + (messy && b.chance(40) ? ", " + held : std::string()) + "\nend");
                 if (b.chance(40))
                     line("later[#later + 1] = " + name);
-                closures.push_back(name);
+                declare(closures, name);
                 return true;
             }
             case 12:
@@ -1020,6 +1110,7 @@ namespace {
             flags.clear();
             maybes.clear();
             closures.clear();
+            boxes.clear();
             budget = size;
             returnsNumber = number;
             line(head);
@@ -1032,7 +1123,8 @@ namespace {
         }
 
         std::string program() {
-            line("-- fuzz-case: control-flow\nlocal fuel, count, log, later, t = 0, 0, {}, {}, { 5, 8, 2, sum = 0 }");
+            out = "-- fuzz-case: control-flow\nlocal fuel, count, log, later, t = 0, 0, {}, {}, { 5, 8, 2, sum = 0 }\n";
+            messy = b.chance(60);
             for (int helper = 1 + b.rnd(3); helper > 0; --helper) {
                 const bool number = b.chance(50);
                 const std::string name = "h" + text(++made);
@@ -1773,7 +1865,7 @@ std::string LuauAstGenerator::Minimize(std::string source, const std::function<b
 std::string LuauAstGenerator::Generate(bool sugarOnly) {
     Builder b{m_state};
     if (!sugarOnly && b.chance(35)) {
-        std::string out = FlowProgram{b, {}, {}, {}, {}, {}, {}, {}}.program();
+        std::string out = FlowProgram{b, {}, {}, {}, {}, {}, {}, {}, {}}.program();
         m_state = b.st;
         return out;
     }
