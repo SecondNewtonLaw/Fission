@@ -75,6 +75,8 @@ struct Effects {
     std::vector<uint32_t> reads, writes;
     // variables it brings into being, and those named inside the closures it makes
     std::vector<uint32_t> declares, captures;
+    // variables it reads that a closure made later on may change
+    std::vector<uint32_t> unshared;
     // touches a name the map does not know
     bool readsUnknown = false, writesUnknown = false;
     // a variable code elsewhere can change, or can see
@@ -133,7 +135,7 @@ inline bool MaySwap(const Effects &a, const Effects &b) {
             return true;
         if (one.readsUnknown && !other.writes.empty())
             return true;
-        return meet(one.writes, other.reads) || meet(one.writes, other.writes) || meet(one.declares, other.captures);
+        return meet(one.writes, other.reads) || meet(one.writes, other.writes) || meet(one.declares, other.captures) || meet(one.unshared, other.captures);
     };
     return !blocks(a, b) && !blocks(b, a);
 }
@@ -248,7 +250,7 @@ class EffectModel {
     mutable boost::unordered_flat_map<uint32_t, std::pair<std::vector<uint32_t>, bool>> m_captures;
 
     static Effects Sorted(Effects effects) {
-        for (auto *ids : {&effects.reads, &effects.writes, &effects.declares, &effects.captures}) {
+        for (auto *ids : {&effects.reads, &effects.writes, &effects.declares, &effects.captures, &effects.unshared}) {
             std::ranges::sort(*ids);
             ids->erase(std::unique(ids->begin(), ids->end()), ids->end());
         }
@@ -379,7 +381,10 @@ class EffectModel {
         if (occurrence && occurrence->binding != ScopeMap::kNone) {
             if (write)
                 AddWrite(occurrence->binding, effects);
-            else
+            else if (m_map.ChangedByCall(occurrence->binding, m_function) && m_map.ReadUnshared(*occurrence)) {
+                effects.reads.push_back(occurrence->binding);
+                effects.unshared.push_back(occurrence->binding);
+            } else
                 AddRead(occurrence->binding, effects);
             return;
         }
@@ -477,7 +482,7 @@ class EffectModel {
     }
 
     static void Absorb(const Effects &from, Effects &into) {
-        for (const auto ids : {&Effects::reads, &Effects::writes, &Effects::declares, &Effects::captures})
+        for (const auto ids : {&Effects::reads, &Effects::writes, &Effects::declares, &Effects::captures, &Effects::unshared})
             (into.*ids).insert((into.*ids).end(), (from.*ids).begin(), (from.*ids).end());
         for (const auto flag : {&Effects::readsUnknown, &Effects::writesUnknown, &Effects::readsShared, &Effects::writesShared, &Effects::readsGlobals,
                                 &Effects::writesGlobals, &Effects::readsTables, &Effects::writesTables, &Effects::calls, &Effects::raises, &Effects::leaves,

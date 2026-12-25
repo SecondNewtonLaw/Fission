@@ -9,6 +9,7 @@
 #pragma once
 
 #include "Deserializer.hpp"
+#include "InlineCallRecovery.hpp"
 #include "SSAOracle.hpp"
 
 #include "../src/BuiltinFolding.h" // the Luau compiler's own
@@ -106,6 +107,7 @@ namespace fuzz {
 
         using Function = DeserializedFunction;
         static constexpr int kSilentSteps = 2000; // between two things a program can notice
+        static constexpr int kLoneTests = 8, kLoneFunctions = 32;
         static constexpr int kSteps = 20000;
         static constexpr double kTurns = 16; // of a loop walked turn by turn
         static constexpr size_t kCalls = 8;  // walked into, one in another
@@ -177,6 +179,7 @@ namespace fuzz {
             std::vector<int> varargs; // all of them as a list, then one by one
             int world = -1;           // stands for all that other code can change, until it runs again
             bool settled = false;     // stands for the states met at its places
+            int lone = 0;             // steps one program made without the other since the last one of both
         };
         // what a program does next
         struct Step {
@@ -432,12 +435,12 @@ namespace fuzz {
             }
             return true;
         }
-        // the text of a constant string, or what a whole number becomes
+        // the text of a constant string, or what a number becomes that no exponent is written for
         std::optional<std::string> TextOf(const State &state, int symbol) const {
             const auto &key = m_constants[static_cast<size_t>(state.symbols[symbol].constant)].key;
-            if (const auto number = NumberOf(state, symbol);
-                number && std::floor(*number) == *number && std::abs(*number) < 1e14 && !(*number == 0 && std::signbit(*number)))
-                return std::format("{:.0f}", *number);
+            if (const auto number = NumberOf(state, symbol); number && std::abs(*number) < 1e14 && !(*number == 0 && std::signbit(*number)) &&
+                                                             (std::floor(*number) == *number || (std::abs(*number) > 1e-3 && std::abs(*number) < 1e9)))
+                return std::floor(*number) == *number ? std::format("{:.0f}", *number) : std::format("{}", *number);
             return key.starts_with("s:") ? std::optional{key.substr(2)} : std::nullopt;
         }
         // `a` of the first program and `b` of the second, or two of one
@@ -1046,6 +1049,7 @@ namespace fuzz {
                 }
                 switch (op) {
                 case LOP_NOP:
+                case LOP_FINCONSTRUCT: // the call after it does the same
                 case LOP_PREPVARARGS:
                 case LOP_COVERAGE:
                 case LOP_NATIVECALL:
@@ -1252,7 +1256,8 @@ namespace fuzz {
                     const int value = read(a), table = read(b);
                     if (fills(table, key, value))
                         break;
-                    return does(Step::Value, "store", {value, table, key});
+                    // into a table nobody else has it can raise, and runs nothing
+                    return does(Step::Value, "store", {value, table, key}, !state.symbols[static_cast<size_t>(table)].IsTable());
                 }
                 case LOP_NAMECALL: {
                     if (const auto held = Held(state, read(b), known(aux))) {
@@ -1283,7 +1288,9 @@ namespace fuzz {
                     }
                     const Symbol &callee = state.symbols[read(a)];
                     const Function *body = callee.made ? callee.made : callee.calls;
-                    const bool enterable = m_countsOut && body && !body->isvararg && side.callers.size() < kCalls && (b != 0 || !openList);
+                    // a list as last argument may give any number of values, which no parameter takes where those before it are enough
+                    const bool enterable = m_countsOut && body && !body->isvararg && side.callers.size() < kCalls &&
+                                           (b != 0 || !openList || side.tail - a - 1 >= static_cast<int>(body->numparams));
                     if (std::exchange(side.enters, false) && enterable) {
                         auto lent = Lent(callee);
                         const auto given = b == 0 ? open(a) : range(a, b);
@@ -1304,6 +1311,10 @@ namespace fuzz {
                     auto step = does(Step::Value, b == 0 && openList ? "call ..." : "call", b == 0 ? open(a) : range(a, b));
                     step.usesTail = b == 0;
                     step.gives = state.symbols[read(a)].gives;
+                    // the compiler takes these to be what they are, too
+                    if (const auto known = Builtins().find(state.symbols[read(a)].table); known != Builtins().end())
+                        if (Luau::Compile::getBuiltinInfo(known->second).results == 1)
+                            step.gives = 1;
                     step.known = enterable;
                     step.counted = count;
                     if (c == 0)
@@ -1417,9 +1428,15 @@ namespace fuzz {
                 case LOP_NEWTABLE:
                     write(a, Fresh(state, {.truth = 1, .table = std::format("table {} {}", b, aux)}));
                     break;
-                case LOP_DUPTABLE: {
+                case LOP_DUPTABLE:
+                case LOP_CONSTRUCT: {
                     std::string key = "table of";
-                    if (const auto &shape = function.constants[static_cast<size_t>(d)]; std::holds_alternative<LuauTable>(shape.constantData)) {
+                    const size_t shapeAt = op == LOP_DUPTABLE                      ? static_cast<size_t>(d)
+                                           : aux < function.constructShapes.size() ? function.constructShapes[aux]
+                                                                                   : function.constants.size();
+                    if (shapeAt >= function.constants.size())
+                        return std::nullopt;
+                    if (const auto &shape = function.constants[shapeAt]; std::holds_alternative<LuauTable>(shape.constantData)) {
                         const auto &table = std::get<LuauTable>(shape.constantData);
                         for (size_t at = 0; at < table.keys.size(); ++at) {
                             key += " " + (at < table.nonStringKeyConstants.size() && table.nonStringKeyConstants[at] >= 0
@@ -1716,6 +1733,7 @@ namespace fuzz {
             }
             for (const Cell &cell : state.cells)
                 Put(key, cell.given * 4 + cell.fixed * 2 + cell.written);
+            Put(key, state.lone);
             const size_t shape = key.size();
             std::vector<int> renamed(state.symbols.size(), -1), numbers;
             std::vector<Symbol> kept;
@@ -1950,9 +1968,19 @@ namespace fuzz {
                     }
                 }
             }
-            // what held them may have been dropped
-            for (Cell &cell : both.cells)
-                cell.given = true;
+            // the variables of what is no longer known to hold them
+            for (int which = 0; which < 2; ++which) {
+                std::vector<int> dropped;
+                for (const auto &[pair, one] : met) {
+                    const int source = which == 0 ? pair.first : pair.second;
+                    const Symbol &had = states[which]->symbols[static_cast<size_t>(source)], &has = both.symbols[static_cast<size_t>(one)];
+                    if (shared.contains(one) || had.lent.size() != has.lent.size() || had.parts.size() != has.parts.size() || had.cells != has.cells)
+                        dropped.push_back(source);
+                }
+                HandOut(*states[which], std::move(dropped));
+                for (size_t at = 0; at < both.cells.size(); ++at)
+                    both.cells[at].given |= states[which]->cells[at].given;
+            }
             return both;
         }
 
@@ -2293,11 +2321,21 @@ namespace fuzz {
                     return false;
                 if (!*ready || (steps[0].kind == Step::Hang && steps[1].kind == Step::Hang))
                     continue;
-                if (const bool second = steps[1].kind == Step::Closure; steps[0].kind != steps[1].kind && (second || steps[0].kind == Step::Closure))
-                    if (!std::exchange(state.sides[second].takes, true)) {
+                if (const bool second = steps[1].kind == Step::Closure; steps[0].kind != steps[1].kind && (second || steps[0].kind == Step::Closure)) {
+                    if (Side &maker = state.sides[second]; !std::exchange(maker.takes, true)) {
+                        pending.push_back(std::move(state));
+                        continue;
+                    } else if (state.lone < kLoneFunctions) {
+                        // one that nobody gets to see: the other program has nothing it is the same as
+                        Write(state, second, steps[second].results.front().first, Fresh(state, {.truth = 1, .object = true}));
+                        maker.pc = steps[second].next;
+                        maker.part = 0;
+                        maker.takes = maker.turned = false;
+                        ++state.lone;
                         pending.push_back(std::move(state));
                         continue;
                     }
+                }
                 // a call of a function that is known is gone into where the other program does not make it
                 if (steps[0].known || steps[1].known) {
                     const auto verdict = m_verdict;
@@ -2308,6 +2346,20 @@ namespace fuzz {
                         pending.push_back(std::move(state));
                         continue;
                     }
+                }
+                // nobody notices a comparison of numbers the other program does not make, whichever way it goes
+                const auto silent = [](const Step &step) { return step.kind == Step::Test && !step.runsCode && step.key.starts_with('<'); };
+                if ((silent(steps[0]) || silent(steps[1])) && state.lone < kLoneTests && !Agree(state, steps)) {
+                    const int which = !silent(steps[0]);
+                    ++state.lone;
+                    State other = state;
+                    other.sides[which].pc = steps[which].otherwise;
+                    state.sides[which].pc = steps[which].next;
+                    for (State *way : {&state, &other})
+                        way->sides[which].part = 0, way->sides[which].turned = false;
+                    pending.push_back(std::move(other));
+                    pending.push_back(std::move(state));
+                    continue;
                 }
                 if (!SettleCells(state))
                     return Fail(state, "a variable closures share is left with different values");
@@ -2343,6 +2395,7 @@ namespace fuzz {
                     return false;
                 for (Side &side : state.sides)
                     side.turned = false;
+                state.lone = 0;
                 if (steps[0].runsCode)
                     state.world = Fresh(state);
                 if (steps[0].runsCode || steps[0].kind == Step::Return)

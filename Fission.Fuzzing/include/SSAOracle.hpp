@@ -102,6 +102,7 @@ namespace fuzz {
             case LOP_DUPCLOSURE:
             case LOP_NEWTABLE:
             case LOP_DUPTABLE:
+            case LOP_CONSTRUCT:
                 access.writes.push_back(a);
                 break;
             case LOP_MOVE:
@@ -292,6 +293,12 @@ namespace fuzz {
                     const auto access = Describe(code, opStarts, at);
                     for (const int reg : access.writes)
                         live.reset(static_cast<size_t>(reg) & 0xFF);
+                    // an open result list takes every register from its first on
+                    const uint32_t insn = code[static_cast<size_t>(pc)];
+                    if (const auto op = LUAU_INSN_OP(insn);
+                        ((op == LOP_CALL || op == LOP_CALLFB) && LUAU_INSN_C(insn) == 0) || (op == LOP_GETVARARGS && LUAU_INSN_B(insn) == 0))
+                        for (size_t reg = LUAU_INSN_A(insn); reg < live.size(); ++reg)
+                            live.reset(reg);
                     for (const int reg : access.reads)
                         live.set(static_cast<size_t>(reg) & 0xFF);
                     if (access.tailUnknown)
@@ -376,8 +383,9 @@ namespace fuzz {
                     preds += std::format(" B{}", p);
                 for (const uint32_t s : block.successors)
                     succs += std::format(" B{}", s);
-                text += std::format("-- B{} preds:{} succs:{}{}\n", block.dwBlockId, preds, succs,
-                                    block.loopLatch ? std::format(" latch=B{}", *block.loopLatch) : std::string());
+                text += std::format(
+                    "-- B{} preds:{} succs:{}{}\n", block.dwBlockId, preds, succs, block.loopLatch ? std::format(" latch=B{}", *block.loopLatch) : std::string()
+                );
                 for (const auto &phi : block.phiNodes) {
                     std::string inputs;
                     for (size_t i = 1; i < phi.operands.size(); ++i)
@@ -590,8 +598,8 @@ namespace fuzz {
                                 std::ranges::set_difference(state[reg], fission, std::back_inserter(missing));
                                 std::ranges::set_difference(fission, state[reg], std::back_inserter(extra));
                                 const bool skippedLoadB = extra.empty() && std::ranges::all_of(missing, [&](int32_t def) {
-                                    return def >= 0 && LUAU_INSN_OP(code[def]) == LOP_LOADB && LUAU_INSN_C(code[def]) != 0;
-                                });
+                                                              return def >= 0 && LUAU_INSN_OP(code[def]) == LOP_LOADB && LUAU_INSN_C(code[def]) != 0;
+                                                          });
                                 // A superset is imprecise but sound; any missing reaching definition is not.
                                 add(leaves.contains(kUnresolved) ? "UNRESOLVED"
                                     : skippedLoadB               ? "LOADB_SKIP_LOST"

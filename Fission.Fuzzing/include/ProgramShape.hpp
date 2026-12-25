@@ -70,6 +70,7 @@ namespace fuzz {
                 return Function;
             case LOP_NEWTABLE:
             case LOP_DUPTABLE:
+            case LOP_CONSTRUCT:
                 return Table;
             default:
                 return Computed;

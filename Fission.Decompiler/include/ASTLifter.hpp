@@ -1045,6 +1045,7 @@ class ASTLifter : private ASTLifterFunctionState {
     int32_t RebuiltFrom(int32_t instructionIndex) const;
     bool RecoveredCallReturnsOne(int32_t callDefIndex) const;
     bool IsMultretCall(const LiftedInstruction &callDef, int32_t callDefIndex) const;
+    void KeepSingle(const LiftedOperand &value, const std::shared_ptr<Expression> &rendered) const;
     bool ShouldInline(const LiftedInstruction *inst);
     // Resolve a set of decisions together; used by helpers that inspect a whole range.
     void ResolveInlineBatch(const std::vector<const LiftedInstruction *> &instructions);
@@ -1221,7 +1222,9 @@ class ASTLifter : private ASTLifterFunctionState {
     bool UnreadValue(const SSARef &value) const;
     bool OpensOuterCell(const SSARef &value, int32_t here);
     bool OperandFromTop(const SSARef &value) const;
-    bool TakenFromTop(const LiftedInstruction *value, const SSARef &written) const;
+    bool MadeForOneStore(const LiftedInstruction &made, const SSARef &value) const;
+    bool TakenFromTop(const LiftedInstruction *value, const SSARef &written);
+    bool StandsAbove(const SSARef &value, const LiftedInstruction &declaration, int depth = 0);
     bool StartsCellAnew(const LiftedInstruction &inst, const SSARef &value);
     bool DeclaresLoopLocal(const LiftedInstruction &inst, const LiftedOperand &target);
     // a CLOSEUPVALS that only precedes a return out of a loop ends no cell for the paths that continue
@@ -1290,7 +1293,8 @@ class ASTLifter : private ASTLifterFunctionState {
     std::optional<boost::unordered_flat_set<int32_t>> JoinedFrom(const SSARef &value, int32_t here, int32_t from);
     bool JoinsValueFromElsewhere(const SSARef &value, int32_t here, int32_t from);
     bool MergeStartsLocal(const SSARef &value, int32_t here, int32_t from);
-    bool MergeOpensRecordedLocal(const SSARef &merged, uint32_t header);
+    bool MergeStandsAbove(const SSARef &merged, uint32_t header);
+    bool MergeOpensRecordedLocal(const SSARef &merged, uint32_t header, bool pastTest = false);
     void BuildPostDominators();
     // True if a pass of the innermost open loop ends in `blockId`, so going there is a `continue`.
     bool IsInnermostLoopLatch(uint32_t blockId) const;

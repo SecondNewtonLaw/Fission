@@ -438,3 +438,137 @@ return function(p)
         f(b)
     end
 end
+--@ parentheses that cut a call to one value, in lists within lists
+return function(p, q)
+    f({ { (two(p)) } })
+    f({ { { (p:k(q)) } } })
+    f({ { two(p) } }, { { (two(q)), 1 } })
+    return { { (f(p)) } }
+end
+--@ a loop over one value of a call
+return function(p, q)
+    for k, v in (two(p)) do
+        f(k, v)
+    end
+    for k in (p.k:each(q)) do
+        f(k)
+    end
+    for k, v in q, (two(p)) do
+        f(k, v)
+    end
+    for k, v in two(p) do
+        f(k, v)
+    end
+end
+--@ a list of one item under a number
+return function(p, q)
+    t = { [1] = f(p) }
+    local a = {}
+    a[1] = f(q)
+    t.k = a
+    f({ [2] = p }, { [1] = p, [2] = q })
+end
+--@ two chosen values that take turns in one register
+return function(p)
+    local v
+    t = two(1, f() or 0)
+    local g
+    f(v or 0)
+    p = { t, (p[p] or 0) * 2 }
+    f(1 - (t or 0))
+end
+--@ blocks one after the other whose locals share a name, one of them shared with a function
+return function(p, q)
+    do
+        local a
+        a = f(1)
+        keep(function() a = step(a) return a end)
+    end
+    do
+        local a, b = if q then f(2) else 1, 3
+        f(b, a)
+    end
+    do
+        local a
+        if p then
+            a = f(3)
+            f()
+        else
+            a = f(4)
+        end
+        f(a)
+    end
+end
+--@ parts of an expression where a dead local without a value was
+return function(p, q)
+    do
+        local a, b = { 1 }
+        f(b, a)
+    end
+    f(f(1).k)
+    f({ q, f(1) })
+    t.k = { k = { q, f(2) } }
+    if p then
+        return { k = { k = f() } }
+    end
+end
+--@ a list that reads a variable no function shares yet, with another whose value is chosen
+return function(p)
+    local a
+    if p then
+        return #{ a, p or t.n }
+    end
+    keep(function() a = 1000 end)
+    return { a, p or t.n, a }
+end
+--@ a function in a list, and the same code again where it was not called
+return function(p)
+    t.a = { function() return t:m() end, 1 }
+    f(#(t:m()))
+    if t:m(f()) or 1 then
+        f()
+    end
+end
+--@ a table filled just ahead of a loop over a chosen value
+return function(p)
+    t.a = { k = #f() }
+    for k in if p then (t:m()) else next do
+        f(k)
+    end
+end
+--@ a register a loop's counter shared with a function before it held a chosen value
+return function(p)
+    v = { p, (v.x or 0) * 2 }
+    local g
+    for i = 1, v do
+        g = function() return i end
+    end
+    local a = 1 - (f or 0)
+end
+--@ a method called for a list only a test reads, where a dead local without a value was
+return function(p, q)
+    do
+        local a, b = p
+        f(b, a)
+    end
+    if { t:m((f(q))) } then
+        f()
+    end
+end
+--@ a loop's test reads a local made after a block that never comes back
+return function(p)
+    repeat
+        if t then
+        end
+        if p then
+            if more() then
+                return 1
+            end
+            return 2
+        end
+        local a = f()
+        if a == 1 then
+            f()
+        end
+    until a
+end

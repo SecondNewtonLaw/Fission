@@ -1145,7 +1145,9 @@ const ASTLifterFunctionState::OlderValues &ASTLifter::OlderValuesOf(uint8_t reg)
         running.referenceCaptured = running.referenceCaptured || m_referenceCapturedValues.contains(ref);
         for (const auto *user : users) {
             running.read = running.read || user->operation != LiftedOperation::PHI;
-            running.captured = running.captured || user->operation == LiftedOperation::CAPTURE;
+            // a variable captured by value is never set again
+            running.captured =
+                running.captured || (user->operation == LiftedOperation::CAPTURE && (m_registersShuffled || user->operands[0].value.imm.n != LCT_VAL));
             if (const int32_t merge = m_livePhis.contains(user) ? DefinitionBlock(user) : -1; merge >= 0 && m_currentFunction->basicBlocks[merge].lpHead)
                 running.lastMerge = (std::max)(running.lastMerge, m_currentFunction->basicBlocks[merge].lpHead->instructionIndex);
             running.forPrep = running.forPrep || user->operation == LiftedOperation::FORGPREP || user->operation == LiftedOperation::FORGPREP_NEXT ||
@@ -5692,6 +5694,20 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     }
                 }
                 mergeIdx = JoinOfArms(currentBlockId, trueIdx, falseIdx, stopBlockId, compoundTest);
+                // a register an older local held is no reason to assign that one
+                if (mergeIdx != InvalidBlockId)
+                    for (const auto &phi : m_currentFunction->basicBlocks[mergeIdx].phiNodes) {
+                        if (phi.operands.size() < 2 || phi.operands[0].type != LiftedOperandType::Register || !m_livePhis.contains(&phi))
+                            continue;
+                        const SSARef merged{static_cast<uint8_t>(phi.operands[0].value.reg), phi.operands[0].ssaVersion};
+                        if (m_definedRegisters.contains(merged.regIndex) &&
+                            (MergeOpensRecordedLocal(merged, currentBlockId, true) || MergeStandsAbove(merged, currentBlockId)))
+                            nodes.push_back(
+                                Fission::MakeShared<VariableDeclarationNode>(
+                                    Fission::MakeShared<Identifier>(m_currentFunction->GetVarName(merged.regIndex, merged.version))
+                                )
+                            );
+                    }
 
             auto ifStmt = Fission::MakeShared<IfStatementNode>();
                 ifStmt->conditionTemp = conditionTemp;
@@ -6666,11 +6682,16 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                             if (AsLiteral<NilLiteralNode>(forNode->state) && AsLiteral<NilLiteralNode>(forNode->index)) {
                                 forNode->state = nullptr;
                                 forNode->index = nullptr;
+                                KeepSingle(genCheck, forNode->generator);
                             }
                             // a padded nil control compiles the same as an omitted one, except that `next, t` selects FORGPREP_NEXT
-                            else if (forNode->state && AsLiteral<NilLiteralNode>(forNode->index) &&
-                                     (!globalGenerator || block.lpTail->operation == LiftedOperation::FORGPREP_NEXT))
+                            else if (
+                                forNode->state && AsLiteral<NilLiteralNode>(forNode->index) &&
+                                (!globalGenerator || block.lpTail->operation == LiftedOperation::FORGPREP_NEXT)
+                            ) {
                                 forNode->index = nullptr;
+                                KeepSingle(stateCheck, forNode->state);
+                            }
                         }
                     }
                     nodes.insert(nodes.end(), stmts.begin(), stmts.end());
@@ -8199,12 +8220,13 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
             // `local a, b = f(x).k, 1`: a lookup in a call's result not made for the top register
             const auto *lookup = movesDown ? LookupOver(copied) : nullptr;
             const bool lookedInto = lookup && SharesLine(inst, *lookup);
-            if (!isNewDef && m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty())
+            const bool unnamed = m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty();
+            if (!isNewDef && (unnamed || IsTemporary(copied)))
                 if (const auto write = ClassifyRegisterWrite(inst); !write.defined && write.fresh) {
                     isNewDef = true;
                     freshLocalWrite = true;
                     // a value computed above and moved down into the slot a dead local freed: only a `local` statement does that
-                    heldWrite = write.held && movesDown && !lookedInto && !FillsLoopSlot(copied);
+                    heldWrite = unnamed && write.held && movesDown && !lookedInto && !FillsLoopSlot(copied);
                 }
             if (freshLocalWrite && m_registersShuffled && !m_phiConsumers.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}) &&
                 !m_currentFunction->ssaOverrides.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}))
@@ -8487,6 +8509,24 @@ std::optional<boost::unordered_flat_set<int32_t>> ASTLifter::JoinedFrom(const SS
                     join(reader->operands[0]);
     }
     return joined;
+}
+
+// whether a merge past the arms of the test block `header` ends in is a part of an expression in the register of a dead local without a value;
+// what the arms write for it then assigns the declaration ahead of the test
+bool ASTLifter::MergeStandsAbove(const SSARef &merged, uint32_t header) {
+    const auto &debugLocals = m_currentFunction->lpLiftedFunction->lpDeserialized->locvars;
+    const auto *test = m_currentFunction->basicBlocks[header].lpTail;
+    if (!test || (!debugLocals.empty() && !IsTemporary(merged)))
+        return false;
+    const auto *reaching = ReachingDefinition(merged, static_cast<int32_t>(header));
+    const auto *declaration = UnreadNilDeclaration(reaching) ? reaching : UnreadInitializer(reaching);
+    const auto joined =
+        declaration && StandsAbove(merged, *declaration) ? JoinedFrom(merged, static_cast<int32_t>(header), test->instructionIndex) : std::nullopt;
+    if (!joined)
+        return false;
+    for (const int32_t version : *joined)
+        m_declaredAhead.insert({merged.regIndex, version});
+    return true;
 }
 
 // whether live merges join `value` with one written on a path that does not come through instruction `from` of block `here`
@@ -8781,12 +8821,37 @@ ASTLifter::RegisterWrite ASTLifter::ClassifyRegisterWrite(const LiftedInstructio
         }
         const auto *reaching = here >= 0 ? ReachingDefinition(current, here)
                                          : m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, current.version - 1});
+        // a step of the same expression parked in the register is not what was there before (`r = t; r = r.k`)
+        for (int hops = 0; hops < 16 && here >= 0 && !readsOld && reaching && reaching->operation != LiftedOperation::PHI; ++hops) {
+            const SSARef step{current.regIndex, reaching->operands[0].ssaVersion};
+            if (reaching->operands[0].value.reg != current.regIndex || SoleUser(step) != &inst || !ShouldInline(reaching))
+                break;
+            reaching = ReachingDefinition(step, here);
+        }
         const auto *initial = UnreadInitializer(reaching);
         // the callee's local ends with its body, a loop's with the pass
         if (initial && ((MayBeInlined(initial) && !MayBeInlined(&inst)) || !OutlivesItsLoops(initial, here)))
             initial = nullptr;
+        const auto *declaration = initial ? initial : UnreadNilDeclaration(reaching) ? reaching : nullptr;
+        if (declaration && !readsOld && (m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() || IsTemporary(current)) &&
+            StandsAbove(current, *declaration)) {
+            isDefined = false;
+            freshLocal = true;
+        }
+        // the compiler makes an empty table larger, for what is stored in it later, only where it declares a local
+        else if (
+            reaching && startsNewBinding && inst.operation == LiftedOperation::NEWTABLE && !m_registersShuffled &&
+            m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() && (inst.operands[1].value.imm.n > 0 || inst.operands[2].value.imm.n > 0) &&
+            [&] {
+                const auto plan = PlanTableLiteral(inst, false);
+                return plan && plan->stores.empty();
+            }()
+        ) {
+            isDefined = false;
+            freshLocal = true;
+        }
         // the bare `local` an unread nil load declared is the variable this write fills
-        if ((UnreadNilDeclaration(reaching) && OutlivesItsLoops(reaching, here)) || UnreadNilDeclaration(initial)) {
+        else if ((UnreadNilDeclaration(reaching) && OutlivesItsLoops(reaching, here)) || UnreadNilDeclaration(initial)) {
             isDefined = true;
             freshLocal = false;
             fillsDeclaration = true;
@@ -8849,7 +8914,7 @@ bool ASTLifter::OperandFromTop(const SSARef &value) const {
                 continue;
             const SSARef made{user->operands[0].value.reg, user->operands[0].ssaVersion};
             const bool passes = operation == LiftedOperation::PHI ? m_livePhis.contains(user)
-                                                                  : made.regIndex < at.regIndex && m_currentFunction->GetDefinition(user->operands[0]) == user;
+                                                                  : made.regIndex <= at.regIndex && m_currentFunction->GetDefinition(user->operands[0]) == user;
             if (passes && seen.insert(made).second)
                 pending.push_back(made);
         }
@@ -8857,9 +8922,37 @@ bool ASTLifter::OperandFromTop(const SSARef &value) const {
     return false;
 }
 
-// `value`, or each value a dead merge joins but `written`, was such an operand, or is a function or a result of a call nothing reads: the
-// register belongs to no older local
-bool ASTLifter::TakenFromTop(const LiftedInstruction *value, const SSARef &written) const {
+// whether a table is made for one place outside the frame, which is all that reads it but the stores that fill it
+bool ASTLifter::MadeForOneStore(const LiftedInstruction &made, const SSARef &value) const {
+    const auto readers = m_currentFunction->users.find(value);
+    if ((made.operation != LiftedOperation::NEWTABLE && made.operation != LiftedOperation::DUPTABLE) || readers == m_currentFunction->users.end())
+        return false;
+    const auto holds = [&](const LiftedOperand &operand) {
+        return operand.type == LiftedOperandType::Register && operand.value.reg == value.regIndex && operand.ssaVersion == value.version;
+    };
+    int stores = 0;
+    for (const LiftedInstruction *user : readers->second)
+        switch (user->operation) {
+        case LiftedOperation::SETLIST:
+            if (!holds(user->operands[0]))
+                return false;
+            break;
+        case LiftedOperation::SETTABLE:
+        case LiftedOperation::SETTABLEKS:
+        case LiftedOperation::SETTABLEN:
+        case LiftedOperation::SETGLOBAL:
+        case LiftedOperation::SETUPVAL:
+            stores += holds(user->operands[0]);
+            break;
+        default:
+            return false;
+        }
+    return stores == 1;
+}
+
+// `value`, or each value a dead merge joins but `written`, was such an operand, is a table made for one store, or is a function or a result of
+// a call nothing reads: the register belongs to no older local
+bool ASTLifter::TakenFromTop(const LiftedInstruction *value, const SSARef &written) {
     if (m_registersShuffled)
         return false;
     std::vector<const LiftedInstruction *> pending{value};
@@ -8883,7 +8976,8 @@ bool ASTLifter::TakenFromTop(const LiftedInstruction *value, const SSARef &writt
                              return result == outputs->second.end() ? -1 : result->version;
                          }()};
         const bool function = at->operation == LiftedOperation::NEWCLOSURE || at->operation == LiftedOperation::DUPCLOSURE;
-        if (!OperandFromTop(ref) && !((called || function) && UnreadValue(ref)))
+        const bool named = m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() || !IsTemporary(ref);
+        if (named && !OperandFromTop(ref) && !((called || function) && UnreadValue(ref)) && !MadeForOneStore(*at, ref))
             return false;
     }
     return true;

@@ -337,13 +337,24 @@ bool ASTLifter::OperandsOfNextWrite(int32_t reg, const LiftedInstruction *user) 
         }
         if (above.empty())
             return false;
-        // the call this write loads the callee or an argument of reads it with the arguments above
+        // the call this write loads the callee or an argument of reads it with the arguments above, and a loop its three values together
         std::vector<const LiftedInstruction *> takers{&step};
         for (const auto &def : defs->second)
             if (const auto users = m_currentFunction->users.find(def); def.regIndex == reg && users != m_currentFunction->users.end())
                 for (const auto *reader : users->second)
-                    if ((reader->operation == LiftedOperation::CALL || reader->operation == LiftedOperation::CALLFB) && reader->operands[0].value.reg <= reg)
-                        takers.push_back(reader);
+                    switch (reader->operation) {
+                    case LiftedOperation::CALL:
+                    case LiftedOperation::CALLFB:
+                    case LiftedOperation::FORNPREP:
+                    case LiftedOperation::FORGPREP:
+                    case LiftedOperation::FORGPREP_NEXT:
+                    case LiftedOperation::FORGPREP_INEXT:
+                        if (reader->operands[0].value.reg <= reg)
+                            takers.push_back(reader);
+                        break;
+                    default:
+                        break;
+                    }
         // each value written above flows, through readers before this write, into it, or decides what does
         return std::ranges::all_of(above, [&](const SSARef &def) {
             std::vector<SSARef> pending{def}, seen{def};
@@ -2287,6 +2298,36 @@ bool ASTLifter::UnreadNilDeclaration(const LiftedInstruction *def) const {
            });
 }
 
+// Whether `value` is a part of an expression in the register `declaration` gave a local, whose scope has ended by then: an operand from the
+// top of the stack, or stored into a table that came into a lower register later on. One that more values are chosen from stands where they meet.
+bool ASTLifter::StandsAbove(const SSARef &value, const LiftedInstruction &declaration, int depth) {
+    const auto readers = m_currentFunction->users.find(value);
+    if (readers == m_currentFunction->users.end())
+        return false;
+    const auto *written = m_currentFunction->GetDefinition({LiftedOperandType::Register, {value.regIndex}, value.version});
+    for (const LiftedInstruction *user : readers->second) {
+        if (user->operation == LiftedOperation::CAPTURE)
+            return false;
+        if (user->operation != LiftedOperation::PHI || !m_livePhis.contains(user))
+            continue;
+        if (depth > 8 || !written || !BlockDominates(DefinitionBlock(written), DefinitionBlock(user)) ||
+            !StandsAbove({static_cast<uint8_t>(user->operands[0].value.reg), user->operands[0].ssaVersion}, declaration, depth + 1))
+            return false;
+    }
+    return OperandFromTop(value) || std::ranges::any_of(readers->second, [&](const LiftedInstruction *user) {
+               if (user->operation == LiftedOperation::PHI)
+                   return m_livePhis.contains(user);
+               const LiftedOperand here{LiftedOperandType::Register, {value.regIndex}, value.version};
+               if (!IsTableStore(*user) || user->operation == LiftedOperation::SETLIST ||
+                   (!SameRegisterValue(user->operands[0], here) &&
+                    (user->operation != LiftedOperation::SETTABLE || !SameRegisterValue(user->operands[2], here))))
+                   return false;
+               const auto &table = StoredTable(*user);
+               const auto *made = table.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(table) : nullptr;
+               return made && table.value.reg < value.regIndex && made->instructionIndex > declaration.instructionIndex;
+           });
+}
+
 const LiftedInstruction *ASTLifter::UnreadInitializer(const LiftedInstruction *reaching) {
     if (m_registersShuffled)
         return nullptr;
@@ -2444,12 +2485,13 @@ bool ASTLifter::MustMaterialize(const LiftedInstruction *inst) {
     if (!openList && m_nilDeclared.test(ownDef.regIndex) && inst->operands[0].type == LiftedOperandType::Register && inst->operation != LiftedOperation::PHI &&
         ownDef.version > 1 && !knownInlined(inst) && SSABuilder::GetRegisterAccess(*inst, 0) == AccessType::Write)
         if (const auto *previous = ReachingDefinition(ownDef, BlockOf(inst))) {
-            bool fills = UnreadNilDeclaration(previous);
+            bool fills = UnreadNilDeclaration(previous) && !StandsAbove(ownDef, *previous);
             if (!fills && previous->operation == LiftedOperation::PHI &&
                 !m_currentFunction->users.contains({ownDef.regIndex, previous->operands[0].ssaVersion}))
                 for (size_t i = 1; i < previous->operands.size() && !fills; ++i)
                     if (previous->operands[i].type == LiftedOperandType::Register)
-                        fills = UnreadNilDeclaration(m_currentFunction->GetDefinition(previous->operands[i]));
+                        if (const auto *input = m_currentFunction->GetDefinition(previous->operands[i]))
+                            fills = UnreadNilDeclaration(input) && !StandsAbove(ownDef, *input);
             if (fills) {
                 ExplainKeep(inst, "it fills a declaration's nil", previous);
                 return true;

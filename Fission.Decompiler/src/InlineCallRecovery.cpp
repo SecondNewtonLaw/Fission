@@ -975,11 +975,24 @@ static bool Disturbed(const LiftedFunction &function, int32_t creation, int32_t 
     return false;
 }
 
+// Whether a list takes the closure from the register it is created in, which a function with a name is copied out of.
+static bool WrittenInList(const LiftedFunction &function, int32_t creation) {
+    const int32_t reg = function.instructions[creation].operands[0].value.reg;
+    for (auto pc = static_cast<size_t>(creation) + 1; pc < function.instructions.size(); ++pc) {
+        const auto &instruction = function.instructions[pc];
+        if (instruction.operation == LiftedOperation::SETLIST && Fission::RegistersRead(instruction).test(static_cast<size_t>(reg)))
+            return instruction.operands[0].value.reg != reg;
+        if (Writes(instruction).test(static_cast<size_t>(reg)))
+            return false;
+    }
+    return false;
+}
+
 // The last place the function creates `function`'s closure whose register surely holds it at `until`: copies of a body create their own.
 static std::optional<int32_t> CreationHeld(const LiftedFunction &owner, const DeserializedFunction *function, int32_t until, RecoveryState &state) {
     for (const int32_t creation : Creations(owner, function, state) | std::views::reverse)
         if (creation < until && Dominates(owner, creation, until, state) &&
-            !Disturbed(owner, creation, until, owner.instructions[creation].operands[0].value.reg, false, state))
+            !Disturbed(owner, creation, until, owner.instructions[creation].operands[0].value.reg, false, state) && !WrittenInList(owner, creation))
             return creation;
     return std::nullopt;
 }

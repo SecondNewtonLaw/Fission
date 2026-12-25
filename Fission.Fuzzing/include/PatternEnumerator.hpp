@@ -246,7 +246,7 @@ namespace fuzz {
             }
         }
 
-        enum Other { Sum, Compare, And, Or, Not, Minus, Choice, Text, Given, Second, First, List, Length, Rest, Counted, Field, Item, Method };
+        enum Other { Sum, Compare, And, Or, Not, Minus, Choice, Text, Given, Second, First, List, Length, Rest, Counted, Field, Item, Method, Held };
         std::vector<Other> Others(const Scope &scope) const {
             std::vector<Other> others;
             if (m_grammar.deep && *m_budget > 0)
@@ -254,7 +254,7 @@ namespace fuzz {
             if (!scope.functions.empty())
                 others.push_back(Given);
             if (m_grammar.lists)
-                others.insert(others.end(), {Second, First, List, Length});
+                others.insert(others.end(), {Second, First, List, Length, Held});
             if (scope.open)
                 others.insert(others.end(), {Rest, Counted});
             if (m_grammar.objects)
@@ -321,6 +321,22 @@ namespace fuzz {
                 return "o[" + Variable(scope) + "]";
             case Method:
                 return "o:m(" + Passed(scope) + ")";
+            case Held: {
+                // a call in a table in a table, giving all its values or one
+                const std::string values = "two(" + Variable(scope) + ")", call = Pick(2) == 0 ? "(" + values + ")" : values;
+                switch (Pick(5)) {
+                case 0:
+                    return "{ " + call + " }";
+                case 1:
+                    return "{ { " + call + " } }";
+                case 2:
+                    return "{ k = { " + call + " } }";
+                case 3:
+                    return "{ { " + call + " }, two(1) }";
+                default:
+                    return "#{ [1] = " + call + ", " + call + " }";
+                }
+            }
             }
             return "nil";
         }
@@ -360,15 +376,22 @@ namespace fuzz {
             return pick < names ? m_names[m_names.size() - 1 - static_cast<size_t>(pick)] : pick == names ? "2" : "(" + Operated(left) + ")";
         }
 
+        // the last of a list, where a call gives all its values unless it stands in parentheses
+        std::string Last(int &left) {
+            const std::string value = Operand(left);
+            const bool call = value.starts_with("(f(") || value.starts_with("(t:m(");
+            return call && Pick(2) == 1 ? value.substr(1, value.size() - 2) : value;
+        }
+
         std::string Operated(int &left) {
             --left;
             const int kind = Pick(17);
-            const std::string a = Operand(left);
+            const std::string a = kind == 0 || kind == 11 ? Last(left) : Operand(left);
             switch (kind) {
             case 0:
                 return "f(" + a + ")";
             case 1:
-                return "f(" + a + ", " + Operand(left) + ")";
+                return "f(" + a + ", " + Last(left) + ")";
             case 2:
                 return a + " + " + Operand(left);
             case 3:
@@ -394,7 +417,7 @@ namespace fuzz {
             case 13:
                 return a + " or " + Operand(left);
             case 14:
-                return "{ " + a + ", " + Operand(left) + " }";
+                return "{ " + a + ", " + Last(left) + " }";
             case 15:
                 return "{ k = " + a + " }";
             default:
@@ -415,7 +438,7 @@ namespace fuzz {
             case 2: {
                 --left;
                 const std::string first = Operand(left);
-                return indent + "f(" + first + ", " + Operand(left) + ")\n";
+                return indent + "f(" + first + ", " + Last(left) + ")\n";
             }
             case 3: {
                 --left;
@@ -430,7 +453,7 @@ namespace fuzz {
             case 5: {
                 const std::string value = Operated(left);
                 m_left = true;
-                return indent + "return " + value + ", " + Operand(left) + "\n";
+                return indent + "return " + value + ", " + Last(left) + "\n";
             }
             default: {
                 --left;
@@ -567,7 +590,8 @@ namespace fuzz {
                     Put,
                     Grow,
                     PutItem,
-                    Ask
+                    Ask,
+                    Over
                 };
                 std::vector<Kind> kinds{Stop, Local, Assign, Call, If, IfElse, Return, Two, Swap, Do};
                 if (m_grammar.closures)
@@ -592,6 +616,8 @@ namespace fuzz {
                     kinds.push_back(Spread);
                 if (m_grammar.objects)
                     kinds.insert(kinds.end(), {Put, Grow, PutItem, Ask});
+                if (m_grammar.lists && m_grammar.loops)
+                    kinds.push_back(Over);
                 const Kind kind = kinds[static_cast<size_t>(Pick(static_cast<int>(kinds.size())))];
                 if (kind == Stop)
                     break;
@@ -684,6 +710,15 @@ namespace fuzz {
                     out += indent + "for k, v in t do\n" + inner(true, {"k", "v"}) + indent + "end\n";
                     m_left = false;
                     break;
+                case Over: {
+                    const std::string call = "two(" + Variable(scope) + ")";
+                    const std::string over = std::array{
+                        call, "(" + call + ")", "next, " + call, "next, (" + call + ")", Variable(scope) + ", " + call
+                    }[static_cast<size_t>(Pick(5))];
+                    out += indent + "for k, v in " + over + " do\n" + inner(true, {"k", "v"}) + indent + "end\n";
+                    m_left = false;
+                    break;
+                }
                 case Break:
                 case Continue:
                     out += indent + (kind == Break ? "break\n" : "continue\n");
@@ -804,14 +839,19 @@ namespace fuzz {
                 lua_pushcclosure(m_state, function, name, 1);
                 lua_setglobal(m_state, name);
             }
-            lua_newtable(m_state);
-            for (size_t at = 0; at < kEvents.size(); ++at) {
-                lua_pushlightuserdata(m_state, this);
-                lua_pushinteger(m_state, static_cast<int>(at));
-                lua_pushcclosure(m_state, Event, kEvents[at], 2);
-                lua_setfield(m_state, -2, kEvents[at]);
+            // the other one is called by a loop itself, with what the loop was given
+            for (const char *tracer : {"tracer", "other tracer"}) {
+                lua_newtable(m_state);
+                for (size_t at = 0; at < kEvents.size() - (tracer[0] == 'o'); ++at) {
+                    lua_pushlightuserdata(m_state, this);
+                    lua_pushinteger(m_state, static_cast<int>(at));
+                    lua_pushcclosure(m_state, Event, kEvents[at], 2);
+                    lua_setfield(m_state, -2, kEvents[at]);
+                }
+                lua_setfield(m_state, LUA_REGISTRYINDEX, tracer);
             }
-            lua_setfield(m_state, LUA_REGISTRYINDEX, "tracer");
+            lua_pushvalue(m_state, LUA_GLOBALSINDEX);
+            lua_setfield(m_state, LUA_REGISTRYINDEX, "library");
             lua_callbacks(m_state)->userdata = this;
             lua_callbacks(m_state)->interrupt = [](lua_State *state, int gc) {
                 auto &self = *static_cast<PatternRunner *>(lua_callbacks(state)->userdata);
@@ -923,12 +963,22 @@ namespace fuzz {
                 m_often = 1 + static_cast<int>(world / 6 % 5);
                 lua_State *thread = lua_newthread(m_state);
                 luaL_sandboxthread(thread);
-                for (const char *name : {"kept", "ids", "seen"}) {
+                for (const char *name : {"kept", "ids", "seen", "asked"}) {
                     lua_newtable(thread);
                     lua_setfield(thread, LUA_REGISTRYINDEX, name);
                 }
                 // loading reads the globals it can, used or not
                 const bool taken = luau_load(thread, "=p", bytecode.data(), bytecode.size(), 0) == 0;
+                m_world = world;
+                lua_pushvalue(thread, LUA_GLOBALSINDEX);
+                lua_newtable(thread);
+                lua_pushlightuserdata(thread, this);
+                lua_pushcclosure(thread, Global, "global", 1);
+                lua_setfield(thread, -2, "__index");
+                lua_setmetatable(thread, -2);
+                lua_pop(thread, 1);
+                if (Foreign("error"))
+                    lua_setsafeenv(thread, LUA_GLOBALSINDEX, false);
                 if (Random(2)) {
                     Tracer(thread);
                 } else {
@@ -1012,7 +1062,7 @@ namespace fuzz {
         }
         void Tracer(lua_State *state) {
             lua_newtable(state);
-            lua_getfield(state, LUA_REGISTRYINDEX, "tracer");
+            lua_getfield(state, LUA_REGISTRYINDEX, Random(3) ? "tracer" : "other tracer");
             lua_setmetatable(state, -2);
             lua_getfield(state, LUA_REGISTRYINDEX, "seen");
             lua_pushvalue(state, -2);
@@ -1058,6 +1108,56 @@ namespace fuzz {
             }
             lua_pop(state, 2);
         }
+        // how many values a call gives that mostly gives `usual`
+        int Count(int usual) {
+            const int chance = Random(7);
+            return chance > 2 ? usual : chance == 2 ? 3 : chance;
+        }
+        // a world where other functions go by these names: those the compiler has no instruction for, which it takes to be what they are
+        bool Foreign(std::string_view name) const {
+            static constexpr std::array<std::string_view, 6> names{"error", "pcall", "print", "require", "warn", "xpcall"};
+            return m_world % 4 == 3 && std::ranges::contains(names, name);
+        }
+        // What a global nobody set is. It takes nothing from the chances of what comes later: reading it once more is no difference.
+        static int Global(lua_State *state) {
+            auto &self = Self(state);
+            if (lua_type(state, 2) != LUA_TSTRING)
+                return 0;
+            if (!self.Foreign(lua_tostring(state, 2))) {
+                lua_getfield(state, LUA_REGISTRYINDEX, "library");
+                lua_pushvalue(state, 2);
+                lua_rawget(state, -2);
+                if (!lua_isnil(state, -1))
+                    return 1;
+            }
+            lua_getfield(state, LUA_REGISTRYINDEX, "asked");
+            const int asked = lua_gettop(state);
+            lua_pushvalue(state, 2);
+            lua_rawget(state, asked);
+            if (!lua_isnil(state, -1))
+                return 1;
+            uint64_t chance = (self.m_world + 1) * 0x9E3779B97F4A7C15ull;
+            for (const char letter : std::string_view(lua_tostring(state, 2)))
+                chance = (chance ^ static_cast<unsigned char>(letter)) * 0x100000001B3ull;
+            switch ((chance >> 40) % 8) {
+            case 0:
+                return 0;
+            case 1:
+                lua_pushnumber(state, static_cast<double>((chance >> 44) % 5));
+                break;
+            case 2:
+                lua_pushboolean(state, static_cast<int>(chance >> 44 & 1));
+                break;
+            default:
+                lua_newtable(state);
+                lua_getfield(state, LUA_REGISTRYINDEX, (chance >> 44) % 3 ? "tracer" : "other tracer");
+                lua_setmetatable(state, -2);
+            }
+            lua_pushvalue(state, 2);
+            lua_pushvalue(state, -2);
+            lua_rawset(state, asked);
+            return 1;
+        }
         // calls something the program gave away
         void Disturb(lua_State *state, bool surely = false) {
             if (m_depth > 1 || (!surely && Random(m_often + 1) != 0))
@@ -1101,7 +1201,12 @@ namespace fuzz {
                 lua_pushinteger(state, self.Random(4));
             else if (event == "__iter")
                 lua_pushlightuserdata(state, &self), lua_pushcclosure(state, Next, "next", 1);
-            else
+            else if (event == "__call") {
+                const int count = self.Count(1);
+                for (int at = 0; at < count; ++at)
+                    self.Invent(state);
+                return count;
+            } else
                 self.Invent(state);
             return 1;
         }
@@ -1170,7 +1275,7 @@ namespace fuzz {
         // where an object lies in memory is no difference
         void WriteText(std::string text) {
             for (size_t from = 0; (from = text.find("0x", from)) != std::string::npos; from += 2)
-                if (const size_t past = (std::min)(text.find_first_not_of("0123456789abcdef", from + 2), text.size()); past - from == 18)
+                if (const size_t past = (std::min)(text.find_first_not_of("0123456789abcdef", from + 2), text.size()); past - from >= 18)
                     text.erase(from + 2, 16);
             // the chunk is named `p`
             for (size_t from = 0; (from = text.find("p:", from)) != std::string::npos; from += 2)
@@ -1227,7 +1332,7 @@ namespace fuzz {
                 self.Write(state, at);
             self.m_log += ',';
             if (self.m_random)
-                return self.Answer(state, 1);
+                return self.Answer(state, self.Count(1));
             if (++self.m_calls % 3 == 0)
                 lua_pushnil(state);
             else
@@ -1252,7 +1357,7 @@ namespace fuzz {
             self.Write(state, 1);
             self.m_log += ',';
             if (self.m_random)
-                return self.Answer(state, 2);
+                return self.Answer(state, self.Count(2));
             lua_pushinteger(state, 200 + ++self.m_calls);
             lua_pushvalue(state, 1);
             return 2;
@@ -1285,7 +1390,7 @@ namespace fuzz {
         std::string m_log;
         int m_steps = 0, m_calls = 0;
         // of a made-up world: 0 outside of one
-        uint64_t m_random = 0;
+        uint64_t m_random = 0, m_world = 0;
         int m_kinds = 0, m_often = 0, m_depth = 0, m_ids = 0;
         bool m_commutes = false;
         size_t m_cut = std::string::npos; // how much was told when a run was stopped

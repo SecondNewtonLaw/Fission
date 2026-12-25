@@ -58,6 +58,8 @@ class ScopeMap {
         bool initialized = false;
         // a function nested in its own names it
         bool captured = false;
+        // where the first such function does
+        uint32_t capturedAt = kNone;
         bool writtenInClosure = false;
         // its value is read whole somewhere, but for a loop that only goes over the table in it
         bool escapes = false;
@@ -200,6 +202,18 @@ class ScopeMap {
         if (variable.uncertain)
             return true;
         return variable.function == function ? variable.writtenInClosure : variable.writes > 0;
+    }
+
+    // Whether that code runs before any function that could change it is made.
+    [[nodiscard]] bool ReadUnshared(const Occurrence &occurrence) const {
+        const auto &variable = m_bindings[occurrence.binding];
+        if (variable.uncertain || occurrence.function != variable.function || occurrence.at >= variable.capturedAt)
+            return false;
+        // a pass before may have made one
+        for (uint32_t loop = occurrence.loop; loop != kNone && loop != variable.loop; loop = m_loops[loop].parent)
+            if (InLoop(variable.capturedAt, loop))
+                return false;
+        return true;
     }
 
     // Whether it holds what its declaration gave it, wherever it is read.
@@ -507,6 +521,8 @@ class ScopeMap {
         auto &variable = m_bindings[binding];
         const bool nested = variable.function != m_function;
         variable.captured |= nested;
+        if (nested)
+            variable.capturedAt = std::min(variable.capturedAt, occurrence.at);
         if (access == Access::Write || access == Access::ReadWrite) {
             ++variable.writes;
             variable.writtenInClosure |= nested;

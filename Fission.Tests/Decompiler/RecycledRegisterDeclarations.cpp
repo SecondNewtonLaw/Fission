@@ -186,4 +186,65 @@ print("global-delta", table.concat(changed, ","))
     }
 
     TEST_CASE("the nested arm's new binding keeps behaviour") { integration_test::Check(kNestedArmReuse); }
+
+    static std::string Declared(const char *source) {
+        auto output = DecompileWithFlags(source, 1, 0, static_cast<DecompilerFlags>(0));
+        INFO("decompiled:\n" << output);
+        CHECK(output.find("local v") == std::string::npos);
+        return output;
+    }
+
+    TEST_CASE("a register is free again once what a function took from it by value is gone") {
+        const auto block = Declared(R"(
+            do
+                local seed = pick(3)
+                keep(function() return seed end)
+            end
+            local reader = load("reader")
+            local size = reader.size
+            if size > 3 then
+                local entries = list(size)
+                print(entries)
+            end
+        )");
+        CHECK(std::regex_search(block, std::regex(R"(const \w+ = list\()")));
+        const auto counter = Declared(R"(
+            for index = 1, 2 do
+                keep(function() return index end)
+            end
+            local first, second = load("first"), load("second")
+            local name = load("name")
+            local long = name.long
+            if long then
+                local parts = split(long)
+                print(#parts, parts)
+            end
+            print(first, second)
+        )");
+        CHECK(std::regex_search(counter, std::regex(R"(const \w+ = split\()")));
+    }
+
+    TEST_CASE("a variable functions share is still one variable where it is set again") {
+        const auto output = DecompileWithFlags(
+            R"(
+                do
+                    local seed = pick(3)
+                    keep(function() return seed end)
+                end
+                local total = load("total")
+                if total > 3 then
+                    total = total * 2
+                    print(total)
+                end
+                keep(function() total += 1 return total end)
+                if total > 9 then
+                    total = 9
+                end
+                print(total)
+            )",
+            1, 0, static_cast<DecompilerFlags>(0)
+        );
+        INFO("decompiled:\n" << output);
+        CHECK(std::regex_search(output, std::regex(R"(local (\w+) = load\([^]*\n\s+\1 \*= 2[^]*\n\s+\1 = 9[^]*print\(\1\))")));
+    }
 } // namespace RecycledRegisterDeclarations

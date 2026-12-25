@@ -168,7 +168,7 @@ class RepeatedGuardMerger : public Fission::ScopedRewriter {
             if (!arm)
                 return false;
             const auto effects = Model().OfStatements(arm->body);
-            return effects.writesUnknown || (effects.calls && read.readsShared) ||
+            return effects.writesUnknown || (effects.calls && (read.readsShared || !read.unshared.empty())) ||
                    std::ranges::any_of(read.reads, [&](const uint32_t binding) { return std::ranges::binary_search(effects.writes, binding); });
         };
         return changes(branch.thenBranch) || changes(branch.elseBranch);

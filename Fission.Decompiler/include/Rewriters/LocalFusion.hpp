@@ -411,6 +411,7 @@ class LocalFusion : public ASTRewriter {
             auto *loop = static_cast<ForGeneralNode *>(statement.get());
             found = Fission::FindRead(loop->generator, read, place) || Fission::FindRead(loop->state, read, place) ||
                     Fission::FindRead(loop->index, read, place);
+            place.last = place.last || (!loop->index && place.slot == (loop->state ? &loop->state : &loop->generator));
             place.plain = false;
             break;
         }

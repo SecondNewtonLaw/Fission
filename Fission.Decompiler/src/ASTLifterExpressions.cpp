@@ -33,6 +33,7 @@ struct TableLengthWindow {
     int32_t hintArray = 0;                    // NEWTABLE AUX array size; 0 when not NEWTABLE
     int32_t sequentialArrayPred = 0;          // TableShape rule over direct numeric stores, in order
     size_t distinctDotKeys = 0;               // distinct string-constant keys of window SETTABLEKS stores
+    size_t computedKeys = 0;                  // stores under a key out of a register, as unoptimized code writes them all
     bool possibleHole = false;                // nil-able index with a later non-nil index (absolute)
     bool bulkHole = false;                    // a later bulk SETLIST with an interior nil (relative positions)
     std::unordered_set<int32_t> storeIndices; // instruction indices of the window's stores
@@ -936,6 +937,21 @@ static std::unordered_set<std::string> TemplateKeys(const LiftedInstruction &ins
     return keys;
 }
 
+// Where a list ends in `value` alone, a call that could give more is cut to one: `{a, (g())}`. The call can be reached through a move
+// when the slot was not the call's own base register.
+void ASTLifter::KeepSingle(const LiftedOperand &value, const std::shared_ptr<Expression> &rendered) const {
+    const auto *def = m_currentFunction->GetDefinition(value);
+    for (int guard = 0; def && def->operation == LiftedOperation::MOVE && !def->operands.empty() && guard < 8; ++guard)
+        def = def->operands[1].type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(def->operands[1]) : nullptr;
+    if (!def || (def->operation != LiftedOperation::CALL && def->operation != LiftedOperation::CALLFB && def->operation != LiftedOperation::NAMECALL) ||
+        !IsMultretCall(*def, def->instructionIndex))
+        return;
+    if (const auto call = NodeCast<CallExpressionNode>(rendered))
+        call->bAdjustToOne = true;
+    else if (const auto method = NodeCast<NameCallExpressionNode>(rendered))
+        method->bAdjustToOne = true;
+}
+
 std::shared_ptr<TableLiteralNode> ASTLifter::LiftTableLiteral(const LiftedInstruction &inst) {
     if (const auto cached = m_renderedTables.find(&inst); cached != m_renderedTables.end()) {
         for (const int32_t store : cached->second.stores)
@@ -996,6 +1012,8 @@ std::shared_ptr<TableLiteralNode> ASTLifter::LiftTableLiteral(const LiftedInstru
         }
         if (complete && (chain.size() > 1 || emptyBottom)) {
             std::shared_ptr<Expression> value = emptyBottom ? Fission::MakeShared<TableLiteralNode>() : LiftSetListElement(*chain.back().second, 0, true);
+            if (!emptyBottom)
+                KeepSingle(SetListElements(*chain.back().second).front(), value);
             for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
                 value = Fission::MakeShared<TableLiteralNode>(std::vector<std::shared_ptr<Expression>>{value});
                 m_emission.MarkEmitted(it->second->instructionIndex);
@@ -1210,6 +1228,7 @@ static TableLengthWindow AnalyzeTableLengthWindow(const AnalyzedFunction *functi
         window.storeIndices.insert(user->instructionIndex);
         if (user->operation == LiftedOperation::SETTABLEKS && user->operands.size() > 2 && user->operands[2].type == LiftedOperandType::ImmediateConstant)
             dotKeys.insert(user->operands[2].value.imm.k);
+        window.computedKeys += user->operation == LiftedOperation::SETTABLE;
         if (user->operation == LiftedOperation::SETLIST) {
             if (user->operands.size() < 4 || user->operands[3].type != LiftedOperandType::ImmediateInteger ||
                 user->operands[1].type != LiftedOperandType::Register)
@@ -1870,8 +1889,11 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
                     if (TableArrayStoreIndex(m_currentFunction, stored) == indices + 1)
                         ++indices;
                     const bool sequential = count == records + static_cast<size_t>(indices);
-                    if (EncodeHashSize(sequential ? records : count) == inst.operands[1].value.imm.n &&
-                        (sequential ? indices : 0) == inst.operands[2].value.imm.n)
+                    const auto sized = [&](size_t hash, int32_t array) {
+                        return EncodeHashSize(hash) == inst.operands[1].value.imm.n && array == inst.operands[2].value.imm.n;
+                    };
+                    // unoptimized code counts `[1]` as any other key
+                    if (sized(count, 0) || (sequential && sized(records, indices)))
                         keep = count;
                 }
                 if (keep < plan.stores.size()) {
@@ -1889,11 +1911,10 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
             if (!bFoundSetList && lengthWindow.possibleHole &&
                 (!lengthWindow.isNewtable ||
                  (lengthWindow.hintArray == lengthWindow.sequentialArrayPred
-                      ? (std::ranges::any_of(
-                             lengthWindow.storeIndices,
-                             [&](int32_t index) { return !planned.contains(static_cast<int64_t>(index)); }
-                         ) ||
-                         !DotKeyCountMatchesHint(lengthWindow.distinctDotKeys, lengthWindow.hintHashRaw))
+                      ? (std::ranges::any_of(lengthWindow.storeIndices, [&](int32_t index) { return !planned.contains(static_cast<int64_t>(index)); }) ||
+                         (!DotKeyCountMatchesHint(lengthWindow.distinctDotKeys, lengthWindow.hintHashRaw) &&
+                          (lengthWindow.computedKeys == 0 ||
+                           !DotKeyCountMatchesHint(lengthWindow.distinctDotKeys + lengthWindow.computedKeys, lengthWindow.hintHashRaw))))
                       : (lengthWindow.hintHashRaw == 0)))) {
                 plan.stores.clear();
             }
@@ -1987,21 +2008,9 @@ std::shared_ptr<TableLiteralNode> ASTLifter::RenderTableLiteral(const LiftedInst
             }
             if (first == nextListIndex)
                 nextListIndex += static_cast<int32_t>(setListElements.size());
-            // a fixed-count SETLIST truncated its last element to one value: `{a, (g())}`. The call can be
-            // reached through a move when the element slot was not the call's own base register.
-            if (!setListElements.empty() && candidate.operands.size() > 2 && candidate.operands[2].value.imm.n != 0 && !elements.empty()) {
-                const auto *ldef = m_currentFunction->GetDefinition(setListElements.back());
-                for (int guard = 0; ldef && ldef->operation == LiftedOperation::MOVE && !ldef->operands.empty() && guard < 8; ++guard)
-                    ldef = ldef->operands[1].type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(ldef->operands[1]) : nullptr;
-                if (ldef &&
-                    (ldef->operation == LiftedOperation::CALL || ldef->operation == LiftedOperation::CALLFB || ldef->operation == LiftedOperation::NAMECALL) &&
-                    IsMultretCall(*ldef, ldef->instructionIndex)) {
-                    if (auto c = NodeCast<CallExpressionNode>(elements.back()))
-                        c->bAdjustToOne = true;
-                    else if (auto n = NodeCast<NameCallExpressionNode>(elements.back()))
-                        n->bAdjustToOne = true;
-                }
-            }
+            // a fixed count takes one value of the last
+            if (!setListElements.empty() && candidate.operands.size() > 2 && candidate.operands[2].value.imm.n != 0 && !elements.empty())
+                KeepSingle(setListElements.back(), elements.back());
         } else if (candidate.operation == LiftedOperation::SETTABLEKS) {
             const auto &k = ConstantAt(candidate.operands[2].value.imm.k);
             elements.push_back(

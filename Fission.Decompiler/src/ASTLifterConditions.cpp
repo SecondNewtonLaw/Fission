@@ -469,10 +469,10 @@ static bool RendersAsDebugLocal(std::string_view name, std::string_view rendered
            std::ranges::all_of(name.substr(rendered.size() + 1), [](char c) { return c >= '0' && c <= '9'; });
 }
 
-// whether a merge past a loop is a recorded local that opens after the loop's head, in a register an older local held;
-// what the loop and the code past it write for the merge then assigns the declaration ahead of the loop
-bool ASTLifter::MergeOpensRecordedLocal(const SSARef &merged, uint32_t header) {
-    const auto *head = m_currentFunction->basicBlocks[header].lpHead;
+// whether a merge past a loop, or past the arms of the test `header` ends in, is a recorded local that opens after it, in a register an older
+// local held; what is written for the merge from there on then assigns the declaration ahead of the loop or the test
+bool ASTLifter::MergeOpensRecordedLocal(const SSARef &merged, uint32_t header, bool pastTest) {
+    const auto *head = pastTest ? m_currentFunction->basicBlocks[header].lpTail : m_currentFunction->basicBlocks[header].lpHead;
     if (!head || IsTemporary(merged))
         return false;
     const std::string name = m_currentFunction->GetVarName(merged.regIndex, merged.version);
@@ -1859,12 +1859,29 @@ uint32_t ASTLifter::JoinOfArms(uint32_t testId, uint32_t trueIdx, uint32_t false
     }
     // a join past the region's end means one arm leaves early; the other one joins at that end
     const bool stopIsArm = stopBlockId != InvalidBlockId && isArm(stopBlockId);
+    bool guards = false;
     if (stopBlockId != InvalidBlockId && !stopIsArm && merge != stopBlockId && (merge == InvalidBlockId || reaches(stopBlockId, merge)) &&
         reaches(trueIdx, stopBlockId) != reaches(falseIdx, stopBlockId)) {
         const uint32_t leaver = reaches(trueIdx, stopBlockId) ? falseIdx : trueIdx;
         // the other arm runs into the one that leaves too, and gets to the latch by a `continue`
         const bool shared = IsInnermostLoopLatch(stopBlockId) && !leavesPass(leaver) && !returnOnly(leaver) && reaches(otherArm(leaver), leaver);
-        merge = shared ? leaver : stopBlockId;
+        // whether the region's end reads what the other arm writes to a register an older local held
+        const auto readsLocals = [&] {
+            runsInto(otherArm(leaver), stopBlockId);
+            for (const uint32_t id : around)
+                for (const auto *inst = blocks[id].lpHead; inst && inst <= blocks[id].lpTail; ++inst)
+                    if (const auto defs = m_defsByInstruction.find(inst); defs != m_defsByInstruction.end())
+                        for (const auto &value : defs->second)
+                            if (const auto users = m_currentFunction->users.find(value);
+                                users != m_currentFunction->users.end() && m_definedRegisters.contains(value.regIndex))
+                                for (const auto *user : users->second)
+                                    if (user->operation != LiftedOperation::PHI && BlockDominates(static_cast<int32_t>(stopBlockId), DefinitionBlock(user)))
+                                        return true;
+            return false;
+        };
+        // then the leaver, laid out first, guards the other arm
+        guards = !shared && leaver < otherArm(leaver) && !leavesPass(leaver) && !runsInto(leaver, otherArm(leaver)) && readsLocals();
+        merge = shared ? leaver : guards ? otherArm(leaver) : stopBlockId;
     }
     const bool fromGraph = merge != InvalidBlockId;
 
@@ -1988,7 +2005,7 @@ uint32_t ASTLifter::JoinOfArms(uint32_t testId, uint32_t trueIdx, uint32_t false
             merge = InvalidBlockId;
     }
     // nor is an arm the other one reaches only through this test on a later pass
-    const bool onLaterPass = !skipsLoopJumps && !atOpenExit && fromGraph && isArm(merge) && merge != stopBlockId && otherArm(merge) != loopExit &&
+    const bool onLaterPass = !skipsLoopJumps && !guards && !atOpenExit && fromGraph && isArm(merge) && merge != stopBlockId && otherArm(merge) != loopExit &&
                              !reaches(otherArm(merge), merge);
     if (atOuterExit || onLaterPass)
         merge = InvalidBlockId;
