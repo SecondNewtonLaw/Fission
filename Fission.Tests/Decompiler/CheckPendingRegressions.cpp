@@ -8872,3 +8872,75 @@ TEST_CASE("With OptimizeIR, a function called in place stays when a store in it 
     INFO(dead);
     CHECK(dead.find("function()") == std::string::npos);
 }
+
+TEST_CASE("With OptimizeIR, a value read back past a later local of the same register is the earlier one", "[Decompiler][DeadArmPruner][Semantics]") {
+    const auto source = GENERATE(
+        as<std::string>{},
+        R"LUA(
+local function pick(p, q)
+    local x = p(q)
+    local y = nil
+    repeat y, x = x, y break until y == 1
+    if y then return y and 1 or 2 end
+    return x, y
+end
+print(pick(tostring, 1), pick(rawlen, "a"), (pick(function() return false end)))
+)LUA",
+        R"LUA(
+local function pick(p, q)
+    local x = p(q)
+    local kept = x
+    if q then
+        local y = false
+        local held = kept
+        do local x = y kept = x end
+        if held then return held and "set" or "unset" end
+        return kept, x
+    end
+    return kept
+end
+print(pick(tostring, 1), pick(tostring), pick(function() return false end, 1))
+)LUA"
+    );
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, optimization, debug, DecompilerFlags::OptimizeIR);
+}
+
+TEST_CASE("A value a constructor's entry needs worked out first leaves the constructor whole", "[Decompiler][Tables]") {
+    const auto [body, entries] = GENERATE(
+        table<std::string, std::string>({
+            {"return { g(1), (function() local on = f(state) return icon('heart', on) end)(), 5 }", ", 5 }"},
+            {"return {\n g(1),\n (function()\n local on = f(state)\n return icon('heart', on)\n end)(),\n 5\n }", ", 5 }"},
+            {"return { a = g(1), b = (function() local on = f(state) return icon('heart', on) end)(), c = g(5) }", "c = g(5)"},
+            {"return { a = 1, b = (function() local on, off = f(state), f(2) return icon(on, off) end)(), c = 5 }", ", c = 5 }"},
+            {"return { g(1), g(2), (function() local on = f(state) local off = f(1) return icon(on, off) end)(), g(3) }", ", g(3) }"},
+        })
+    );
+    const std::string source = "local g, f\nfunction g(x) print('g', x) return x end\nfunction f(x) print('f', x) icon = function(...) print('icon', ...) return ... end "
+                               "return x end\nlocal function make(state) " +
+                               body + " end\nfor k, v in make(7) do print(k, v) end";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, optimization, debug);
+    const auto output = DecompileWith("return function(state) " + body + " end", 2, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find(entries) != std::string::npos);
+    CHECK(output.find("{}") == std::string::npos);
+}
+
+TEST_CASE("A table filled by its own stores around a branch keeps them", "[Decompiler][Tables]") {
+    const auto body = GENERATE(
+        "local t = {} local v = g(1) t[1] = v if q then v = f(p) end t[2] = v return t", "local t = {} t[1] = g(1) if q then h(t) end t[2] = 4 return t",
+        "local t = {} t[1] = g(1) if q then return p end t[2] = 4 return t"
+    );
+    const std::string program = std::string("local function make(p, q) ") + body + " end";
+    const std::string source = "local function g(x) print('g', x) return x end local function f(x) print('f', x) return x end local function h(t) print('h', #t) t[2] = 9 end\n" +
+                               program + "\nfor _, q in { true, false } do local t = make({ 3 }, q) print(#t, t[1], t[2]) end";
+    for (const int optimization : {0, 1, 2}) {
+        CheckTraceWith(source, optimization, 1);
+        const auto output = DecompileWith("return function(p, q) " + std::string(body) + " end", optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("= {}") != std::string::npos);
+    }
+}

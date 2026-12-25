@@ -204,6 +204,8 @@ class DeadArmPruner : Fission::LiteralValues {
         std::optional<double> low = std::nullopt, high = std::nullopt;
         // the local class it names, when that class is declared once and its name never written
         const ClassDeclarationNode *cls = nullptr;
+        // its scope declared the name before
+        bool again = false;
     };
     std::vector<std::unordered_map<std::string, Binding>> m_scopes;
     // the scopes binding each name, innermost last: a lookup stays flat however deep the nesting
@@ -213,6 +215,7 @@ class DeadArmPruner : Fission::LiteralValues {
         auto [it, inserted] = m_scopes.back().insert_or_assign(name, std::move(binding));
         if (inserted)
             m_depths[name].push_back(m_scopes.size() - 1);
+        it->second.again = !inserted;
         return it->second;
     }
 
@@ -679,8 +682,8 @@ class DeadArmPruner : Fission::LiteralValues {
             return true;
         // declared only further down: the store reaches the local from outside the block, once the block's own is in scope
         const auto depths = m_depths.find(name);
-        if (straight.data() != m_block->data() || depths == m_depths.end() || depths->second.size() < 2 || depths->second.back() != m_scopes.size() - 1 ||
-            std::ranges::any_of(ahead, [&](const auto &statement) { return DeclaresName(statement, name); }))
+        if (!m_block || straight.data() != m_block->data() || depths == m_depths.end() || depths->second.size() < 2 ||
+            depths->second.back() != m_scopes.size() - 1 || std::ranges::any_of(ahead, [&](const auto &statement) { return DeclaresName(statement, name); }))
             return false;
         return m_scopes[depths->second[depths->second.size() - 2]].at(name).open;
     }
@@ -1531,7 +1534,12 @@ class DeadArmPruner : Fission::LiteralValues {
     // a read at a point before the block's end may see an earlier local than the one the scopes hold under its name
     bool Redeclared(const std::string &name) const {
         // a followed class is the only thing of its name
-        if (!m_past || !m_block || m_classNames.contains(name))
+        if (!m_past || m_classNames.contains(name))
+            return false;
+        if (const auto depths = m_depths.find(name);
+            depths != m_depths.end() && !depths->second.empty() && (depths->second.size() > 1 || m_scopes[depths->second.back()].at(name).again))
+            return true;
+        if (!m_block)
             return false;
         const auto [it, inserted] = m_declared.try_emplace(name, false);
         if (inserted) {

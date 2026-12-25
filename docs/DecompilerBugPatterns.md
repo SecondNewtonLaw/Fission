@@ -65,8 +65,11 @@ threading, routes, block copies, every undo) and handle the table in each. A new
 - `64d261c6` renamed one value of a captured variable and left its other values under the old name.
 - Two locals of one name, both open at one time: the second `local f` became `f = nil`, and the functions made before it
   saw the change.
+- A register held two locals of one name in turn. A reader looked back past the second to a statement that read the
+  first, and took the second one's `nil` for it: `x and 1 or 2` became `2`.
 - Tests: "two inlined helpers whose parameters share a name, one chosen by a test", "a local hides the library its list
-  is made with", "a local function given a new body beside a captured one of its name".
+  is made with", "a local function given a new body beside a captured one of its name", "a value read back past a later local of the
+  same register is the earlier one".
 
 **Rule.** Compare bindings (`ScopeMap`), never strings. A renamer renames every value of a cell or none.
 

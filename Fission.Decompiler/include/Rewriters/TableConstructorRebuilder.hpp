@@ -360,7 +360,7 @@ class TableConstructorRebuilder : public ASTRewriter {
     bool Join(std::vector<std::shared_ptr<Statement>> &stmts, size_t index, uint32_t table, const TableLiteralNode &literal) {
         // values worked out before the place they are read at could be
         std::vector<size_t> early;
-        for (int round = 0; round < 4; ++round) {
+        for (size_t round = 0; round < kLeadLimit; ++round) {
             const size_t known = early.size();
             if (Join(stmts, index, table, literal, early))
                 return true;
@@ -386,23 +386,43 @@ class TableConstructorRebuilder : public ASTRewriter {
         size_t placed = 0;
         std::vector<Fission::Effects> passed;
         size_t steps = size_t{1} << 12;
+        // a temporary it cannot pass has to go ahead of it: `early` grows
         const auto goesAhead = [&](size_t at) {
-            if (ahead.size() == kLeadLimit || !literal.expressions.empty() || Uses(stmts[at], table) ||
-                (!NodeAs<VariableDeclarationNode>(stmts[at]) && !NodeAs<ExpressionStatementNode>(stmts[at])))
+            const auto kind = stmts[at]->nodeKind;
+            if (kind == ASTNodeKind::Comment)
+                return true;
+            if (ahead.size() == kLeadLimit || Uses(stmts[at], table) ||
+                (kind != ASTNodeKind::VariableDeclaration && kind != ASTNodeKind::ExpressionStatement && kind != ASTNodeKind::IfStatement))
                 return false;
             const auto moved = model.OfStatement(stmts[at]);
+            if (moved.leaves)
+                return false;
+            if (passed.empty())
+                for (const auto &entry : literal.expressions)
+                    passed.push_back(model.OfExpression(Fission::FieldName(entry) ? static_cast<BinaryExpressionNode *>(entry.get())->right : entry));
             for (; placed < entries.size(); ++placed) {
                 if (const auto key = KeyOf(stmts[entries[placed].at], table))
                     passed.push_back(model.OfExpression(key));
                 if (const auto *store = NodeAs<AssignmentStatementNode>(stmts[entries[placed].at]))
                     passed.push_back(model.OfExpression(store->right));
-                for (const auto &temporary : entries[placed].temporaries)
-                    passed.push_back(model.OfExpression(temporary.value));
             }
-            steps -= std::min(steps, passed.size() + waiting.size());
-            return steps > 0 && std::ranges::all_of(passed, [&](const auto &effect) { return Fission::MaySwap(effect, moved); }) &&
-                   std::ranges::all_of(waiting, [&](const auto &temporary) { return Fission::MaySwap(model.OfExpression(temporary.second.value), moved); }) &&
-                   MayStandAbove(stmts[at], stmts[index]);
+            const size_t settled = early.size();
+            const auto passes = [&](const Temporary &temporary) {
+                --steps;
+                if (!Fission::MaySwap(model.OfExpression(temporary.value), moved))
+                    early.push_back(temporary.at);
+            };
+            steps -= std::min(steps, passed.size());
+            if (!std::ranges::all_of(passed, [&](const auto &effect) { return Fission::MaySwap(effect, moved); }))
+                return false;
+            for (const auto &temporary : waiting)
+                if (steps > 0)
+                    passes(temporary.second);
+            for (const auto &entry : entries)
+                for (const auto &temporary : entry.temporaries)
+                    if (steps > 0)
+                        passes(temporary);
+            return steps > 0 && early.size() == settled && MayStandAbove(stmts[at], stmts[index]);
         };
         std::shared_ptr<CallExpressionNode> tail;
         const auto enter = [&](size_t at, bool item) {
@@ -443,8 +463,10 @@ class TableConstructorRebuilder : public ASTRewriter {
                     end = at + 1;
                     kept = entries.size();
                 }
-            } else if (goesAhead(at)) {
+            } else if (const size_t settled = early.size(); goesAhead(at)) {
                 ahead.push_back(at);
+            } else if (early.size() != settled) {
+                return false;
             } else {
                 break;
             }
@@ -591,6 +613,8 @@ class TableConstructorRebuilder : public ASTRewriter {
         };
         if (const auto *declaration = NodeAs<VariableDeclarationNode>(statement))
             return clears(declaration->identifier) && std::ranges::all_of(declaration->extraIdentifiers, clears);
+        if (!NodeAs<ExpressionStatementNode>(statement))
+            return true;
         const auto &expression = static_cast<ExpressionStatementNode *>(statement.get())->expression;
         const auto results = [&](const auto *call) { return !call || !call->bIsLocalDeclaration || std::ranges::all_of(call->rets, clears); };
         return results(NodeAs<CallExpressionNode>(expression)) && results(NodeAs<NameCallExpressionNode>(expression));

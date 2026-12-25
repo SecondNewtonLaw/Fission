@@ -715,3 +715,28 @@ return function(p)
     walk(1)
     return p
 end
+--@ a register holds one local after another and the first is read again
+return function(p, q)
+    local x = f(q)
+    local y = nil
+    repeat
+        y, x = x, y
+        break
+    until y == 1
+    if y then
+        return y and 1 or 2
+    end
+    return x, y
+end
+--@ an entry of a list is worked out by a function called in place
+return function(state, p)
+    local list = { g(1), (function()
+        local on = f(state)
+        return icon("heart", on)
+    end)(), 5 }
+    f(#{ nil, p and f(-31) or 0 })
+    return list, { a = 1, b = (function()
+        local on, off = f(state), f(p)
+        return icon(on, off)
+    end)(), c = g(5) }
+end
