@@ -52,7 +52,7 @@ std::shared_ptr<const InlineSourceMap> BuildInlineSourceMap(const DeserializedBy
 // Fills LiftedFunction::inlineOrigin for the whole tree.
 void AssignInlineOrigins(LiftedFunction &root, const InlineSourceMap &map);
 
-// Sets LiftedFunction::inlinedElsewhere on every function some inlineOrigin in the tree names.
+// Sets LiftedFunction::inlinedElsewhere on every function some inlineOrigin in the tree names, or on all where no lines could name one.
 void MarkInlinedCallees(LiftedFunction &root, const InlineSourceMap &map);
 
 // Puts into inlined bodies the constants of tables only ever read, which the function itself was compiled with; `RestoreTableReads` puts the

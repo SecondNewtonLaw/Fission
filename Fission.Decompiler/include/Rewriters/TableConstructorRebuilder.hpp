@@ -270,6 +270,55 @@ class TableConstructorRebuilder : public ASTRewriter {
                 (reads == 2 && std::ranges::any_of(std::views::iota(index + 1, stmts.size()), [&](size_t at) { return TailAt(stmts, at, table) != nullptr; })));
     }
 
+    // A table of up to 32 named fields and nothing else would come from a template: one with room made for them had its names in brackets.
+    static void Bracket(std::vector<std::shared_ptr<Expression>> &entries) {
+        const auto named = [](const std::shared_ptr<Expression> &entry) {
+            return entry->nodeKind == ASTNodeKind::BinaryExpression && Fission::FieldName(entry).has_value();
+        };
+        if (entries.size() > 32 || !std::ranges::all_of(entries, named))
+            return;
+        for (auto &entry : entries)
+            entry = Fission::MakeShared<TableBinaryExpressionNode>(
+                "=", Fission::MakeShared<StringLiteralNode>(*Fission::FieldName(entry)), static_cast<BinaryExpressionNode *>(entry.get())->right
+            );
+    }
+
+    // How many fields a constructor without a list had at most, more than half of them there; 0 where a source may have stored them one
+    // by one. For those a compiler makes room only as it optimizes, and only in a local, by the names they are stored under.
+    size_t RoomOf(const std::vector<std::shared_ptr<Statement>> &stmts, size_t index, uint32_t table, const TableLiteralNode &literal) {
+        const int32_t encoded = literal.newTableHashSize;
+        if (literal.newTableArraySize != 0 || encoded <= 0 || encoded >= 32)
+            return literal.keyedBesideList;
+        const auto first = std::find_if(stmts.begin() + static_cast<std::ptrdiff_t>(index) + 1, stmts.end(), [&](const auto &statement) {
+            return KeyOf(statement, table) != nullptr;
+        });
+        const auto *store = first != stmts.end() ? NodeAs<AssignmentStatementNode>(*first) : nullptr;
+        const auto *element = store ? NodeAs<IndexExpressionNode>(store->left) : nullptr;
+        const auto *name = NodeAs<IdentifierExpressionNode>(CreationAt(stmts[index]).first);
+        const size_t room = size_t{1} << (encoded - 1);
+        const bool whole = (element && AsLiteral<StringLiteralNode>(element->right)) || (name && name->identifier && name->identifier->bTemporary);
+        return whole || NamesStored(table, room / 2 + 1) <= room / 2 ? room : 0;
+    }
+
+    // how many stores to the table are none of a number, up to `limit`
+    size_t NamesStored(uint32_t table, size_t limit) {
+        size_t names = 0;
+        for (const uint32_t use : Map().Bindings()[table].occurrences) {
+            const auto &occurrence = Map().Occurrences()[use];
+            if (occurrence.use != ScopeMap::Use::FieldWrite)
+                continue;
+            const auto *store = occurrence.statement && occurrence.statement->nodeKind == ASTNodeKind::AssignmentStatement
+                                    ? static_cast<const AssignmentStatementNode *>(occurrence.statement)
+                                    : nullptr;
+            const auto *member = store ? NodeAs<MemberExpressionNode>(store->left) : nullptr;
+            const auto *element = store ? NodeAs<IndexExpressionNode>(store->left) : nullptr;
+            names += !AsLiteral<NumberLiteralNode>(member ? member->key : element ? element->right : nullptr);
+            if (names >= limit)
+                break;
+        }
+        return names;
+    }
+
     // The creation at `index` takes in the statements after it, up to `next`.
     void Absorb(std::vector<std::shared_ptr<Statement>> &stmts, size_t index, size_t next, const std::shared_ptr<TableLiteralNode> &literal) {
         const auto from = stmts.begin() + static_cast<std::ptrdiff_t>(index), to = stmts.begin() + static_cast<std::ptrdiff_t>(next);
@@ -379,7 +428,9 @@ class TableConstructorRebuilder : public ASTRewriter {
 
         std::vector<Entry> entries;
         std::vector<std::pair<size_t, Temporary>> waiting;
-        size_t items = held, keyed = literal.expressions.size() - held, end = 0, kept = 0;
+        size_t items = held, keyed = literal.expressions.size() - held, end = 0, kept = 0, fields = 0;
+        const size_t room = RoomOf(stmts, index, table, literal);
+        const bool unlisted = literal.newTableHashSize > 0 && literal.newTableArraySize == 0;
         auto unfilled = literal.unfilled;
         const auto &model = ModelOf(table);
         std::vector<size_t> ahead;
@@ -458,8 +509,9 @@ class TableConstructorRebuilder : public ASTRewriter {
                 enter(at, item);
                 const auto name = AsLiteral<StringLiteralNode>(key);
                 keyed += !item;
-                if (item || (name && unfilled.erase(name->value)) || (items > 0 && keyed <= literal.keyedBesideList)) {
+                if (item || (name && unfilled.erase(name->value)) || ((items > 0 || unlisted) && keyed <= room)) {
                     items += item;
+                    fields = keyed;
                     end = at + 1;
                     kept = entries.size();
                 }
@@ -488,7 +540,7 @@ class TableConstructorRebuilder : public ASTRewriter {
                 name.bTemporary = true;
                 name.bHeldRegister = name.bCopiedMerge = false;
             }
-        if (!end || left)
+        if (!end || left || (unlisted && items == 0 && (fields <= room / 2 || StoredPast(stmts[end - 1], table))))
             return false;
 
         // an item with nothing left of its own stands anywhere before the next one
@@ -581,6 +633,8 @@ class TableConstructorRebuilder : public ASTRewriter {
             const auto key = entry->item ? nullptr : KeyOf(stmts[entry->at], table);
             Place(built->expressions, literal.unfilled, key ? MakeEntry(key, value) : value);
         }
+        if (unlisted)
+            Bracket(built->expressions);
         if (!tail && positional(built->expressions.back()))
             built->expressions.back() = Fission::AdjustedToOne(built->expressions.back());
         std::vector<std::shared_ptr<Statement>> leading;
@@ -620,6 +674,14 @@ class TableConstructorRebuilder : public ASTRewriter {
         return results(NodeAs<CallExpressionNode>(expression)) && results(NodeAs<NameCallExpressionNode>(expression));
     }
 
+    bool StoredPast(const std::shared_ptr<Statement> &statement, uint32_t table) {
+        const auto span = Map().SpanOf(statement.get());
+        return !span || std::ranges::any_of(Map().Bindings()[table].occurrences, [&](uint32_t use) {
+            const auto &occurrence = Map().Occurrences()[use];
+            return occurrence.use == ScopeMap::Use::FieldWrite && occurrence.at >= span->end;
+        });
+    }
+
     bool Uses(const std::shared_ptr<Statement> &statement, uint32_t table) {
         const auto span = Map().SpanOf(statement.get());
         return !span || std::ranges::any_of(Map().Bindings()[table].occurrences, [&](uint32_t use) {
@@ -643,6 +705,7 @@ class TableConstructorRebuilder : public ASTRewriter {
         // how many entries, the first ones, have no key
         size_t items = 0;
         size_t next = index + 1, written = next;
+        const size_t room = RoomOf(stmts, index, table, literal);
         while (next < stmts.size()) {
             // `local v = expr; t.k = v` is the same field as `t.k = expr`
             const bool staged = next + 1 < stmts.size() && NodeAs<VariableDeclarationNode>(stmts[next]);
@@ -650,7 +713,8 @@ class TableConstructorRebuilder : public ASTRewriter {
             const auto key = FieldAt(stmts[at], table);
             if (!key)
                 break;
-            if (!staged && at >= written && UnrolledCopy(stmts, at, *stmts[index], table) && (written = WrittenOut(stmts, at, table)) == at)
+            if (!staged && !(room > 0 && literal.newTableArraySize == 0) && at >= written && UnrolledCopy(stmts, at, *stmts[index], table) &&
+                (written = WrittenOut(stmts, at, table)) == at)
                 break;
             const auto *store = static_cast<AssignmentStatementNode *>(stmts[at].get());
             auto value = store->right;
@@ -672,6 +736,11 @@ class TableConstructorRebuilder : public ASTRewriter {
                 break;
             }
             next = at + 1;
+        }
+        if (room > 0 && literal.newTableArraySize == 0) {
+            if (next > index + 1 && StoredPast(stmts[next - 1], table))
+                return;
+            Bracket(entries);
         }
         if (entries.empty() || !ReproducesNewTable(*built, literal.newTableHashSize, literal.newTableArraySize))
             return;

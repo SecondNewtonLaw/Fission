@@ -352,16 +352,17 @@ static void CollectInlinedCallees(const LiftedFunction &function, const InlineSo
         CollectInlinedCallees(child, map, callees);
 }
 
-static void MarkCallees(LiftedFunction &function, const boost::unordered_flat_set<const DeserializedFunction *> &callees) {
-    function.inlinedElsewhere = callees.contains(function.lpDeserialized);
+static void MarkCallees(LiftedFunction &function, const boost::unordered_flat_set<const DeserializedFunction *> &callees, bool every) {
+    function.inlinedElsewhere = every || callees.contains(function.lpDeserialized);
     for (auto &child : function.subfunctions)
-        MarkCallees(child, callees);
+        MarkCallees(child, callees, every);
 }
 
 void MarkInlinedCallees(LiftedFunction &root, const InlineSourceMap &map) {
     boost::unordered_flat_set<const DeserializedFunction *> callees;
     CollectInlinedCallees(root, map, callees);
-    MarkCallees(root, callees);
+    // without lines no origin names a callee before the recovery compares the bodies themselves
+    MarkCallees(root, callees, !map.hasLineInfo && !map.singleResultBuiltinsSpread);
 }
 
 // the compiler sends a jump to `leave`, which jumps or returns itself, straight on: to where that one goes, or to the return it was made from
@@ -4431,6 +4432,19 @@ static bool SolveFolded(const InlinedRegion &region, int32_t base, int32_t count
     return false;
 }
 
+// Whether `argument` is a truthy literal the callee may put in place of a `parameter` left out: it tests that one.
+static bool MayBeDefault(const InlinedRegion &region, const InlineArgument &argument, size_t parameter) {
+    const auto type = argument.operand.type;
+    if (!argument.value && (type == LiftedOperandType::Register || (type == LiftedOperandType::ImmediateBool && !argument.operand.value.imm.b)))
+        return false;
+    return std::ranges::any_of(region.calleeBody, [&](const LiftedInstruction *instruction) {
+        const auto operation = BaseOperation(instruction->operation);
+        const size_t read = operation == LiftedOperation::OR || operation == LiftedOperation::ORK || operation == LiftedOperation::CONDVALUE ? 1 : 0;
+        return (read == 1 || TestsTruth(operation) || operation == LiftedOperation::JUMPXEQK) && read < instruction->operands.size() &&
+               instruction->operands[read].type == LiftedOperandType::Register && static_cast<size_t>(instruction->operands[read].value.reg) == parameter;
+    });
+}
+
 // The call that does all the region does when given `bound`, or none unless that is proven.
 // Whether `reg`, read by `reader` alone from here on, is a temporary: a slot of what `reader` puts together, or free again after it.
 static bool GivenUpTo(const std::vector<LiftedInstruction> &instructions, const LiftedInstruction &reader, int32_t reg) {
@@ -4784,6 +4798,11 @@ static std::optional<Recovery> ProveCall(const InlinedRegion &region, const std:
         }
         while (!arguments.empty() && arguments.back().operand.type == LiftedOperandType::ImmediateNil)
             arguments.pop_back();
+        while (!arguments.empty() && MayBeDefault(region, arguments.back(), arguments.size() - 1) &&
+               proof.Holds(std::span(arguments).first(arguments.size() - 1), base, count, results))
+            do
+                arguments.pop_back();
+            while (!arguments.empty() && arguments.back().operand.type == LiftedOperandType::ImmediateNil);
         const auto passed = static_cast<int32_t>(arguments.size());
         if (region.frame + passed + 1 > 255 || region.frame + count > 255 || !proof.Holds(arguments, base, count, results))
             return std::nullopt;
@@ -4809,11 +4828,30 @@ static std::optional<Recovery> ProveCall(const InlinedRegion &region, const std:
                        instruction.operands[0].value.reg == reg && !Disturbed(function, instruction.instructionIndex, lo, reg, false, state);
             });
         };
-        // an inlined body runs at the stack top: scratch at base+1, or a body folded whole, means the call can land on its result register
-        // directly instead of being copied down from above the frame; it runs over every register from there up
+        // an inlined body runs at the stack top: scratch at base+1 or right above the arguments there, or a body folded whole, means the
+        // call can land on its result register directly instead of being copied down from above the frame; it runs over every register from there up
         const auto vacant = [&] {
-            if (!region.folded && !bodyWrites.test(static_cast<size_t>(base) + 1))
-                return false;
+            auto scratch = static_cast<size_t>(base) + 1;
+            for (const auto &argument : arguments) {
+                if (argument.operand.type != LiftedOperandType::Register || static_cast<size_t>(argument.operand.value.reg) != scratch)
+                    break;
+                ++scratch;
+            }
+            if (!region.folded && !bodyWrites.test(static_cast<size_t>(base) + 1)) {
+                if (!bodyWrites.test(scratch))
+                    return false;
+                // arguments made while the result's register still holds something are made for a variable set again
+                auto start = static_cast<size_t>(lo);
+                for (; start > 0; --start) {
+                    const auto &made = instructions[start - 1];
+                    const auto written = Writes(made);
+                    if (ControlFlowAnalyzer::JumpOperand(made.operation) || made.operation == LiftedOperation::RETURN ||
+                        (written.none() && made.operation != LiftedOperation::NOP) || (written << (255 - static_cast<size_t>(base))).any())
+                        break;
+                }
+                if (LiveAt(function, state)[start].test(static_cast<size_t>(base)))
+                    return false;
+            }
             for (int32_t reg = base; reg < region.frame; ++reg)
                 if (open.test(static_cast<size_t>(reg)) || (!results.test(static_cast<size_t>(reg)) && needed(reg)))
                     return false;
@@ -5374,11 +5412,13 @@ static std::optional<Recovery> TryRegion(
     for (size_t b = 0; b < n; ++b)
         if (BaseOperation(body[b]->operation) == LiftedOperation::CALL)
             bodyCalls[b] = rebuiltAs(function, *body[b]);
-    // of two alignments as long, the one keeping more calls with their functions, then more operations on their own lines, then more work
-    // than copies
+    // of two alignments as long, the one keeping more calls with their functions, then more operations on their own lines, then more upvalues
+    // read in both, then more work than copies
     const auto weight = [&](size_t a, size_t b) -> uint32_t {
         return 65536 + (calleeCalls[a] >= 0 && calleeCalls[a] == bodyCalls[b] ? 256 : 0) +
-               (calleeLines[a] >= 0 && calleeLines[a] == lineOf(function, *body[b]) ? 8 : 0) + (Works(*calleeBody[a]) ? 1 : 0);
+               (calleeLines[a] >= 0 && calleeLines[a] == lineOf(function, *body[b]) ? 8 : 0) +
+               (calleeBody[a]->operation == LiftedOperation::GETUPVAL && body[b]->operation == LiftedOperation::GETUPVAL ? 2 : 0) +
+               (Works(*calleeBody[a]) ? 1 : 0);
     };
     std::vector<uint32_t> lengths((m + 1) * (n + 1), 0);
     const auto length = [&](size_t a, size_t b) -> uint32_t & { return lengths[a * (n + 1) + b]; };

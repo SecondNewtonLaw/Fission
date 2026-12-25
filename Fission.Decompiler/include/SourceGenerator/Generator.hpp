@@ -1025,10 +1025,11 @@ class SourceGenerator : public Visitor {
         // A trailing bracket would fuse with the delimiter.
         // Long brackets write bytes verbatim; only ASCII is safe in a UTF-8 source. Anything else
         // (including lone high bytes) goes through the quoted form, which escapes byte-for-byte.
-        const bool longSafe = v.find('\n') != std::string::npos && v.front() != '\n' && v.find("]]") == std::string::npos && v.back() != ']' &&
+        // Up to three line breaks read better escaped, which is how programs write them.
+        const bool longSafe = std::ranges::count(v, '\n') >= 4 && v.find("]]") == std::string::npos && v.back() != ']' &&
                               std::ranges::all_of(v, [](unsigned char c) { return (c >= 0x20 && c < 0x7f) || c == '\n' || c == '\t'; });
         if (longSafe)
-            buffer << "[[" << v << "]]";
+            buffer << (v.front() == '\n' ? "[[\n" : "[[") << v << "]]"; // a line break right after the bracket is not part of the string
         else
             EmitQuotedString(v);
 

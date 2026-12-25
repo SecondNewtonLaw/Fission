@@ -2898,9 +2898,11 @@ bool ControlFlowAnalyzer::ConvergeReturns(AnalyzedFunction &func) {
                 continue;
             auto *copy = blocks[id].lpTail;
             copy->operation = LiftedOperation::JUMP;
-            copy->operands.assign(1, LiftedOperand{});
-            copy->operands[0].type = LiftedOperandType::ImmediateInteger;
+            // the second operand tells this jump from the compiler's own
+            copy->operands.assign(2, LiftedOperand{});
+            copy->operands[0].type = copy->operands[1].type = LiftedOperandType::ImmediateInteger;
             copy->operands[0].value.imm.n = static_cast<int32_t>(target - (copy - instructions));
+            copy->operands[1].value.imm.n = 0;
             copy->instructionRemarks = std::format("INFO: copied return converges on PC {}", target);
         }
         if (!edit.Holds())
@@ -7840,8 +7842,10 @@ bool ControlFlowAnalyzer::ThreadSkippedJumps(AnalyzedFunction &func) {
         }
         branch.operation = *flipped;
         branch.operands[JumpOperand(branch.operation)->first].value.imm.n = *away - at - bias;
-        // the threaded jump keeps its operand: an empty arm ahead of an `elseif` left through it
+        // the compiler's own jump keeps its operand: an empty arm ahead of an `elseif` left through it
         instructions[skip].operation = LiftedOperation::NOP;
+        if (instructions[skip].operands.size() > 1)
+            instructions[skip].operands.clear();
         targeted[*away] = true;
     }
     return edit.Holds();

@@ -1204,6 +1204,8 @@ class ASTLifter : private ASTLifterFunctionState {
     bool MayBeInlined(const LiftedInstruction *instruction);
     bool HeldPast(int32_t reg, const LiftedInstruction *user);
     bool FreedByStore(const LiftedInstruction &store, int32_t reg);
+    [[nodiscard]] bool StoresOwnField(const SSARef &value, const LiftedInstruction &reader) const;
+    bool StoresNested(const LiftedInstruction &store, int32_t reg);
     bool FreedByRebuiltCall(const LiftedInstruction &reader, int32_t reg);
     bool ReplacedByRebuiltCall(const LiftedInstruction &reader, int32_t reg) const;
     bool OutlivesRead(const SSARef &value);

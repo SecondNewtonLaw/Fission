@@ -6170,7 +6170,7 @@ return make
     CheckTraceWith(source, 2, 1, flags);
     const auto output = DecompileWith(source, 2, 1, flags);
     INFO(output);
-    CHECK(std::regex_search(output, std::regex(R"([A-Za-z_]\w*\([A-Za-z_]\w*\) \+ \([A-Za-z_]\w* - [A-Za-z_]\w*\))")));
+    CHECK(std::regex_search(output, std::regex(R"([A-Za-z_]\w*\([A-Za-z_]\w* == 0 and 13 or [A-Za-z_]\w*\) \+ \([A-Za-z_]\w* - [A-Za-z_]\w*\))")));
 }
 
 static constexpr const char *kTracedGlobals = R"LUA(
@@ -8943,4 +8943,207 @@ TEST_CASE("A table filled by its own stores around a branch keeps them", "[Decom
         INFO(output);
         CHECK(output.find("= {}") != std::string::npos);
     }
+}
+
+TEST_CASE("A constructor with its names in brackets or numbered keys comes back whole", "[Decompiler][Tables]") {
+    const auto source = GENERATE(
+        as<std::string>{},
+        R"LUA(
+local function show(name, t) print(name) for k, v in t do print(k, type(v)) if type(v) == "table" then show(k, v) end end return t end
+show("tab", {
+    ["Args"] = { ["Text"] = 1, ["Hide"] = 2 },
+    ["Events"] = {
+        ["clicked"] = show("inner", { 1 }),
+        ["selected"] = { ["Init"] = function() end, ["Get"] = function(q) return q.last end },
+        ["closed"] = { ["Init"] = function() end, ["Get"] = function(q) return q.first end },
+    },
+    ["Generate"] = function(q) return q end,
+})
+)LUA",
+        R"LUA(
+local slots = {
+    [1] = "head", [2] = "neck", [3] = "arm", [5] = "chest", [6] = "waist", [7] = "legs",
+    [8] = "feet", [9] = "wrist", [11] = "finger", [12] = "finger",
+    [13] = "ring", [14] = "ring", [15] = "back",
+}
+for slot = 1, 15 do print(slot, slots[slot]) end
+)LUA",
+        R"LUA(
+local events = { on = "on", off = "off" }
+local function make(p, create)
+    return create("button", {
+        a = 1, b = p.x, c = if p.off then 0.75 else 0,
+        [events.on] = p.y,
+        [events.off] = function() return p end,
+    })
+end
+for k, v in make({ x = 1, y = 2 }, function(name, t) print(name, t.off().x) t.off = nil return t end) do print(k, v) end
+)LUA"
+    );
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2}) {
+            const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+            INFO(output);
+            CHECK(output.find("{}") == std::string::npos);
+            CHECK(output.find("= \"finger\"\n    end") == std::string::npos);
+            CheckTraceWith(source, optimization, debug);
+        }
+}
+
+TEST_CASE("A table its own statements fill stays filled by them", "[Decompiler][Tables]") {
+    const auto body = GENERATE(
+        "local t = {} t.a = f(p) t.b = function() return p end return t", "local t = {} t.a = f(p) t.b = function() return p end p.x = t return p.x",
+        "local t = {} t.a = f(p) t.b = p f(t) return t", "local t = {} function t.a() end function t.b() end t[5] = p t[6] = 2 return t",
+        "local t = {}\nfor i = 1, 3 do\nt[i] = p\nend\nreturn t"
+    );
+    const std::string program = std::string("function(p) ") + body + " end";
+    for (const int optimization : {0, 1, 2}) {
+        const auto output = DecompileWith("return " + program, optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("= {}") != std::string::npos);
+        CheckTraceWith("local function f(x) print(type(x)) return x end\nfor k, v in (" + program + ")({ x = 1 }) do print(k, type(v)) end", optimization, 1);
+    }
+}
+
+TEST_CASE("A default chosen by a test that calls is part of one expression", "[Decompiler][Conditions]") {
+    const auto [body, wanted] = GENERATE(
+        table<std::string, std::string>({
+            {"local s = g(p) or (if h(q) then 1 else 2) return s, s", "or (if h("},
+            {"local s = g(p) or (q and h(q)) and true or false return s, s", " and h("},
+            {"return f({ a = g(q), b = g(p) or (if q and h(q) then 'x' else 'y') })", " and h("},
+            {"local s = 0 f(s) s = if h(q) then g(p) else 2 return s, s", "if h("},
+        })
+    );
+    const std::string prelude = "local function g(x) print('g', x) return x end\nlocal function h(x) print('h', x) return x == 3 end\n"
+                                "local function f(x) print('f', type(x)) return x end\n";
+    const std::string made = "local function make(p, q) " + body + " end\n";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(prelude + made + "for _, p in { false, 7 } do for q = 2, 3 do print(make(p, q)) end end", optimization, debug);
+    const auto output = DecompileWith("local g, h, f = ...\n" + made + "return make", 1, 2, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find(wanted) != std::string::npos);
+    CHECK(output.find("else\n") == std::string::npos);
+}
+
+TEST_CASE("Arms written over several lines stay statements when they call", "[Decompiler][Conditions]") {
+    const std::string source = R"LUA(
+local g, h = ...
+local function make(p, q)
+    local s = g(p)
+    if not s then
+        if h(q) then
+            s = g(q)
+        else
+            s = 2
+        end
+    end
+    return s, s
+end
+return make
+)LUA";
+    const auto output = DecompileWith(source, 1, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find("else\n") != std::string::npos);
+}
+
+TEST_CASE("A helper that chooses is called again wherever its result goes, without line info too", "[Decompiler][Inline]") {
+    const auto use = GENERATE("p.x = num(p.y) p.z = num(q)", "print(num(p.y), num(q))", "if num(p.y) > num(q) then print(q) end", "return num(p.y) + num(q)");
+    const std::string source = std::string("local type = type\nlocal function num(x)\n    return if type(x) == 'number' then x else 0\nend\n") +
+                               "local function run(p, q)\n    " + use + "\nend\nreturn { run, num }";
+    for (const int debug : {0, 1, 2}) {
+        const auto output = DecompileWith(source, 2, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+        INFO(output);
+        CHECK(lifting_semantics_test::CountOccurrences(output, "== \"number\"") == 1);
+    }
+}
+
+TEST_CASE("Code that chooses otherwise than the helper stays as it is", "[Decompiler][Inline]") {
+    const std::string source = R"LUA(
+local type = type
+local function num(x)
+    return if type(x) == "number" then x else 0
+end
+return function(p)
+    p.x = if type(p.y) == "number" then p.y else 0
+    local z = p.z
+    p.z = if type(z) == "number" then z else 1
+end, num
+)LUA";
+    const auto output = DecompileWith(source, 2, 0, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+    INFO(output);
+    CHECK(lifting_semantics_test::CountOccurrences(output, "== \"number\"") == 3);
+}
+
+TEST_CASE("A call leaves out what the helper puts in by itself", "[Decompiler][Inline]") {
+    const auto chosen = GENERATE("if solid == nil then true else solid", "solid == nil or solid");
+    const std::string source = std::string("local function part(parent, size, solid)\n    local p = Instance.new('Part')\n    p.CanCollide = ") + chosen +
+                               "\n    p.Size = size\n    p.Parent = parent\n    return p\nend\n" +
+                               "return function(m)\n    local a = part(m, 4)\n    part(a, 6, false)\n    part(a, 7, m.solid)\n    return a\nend";
+    for (const int debug : {0, 1, 2}) {
+        const auto output = DecompileWith(source, 2, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+        INFO(output);
+        CHECK(output.find(", 4)") != std::string::npos);
+        CHECK(output.find(", 6, false)") != std::string::npos);
+        CHECK(output.find(", 7, ") != std::string::npos);
+    }
+}
+
+TEST_CASE("A literal the helper has no default for stays in the call", "[Decompiler][Inline]") {
+    const std::string source = R"LUA(
+local function part(parent, size, solid)
+    local p = Instance.new("Part")
+    p.CanCollide = solid
+    p.Size = size
+    p.Shown = if solid then 1 else 2
+    p.Parent = parent
+    return p
+end
+return function(m)
+    return part(m, 4, true)
+end
+)LUA";
+    const auto output = DecompileWith(source, 2, 1, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+    INFO(output);
+    CHECK(output.find("4, true)") != std::string::npos);
+}
+
+TEST_CASE("A return shared with the function's end leaves no empty arm", "[Decompiler][Conditions]") {
+    const std::string source = R"LUA(
+local M = {}
+function M.pick(e)
+    return if type(e.stage) == "number" then e.stage else 1
+end
+function M.apply(q, e)
+    local out =
+        { changed = false, done = false }
+    if e.progress < M.required(q) then
+        return out
+    end
+    e.progress = 0
+    if e.stage >= #q.stages then
+        out.done = true
+    else
+    end
+    return out
+end
+return M
+)LUA";
+    for (const int debug : {0, 1, 2}) {
+        const auto output = DecompileWith(source, 2, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+        INFO(output);
+        CHECK(output.find("then\n    else") == std::string::npos);
+    }
+}
+
+TEST_CASE("Only text over several lines is written in brackets", "[Decompiler][SourceGen]") {
+    const std::string source = R"LUA(
+print("one\n", "one\ntwo\n", "([^\n]*)\n", "a\nb]]\nc\nd\ne\n", "a\nb\nc\nd\ne]")
+print("\none\ntwo\nthree\nfour\n", "one\ntwo\nthree\nfour\n", "\n\none\n\n\n")
+)LUA";
+    CheckTraceWith(source, 1, 1);
+    const auto output = DecompileWith(source, 1, 1, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find(R"(print("one\n", "one\ntwo\n", "([^\n]*)\n", "a\nb]]\nc\nd\ne\n", "a\nb\nc\nd\ne]"))") != std::string::npos);
+    CHECK(output.find("print([[\n\none\ntwo\nthree\nfour\n]], [[one\ntwo\nthree\nfour\n]], ") != std::string::npos);
 }

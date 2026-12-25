@@ -198,6 +198,18 @@ outermost loop, and ask what reaches what, not what comes first.
 
 **Rule.** One function answers a question. When a second place needs the answer, it calls that function.
 
+## 15. Our own edit is read as the compiler's evidence
+
+Some shapes tell what the source looked like: a jump right after a test means an empty arm was written there.
+
+- Copies of a `return` were joined by jumps of ours. When the graph was built a second time, those jumps counted as empty
+  arms, and `if x then else ... end` was printed where the source returned early.
+- A call put back into a function's own body and into the copies of it lands in other registers in each. Matching the two
+  took one of our register copies for a read of the callee, and the outer call was not put back.
+
+**Rule.** An instruction we add is marked as ours, and whatever reads evidence skips it. A pass has to give the same answer
+on a graph it has already changed.
+
 ## The prover
 
 `Fission.Fuzzing --prove` counts through all small programs of a grammar, decompiles each at 30 settings, compiles the

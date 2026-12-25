@@ -740,3 +740,38 @@ return function(state, p)
         return icon(on, off)
     end)(), c = g(5) }
 end
+--@ a helper's choice goes into fields, arguments, a comparison and a variable set again
+local function num(x)
+    return if h(x) == "number" then x else 0
+end
+return function(p, q)
+    p.x = num(q.y)
+    f(num(p.z), num(q))
+    if num(p.y) > num(q) then
+        f(q)
+    end
+    local s = f(p)
+    s = num(s)
+    return { s = s }
+end
+--@ a helper puts in what a call leaves out
+local function part(parent, size, solid)
+    local made = f("Part")
+    made.solid = if solid == nil then true else solid
+    made.size = size
+    made.parent = parent
+    return made
+end
+return function(p, q)
+    local a = part(p, 4)
+    part(a, 5, true)
+    part(a, 6, false)
+    part(a, 7, q)
+    return a
+end
+--@ keys in brackets, numbers as keys and a default chosen by a call
+return function(p, q)
+    local t = { ["a"] = f(p), ["b"] = g(q) or (if h(p) then 1 else 2) }
+    local u = { [1] = p, [2] = f(q), [3] = t }
+    return t, u, { [p] = f(1), [q] = function() return t end, c = u }
+end

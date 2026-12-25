@@ -822,6 +822,49 @@ bool ASTLifter::FillsLoopSlot(SSARef value) {
            });
 }
 
+// whether `reader` is a field of the table `value` holds
+bool ASTLifter::StoresOwnField(const SSARef &value, const LiftedInstruction &reader) const {
+    const auto isValue = [&](const LiftedOperand &operand) {
+        return operand.type == LiftedOperandType::Register && operand.value.reg == value.regIndex && operand.ssaVersion == value.version;
+    };
+    return IsTableStore(reader) && isValue(StoredTable(reader)) && (reader.operation == LiftedOperation::SETLIST || !isValue(reader.operands[0]));
+}
+
+// whether `store` takes a table that was filled field by field into a constructor around it, or its register goes to another value at once:
+// a local filled that way would hold the register on
+bool ASTLifter::StoresNested(const LiftedInstruction &store, int32_t reg) {
+    if (!FreedByStore(store, reg))
+        return false;
+    const auto &instructions = m_currentFunction->lpLiftedFunction->instructions;
+    for (size_t next = static_cast<size_t>(store.instructionIndex) + 1; next < instructions.size() && BlockOf(&instructions[next]) == BlockOf(&store); ++next)
+        if (const auto defs = m_defsByInstruction.find(&instructions[next]); defs != m_defsByInstruction.end() && !defs->second.empty()) {
+            if (std::ranges::contains(defs->second, reg, [](const SSARef &def) { return static_cast<int32_t>(def.regIndex); }))
+                return true;
+            break;
+        }
+    // no local opens above a table still being built; the outermost is asked first
+    std::vector<SSARef> around;
+    for (const auto *at = &store; at && around.size() < 256;) {
+        const SSARef table{static_cast<uint8_t>(StoredTable(*at).value.reg), StoredTable(*at).ssaVersion};
+        const auto *made = m_currentFunction->GetDefinition(StoredTable(*at));
+        if (!made || !BuildsTable(*made))
+            break;
+        around.push_back(table);
+        at = nullptr;
+        if (const auto readers = m_currentFunction->users.find(table); readers != m_currentFunction->users.end() && !m_frameValues.contains(table))
+            for (const auto *reader : readers->second)
+                if (!StoresOwnField(table, *reader)) {
+                    at = !at && IsTableStore(*reader) ? reader : nullptr;
+                    if (!at)
+                        break;
+                }
+    }
+    bool nested = false;
+    for (const auto &table : around | std::views::reverse)
+        nested = IsTemporary(table);
+    return nested;
+}
+
 // whether a value and all it merges with are only ever read as such a slot or by a store that gives it up, tests and the fields of a
 // table on the way aside: `f(a or b)`. Where the locals are recorded, whether none of them holds it at any of its reads.
 bool ASTLifter::IsTemporary(const SSARef &value) {
@@ -867,6 +910,9 @@ bool ASTLifter::IsTemporary(const SSARef &value) {
             }
             continue;
         }
+        const bool builds = !recorded && made && BuildsTable(*made);
+        const auto fields = builds ? std::ranges::count_if(readers->second, [&](const auto *reader) { return StoresOwnField(at, *reader); }) : 0;
+        const bool readOnce = std::ssize(readers->second) - fields == 1;
         for (const auto *reader : readers->second) {
             if (reader->operation == LiftedOperation::PHI) {
                 const SSARef merge{static_cast<uint8_t>(reader->operands[0].value.reg), reader->operands[0].ssaVersion};
@@ -876,12 +922,10 @@ bool ASTLifter::IsTemporary(const SSARef &value) {
                 }
                 if (m_livePhis.contains(reader) && seen.insert(merge).second)
                     pending.push_back(merge);
-            } else if (
-                !recorded && made && BuildsTable(*made) && IsTableStore(*reader) && SameRegisterValue(StoredTable(*reader), made->operands[0]) &&
-                (reader->operation == LiftedOperation::SETLIST || !SameRegisterValue(reader->operands[0], made->operands[0]))
-            ) {
-                // a constructor's own field
+            } else if (builds && StoresOwnField(at, *reader)) {
                 continue;
+            } else if (fields > 0 && readOnce && IsTableStore(*reader) && StoresNested(*reader, value.regIndex)) {
+                filled = true;
             } else if (
                 recorded ? !held(*reader)
                          : FillsFrameOf(*reader, value.regIndex) ||
