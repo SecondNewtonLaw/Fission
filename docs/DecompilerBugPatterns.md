@@ -1,0 +1,155 @@
+# Decompiler bug patterns
+
+Wrong output found by the fuzzer and by hand-made programs in December 2026, sorted by cause. Read the rule of a class
+before touching code it covers. When a bug is fixed, look for the same mistake in the other places of its class.
+
+"Accident" means nobody saw the case. "Decision" means it was chosen, was right for what was known then, and stopped
+being right later.
+
+| # | Class | How it got in |
+|---|---|---|
+| 1 | A table keyed by position is not moved with the code | Accident |
+| 2 | A rule is missing in a twin handler | Accident |
+| 3 | Names are taken for variables | Accident |
+| 4 | Reads and writes that no operand shows | Accident |
+| 5 | A kind nobody handled | Accident |
+| 6 | Work repeated until it explodes | Accident |
+| 7 | One copy, two users | Decision |
+| 8 | The compiler and the VM disagree | Not known |
+| 9 | Limits | Decision, first set for common shapes only |
+| 10 | Order and effects | Accident |
+| 11 | Cleaning up what the reader did not ask for | Decision |
+
+## 1. A table keyed by position is not moved with the code
+
+Typed-local ranges, line tables and inline origins are indexed by instruction number. A step that moves, inserts or
+removes instructions has to move all of them.
+
+- A method call behind a rebuilt inlined call lost all results but the first: the range of a typed local still pointed
+  at the old position. The same mistake gave many needless locals.
+- `NormalizeLayout` moved the code but not `inlineLine`.
+- Cause: `202bac8f` dropped local ranges when it laid code out again, and `4db45562` began to read typed ranges one day
+  later. `a975c94c` (splicing) was older than both. `df1685a2` added `codeMovedTo` for one mover only.
+- Test: "every result of a method call reaches the call around it after an inlined call".
+
+**Rule.** A new table keyed by instruction, block, version or register: list every mover (`Splice`, `NormalizeLayout`,
+threading, routes, block copies, every undo) and handle the table in each. A new mover: list every table.
+
+## 2. A rule is missing in a twin handler
+
+- A value written over an open variable is an assignment. Closures did not follow that rule (`NEWCLOSURE`, `DUPCLOSURE`).
+- Renaming a captured variable was done with debug names and not without them.
+- The operand order of a comparison was read from one of two sets that both decide it.
+- Cause: `1cbccb80` and `b434ff0a` each fixed the handler of the failing sample.
+- Tests: "a captured function given two new bodies in one arm", "a loop that ends on a comparison of two calls with side
+  effects".
+
+**Rule.** After fixing a handler, open its twins: field, index and number index; closure and constant closure; `while`,
+`repeat` and both `for`; both arms; with and without debug names. Put the rule in one function that all of them call.
+
+## 3. Names are taken for variables
+
+- A list item moved because an outer variable had the name it reads.
+- Two inlined functions each had a parameter `x`; both became one variable.
+- A local named like a library table or function hid it from code the decompiler wrote.
+- `64d261c6` renamed one value of a captured variable and left its other values under the old name.
+- Tests: "two inlined helpers whose parameters share a name, one chosen by a test", "a local hides the library its list
+  is made with", "a local function given a new body beside a captured one of its name".
+
+**Rule.** Compare bindings (`ScopeMap`), never strings. A renamer renames every value of a cell or none.
+
+## 4. Reads and writes that no operand shows
+
+Captured variables live in registers. Merges, `CLOSEUPVALS`, register ranges and unreachable code read or write registers
+without naming them.
+
+- A captured variable was closed and its register used again; both were taken for one variable.
+- A variable stayed open around a loop, and an inlined call that filled it was given no result.
+- A result that only unreachable code reads was dropped, though that code is kept.
+- Values set on the way out of a loop were read at their old state after it.
+- Cause: `a975c94c` found the results of an inlined call by the SSA users of its registers. A cell has none.
+- Tests: "a cell closed by an inlined body, its register taken again before a return inside a loop", "a variable a loop
+  shares with its closures, first given by an inlined call", "two ways out of a loop set the values read after it".
+
+**Rule.** "Is this register read later?" must ask four things: operands, ranges, merges, open cells. Unreachable code
+counts as long as it is printed.
+
+## 5. A kind nobody handled
+
+- A function may be the value a condition starts with. `a8b09850` allowed any value there, and a function kept in a local
+  lost its declaration.
+- Test: "a function declared in an arm and called with a chosen argument".
+
+**Rule.** A list of kinds ends in "anything else: do nothing", never in "anything else: harmless".
+
+## 6. Work repeated until it explodes
+
+- Rebuilding an inlined call tried every shorter end, and each try did the same for the calls inside it. 26 lines took
+  12 seconds.
+- Cause: two recursions, each fine alone, added in two changes (`1cbccb80`).
+- Test: "many calls inlined into one statement after another, each leaving early".
+
+**Rule.** Any "try again with less" remembers what it refused. Time each new search at n, 2n and 4n nested copies.
+
+## 7. One copy, two users
+
+- `9a11feaa` lifts every function once, however many places create it. That was a decision for speed and correct, since
+  nobody changed a lifted function afterwards. Inlined-call recovery later wrote into that copy for one creator and broke
+  the others.
+- Now functions are shared first, the result is checked (`LacksCapture`), and only a failing program is lifted again with
+  a copy per creator.
+- Tests: "a function nested in an inlined one uses a value of its caller", "copies of a body share the closure each keeps
+  in a variable of its own".
+
+**Rule.** Before writing into an object, find out who else holds it. State the assumption next to the shared object, and
+check it in code where that is cheap.
+
+## 8. The compiler and the VM disagree
+
+- The compiler folds `x ^ 0.5` with `pow`; the VM uses `sqrt`. They differ for negative zero and minus infinity. Powers of
+  2 and 3 differ in the last digit.
+- Swapping `2 * x` to `x * 2` changes which metamethod runs and which error is raised.
+- Tests: "roots of zeros below and above zero", "a function called in place adds a value that is no number".
+
+**Rule.** Before moving a constant into or out of an expression, read both the folding code of the compiler and the fast
+path of the VM. Check `nan`, `inf`, `-0`, strings and tables.
+
+## 9. Limits
+
+- Luau allows 200 locals, 255 registers and a fixed nesting depth. Output went past them for sums passed to calls and for
+  tests nested in tests, which `LocalLimiter` (`de9b2b0f`) and `DeepChainSplitter` (`45593671`) did not cover.
+- Tests: "A long sum passed to a call fits the registers beside many locals", "Tests nested past the locals Luau allows
+  take over the variables of those done with".
+
+**Rule.** A step that stops at a budget leaves its input as it was. For each limit, test one below, at and one above.
+
+## 10. Order and effects
+
+- Stores to a table were put back into its constructor past a call or a metamethod that reads or changes it.
+- One assignment stored into a place its own names had chosen, then changed those names.
+- Tests: "a store of a line is written again by a call or a metamethod after it", "one assignment stores into a place its
+  own names chose, then changes them", "a list item computed from a call after a named field".
+
+**Rule.** A value may pass a statement only when neither can see the other: calls, metamethods, errors, cells, globals.
+
+## 11. Cleaning up what the reader did not ask for
+
+- Tests on constants, dead branches and unused values were removed by default because the output looked shorter. The
+  program printed was then not the program compiled, and a constant changed by hand no longer had its test.
+
+**Rule.** By default everything the bytecode holds is printed. Removal belongs to `--optimize-ir`.
+
+## Why the tests did not catch them
+
+- Each test covered one feature. Nearly every bug needed two or three together: an inlined call, a captured variable and a
+  loop; a typed local behind a rebuilt call.
+- The fuzzer drew statements at random but seldom let them share variables. Generators written for one mix of features,
+  with few variables used everywhere, found bugs the general one never reached.
+- Fixes were checked against the sample that failed, not against its neighbours.
+
+## Before closing a bug
+
+1. Name its class.
+2. List the other places of that class and read each.
+3. Add one program for the bug, one that does the same in another shape, and one look-alike that must not change.
+4. If the class is new, add it here.
