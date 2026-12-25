@@ -368,6 +368,8 @@ add_library(Fission.Decompiler STATIC
         Fission.Decompiler/src/SSABuilder.cpp
         Fission.Decompiler/include/Analysis/RobloxTypeInferer.hpp
         Fission.Decompiler/src/Analysis/RobloxTypeInferer.cpp
+        Fission.Decompiler/include/Analysis/TypeInferer.hpp
+        Fission.Decompiler/src/Analysis/TypeInferer.cpp
         Fission.Decompiler/include/Analysis/ConstantPropagation.hpp
         Fission.Decompiler/src/Analysis/ConstantPropagation.cpp
         Fission.Decompiler/include/Analysis/CorrelatedReads.hpp

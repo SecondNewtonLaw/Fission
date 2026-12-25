@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -197,6 +198,7 @@ class PatternRenamer {
             return &entry->second;
         };
         std::vector<std::pair<const NameUse *, NameUse *>> differences;
+        std::set<std::string> spelled;
         const auto tell = [&](const std::shared_ptr<Expression> &node, std::string_view leaf) {
             if (NameUse *found = use(node))
                 found->Tell(leaf);
@@ -229,7 +231,14 @@ class PatternRenamer {
             } else if (const auto member = NodeCast<MemberExpressionNode>(node)) {
                 if (const std::string *key = KeyOf(member->key); key && (*key == "UserInputType" || *key == "UserInputState" || *key == "KeyCode"))
                     tell(member->table, "input");
-            } else if (const auto binary = NodeCast<BinaryExpressionNode>(node); binary && binary->op == "-") {
+            } else if (const auto binary = NodeCast<BinaryExpressionNode>(node); binary && (binary->op == "==" || binary->op == "~=")) {
+                // what is looked for among the fields of that name
+                for (const auto &[field, sought] : {std::pair{binary->left, binary->right}, std::pair{binary->right, binary->left}})
+                    if (const auto member = NodeCast<MemberExpressionNode>(field))
+                        if (const std::string *key = KeyOf(member->key); key && ScopeAwareRenamer::IsBareIdentifier(*key))
+                            if (NameUse *found = use(sought))
+                                found->Tell(*spelled.insert(ScopeAwareRenamer::LowerFirst(*key)).first);
+            } else if (binary && binary->op == "-") {
                 if (NameUse *from = use(binary->right)) {
                     if (IsClockReading(binary->left))
                         from->elapsedFrom = true;
@@ -421,6 +430,9 @@ class PatternRenamer {
         return index;
     }
 
+    // says what a loop does with a variable, not what it is
+    static bool IsLoopName(const std::string_view name) { return name == "i" || name == "j" || name == "k" || name == "v"; }
+
     // a parameter's name worth giving what is passed to it
     static std::string ParameterName(const FunctionDeclarationNode &function, int at) {
         if (at < 0 || at >= function.argumentCount)
@@ -431,7 +443,7 @@ class PatternRenamer {
             return "";
         const std::string &name = id->identifier->name;
         if (!ScopeAwareRenamer::IsBareIdentifier(name) || IsAutoName(name) || ScopeAwareRenamer::IsGeneratedArgument(name) || name == "self" || name == "_" ||
-            ScopeAwareRenamer::IsBuiltinGlobal(name))
+            IsLoopName(name) || ScopeAwareRenamer::IsBuiltinGlobal(name))
             return "";
         return name;
     }
@@ -465,7 +477,7 @@ class PatternRenamer {
                 if (const std::string *key = KeyOf(member->key))
                     name = ScopeAwareRenamer::LowerFirst(*key);
             if (!ScopeAwareRenamer::IsBareIdentifier(name) || IsAutoName(name) || ScopeAwareRenamer::IsGeneratedArgument(name) || name == "self" ||
-                ScopeAwareRenamer::IsBuiltinGlobal(name))
+                IsLoopName(name) || ScopeAwareRenamer::IsBuiltinGlobal(name))
                 return "";
             return name;
         };

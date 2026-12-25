@@ -36,6 +36,215 @@ namespace {
 
 } // namespace
 
+// The output at -O1 -g1, checked at every level.
+static std::string DecompileTypedCalls(const std::string &source) {
+    DecompileTyped(source);
+    Decompiler decompiler{};
+    const auto result = decompiler.DecompileVanillaBytecode(
+        Luau::compile(source, {1, 1}), DecompilerFlags::InferTypes | DecompilerFlags::AutoNameVariables | DecompilerFlags::OmitFissionComments
+    );
+    REQUIRE(result.resultCode == DecompileResult::Success);
+    return result.decompilationOutput;
+}
+
+TEST_CASE("Types: a parameter with a default, or left out by a caller, is optional", "[Decompiler][Types][Integration]") {
+    const auto out = DecompileTypedCalls(R"(
+        local function defaulted(width) width = width or 80 return width end
+        local function either(name) return { name = name or "none" } end
+        local function omitted(first, second) return first, second end
+        local function always(first, second) return first, second end
+        print(defaulted(2), either("a").name, omitted("a"), omitted("b", 2), always("a", 1), always("b", 2))
+    )");
+    INFO(out);
+    CHECK(ContainsRegex(out, std::regex(R"(function defaulted\(\w+: number\?\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(function either\(\w+: string\?\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(function omitted\(\w+: string, \w+: number\?\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(function always\(\w+: string, \w+: number\))")));
+}
+
+TEST_CASE("Types: a parameter whose type is asked for has none written", "[Decompiler][Types][Integration]") {
+    const auto out = DecompileTypedCalls(R"(
+        local function isNumber(v) return type(v) == "number" end
+        local function clamp(v)
+            if not isNumber(v) then return 1 end
+            return math.min(v, 5)
+        end
+        local function describe(v)
+            if typeof(v) == "string" then return v:upper() end
+            return "?"
+        end
+        local function isBig(v) return v > 100 end
+        local function cap(v)
+            if isBig(v) then return 100 end
+            return v
+        end
+        print(clamp(3), clamp(9), describe("a"), describe("b"), cap(4), cap(400))
+    )");
+    INFO(out);
+    CHECK(ContainsRegex(out, std::regex(R"(function isNumber\(\w+\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(function clamp\(\w+\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(function describe\(\w+\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(function isBig\(\w+: number\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(function cap\(\w+: number\))")));
+}
+
+TEST_CASE("Types: a concatenated value is a string only where a string is passed", "[Decompiler][Types][Integration]") {
+    const auto out = DecompileTypedCalls(R"(
+        local function row(index, name) return index .. ":" .. name end
+        local function shout(text) return text .. "!" end
+        local function each(list, visit)
+            for index, value in ipairs(list) do print(visit(value, index)) end
+        end
+        each({ "a", "b" }, function(value, index) return index .. value end)
+        print(row(1, "x"), row(2, "y"), shout("a"), shout(4))
+    )");
+    INFO(out);
+    CHECK(ContainsRegex(out, std::regex(R"(function row\(\w+: number, \w+: string\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(function shout\(\w+\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(function\(\w+, \w+\))")));
+}
+
+TEST_CASE("Types: a local is typed by every value it is given", "[Decompiler][Types][Integration]") {
+    const auto out = DecompileTypedCalls(R"(
+        local function other(n)
+            local held = 1
+            if n > 2 then held = tostring(n) end
+            return held
+        end
+        local function ends(n)
+            local step = "begin"
+            for i = 1, n do if i == 2 then step = nil end end
+            return step
+        end
+        local function best(list)
+            local found
+            for _, v in ipairs(list) do
+                if found == nil or v > found.v then found = { v = v } end
+            end
+            return found.v
+        end
+        local function sum(n)
+            local total = 0
+            for i = 1, n do total += i end
+            return total
+        end
+        print(other(1), other(3), ends(1), ends(3), best({ 1, 3, 2 }), sum(4))
+    )");
+    INFO(out);
+    const auto body = [&](const std::string &name) {
+        const auto from = out.find("function " + name);
+        return out.substr(from, out.find("\nend", from) - from);
+    };
+    CHECK_FALSE(ContainsRegex(body("other"), std::regex(R"(local \w+: )")));
+    CHECK_FALSE(ContainsRegex(body("ends"), std::regex(R"(local \w+: string =)")));
+    CHECK_FALSE(ContainsRegex(body("best"), std::regex(R"(local \w+: )")));
+    CHECK(ContainsRegex(body("sum"), std::regex(R"(local \w+: number = 0)")));
+}
+
+TEST_CASE("Types: a result is typed by its place and by every return", "[Decompiler][Types][Integration]") {
+    const auto out = DecompileTypedCalls(R"(
+        local function standings(list)
+            local swapped = false
+            for i = 2, #list do
+                if list[i] < list[i - 1] then list[i], list[i - 1], swapped = list[i - 1], list[i], true end
+            end
+            if swapped then return list, #list end
+            return list, 0
+        end
+        local function find(list, wanted)
+            for i, v in ipairs(list) do if v == wanted then return i end end
+        end
+        local rows, count = standings({ 3, 1, 2 })
+        print(#rows, count, rows[1])
+        local at = find({ "a", "b" }, "b")
+        if at then print(at + 1) end
+        local name = string.match("a=1", "^(%w+)=")
+        if name then print(name) end
+        print(name, count)
+    )");
+    INFO(out);
+    CHECK(ContainsRegex(out, std::regex(R"((const|local) \w+, \w+: number = standings\()")));
+    CHECK(ContainsRegex(out, std::regex(R"((const|local) \w+: number\? = find\()")));
+    CHECK(ContainsRegex(out, std::regex(R"((const|local) \w+: string\? = string\.match\()")));
+}
+
+TEST_CASE("Names: unnamed locals are numbered in the order they open, unread results are blanks", "[Decompiler][Names][Integration]") {
+    const auto out = DecompileTypedCalls(R"(
+        local function pair(n) return n, n + 1 end
+        local function run(list, seed)
+            local total = seed * 2
+            for i = 1, #list do
+                local _, up = pair(list[i])
+                total = total + up * up
+            end
+            local rest = total % 7
+            return total, rest, total * rest
+        end
+        print(run({ 1, 2, 3 }, 4))
+    )");
+    INFO(out);
+    CHECK(ContainsRegex(out, std::regex(R"((const|local) _, \w+(: number)? = pair\()")));
+    CHECK_FALSE(ContainsRegex(out, std::regex(R"(\bv\d+_\d+)")));
+    CHECK_FALSE(ContainsRegex(out, std::regex(R"(\bunused\d)")));
+}
+
+TEST_CASE("Types: a parameter only tested is a boolean, one that stands for itself in an `or` is not", "[Decompiler][Types][Integration]") {
+    const auto out = DecompileTypedCalls(R"(
+        local M = {}
+        function M.shown(open, busy)
+            if open or busy then return "yes" end
+            return "no"
+        end
+        function M.given(env, other)
+            return print(env or getfenv(), (other and env) or M)
+        end
+        function M.both(ready, late)
+            return ready and tostring(late) or late
+        end
+        for _, name in { "shown", "given", "both" } do print(type(M[name])) end
+    )");
+    INFO(out);
+    CHECK(ContainsRegex(out, std::regex(R"(\.shown\(\w+: boolean, \w+: boolean\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(\.given\(\w+, \w+: boolean\))")));
+    CHECK(ContainsRegex(out, std::regex(R"(\.both\(\w+: boolean, \w+\))")));
+}
+
+TEST_CASE("Names: parameters of nested functions go on counting past the ones they can see", "[Decompiler][Names][Integration]") {
+    const auto out = DecompileTypedCalls(R"(
+        local function outer(first, second)
+            local function reading(a, b) return a, b, first end
+            local function apart(a, b) return b, a end
+            local function deep(a)
+                return function(b) return a, b, second end
+            end
+            return reading, apart, deep
+        end
+        local reading, apart, deep = outer(1, 2)
+        print(reading(3, 4))
+        print(apart(3, 4))
+        print(deep(5)(6))
+    )");
+    INFO(out);
+    CHECK_FALSE(ContainsRegex(out, std::regex(R"(\barg\d+_\d)")));
+    CHECK(ContainsRegex(out, std::regex(R"(return arg0, arg1, \w+)")));
+}
+
+TEST_CASE("Names: a value compared with a field is called what the field is", "[Decompiler][Names][Integration]") {
+    const auto out = DecompileTypedCalls(R"(
+        local function owned(items, who, limit)
+            local count = 0
+            for _, item in items do
+                if item.owner == who and item.price < limit then count += 1 end
+            end
+            return count
+        end
+        print(owned({ { owner = "a", price = 1 }, { owner = "b", price = 2 } }, "a", 5))
+    )");
+    INFO(out);
+    CHECK(ContainsRegex(out, std::regex(R"(function owned\(\w+[^,]*, owner\b)")));
+    CHECK_FALSE(ContainsRegex(out, std::regex(R"(function owned\([^)]*\bprice\b)")));
+}
+
 // Generated register names cannot be type annotations. Auto-named metatables fall back to table.
 TEST_CASE("Types: setmetatable with an auto-named metatable falls back to table", "[Decompiler][Types][Integration]") {
     const auto out = DecompileTyped(R"(

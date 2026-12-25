@@ -22,11 +22,13 @@ using Arguments = std::vector<std::shared_ptr<Expression>>;
 std::optional<std::string> RobloxTypeInferer::LibraryFunctionType(const std::string &library, const std::string &methodName) {
     if (library == "string") {
         if (methodName == "lower" || methodName == "upper" || methodName == "rep" || methodName == "reverse" || methodName == "format" || methodName == "sub" ||
-            methodName == "match" || methodName == "gsub" || methodName == "char" || methodName == "pack")
+            methodName == "gsub" || methodName == "char" || methodName == "pack")
             return "string";
-        if (methodName == "byte" || methodName == "len" || methodName == "packsize")
+        if (methodName == "match")
+            return "string?";
+        if (methodName == "len" || methodName == "packsize")
             return "number";
-        if (methodName == "find")
+        if (methodName == "byte" || methodName == "find")
             return "number?";
         if (methodName == "split")
             return "{string}";
@@ -302,7 +304,7 @@ class RobloxTypeWalk {
             return std::nullopt;
         auto type = RobloxTypeInferer::LibraryFunctionType("string", *method);
         // a class may have methods of these names; only a wrong `number` changes what the compiler emits
-        if (!receiver && (*method == "gsub" || *method == "gmatch" || type == "number"))
+        if (!receiver && (*method == "gsub" || *method == "gmatch" || type == "number" || type == "number?"))
             return std::nullopt;
         return type;
     }
@@ -369,9 +371,11 @@ class RobloxTypeWalk {
         }
     }
 
-    // The annotation for a local given a value of `type`.
-    [[nodiscard]] std::shared_ptr<Expression> Annotation(const std::optional<std::string> &type) const {
-        if (!m_annotate || !type || *type == "table" || *type == "nil")
+    // The annotation for a local given a value of `type`; none when it is given another one later, or may be nil.
+    [[nodiscard]] std::shared_ptr<Expression> Annotation(const std::shared_ptr<Expression> &name, const std::optional<std::string> &type) const {
+        if (!m_annotate || !type || *type == "table" || *type == "nil" || type->ends_with('?'))
+            return nullptr;
+        if (const uint32_t binding = m_map.Of(name); binding == Fission::ScopeMap::kNone || !m_map.IsConstant(binding))
             return nullptr;
         return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(*type));
     }
@@ -455,7 +459,7 @@ class RobloxTypeWalk {
         const auto types = WalkValues(declaration.value, declaration.extraValues);
         HoldEach(declaration.identifier, declaration.extraIdentifiers, types);
         if (!declaration.type)
-            if (auto annotation = Annotation(types.front())) {
+            if (auto annotation = Annotation(declaration.identifier, types.front())) {
                 declaration.type = std::move(annotation);
                 declaration.bInferredType = true;
             }
@@ -473,7 +477,7 @@ class RobloxTypeWalk {
             Hold(m_map.Of(call.rets[index]), index == 0 ? type : std::nullopt);
         if (!call.bIsLocalDeclaration)
             return;
-        if (auto annotation = Annotation(type)) {
+        if (auto annotation = Annotation(call.rets.front(), type)) {
             if (call.retTypes.size() < call.rets.size())
                 call.retTypes.resize(call.rets.size());
             if (!call.retTypes.front())

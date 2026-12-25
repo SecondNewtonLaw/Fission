@@ -713,7 +713,9 @@ class SourceGenerator : public Visitor {
             if (i > 0)
                 buffer << ", ";
             call.rets[i]->Accept(this);
-            if (call.bIsLocalDeclaration && i < call.retTypes.size() && call.retTypes[i] != nullptr && ShouldEmitTypeAnnotation(call.retTypes[i])) {
+            const auto *name = NodeAs<IdentifierExpressionNode>(call.rets[i]);
+            if (call.bIsLocalDeclaration && i < call.retTypes.size() && call.retTypes[i] != nullptr && ShouldEmitTypeAnnotation(call.retTypes[i]) &&
+                !(name && name->identifier->name == "_")) {
                 buffer << ": ";
                 call.retTypes[i]->Accept(this);
             }

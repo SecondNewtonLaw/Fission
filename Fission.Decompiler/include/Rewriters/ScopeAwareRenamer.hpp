@@ -14,6 +14,7 @@
 #include <cctype>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -295,19 +296,70 @@ class ScopeAwareRenamer {
         return s.size() > 8 && s.starts_with("captured") && std::isdigit(static_cast<unsigned char>(s[8]));
     }
 
-    // a captured local no pass named is spelled like the other locals of its function: `captured1_3_17` is `v1_17`, `v1` in the main chunk
-    static void SpellPlaceholdersAsRegisters(Fission::ScopeMap &map) {
+    // Unnamed parameters that took a suffix to stay apart from those of the functions around go on counting past them.
+    template <typename Recorded> static void NumberParameters(Fission::ScopeMap &map, const Recorded &recorded) {
+        using Kind = Fission::ScopeMap::BindingKind;
+        struct Parameters {
+            size_t count = 0;
+            // with their places
+            std::vector<std::pair<uint32_t, size_t>> unnamed;
+        };
+        std::map<uint32_t, Parameters> functions;
         for (uint32_t binding = 0; binding < map.Bindings().size(); ++binding) {
             const auto &variable = map.Bindings()[binding];
-            if (!IsCapturedPlaceholder(variable.name))
+            if (variable.kind != Kind::Parameter && variable.kind != Kind::Self)
                 continue;
-            const auto number = variable.name.find('_'), owner = variable.name.rfind('_');
-            std::string base = "v" + variable.name.substr(8, number == std::string::npos ? number : number - 8);
-            if (variable.function != 0 && owner != number)
-                base += variable.name.substr(owner);
-            std::string name = base;
-            for (int next = 2; !map.Rename(binding, name) && next <= kNumberedNames; ++next)
-                name = base + "_" + std::to_string(next);
+            auto &own = functions[variable.function];
+            if (!variable.uncertain && IsGeneratedArgument(variable.name) && !recorded(variable.name))
+                own.unnamed.emplace_back(binding, own.count);
+            ++own.count;
+        }
+        for (const auto &[function, own] : functions) {
+            if (std::ranges::none_of(own.unnamed, [&](const auto &parameter) { return map.Bindings()[parameter.first].name.contains('_'); }))
+                continue;
+            for (size_t past = 0; past <= map.Bindings().size(); ++past) {
+                for (const auto &[binding, place] : own.unnamed)
+                    map.Rename(binding, "fission_parameter_" + std::to_string(binding));
+                if (std::ranges::all_of(own.unnamed, [&](const auto &parameter) {
+                        return map.Rename(parameter.first, "arg" + std::to_string(past + parameter.second));
+                    }))
+                    break;
+            }
+        }
+    }
+
+    // The locals no pass named are numbered in the order they are declared, past those in view; a result nothing reads is `_`.
+    // `recorded(name)`: the debug info has it
+    template <typename Recorded> static void NumberLocals(Fission::ScopeMap &map, const Recorded &recorded) {
+        const auto generated = [&](const Fission::ScopeMap::Binding &variable) {
+            return (variable.kind == Fission::ScopeMap::BindingKind::Local || variable.kind == Fission::ScopeMap::BindingKind::LoopVariable) &&
+                   !variable.uncertain && !variable.exported && IsGeneratedName(variable.name) && !recorded(variable.name);
+        };
+        std::vector<uint32_t> locals;
+        for (uint32_t binding = 0; binding < map.Bindings().size(); ++binding)
+            if (generated(map.Bindings()[binding]))
+                locals.push_back(binding);
+        // out of the way of the names to come
+        std::erase_if(locals, [&](uint32_t binding) { return !map.Rename(binding, "fission_local_" + std::to_string(binding)); });
+        const auto isResult = [](const Statement *statement) {
+            if (const auto *held =
+                    statement && statement->nodeKind == ASTNodeKind::ExpressionStatement ? static_cast<const ExpressionStatementNode *>(statement) : nullptr)
+                statement = held->expression.get();
+            return statement && (statement->nodeKind == ASTNodeKind::CallExpression || statement->nodeKind == ASTNodeKind::MethodCallExpression);
+        };
+        // the numbers in view and where they go out of it
+        std::vector<std::pair<uint32_t, uint32_t>> inView;
+        for (const uint32_t binding : locals) {
+            const auto &variable = map.Bindings()[binding];
+            while (!inView.empty() && inView.back().first < variable.begin)
+                inView.pop_back();
+            if (variable.reads == 0 && variable.writes == 0 && isResult(variable.declaration) && map.Rename(binding, "_", /*mayHide=*/true))
+                continue;
+            const uint32_t end = variable.end;
+            uint32_t number = inView.empty() ? 1 : inView.back().second + 1;
+            while (!map.Rename(binding, "v" + std::to_string(number)))
+                ++number;
+            inView.emplace_back(end, number);
         }
     }
 

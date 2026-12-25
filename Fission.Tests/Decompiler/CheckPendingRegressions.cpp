@@ -1277,12 +1277,15 @@ local function named(first)
         print("first")
     end
 end
+local function handed(n)
+    return n / 2
+end
 local spare = ...
 print(between(Vector3.new(1, 2, 3), Vector3.new(4, 5, 6)), half(3), half(#spare))
 label({ Name = "x" }, 3) label(nil, 4)
 toggle(true) toggle(spare == 1)
 named(spare.Name) named(spare.Title)
-print(between, half, label, toggle, named)
+print(handed(3), handed)
 local function paint(tone, stuff, at)
     print(tone, stuff, at)
 end
@@ -1290,16 +1293,18 @@ local red = Color3.fromRGB(255, 0, 0)
 for i = 1, 3 do
     paint(red, Enum.Material.Wood, i)
 end
-print(paint, red)
+print(red)
 )LUA",
         1, 1, kNamingFlags
     );
     INFO(output);
     CHECK(std::regex_search(output, std::regex(R"(function between\(\w+: Vector3, \w+: Vector3\))")));
     CHECK(std::regex_search(output, std::regex(R"(function half\(\w+: number\))")));
-    CHECK(std::regex_search(output, std::regex(R"(function label\(\w+: table\?, \w+: number\))")));
+    CHECK(std::regex_search(output, std::regex(R"(function label\(\w+, \w+: number\))")));
     CHECK(std::regex_search(output, std::regex(R"(function toggle\(\w+: boolean\))")));
     CHECK(std::regex_search(output, std::regex(R"(function paint\(\w+: Color3, \w+: Enum\.Material, \w+: number\))")));
+    // anything can call a function that is handed on
+    CHECK(std::regex_search(output, std::regex(R"(function handed\(\w+\))")));
     // tested only, and given what nothing types
     CHECK(std::regex_search(output, std::regex(R"(function named\(\w+\))")));
 }
@@ -2956,7 +2961,7 @@ print(buffer.readu16(blob, 0), #items, label("ab")))LUA";
     }
 }
 
-TEST_CASE("Uses inside closures and loop bounds type a parameter, uses that disagree join into a union", "[Decompiler][CheckPending][TypeInference]") {
+TEST_CASE("Uses inside closures and loop bounds type a parameter, uses that disagree leave it open", "[Decompiler][CheckPending][TypeInference]") {
     const auto source = R"LUA(local function schedule(delay, label)
     print("schedule", delay, label)
 end
@@ -2980,7 +2985,7 @@ print(count(3), pcall(inspect, {}, 2)))LUA";
     INFO(output);
     CHECK(std::regex_search(output, std::regex(R"(function schedule\(\w+: number, \w+: string\))")));
     CHECK(std::regex_search(output, std::regex(R"(function count\(\w+: number\))")));
-    CHECK(std::regex_search(output, std::regex(R"(function inspect\(\w+: \{ any \}, \w+: (string \| number|number \| string)\))")));
+    CHECK(std::regex_search(output, std::regex(R"(function inspect\(\w+, \w+\))")));
     CheckTraceWith(source, 1, 1, DecompilerFlags::InferTypes);
 }
 
@@ -4237,8 +4242,8 @@ print(a, b, not (x == y) and y)
     const int optimization = GENERATE(0, 1, 2);
     const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
     INFO(output);
-    CHECK(lifting_semantics_test::Contains(output, "not (v1 ~= 1)"));
-    CHECK(lifting_semantics_test::Contains(output, "not (v1 == v2)"));
+    CHECK(lifting_semantics_test::Contains(output, "not (v2 ~= 1)"));
+    CHECK(lifting_semantics_test::Contains(output, "not (v2 == v3)"));
     CheckTraceWith(source, optimization, 1);
 }
 
@@ -4272,7 +4277,7 @@ print(tally(4))
     const int optimization = GENERATE(0, 1);
     const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
     INFO(output);
-    CHECK(std::regex_search(output, std::regex(R"(\n    (local|const) v1 = v0\n    local \w+ = 0\n)")));
+    CHECK(std::regex_search(output, std::regex(R"(\n    (local|const) v2 = v1\n    local \w+ = 0\n)")));
     CheckTraceWith(source, optimization, 1);
 }
 
@@ -4621,9 +4626,14 @@ TEST_CASE("A guarded copy of a local or constant folds into or", "[Decompiler][C
 end
 print(f({2, 3}, 1, 1))
 )LUA";
-    const auto output = DecompileWith(source, 1, 1, static_cast<DecompilerFlags>(0));
+    const auto output = DecompileWith(source, 1, 0, static_cast<DecompilerFlags>(0));
     INFO(output);
     CHECK(std::regex_search(output, std::regex(R"(= \w+\.x or 5)")));
+    CheckTraceWith(source, 1, 0);
+    // the lines tell the test was a statement
+    const auto lined = DecompileWith(source, 1, 1, static_cast<DecompilerFlags>(0));
+    INFO(lined);
+    CHECK(std::regex_search(lined, std::regex(R"(if not \w+ then\s+\w+ = 5\s)")));
     CheckTraceWith(source, 1, 1);
 }
 
@@ -8717,4 +8727,52 @@ print(seen[1][1] == seen[2][1], seen[1][2] == seen[2][2])
             CHECK(output.find("identity") == std::string::npos);
             CheckTraceWith(source, optimization, debug);
         }
+}
+
+TEST_CASE("With OptimizeIR, a power folds to the zero the VM gives", "[Decompiler][ConstantPropagation]") {
+    const std::string source = R"LUA(
+local function sign(x) return 1 / x < 0 and "negative" or "positive" end
+local function run()
+    local zero = 0
+    zero = -zero
+    local root = zero ^ 0.5
+    local square, cube = zero ^ 2, zero ^ 3
+    if 1 / root < 0 then print("root below") else print("root above") end
+    if 1 / square < 0 then print("square below") else print("square above") end
+    if 1 / cube < 0 then print("cube below") else print("cube above") end
+    print(sign(root), sign(square), sign(cube))
+end
+local function endless()
+    local big = 1 / 0
+    local low = -big
+    if big ^ big > 5 then print("big above") else print("big below") end
+    if low ^ big > 5 then print("low above") else print("low below") end
+    if big ^ low == 0 then print("big gone") else print("big left") end
+    if 1 / (low ^ -3) < 0 then print("cube below") else print("cube above") end
+    if low ^ 0.5 == big then print("a root") else print("no root") end
+    if low ^ 3 == low then print("odd") else print("even") end
+end
+run()
+endless()
+)LUA";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, optimization, debug, DecompilerFlags::OptimizeIR);
+}
+
+TEST_CASE("With OptimizeIR, a function called in place stays when a store in it raises", "[Decompiler][DeadArmPruner][Semantics]") {
+    const auto body = GENERATE(
+        "local t = {} t[nil] = 1", "local t = {} t[0 / 0] = 1", "local t = {} local k k = nil t[k] = 1", "local s = 'a' s.x = 1", "local n = 1 n.x = 1",
+        "local t t.x = 1"
+    );
+    const auto source = std::string("local function run(x)\nlocal v = (function() ") + body +
+                        " return 5 end)()\nreturn v + x\nend\nprint((pcall(run, 1)))\nfor i = 1, 2 do print(i, (pcall(run, i))) end";
+    for (const int optimization : {0, 1, 2})
+        CheckTraceWith(source, optimization, 1, DecompilerFlags::OptimizeIR);
+    const auto dead = DecompileWith(
+        "local function run(x)\nlocal v = (function() local t = {} t.x = 1 t[2] = 3 return 5 end)()\nreturn v + x\nend\nprint(run(1))", 1, 1,
+        DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR
+    );
+    INFO(dead);
+    CHECK(dead.find("function()") == std::string::npos);
 }
