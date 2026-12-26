@@ -5021,6 +5021,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
     bool atEntryBlock = true;
     // the walk starts a pass of the innermost open loop
     bool entering = std::exchange(m_enteredHeader, InvalidBlockId) == currentBlockId;
+    const bool passBody = entering;
     // blocks this walk has lifted; a visited block outside it was lifted by another arm
     boost::unordered_flat_set<uint32_t> walked;
     const auto blockHasEffect = [&](uint32_t id) {
@@ -5562,7 +5563,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                 arm->thenBranch->body = BindValueChain(*valueChain);
                 HoistPhiLocals(
                     static_cast<int32_t>(valueChain->join), stopBlockId, currentBlockId, block.lpTail->instructionIndex, arm, nodes, definedBefore,
-                    valueChain->headerValues.empty() ? std::numeric_limits<int32_t>::max() : valueChain->headerValues.front()->instructionIndex
+                    valueChain->headerValues.empty() ? std::numeric_limits<int32_t>::max() : valueChain->headerValues.front()->instructionIndex, passBody
                 );
                 nodes.insert(nodes.end(), arm->thenBranch->body.begin(), arm->thenBranch->body.end());
                 m_definedRegisters.insert(static_cast<uint8_t>(valueChain->write->operands[0].value.reg));
@@ -6142,7 +6143,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                     std::ranges::all_of(m_currentFunction->basicBlocks[mergeIdx].predecessors, [&](uint32_t pred) { return pred > currentBlockId; });
                 HoistPhiLocals(
                     static_cast<int32_t>(mergeIdx), latchJoinsOnlyThisIf ? InvalidBlockId : stopBlockId, currentBlockId,
-                    block.lpTail ? block.lpTail->instructionIndex : -1, ifStmt, nodes, definedBeforeBranches
+                    block.lpTail ? block.lpTail->instructionIndex : -1, ifStmt, nodes, definedBeforeBranches, std::numeric_limits<int32_t>::max(), passBody
                 );
                 const bool apart = HoistOutlivingLocals(currentBlockId, mergeIdx, *ifStmt, nodes);
                 nodes.push_back(ifStmt);

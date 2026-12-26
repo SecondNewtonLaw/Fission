@@ -117,6 +117,10 @@ without naming them.
 - A cell opened in one arm was written outside that arm, and each write got a variable of its own.
 - A function that holds itself was taken for a new value of the register it sits in.
 - `a = a` was taken for a new value nobody reads, and the call that had made `a` went with it.
+- `repeat local x = if c then a else b`, with a closure that changes `x`, got no local of its own where the register had held
+  an older one: the values meet in the loop's last block, which was taken for a place outside the body. All turns then
+  shared one variable. The prover had it as "a variable closures share holds different values", open, not broken: its runs
+  did not call a kept function a second time.
 - Asking for a register's name marked the register as declared. A caller that asked too early printed no `local`, and the
   value went to a global.
 - A call whose result nobody reads was printed without one, though a named local opens with it.
@@ -196,8 +200,14 @@ path of the VM. Check `nan`, `inf`, `-0`, strings and tables.
   can change it. An operand that is worked out is read at once; a bare local is read when the operation runs.
 - `n = push(n) log[#log + 1] = 1`, two statements on one line, became `n, log[#log + 1] = push(n), 1`. A list works out
   where it stores before any of its values, so `#log` was read ahead of the call.
+- `AND` and `OR` read both registers. `local x = t.k  x = a and x` became `a and t.k`, which reads `t.k` only at times. The
+  rule knew field reads and calls, not a global's field read as an import. Taught that, it still stood below an earlier
+  `return true` for registers written before. A rule that says "never" goes ahead of the ones that say "yes".
+- A constructor that names a field twice stored both values into the one slot its template left. The call in the first
+  value went with it.
 - Tests: "a store of a line is written again by a call or a metamethod after it", "one assignment stores into a place its
-  own names chose, then changes them", "a list item computed from a call after a named field".
+  own names chose, then changes them", "a list item computed from a call after a named field", "a field read from a global
+  ahead of a choice is read whichever way it goes", "both values of a field named twice in a constructor are worked out".
 
 **Rule.** A value may pass a statement only when neither can see the other: calls, metamethods, errors, cells, globals.
 
@@ -219,6 +229,8 @@ Inside a loop, code further up also runs after code further down.
 - A write inside a declaring scope was taken to end the value of the scope before it.
 - The scan for the fields of `local t = {}` went on until the next jump. A `repeat` starts without one, so `t[1] = i + 1`
   in its body moved into the constructor and ran once.
+- With `--optimize-ir`, `x = 1  call()  if x then … keep(function() x = nil end) end` in a loop lost its test. The function
+  stands below the test, but the one of the turn before is what `call` runs.
 - Tests: the programs of `Fission.Tests/Fixtures/proven.luau` about shared variables in loops.
 
 **Rule.** "Before" means dominates and cannot be reached again. For anything a loop encloses, start at the head of the

@@ -387,9 +387,9 @@ class TableConstructorRebuilder : public ASTRewriter {
     }
 
     // Adds an entry at the end, or in the slot the template left for its field when nothing behind that has to wait for it.
-    static void Place(std::vector<std::shared_ptr<Expression>> &entries, const std::set<std::string> &unfilled, const std::shared_ptr<Expression> &entry) {
+    static void Place(std::vector<std::shared_ptr<Expression>> &entries, std::set<std::string> &unfilled, const std::shared_ptr<Expression> &entry) {
         const auto name = Fission::FieldName(entry);
-        const auto slot = name && unfilled.contains(*name) ? std::ranges::find(entries, name, Fission::FieldName) : entries.end();
+        const auto slot = name && unfilled.erase(*name) != 0 ? std::ranges::find(entries, name, Fission::FieldName) : entries.end();
         const auto waits = [](const std::shared_ptr<Expression> &other) {
             return !IsPlainLiteral(Fission::IsKeyedEntry(other) ? static_cast<BinaryExpressionNode *>(other.get())->right : other);
         };
@@ -638,10 +638,11 @@ class TableConstructorRebuilder : public ASTRewriter {
         built->unfilled = std::move(unfilled);
         for (const auto &entry : literal.expressions)
             built->expressions.push_back(Unadjusted(entry));
+        auto open = literal.unfilled;
         for (const auto *entry : order) {
             const auto &value = *places(entry->at).back();
             const auto key = entry->item ? nullptr : KeyOf(stmts[entry->at], table);
-            Place(built->expressions, literal.unfilled, key ? MakeEntry(key, value) : value);
+            Place(built->expressions, open, key ? MakeEntry(key, value) : value);
         }
         if (unlisted)
             Bracket(built->expressions);

@@ -747,7 +747,7 @@ static bool LeavesRegion(const std::vector<std::shared_ptr<Statement>> &body) {
 
 void ASTLifter::HoistPhiLocals(
     int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,
-    std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches, int32_t from
+    std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches, int32_t from, bool passBody
 ) {
     if (mergeIdx < 0 || mergeIdx >= static_cast<int32_t>(m_currentFunction->basicBlocks.size()))
         return;
@@ -846,9 +846,20 @@ void ASTLifter::HoistPhiLocals(
 
         // Declare only new branch-local merges. Existing outer bindings and enclosing stop-block phis
         // must keep their owning scope or branch declarations will shadow the value seen after the merge.
-        bool hoist = armsDeclare && mergeIdx != static_cast<int32_t>(stopBlockId);
         const bool untracked =
             m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() || IsTemporary({static_cast<uint8_t>(reg), phi.operands[0].ssaVersion});
+        // a cell every pass closes, first written here, is a local of the pass
+        const auto startsInPass = [&] {
+            const auto &around = m_loopsOfBlock[headerBlockId];
+            if (!passBody || !untracked || around.empty() || !m_referenceCapturedValues.contains(merged) ||
+                !BlockDominates(static_cast<int32_t>(headerBlockId), mergeIdx))
+                return false;
+            const uint32_t loop = std::ranges::min(around, {}, [&](const uint32_t id) { return m_loops[id].members.size(); });
+            return std::ranges::contains(m_loopsOfBlock[mergeIdx], loop) && ClosedEachPass(reg, loop) &&
+                   JoinedFrom(merged, static_cast<int32_t>(headerBlockId), from).has_value();
+        };
+        const bool ofPass = startsInPass(), joinsHere = ofPass || mergeIdx != static_cast<int32_t>(stopBlockId);
+        bool hoist = armsDeclare && joinsHere;
         // A phi that consumes a value produced before the test merges into the slot's existing
         // binding (`local x = a or b` keeps the tested `a`), so the arms must keep assigning it.
         const bool mergesPriorValue = std::any_of(phi.operands.begin() + 1, phi.operands.end(), [&](const LiftedOperand &operand) {
@@ -856,7 +867,7 @@ void ASTLifter::HoistPhiLocals(
             const bool own = definition && definition->operation != LiftedOperation::PHI && definition->instructionIndex >= from;
             return definition && !own && dominatesHeader(DefinitionBlock(definition));
         });
-        if ((hoist || (untracked && mergeIdx != static_cast<int32_t>(stopBlockId))) && definedBeforeBranches.contains(reg)) {
+        if ((hoist || (untracked && joinsHere)) && definedBeforeBranches.contains(reg)) {
             // The register slot already holds a value from an enclosing scope, but that alone does not
             // prove the merge targets the same binding: the allocator recycles dead slots, so the
             // enclosing value may be an unrelated temporary (`v28`) while the branch declarations open
@@ -883,9 +894,9 @@ void ASTLifter::HoistPhiLocals(
             };
             // without debug locals the slot's earlier values say whether a binding still holds it
             if (untracked)
-                hoist =
-                    !mergesPriorValue && !NamedInBranch(merged.regIndex, headerBlockId, from) && !fillsDeclaration() &&
-                    (!OlderLocalEncloses(merged, static_cast<int32_t>(headerBlockId)) || MergeStartsLocal(merged, static_cast<int32_t>(headerBlockId), from));
+                hoist = !mergesPriorValue && !NamedInBranch(merged.regIndex, headerBlockId, from) && !fillsDeclaration() &&
+                        (ofPass || !OlderLocalEncloses(merged, static_cast<int32_t>(headerBlockId)) ||
+                         MergeStartsLocal(merged, static_cast<int32_t>(headerBlockId), from));
             else
                 hoist = nameNamesAJoint && !nameOpenBeforeTest && !mergesPriorValue && !declaredInBlock().contains(name);
         }
@@ -900,7 +911,7 @@ void ASTLifter::HoistPhiLocals(
                 return below;
             });
         };
-        if (!hoist && untracked && !definedBeforeBranches.contains(reg) && mergeIdx != static_cast<int32_t>(stopBlockId) &&
+        if (!hoist && untracked && !definedBeforeBranches.contains(reg) && joinsHere &&
             std::ranges::any_of(branches, [&](const auto *body) { return assigns(assigns, *body); }))
             hoist = JoinedFrom(merged, static_cast<int32_t>(headerBlockId), from).has_value();
         // the arms write a local that is recorded from the merge on

@@ -10044,6 +10044,55 @@ TEST_CASE("A recovered call takes no argument from code its decided tests cut of
             CheckTraceWith(source, 2, debug, flags);
 }
 
+TEST_CASE("A chosen value a closure changes is a new local on every turn of a repeat", "[Decompiler][Closures][Loops]") {
+    const std::string head = "local kept = {}\nlocal function keep(g) if type(g) == 'function' then kept[#kept + 1] = g end return g end\n";
+    const std::string body = GENERATE(
+        "do local z = a * 2 keep(z) keep(z) end\nrepeat\n    local x = if n % 2 == 0 then a else b + n\n    keep(function() x += 1 return x end)\n    n -= 1\n"
+        "until n < 1",
+        "a, b = b, a\nrepeat\n    local x, y = (if n % 2 == 0 then keep(a) else b), keep(b) or a\n    keep(function() x += y return x end)\n    n -= 1\nuntil n < 1",
+        "for j = 1, 2 do\n    local z = keep(a * j) + 1\n    repeat\n        local x = if n % 3 == 0 then a elseif n % 3 == 1 then keep(b) else z\n"
+        "        keep(function() x += z z += 1 return x end)\n        n -= 1\n    until n % 3 == 0\nend",
+        // one variable for all turns
+        "local z = keep(a * 2)\nrepeat\n    z = if n % 2 == 0 then a else b + n\n    keep(function() z += 1 return z end)\n    n -= 1\nuntil n < 1\nkeep(z)"
+    );
+    const std::string source = head + "local function run(a, b, n)\n" + body + "\nend\nrun(3, 10, 5)\nfor turn = 1, 2 do for _, g in kept do print(g()) end end";
+    CAPTURE(source);
+    for (const int opt : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("A field read from a global ahead of a choice is read whichever way it goes", "[Decompiler][Semantics]") {
+    const std::string source = GENERATE(
+        "local function pick(on)\n    local part = missing.part\n    part = on and part\n    return part\nend\nprint((pcall(pick, false)), (pcall(pick, 1)))",
+        "local function pick(on, t)\n    local part = missing.part\n    return t[on or part]\nend\nprint((pcall(pick, 1, { 2 })), (pcall(pick, nil, {})))",
+        "local function pick(on)\n    return on and missing.part\nend\nprint((pcall(pick, false)), (pcall(pick, 1)))",
+        // in a register a call used before
+        "local function f(v) return v end\nlocal function pick(on)\n    local first = f(on)\n    local part = missing.part\n    part = first and part\n"
+        "    local last = f(part)\n    return last, on\nend\nprint((pcall(pick, false)), (pcall(pick, 1)))",
+        "local function f(v) return v end\nlocal function pick(on)\n    f(2)\n    local first = f(on)\n    local part = missing.part\n    part = first or part\n"
+        "    local last = f(part)\n    return last, on\nend\nprint((pcall(pick, false)), (pcall(pick, 1)))"
+    );
+    for (const int opt : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, opt, debug);
+    const auto direct = DecompileWith("local function pick(on)\n    return on and missing.part\nend\nprint(pick(1), pick)", 1, 1, DecompilerFlags{});
+    CAPTURE(direct);
+    CHECK(direct.contains(" and missing.part"));
+}
+
+TEST_CASE("Both values of a field named twice in a constructor are worked out", "[Decompiler][Tables]") {
+    const std::string head = "local function h(x) print('h', x) return x end\n";
+    const std::string source = head + GENERATE(
+        "local q = { k = { k = h(7) }, k = { b = 3 }, b = 2 }\nprint(q.b, q.k.b, q.k.k)",
+        "local q = { a = { h(1) }, k = { h(2), h(3) }, k = { [h(4)] = h(5) }, a = { h(6) }, z = h(8) }\nprint(q.a[1], q.k[4], q.z)",
+        "local q = { k = { k = h(7) }, b = 2 }\nq.k = { b = 3 }\nprint(q.b, q.k.b, q.k.k)"
+    );
+    for (const int opt : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, opt, debug);
+}
+
 TEST_CASE("What a repeat stores into a table made right before it is stored on every turn", "[Decompiler][Tables][Loops]") {
     const std::string source = GENERATE(
         "local i = 0\nlocal t = {}\nrepeat\n    t[1] = i + 1\n    i = i + 1\nuntil i > 3\nprint(t[1], i)",
@@ -10099,4 +10148,20 @@ TEST_CASE("A local merged from two values past a loop is not the loop's local of
     for (const int opt : {0, 1, 2})
         for (const int debug : {0, 1, 2})
             CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("A test on a variable a function of an earlier turn may clear stays", "[Decompiler][OptimizeIR][Loops][Closures]") {
+    const std::string loop = GENERATE(
+        "for i = 1, 3 do", "for _, i in { 1, 2, 3 } do", "for i = 3, 1, -1 do", "local i = 0 while true do i += 1 if i > 3 then break end",
+        "local i = 0 while i < 3 do i += 1", "local i, go = 0, true while go do i += 1 go = i < 3"
+    );
+    const std::string source = "local kept\nlocal function call(v) if kept then kept() end return v end\nlocal function run()\n    local x\n    " + loop +
+                               "\n        x = 1\n        call(i)\n        if x then\n            print('set', x)\n            kept = function() x = nil end\n"
+                               "        end\n        print(i, x)\n    end\n    return x\nend\nprint(run())";
+    CAPTURE(source);
+    for (const int opt : {0, 1, 2})
+        for (const int debug : {0, 1, 2}) {
+            CheckTraceWith(source, opt, debug);
+            CheckTraceWith(source, opt, debug, DecompilerFlags::OptimizeIR);
+        }
 }

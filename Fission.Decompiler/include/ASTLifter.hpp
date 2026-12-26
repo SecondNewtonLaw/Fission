@@ -1336,7 +1336,8 @@ class ASTLifter : private ASTLifterFunctionState {
     void HoistPhiLocals(
         int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,
         std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches,
-        int32_t from = std::numeric_limits<int32_t>::max() // the header's instruction the merged value starts to be worked out at
+        int32_t from = std::numeric_limits<int32_t>::max(), // the header's instruction the merged value starts to be worked out at
+        bool passBody = false                               // `nodes` is the body of the innermost loop, and what ends the pass is added to it
     );
 
     // Materialized comparison encoded as a LOADB diamond.

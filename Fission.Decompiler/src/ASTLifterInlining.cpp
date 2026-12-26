@@ -3555,6 +3555,15 @@ bool ASTLifter::InlinesValue(const LiftedInstruction *inst) {
             return false;
     }
 
+    // AND/OR read both registers eagerly; as the right side of `a or b` the value would only run when needed
+    if (singleUse && inst->operands[0].type == LiftedOperandType::Register && (raises || (inst->operation == LiftedOperation::GETIMPORT && RunsCode(*inst)))) {
+        const SSARef ref{static_cast<uint8_t>(inst->operands[0].value.reg), inst->operands[0].ssaVersion};
+        const auto *user = OnlyUser(ref);
+        if (user && (user->operation == LiftedOperation::AND || user->operation == LiftedOperation::OR) && user->operands.size() > 2 &&
+            user->operands[2].value.reg == ref.regIndex && user->operands[2].ssaVersion == ref.version)
+            return false;
+    }
+
     const auto rewritesOwnRegister = [&] {
         if (inst->operation != LiftedOperation::LOAD || inst->operands[0].type != LiftedOperandType::Register)
             return false;
@@ -3614,10 +3623,6 @@ bool ASTLifter::InlinesValue(const LiftedInstruction *inst) {
         const auto *user = OnlyUser(ref);
         // a raising value already passed InliningReordersEffect above
         if (user && !raises && InputRebound(inst, user, -1, false))
-            return false;
-        // AND/OR read both registers eagerly; as the right side of `a or b` the value would only run when needed
-        if (user && raises && (user->operation == LiftedOperation::AND || user->operation == LiftedOperation::OR) && user->operands.size() > 2 &&
-            user->operands[2].value.reg == ref.regIndex && user->operands[2].ssaVersion == ref.version)
             return false;
         return true;
     }
