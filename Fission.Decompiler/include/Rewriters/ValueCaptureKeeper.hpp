@@ -70,21 +70,38 @@ class ValueCaptureKeeper {
         if (!function || !function->bCapturesSelf || !target || !target->identifier || !store.extraLeft.empty() ||
             !function->valueCaptures.contains(target->identifier->name))
             return nullptr;
-        const auto id = m_map->FunctionOf(function.get());
-        const uint32_t binding = id ? m_map->ResolveAt(target->identifier->name, m_map->Functions()[*id].begin) : kNone;
-        if (binding == kNone)
+        if (!NameSelf(*function, target->identifier->name, *target))
             return nullptr;
-        m_holdsItself = function.get();
-        m_selfName = target->identifier->name;
-        if (m_map->Bindings()[binding].function != m_map->Functions()[*id].parent || !ChangesAfter(binding, m_map->Functions()[*id], target.get()))
-            return nullptr;
-        const std::string own = NewName(*id);
-        m_map->RespellIn(*id, binding, own);
-        function->functionName = own;
-        function->bAnonymousInline = false;
-        function->bIsLocalDeclaration = true;
-        store.right = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(own));
+        store.right = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(function->functionName));
         return function;
+    }
+
+    // the same for `function v()`; what then stores it in `v`
+    Stmt KeepSelf(FunctionDeclarationNode &function) {
+        const std::string name = function.functionName;
+        if (!function.bCapturesSelf || function.bIsLocalDeclaration || function.bExported || function.bAnonymousInline ||
+            !function.valueCaptures.contains(name) || !NameSelf(function, name, function))
+            return nullptr;
+        const auto naming = [](const std::string &spelled) { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(spelled)); };
+        return Fission::MakeShared<AssignmentStatementNode>(naming(name), naming(function.functionName));
+    }
+
+    // Makes `function`, which `own` stores in `name`, a local function of a new name when `name` changes while it lives.
+    bool NameSelf(FunctionDeclarationNode &function, const std::string &name, const ASTNode &own) {
+        const auto id = m_map->FunctionOf(&function);
+        const uint32_t binding = id ? m_map->ResolveAt(name, m_map->Functions()[*id].begin) : kNone;
+        if (binding == kNone)
+            return false;
+        m_holdsItself = &function;
+        m_selfName = name;
+        if (m_map->Bindings()[binding].function != m_map->Functions()[*id].parent || !ChangesAfter(binding, m_map->Functions()[*id], &own))
+            return false;
+        const std::string made = NewName(*id);
+        m_map->RespellIn(*id, binding, made);
+        function.functionName = made;
+        function.bAnonymousInline = false;
+        function.bIsLocalDeclaration = true;
+        return true;
     }
 
     const FunctionDeclarationNode *m_holdsItself = nullptr;
@@ -119,6 +136,9 @@ class ValueCaptureKeeper {
             if (body[at]->nodeKind == ASTNodeKind::AssignmentStatement)
                 if (auto made = KeepSelf(static_cast<AssignmentStatementNode &>(*body[at])))
                     body.insert(body.begin() + static_cast<std::ptrdiff_t>(at), std::move(made));
+            if (auto *function = NodeAs<FunctionDeclarationNode>(AsExpression(body[at])))
+                if (auto stored = KeepSelf(*function))
+                    body.insert(body.begin() + static_cast<std::ptrdiff_t>(at) + 1, std::move(stored));
             const Stmt statement = body[at];
             // ponytail: a closure made by a loop's own test keeps sharing the local; wrap the test if one ever turns up
             const bool once = statement->nodeKind != ASTNodeKind::WhileStatement && statement->nodeKind != ASTNodeKind::RepeatStatement;

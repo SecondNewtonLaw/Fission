@@ -8,8 +8,10 @@
 
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
+#include "Rewriters/DeadCodeSupport.hpp"
 #include "Rewriters/DeclarationHoister.hpp"
 
 #include <algorithm>
@@ -27,12 +29,29 @@ class CommutedNumberGuard {
   public:
     void Run(std::vector<std::shared_ptr<Statement>> &statements) {
         Block(statements);
+        std::optional<Fission::ScopeMap> built;
+        // the compiler puts the number of a local never written again in place of it
+        for (const auto &binary : m_namedFirst) {
+            const auto values = m_initializers.find(*LocalName(binary->left));
+            if (values == m_initializers.end() || std::ranges::none_of(values->second, Constant))
+                continue;
+            const auto &map = built ? *built : built.emplace(statements);
+            const uint32_t binding = map.Of(binary->left);
+            const auto *declaration = binding != Fission::ScopeMap::kNone && map.IsConstant(binding) ? Fission::SoleDeclaration(map, binding) : nullptr;
+            if (declaration && Constant(declaration->value))
+                m_foldedFirst.push_back(binary);
+        }
         while (true) {
             ComputeTyped();
             std::unordered_set<std::string> names, seen, initialized;
             for (const auto &binary : m_commutable)
                 if (Typed(binary->right))
                     Annotated(binary->right, names, seen, initialized);
+            // a named number only costs annotations: a counter keeps its value in its declaration
+            std::unordered_set<std::string> seenThere, kept;
+            for (const auto &binary : m_foldedFirst)
+                if (Typed(binary->right))
+                    Annotated(binary->right, names, seenThere, kept);
             if (names.empty() && initialized.empty())
                 return;
             for (const auto &name : names) {
@@ -189,7 +208,7 @@ class CommutedNumberGuard {
         // a local only ever given numbers holds one whichever way the compiler orders it
         const auto stores = m_stores.find(*name);
         if (const auto splits = m_splits.find(*name); splits != m_splits.end() && !splits->second.empty() && stores != m_stores.end() &&
-                                                       std::ranges::any_of(stores->second, [&](const auto &value) { return !Typed(value); }))
+                                                      std::ranges::any_of(stores->second, [&](const auto &value) { return !Typed(value); }))
             initialized.insert(*name);
         if (const auto values = m_initializers.find(*name); values != m_initializers.end())
             for (const auto &value : values->second)
@@ -239,6 +258,35 @@ class CommutedNumberGuard {
             m_readers[read].push_back(*name);
     }
 
+    // a value that names one of the locals reads another variable, which the bare declaration would hide
+    static bool Splittable(const VariableDeclarationNode &declaration) {
+        if (!declaration.value || declaration.bConst || declaration.bExported || declaration.extraIdentifiers.size() != declaration.extraValues.size())
+            return false;
+        const auto free = [&](const std::shared_ptr<Expression> &identifier) {
+            const auto *name = LocalName(identifier);
+            return name && !DeclarationHoister::ExpressionMentions(declaration.value, *name) &&
+                   std::ranges::none_of(declaration.extraValues, [&](const auto &value) {
+                       return !value || DeclarationHoister::ExpressionMentions(value, *name);
+                   });
+        };
+        return free(declaration.identifier) && std::ranges::all_of(declaration.extraIdentifiers, free);
+    }
+
+    static void Split(std::vector<std::shared_ptr<Statement>> &statements, const std::shared_ptr<VariableDeclarationNode> &declaration) {
+        const auto at = std::ranges::find(statements, std::static_pointer_cast<Statement>(declaration));
+        // a body reached twice is split once
+        if (at == statements.end() || !declaration->value)
+            return;
+        const auto target = [](const std::shared_ptr<Expression> &identifier) -> std::shared_ptr<Expression> {
+            return Fission::MakeShared<IdentifierExpressionNode>(NodeCast<IdentifierExpressionNode>(identifier)->identifier);
+        };
+        auto store = Fission::MakeShared<AssignmentStatementNode>(target(declaration->identifier), std::exchange(declaration->value, nullptr));
+        for (const auto &identifier : declaration->extraIdentifiers)
+            store->extraLeft.push_back(target(identifier));
+        store->extraRight = std::exchange(declaration->extraValues, {});
+        statements.insert(at + 1, std::move(store));
+    }
+
     // a later store into a local; a null value is one of unknown type
     void Store(const std::shared_ptr<Expression> &target, const std::shared_ptr<Expression> &value) {
         if (const auto *name = LocalName(target))
@@ -257,8 +305,12 @@ class CommutedNumberGuard {
             return;
         }
         if (const auto binary = NodeCast<BinaryExpressionNode>(expression);
-            binary && binary->nodeKind == ASTNodeKind::BinaryExpression && (binary->op == "+" || binary->op == "*") && Constant(binary->left) && !Constant(binary->right))
-            m_commutable.push_back(binary);
+            binary && binary->nodeKind == ASTNodeKind::BinaryExpression && (binary->op == "+" || binary->op == "*") && !Constant(binary->right)) {
+            if (Constant(binary->left))
+                m_commutable.push_back(binary);
+            else if (LocalName(binary->left))
+                m_namedFirst.push_back(binary);
+        }
         const auto results = [&](auto &call) {
             if (call.bIsLocalDeclaration)
                 for (size_t index = 0; index < call.rets.size() && index < call.retTypes.size(); ++index)
@@ -279,20 +331,12 @@ class CommutedNumberGuard {
                 // a dropped annotation leaves the local typed by its value
                 Slot(declaration->identifier, declaration->type);
                 Initializer(declaration->identifier, declaration->value);
-                // a value that names the local reads another one, which the bare declaration would hide
-                if (const auto *name = LocalName(declaration->identifier); name && declaration->value && !declaration->bConst && !declaration->bExported &&
-                                                                           declaration->extraIdentifiers.empty() && declaration->extraValues.empty() &&
-                                                                           !DeclarationHoister::ExpressionMentions(declaration->value, *name))
-                    m_splits[*name].emplace_back(declaration->value, [&statements, declaration] {
-                        const auto at = std::ranges::find(statements, std::static_pointer_cast<Statement>(declaration));
-                        // a body reached twice is split once
-                        if (at == statements.end() || !declaration->value)
-                            return;
-                        const auto target = NodeCast<IdentifierExpressionNode>(declaration->identifier);
-                        auto store = Fission::MakeShared<AssignmentStatementNode>(Fission::MakeShared<IdentifierExpressionNode>(target->identifier), declaration->value);
-                        declaration->value = nullptr;
-                        statements.insert(at + 1, std::move(store));
-                    });
+                if (Splittable(*declaration)) {
+                    const auto split = [&statements, declaration] { Split(statements, declaration); };
+                    m_splits[*LocalName(declaration->identifier)].emplace_back(declaration->value, split);
+                    for (size_t index = 0; index < declaration->extraIdentifiers.size(); ++index)
+                        m_splits[*LocalName(declaration->extraIdentifiers[index])].emplace_back(declaration->extraValues[index], split);
+                }
                 for (size_t index = 0; index < declaration->extraIdentifiers.size(); ++index) {
                     if (index < declaration->extraTypes.size())
                         Slot(declaration->extraIdentifiers[index], declaration->extraTypes[index]);
@@ -330,6 +374,10 @@ class CommutedNumberGuard {
     // per local name, each declaration's value with what splits it off into a store
     std::unordered_map<std::string, std::vector<std::pair<std::shared_ptr<Expression>, std::function<void()>>>> m_splits;
     std::vector<std::shared_ptr<BinaryExpressionNode>> m_commutable;
+    // sums and products whose first operand is a local
+    std::vector<std::shared_ptr<BinaryExpressionNode>> m_namedFirst;
+    // those where the compiler puts a number in place of the local
+    std::vector<std::shared_ptr<BinaryExpressionNode>> m_foldedFirst;
     // per local name, the locals whose value reads it
     std::unordered_map<std::string, std::vector<std::string>> m_readers;
     std::unordered_set<std::string> m_typed;

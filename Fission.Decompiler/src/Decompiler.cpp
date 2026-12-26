@@ -1298,10 +1298,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     auto generator = sourceGenerator.GenerateSource(&root);
     if (sourceGenerator.SawVectorConstant()) {
         const std::string constructorRoot = sourceGenerator.vectorConstructor.substr(0, sourceGenerator.vectorConstructor.find('.'));
-        // The alias protects against user code rebinding the constructor table; output asked for without comments goes without it
-        // where nothing can have.
-        const bool minimalChunk = (flags & DecompilerFlags::OmitFissionComments) == DecompilerFlags::OmitFissionComments;
-        if (!minimalChunk || LibraryMayChange(names, constructorRoot, vanillaHost)) {
+        // The alias protects against user code rebinding the constructor table.
+        if (LibraryMayChange(names, constructorRoot, vanillaHost)) {
             std::string alias = "__fissionVectorCtor";
             while (generator.find(alias) != std::string::npos)
                 alias += '_';

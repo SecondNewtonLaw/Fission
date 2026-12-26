@@ -4,6 +4,7 @@
 
 #pragma once
 #include <array>
+#include <functional>
 #include <set>
 
 #include "AbstractSyntaxTree/ASTNode.hpp"
@@ -940,6 +941,9 @@ class ControlFlowAnalyzer {
     // run through, and tests of that register go on from there. Leaves the structures identified; false when nothing changed.
     bool RouteThroughSelector(AnalyzedFunction &func, uint32_t shared);
 };
+
+// Whether a function made in `function` can store to what it takes from `reg` by reference, among the captures `counts` admits.
+bool CaptureWritten(const LiftedFunction &function, uint8_t reg, const std::function<bool(const LiftedInstruction &)> &counts);
 
 enum class GraphContent : uint8_t { IROnly, SSAOnly, Both };
 

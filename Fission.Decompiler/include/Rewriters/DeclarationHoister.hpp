@@ -2354,7 +2354,7 @@ class DeclarationHoister {
             if (auto fn = asn && asn->right && asn->right->nodeKind == ASTNodeKind::FunctionDeclarationNode
                               ? std::static_pointer_cast<FunctionDeclarationNode>(asn->right)
                               : nullptr;
-                fn && fn->bAnonymousInline && decl && !decl->value && lhs && lhs->identifier && lhs->identifier->name == name) {
+                fn && fn->bAnonymousInline && !fn->bNewEachTime && decl && !decl->value && lhs && lhs->identifier && lhs->identifier->name == name) {
                 fn->bCapturesSelf = fn->bCapturesSelf || ExpressionMentions(fn, name);
                 fn->functionName = name;
                 fn->bAnonymousInline = false;

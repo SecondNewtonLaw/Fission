@@ -328,6 +328,7 @@ namespace {
             "  --prove-file <path>         decompile one source every way and prove each output\n"
             "  --prove-pair <a> <b>        say whether two sources, each giving a function, do the same (at --opt)\n"
             "  --prove-trace               with it, tell every step both take\n"
+            "  --prove-chunk <a> <b>       say which functions of a compiled chunk (Roblox's too) a decompiled source keeps the same (at --opt)\n"
             "  -h, --help                  show this help\n",
             stream
         );
@@ -400,9 +401,10 @@ int main(int argc, char **argv) {
     std::string seedDir;    // --emit-seeds <dir>: write compiled generator programs as libFuzzer seed bytecode
     bool prove = false;     // --prove: prove programs unchanged by decompiling, until stopped
     fuzz::ProofCampaign::Options proof;
-    std::string proofId;               // --prove-replay <id>
-    std::string pairFirst, pairSecond; // --prove-pair <a> <b>
-    std::string proofFile;             // --prove-file <path>
+    std::string proofId;                // --prove-replay <id>
+    std::string pairFirst, pairSecond;  // --prove-pair <a> <b>
+    std::string proofFile;              // --prove-file <path>
+    std::string chunkFile, chunkSource; // --prove-chunk <bytecode> <source>
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -489,7 +491,10 @@ int main(int argc, char **argv) {
             proof.untilBreak = true;
         else if (a == "--prove-trace")
             fuzz::BytecodeProof::trace = true;
-        else if (a == "--prove-pair" && i + 2 < argc) {
+        else if (a == "--prove-chunk" && i + 2 < argc) {
+            chunkFile = argv[++i];
+            chunkSource = argv[++i];
+        } else if (a == "--prove-pair" && i + 2 < argc) {
             pairFirst = argv[++i];
             pairSecond = argv[++i];
         } else if (a == "--prove-parts" && i + 1 < argc) {
@@ -538,6 +543,8 @@ int main(int argc, char **argv) {
     }
     if (!proofFile.empty())
         return fuzz::ProveSource(ReadText(proofFile));
+    if (!chunkFile.empty())
+        return (std::min)(static_cast<unsigned>(fuzz::ProveChunk(ReadBin(chunkFile), ReadText(chunkSource), fuzz::optimizationLevel)), 125u);
     if (!pairFirst.empty())
         return fuzz::ProvePair(ReadText(pairFirst), ReadText(pairSecond), fuzz::optimizationLevel);
     if (prove) {

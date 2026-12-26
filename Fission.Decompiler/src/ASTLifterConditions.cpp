@@ -741,6 +741,10 @@ bool ASTLifter::HoistOutlivingLocals(uint32_t header, uint32_t join, const IfSta
     return apart;
 }
 
+static bool LeavesRegion(const std::vector<std::shared_ptr<Statement>> &body) {
+    return !body.empty() && (NodeAs<BreakStatementNode>(body.back()) || NodeAs<ContinueStatementNode>(body.back()) || NodeAs<ReturnStatementNode>(body.back()));
+}
+
 void ASTLifter::HoistPhiLocals(
     int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,
     std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches, int32_t from
@@ -805,6 +809,37 @@ void ASTLifter::HoistPhiLocals(
             const auto decl = NodeCast<VariableDeclarationNode>(stmt);
             return decl && named(decl->identifier) ? decl : nullptr;
         };
+        // what an inner branch of an arm writes last goes to the merge too, unless it leaves there
+        const auto assignLast = [&](const auto &self, std::vector<std::shared_ptr<Statement>> &body, bool inner) -> void {
+            bool written = false;
+            for (size_t at = body.size(); at-- > 0;) {
+                if (const auto decl = declaration(body[at])) {
+                    if (inner && decl->value)
+                        body[at] = Fission::MakeShared<AssignmentStatementNode>(decl->identifier, decl->value);
+                    else if (inner)
+                        body.erase(body.begin() + static_cast<std::ptrdiff_t>(at));
+                    return;
+                }
+                if (const auto [results, declares] = CallResults(body[at]); results && std::ranges::any_of(*results, named)) {
+                    if (*declares) {
+                        if (inner)
+                            AssignResults(body, at, name);
+                        return;
+                    }
+                    written = true;
+                } else if (const auto *store = NodeAs<AssignmentStatementNode>(body[at]); store && named(store->left))
+                    written = true;
+                else if (const auto *branch = NodeAs<IfStatementNode>(body[at]); branch && !written) {
+                    for (const auto &arm : {branch->thenBranch, branch->elseBranch})
+                        if (arm && !LeavesRegion(arm->body))
+                            self(self, arm->body, true);
+                }
+            }
+        };
+        if (m_livePhis.contains(&phi))
+            for (auto *body : branches)
+                if (!LeavesRegion(*body))
+                    assignLast(assignLast, *body, false);
         const bool armsDeclare = std::ranges::any_of(branches, [&](const auto *body) {
             return std::ranges::any_of(*body, [&](const std::shared_ptr<Statement> &stmt) { return declaration(stmt) || ResultNamed(stmt, name); });
         });
@@ -885,7 +920,29 @@ void ASTLifter::HoistPhiLocals(
                             mergeBlock.bType != BlockType::LoopHeader && std::ranges::any_of(phi.operands, [](const LiftedOperand &operand) {
                                 return operand.type == LiftedOperandType::Register && operand.ssaVersion < 0;
                             });
-        hoist = (hoist || starts) && !mergesPriorValue;
+        // a merge inside an arm can hand on what the register held before the test
+        const auto handsOnPrior = [&] {
+            std::vector<const LiftedInstruction *> pending{&phi};
+            boost::unordered_flat_set<const LiftedInstruction *> seen;
+            while (!pending.empty() && seen.size() < 256) {
+                const auto *merge = pending.back();
+                pending.pop_back();
+                if (!seen.insert(merge).second)
+                    continue;
+                for (const auto &operand : merge->operands | std::views::drop(1)) {
+                    const auto *definition = operand.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(operand) : nullptr;
+                    if (!definition)
+                        continue;
+                    const bool joins = definition->operation == LiftedOperation::PHI;
+                    if ((joins || definition->instructionIndex < from) && dominatesHeader(DefinitionBlock(definition)))
+                        return true;
+                    if (joins)
+                        pending.push_back(definition);
+                }
+            }
+            return false;
+        };
+        hoist = (hoist || starts) && !mergesPriorValue && !(untracked && m_livePhis.contains(&phi) && handsOnPrior());
         // A merge value that is tested again by an enclosing short-circuit (`local a = (if c then x else y) or
         // z`) belongs to that expression's binding, which the enclosing statement declares unless all it joins
         // is written from here on. Declaring it at this merge would put the binding inside the inner value's

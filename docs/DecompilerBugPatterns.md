@@ -32,7 +32,8 @@ removes instructions has to move all of them.
 
 - A method call behind a rebuilt inlined call lost all results but the first: the range of a typed local still pointed
   at the old position. The same mistake gave many needless locals.
-- `NormalizeLayout` moved the code but not `inlineLine`.
+- `NormalizeLayout` moved the code but not `inlineLine`. The step that inserts one jump had the same hole, and forgot the
+  ranges of the locals and `codeMovedTo` too.
 - `NormalizeLayout` drops the recorded local names, because their ranges end. A step ahead of it that moved the start of a
   generic loop for no need sent plain compiler output there, and the function lost its names. Do not move code that
   already lies where its reader wants it.
@@ -58,8 +59,14 @@ threading, routes, block copies, every undo) and handle the table in each. A new
 - `v = { v[1] }` was guarded against reading itself, `v = { #v }` was not, and the pass never came back.
 - `repeat local c = d until c == f()` was printed as `until d == f()`. `ShouldInline` asks whether `f` can change `d`; the
   path that folds locals into an `until` did not.
+- A value both arms of a test write goes to a variable declared ahead of it. An arm that writes it in a test of its own,
+  whose other way leaves the loop, kept a `local` for itself, and the code behind added to `nil`.
+- A function that holds itself kept a name of its own as `v = function`, and not as `function v()`, nor where its register
+  merges with an older value: the copy it was given was taken before the function was made.
 - Tests: "a captured function given two new bodies in one arm", "a loop that ends on a comparison of two calls with side
-  effects", "a list built from its own length", "a value read ahead of the call it is compared with".
+  effects", "a list built from its own length", "a value read ahead of the call it is compared with", "what an inner branch
+  next to a way out writes goes to the variable of the merge", "a function that takes itself by value is itself in a merged
+  register too".
 
 **Rule.** After fixing a handler, open its twins: field, index and number index; closure and constant closure; `while`,
 `repeat` and both `for`; both arms; with and without debug names. Put the rule in one function that all of them call.
@@ -83,6 +90,10 @@ threading, routes, block copies, every undo) and handle the table in each. A new
   other one. The next local of that name took over its reads.
 - A free name was looked for among the variables open so far. A register written further down already had it.
 - A local opened on the way out of a `repeat` had the name of the variable its test reads.
+- A constant put in a register only to be captured has no recorded local. It took the name the closure uses, which was also
+  that of an outer variable the function writes further down.
+- `local x = a or b` behind a loop: its first value was written without `local`, as the register had held another local.
+  The loop's own `x` then lost its `local` to one declaration ahead of both.
 - Tests: "two inlined helpers whose parameters share a name, one chosen by a test", "a local hides the library its list
   is made with", "a local function given a new body beside a captured one of its name", "a shared variable keeps its
   register's later values out of its name", "a function's own name is numbered past every value's", "a value a closure
@@ -98,6 +109,8 @@ Captured variables live in registers. Merges, `CLOSEUPVALS`, register ranges and
 without naming them.
 
 - A captured variable was closed and its register used again; both were taken for one variable.
+- A rebuilt call took an argument from a test that a decided branch had cut off. The load ahead of that test was gone, and
+  the program was refused for reading a register never written. A read no path reaches has no value to give.
 - A variable stayed open around a loop, and an inlined call that filled it was given no result.
 - A result that only unreachable code reads was dropped, though that code is kept.
 - Values set on the way out of a loop were read at their old state after it.
@@ -108,8 +121,9 @@ without naming them.
   value went to a global.
 - A call whose result nobody reads was printed without one, though a named local opens with it.
 - Cause: `a975c94c` found the results of an inlined call by the SSA users of its registers. A cell has none.
-- Tests: "a cell closed by an inlined body, its register taken again before a return inside a loop", "a variable a loop
-  shares with its closures, first given by an inlined call", "two ways out of a loop set the values read after it".
+- Tests: "a recovered call takes no argument from code its decided tests cut off", "a cell closed by an inlined body, its
+  register taken again before a return inside a loop", "a variable a loop shares with its closures, first given by an
+  inlined call", "two ways out of a loop set the values read after it".
 
 **Rule.** "Is this register read later?" must ask four things: operands, ranges, merges, open cells. Unreachable code
 counts as long as it is printed.
@@ -148,10 +162,14 @@ check it in code where that is cheap.
 
 - The compiler folds `x ^ 0.5` with `pow`; the VM uses `sqrt`. They differ for negative zero and minus infinity. Powers of
   2 and 3 differ in the last digit.
-- Swapping `2 * x` to `x * 2` changes which metamethod runs and which error is raised.
+- Swapping `2 * x` to `x * 2` changes which metamethod runs and which error is raised. At -O2 the compiler does it itself
+  once it takes `x` for a number, for which the value `x` is declared with is enough, alone or in a list.
 - `acc + f()` reads an upvalue before the call and a local after it. Where the compiler writes a function out in its
   caller, the upvalue is a local, so the same source does something else at -O2. A call is rebuilt from such a body only
   if both reads are part of one expression.
+- `local f; f = function() return f end` became `local function f`. A function that takes only itself, functions and the
+  chunk's own locals is made once and shared, unless one of those is written. Two calls gave one function where the
+  source gives two.
 - Tests: "roots of zeros below and above zero", "a function called in place adds a value that is no number".
 
 **Rule.** Before moving a constant into or out of an expression, read both the folding code of the compiler and the fast
@@ -199,6 +217,8 @@ Inside a loop, code further up also runs after code further down.
 - "This block is in no loop" was read as "it runs before the capture". An arm that returns is in no loop, yet it runs
   after turns that captured.
 - A write inside a declaring scope was taken to end the value of the scope before it.
+- The scan for the fields of `local t = {}` went on until the next jump. A `repeat` starts without one, so `t[1] = i + 1`
+  in its body moved into the constructor and ran once.
 - Tests: the programs of `Fission.Tests/Fixtures/proven.luau` about shared variables in loops.
 
 **Rule.** "Before" means dominates and cannot be reached again. For anything a loop encloses, start at the head of the
@@ -252,8 +272,11 @@ cannot reach. The instructions still say otherwise.
   in, and a test the other way decides was folded.
 - What a loop returns from inside its body was taken for the place where two arms meet, because no block of that code is
   part of the cycle. It was written in the loop and once more behind the test.
+- Whether a merge takes a value from ahead of the test was asked of what it joins directly. A loop in one arm has a merge
+  of its own that hands the older value on; the variable got a second declaration, and the other arm called `nil`.
 - Tests: "a choice that may be nil is still tested inside a threaded state machine", "code a loop's end runs through is kept
-  once a state machine is threaded", "what a loop in one arm returns from is no join of both arms".
+  once a state machine is threaded", "what a loop in one arm returns from is no join of both arms", "a merge an older value
+  comes to through a loop keeps that value's variable".
 
 **Rule.** Whatever deletes or decides code asks the instructions (`ReachedCode`, `EdgeTaken`), not the links. A set found by
 walking back from a loop's end is a loop only when it does not hold the function's entry. Code a loop's header dominates
@@ -269,6 +292,8 @@ can take. Blocks that share no register and no merge cannot disturb each other, 
 - `BROKEN`: they do not. The line starts with an ID; `--prove-replay <ID>` shows both programs and where they part.
 - `OPEN`: the prover cannot tell. Such programs run in random worlds, where every value is an object that records what is
   done with it. Read open reasons as well: six wrong outputs were found in a list of 51 that the prover could not decide.
+- `--prove-chunk <bytecode> <source>` pairs the functions of a compiled script with those of its decompiled source and
+  proves each by itself, so that one open function hides no other. Run it over real scripts, not only over small ones.
 - `--out DIR` keeps the state. Ctrl+C or a file `DIR/proof/stop` pauses; the same command goes on from there.
 - An `OPEN` with the reason "a table starts with another size" can only show in the order `pairs` walks the table.
 - The prover had holes of its own: a merged state that was skipped, table keys that are no number, `1 + m` taken for

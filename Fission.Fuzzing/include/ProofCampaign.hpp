@@ -755,6 +755,58 @@ namespace fuzz {
         return parting || apart ? 2 : verdict.proven ? 0 : 1;
     }
 
+    // Says of every function of a compiled chunk, Roblox's encoding or not, whether the one the source gives does the same; how many are not proven
+    inline int ProveChunk(const std::string &bytecode, const std::string &source, int optimization) {
+        auto original = Deserializer{}.Deserialize(bytecode);
+        if (!original || !original->lpMainFunction || original->lpMainFunction->instructions.empty()) {
+            std::printf("the chunk cannot be read\n");
+            return -1;
+        }
+        const bool encoded = original->lpMainFunction->instructions.front().GetOpCode() != LOP_PREPVARARGS;
+        if (encoded)
+            for (auto &function : original->functions)
+                for (size_t at = 0; at < function.instructions.size();) {
+                    auto &word = function.instructions[at];
+                    word.instruction = Fission::RobloxClientDecoder{}.DecodeInstruction(word.instruction);
+                    at += static_cast<size_t>((std::max)(word.GetOpCodeSize(), 1));
+                }
+        Luau::CompileOptions options{};
+        options.optimizationLevel = optimization;
+        options.debugLevel = 1;
+        if (encoded)
+            options.vectorLib = "Vector3", options.vectorCtor = "new", options.vectorType = "Vector3";
+        const auto written = Luau::compile(source, options);
+        const auto output = written.empty() || written[0] == '\0' ? std::nullopt : Deserializer{}.Deserialize(written);
+        if (!output) {
+            std::printf("the source does not compile%s\n", written.c_str() + !written.empty());
+            return -1;
+        }
+        if (const auto stray = BytecodeProof::Stray(*original, *output))
+            std::printf("STRAY: the source %s\n", stray->c_str());
+        const auto pairs = BytecodeProof::Each(*original, *output);
+        std::map<std::string, int> reasons;
+        int proven = 0, alone = 0;
+        for (const auto &[functions, verdict, unknown] : pairs) {
+            proven += verdict.proven;
+            alone += verdict.proven && unknown;
+            if (verdict.proven)
+                continue;
+            ++reasons[verdict.reason];
+            std::printf(
+                "OPEN f%u f%u at f%u:%d f%u:%d: %s (%zu/%zu words)%s\n", functions[0]->bytecodeId, functions[1]->bytecodeId, verdict.functions[0],
+                verdict.at[0], verdict.functions[1], verdict.at[1], verdict.reason.c_str(), functions[0]->instructions.size(),
+                functions[1]->instructions.size(), unknown ? " alone" : ""
+            );
+        }
+        for (const auto &[reason, count] : reasons)
+            std::printf("%6d %s\n", count, reason.c_str());
+        std::printf(
+            "functions: %zu and %zu, %zu paired; %d proven the same (%d of them whatever they take along)\n", original->functions.size(),
+            output->functions.size(), pairs.size(), proven, alone
+        );
+        return static_cast<int>(pairs.size()) - proven;
+    }
+
     // Prints all there is to see about one ID; false if there is no such ID.
     inline bool ReplayProof(std::string_view name) {
         const auto id = ProofId::Named(name);

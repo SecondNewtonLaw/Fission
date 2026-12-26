@@ -2791,8 +2791,14 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                         }
                         // Shadowing scopes reuse debug names. A capture name that collides with a
                         // live local of another register would make the closure read that outer
-                        // binding, so suffix it the same way the per-local naming pass does.
+                        // binding, so suffix it the same way the per-local naming pass does. That pass sees no constant
+                        // put in a register for the capture alone, which must not go by the name of an upvalue here either.
                         const auto collidesWithLiveLocal = [&](const std::string &candidate) {
+                            const auto named = [&](const auto &entry) { return entry.second == candidate; };
+                            if (!recorded && reg >= analyzedFunction.lpLiftedFunction->numparams &&
+                                (std::ranges::any_of(analyzedFunction.upvalueNames, named) ||
+                                 std::ranges::any_of(analyzedFunction.upvalueNameOverrides, named)))
+                                return true;
                             return std::ranges::any_of(captureLocals, [&](const LuauLocalVar &local) {
                                 return local.reg != reg && analyzedFunction.DebugLocalName(local.varname) == candidate &&
                                        local.startpc <= inst.instructionIndex && inst.instructionIndex < local.endpc;
@@ -4575,6 +4581,8 @@ void ASTLifter::DeclareSharedCells(uint32_t loop, std::vector<std::shared_ptr<St
             ));
             m_definedRegisters.insert(target.value.reg);
             m_hoistedRegisters.insert(target.value.reg);
+            if (leftBehind)
+                m_declaredAhead.insert(targetRef);
         }
     }
 }
@@ -7949,7 +7957,10 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 // `y = function() return y end` stores to a variable that is there: the closure holds that one
                 const bool holdsOpen = selfCapture && (IsParameterRegister(inst.operands[0].value.reg) ||
                                                        m_capturedVariableWrites.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}));
-                if (selfCapture && !holdsOpen)
+                // by value it is the closure's own, whatever its register holds after a merge
+                const bool holdsSelf = captureMode == LCT_VAL && cap.operands[1].value.reg == inst.operands[0].value.reg &&
+                                       cap.operands[1].ssaVersion == inst.operands[0].ssaVersion;
+                if ((selfCapture && !holdsOpen) || holdsSelf)
                     capturesSelf = true;
                 if ((captureMode == 0 || captureMode == 1) && srcIsRegister)
                     action.upName = holdsOpen     ? ResolveVariableName(inst.operands[0], false)
@@ -8248,7 +8259,10 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 // `y = function() return y end` stores to a variable that is there: the closure holds that one
                 const bool holdsOpen = selfCapture && (IsParameterRegister(inst.operands[0].value.reg) ||
                                                        m_capturedVariableWrites.contains({inst.operands[0].value.reg, inst.operands[0].ssaVersion}));
-                if (selfCapture && !holdsOpen)
+                // by value it is the closure's own, whatever its register holds after a merge
+                const bool holdsSelf = captureMode == LCT_VAL && cap.operands[1].value.reg == inst.operands[0].value.reg &&
+                                       cap.operands[1].ssaVersion == inst.operands[0].ssaVersion;
+                if ((selfCapture && !holdsOpen) || holdsSelf)
                     capturesSelf = true;
                 if ((captureMode == 0 || captureMode == 1) && srcIsRegister)
                     action.upName = holdsOpen     ? ResolveVariableName(inst.operands[0], false)
@@ -8412,6 +8426,49 @@ std::vector<std::shared_ptr<Statement>> ASTLifter::EmitBlockInstructions(const B
                 const auto assigned = Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(ResolveVariableName(saveWhere)));
                 assigned->identifier->bHeldRegister = fillsDeclaration;
                 statements.push_back(Fission::MakeShared<AssignmentStatementNode>(assigned, fnDecl));
+                break;
+            }
+
+            // The compiler shares a function that takes nothing but itself, functions and the chunk's own locals, unless one of them is
+            // written: this one takes the variable it is stored to, so that was.
+            bool storesItself = false;
+            const bool shareable = std::ranges::all_of(captureActions, [&](const CaptureAction &action) {
+                const auto &source = action.capInst->operands[1];
+                const int32_t mode = action.capInst->operands[0].value.imm.n;
+                if (mode != LCT_UPVAL && source.value.reg == saveWhere.value.reg && source.ssaVersion == saveWhere.ssaVersion) {
+                    storesItself |= mode == LCT_REF;
+                    return mode == LCT_REF;
+                }
+                if (EffectiveCaptureMode(*action.capInst) != LCT_VAL)
+                    return false;
+                if (mode == LCT_UPVAL)
+                    return true;
+                const auto *held = m_currentFunction->GetDefinition(source);
+                const int block = held ? BlockOf(held) : -1;
+                return held && (held->operation == LiftedOperation::NEWCLOSURE || held->operation == LiftedOperation::DUPCLOSURE ||
+                                (m_currentFunction->lpLiftedFunction->lpDeserialized->bIsMain && block >= 0 && m_loopsOfBlock[block].empty()));
+            });
+            // one that is written further on is new each time already
+            const auto isOwn = [&](const uint8_t reg, const int32_t version) {
+                return reg == saveWhere.value.reg && m_currentFunction->GetVarName(reg, version) == funcName;
+            };
+            const auto writtenAgain = [&] {
+                return std::ranges::any_of(m_capturedVariableWrites, [&](const SSARef &value) { return isOwn(value.regIndex, value.version); }) ||
+                       CaptureWritten(*m_currentFunction->lpLiftedFunction, static_cast<uint8_t>(saveWhere.value.reg), [&](const LiftedInstruction &capture) {
+                           return isOwn(static_cast<uint8_t>(capture.operands[1].value.reg), capture.operands[1].ssaVersion);
+                       });
+            };
+            if (storesItself && shareable && fnDecl->bIsLocalDeclaration && !writtenAgain()) {
+                fnDecl->bAnonymousInline = fnDecl->bNewEachTime = true;
+                fnDecl->bIsLocalDeclaration = false;
+                m_definedRegisters.insert(saveWhere.value.reg);
+                m_currentFunction->SetVariableName(saveWhere.value.reg, saveWhere.ssaVersion, funcName);
+                statements.push_back(Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(funcName)));
+                statements.push_back(
+                    Fission::MakeShared<AssignmentStatementNode>(
+                        Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(funcName)), fnDecl
+                    )
+                );
                 break;
             }
 

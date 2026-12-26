@@ -33,6 +33,7 @@
 #include <numbers>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <string>
@@ -81,6 +82,38 @@ namespace fuzz {
             return second.reason == kTooLarge ? first : second;
         }
         static constexpr const char *kRoom = "a table starts with another size";
+
+        // how a function of one chunk and its counterpart in the other came out
+        struct Pair {
+            std::array<const DeserializedFunction *, 2> functions{};
+            Verdict verdict{};
+            bool alone = false; // what it takes along was not known, since the walk of its maker ended before it is made
+        };
+        // Every function by itself: one that is not proven is told and taken for the same by those that make it.
+        static std::vector<Pair> Each(const DeserializedBytecode &a, const DeserializedBytecode &b) {
+            if (!a.lpMainFunction || !b.lpMainFunction)
+                return {};
+            BytecodeProof proof;
+            proof.FixGlobals({&a, &b});
+            std::vector<Pair> pairs{{{a.lpMainFunction, b.lpMainFunction}}};
+            std::vector<size_t> makers{0};
+            proof.m_told.try_emplace(pairs.front().functions);
+            for (size_t at = 0; at < pairs.size(); ++at)
+                for (const auto &inner : proof.Matched(*pairs[at].functions[0], *pairs[at].functions[1]))
+                    if (proof.m_told.try_emplace(inner).second)
+                        pairs.push_back({inner}), makers.push_back(at);
+            for (size_t at = 0; at < pairs.size(); ++at) {
+                Pair &pair = pairs[at];
+                pair.alone = at > 0 && !proof.m_told[pair.functions];
+                if (at == 0 || pair.alone)
+                    proof.Functions(*pair.functions[0], *pair.functions[1], proof.Unknown(pairs, makers, at));
+            }
+            for (Pair &pair : pairs) {
+                pair.verdict = proof.m_told[pair.functions].value_or(Verdict{false, "not reached"});
+                pair.verdict.proven |= proof.SameCode(*pair.functions[0], *pair.functions[1]);
+            }
+            return pairs;
+        }
 
         // a global `b` writes, or reads outside the library, that `a` does not: a local lost its declaration
         static std::optional<std::string> Stray(const DeserializedBytecode &a, const DeserializedBytecode &b) {
@@ -310,7 +343,8 @@ namespace fuzz {
                 std::string key = "v:";
                 std::visit(
                     [&](const auto &parts) {
-                        for (const auto part : parts)
+                        // vectors have three numbers here; the fourth is there to be read by none
+                        for (const auto part : parts | std::views::take(3))
                             key += std::format("{},", part);
                     },
                     std::get<LuauVectorConstant>(constant.constantData).components
@@ -2225,6 +2259,173 @@ namespace fuzz {
             return false;
         }
 
+        // the same instructions on the same constants: they do the same if what they take along does, which is up to their makers
+        bool SameCode(const Function &a, const Function &b) {
+            const auto alike = [&](const LuauConstant &x, const LuauConstant &y) {
+                if (x.kType != y.kType || x.constantData.index() != y.constantData.index() || x.IsClassShape())
+                    return false;
+                if (const auto *table = std::get_if<LuauTable>(&x.constantData)) {
+                    const auto &other = std::get<LuauTable>(y.constantData);
+                    return table->keys == other.keys && table->valueConstantIndices == other.valueConstantIndices &&
+                           table->nonStringKeyConstants == other.nonStringKeyConstants;
+                }
+                const int known = ConstantOf(x);
+                return known == ConstantOf(y) && (known != 0 || x.kType == LUA_TFUNCTION);
+            };
+            if (a.numparams != b.numparams || a.isvararg != b.isvararg || a.nups != b.nups || a.instructions.size() != b.instructions.size())
+                return false;
+            for (size_t at = 0; at < a.instructions.size();) {
+                const auto &mine = a.instructions[at], &other = b.instructions[at];
+                if (mine.instruction != other.instruction)
+                    return false;
+                const size_t end = (std::min)(at + static_cast<size_t>((std::max)(mine.GetOpCodeSize(), 1)), a.instructions.size());
+                while (++at < end) {
+                    const uint32_t x = a.instructions[at].instruction, y = b.instructions[at].instruction;
+                    // of an import's path only the parts it has are read
+                    const uint32_t unread = mine.GetOpCode() == LOP_GETIMPORT && x >> 30 != 0 ? 30 - 10 * (x >> 30) : 0;
+                    if (x >> unread != y >> unread)
+                        return false;
+                }
+            }
+            return std::ranges::equal(a.constants, b.constants, alike);
+        }
+
+        // The functions made in two functions that are likely each other's counterparts: most stay in the order they are made in.
+        std::vector<std::array<const Function *, 2>> Matched(const Function &a, const Function &b) {
+            const auto &left = a.subfunctions, &right = b.subfunctions;
+            // its own and those of all it makes: functions that only pass another one on look the same by themselves
+            const auto texts = [](const Function &function) {
+                std::set<std::string> found;
+                std::set<const Function *> met{&function};
+                for (std::vector<const Function *> left{&function}; !left.empty();) {
+                    const auto &one = *left.back();
+                    left.pop_back();
+                    for (const auto &constant : one.constants)
+                        if (const auto *text = std::get_if<LuauString>(&constant.constantData))
+                            found.emplace(*text);
+                    for (const auto *inner : one.subfunctions)
+                        if (met.insert(inner).second)
+                            left.push_back(inner);
+                }
+                return found;
+            };
+            std::array<std::vector<std::set<std::string>>, 2> said;
+            for (const auto *function : left)
+                said[0].push_back(texts(*function));
+            for (const auto *function : right)
+                said[1].push_back(texts(*function));
+            const auto alike = [&](size_t x, size_t y) {
+                const auto &mine = *left[x], &other = *right[y];
+                if (mine.numparams != other.numparams || mine.isvararg != other.isvararg)
+                    return 0.0;
+                const auto common = std::ranges::count_if(said[0][x], [&](const auto &text) { return said[1][y].contains(text); });
+                const auto all = said[0][x].size() + said[1][y].size() - static_cast<size_t>(common);
+                const auto sizes = std::minmax({mine.instructions.size(), other.instructions.size()});
+                return (SameCode(mine, other) ? 2.5 : 1) + 3 * (all == 0 ? 1.0 : static_cast<double>(common) / static_cast<double>(all)) +
+                       (mine.subfunctions.size() == other.subfunctions.size()) +
+                       static_cast<double>(sizes.first) / static_cast<double>((std::max)(sizes.second, size_t{1}));
+            };
+            const size_t wide = right.size() + 1;
+            std::vector<double> best((left.size() + 1) * wide), scores(best.size());
+            for (size_t x = left.size(); x-- > 0;)
+                for (size_t y = right.size(); y-- > 0;) {
+                    const size_t at = x * wide + y;
+                    scores[at] = alike(x, y);
+                    best[at] = (std::max)({best[at + wide], best[at + 1], scores[at] > 0 ? scores[at] + best[at + wide + 1] : 0.0});
+                }
+            std::vector<std::array<const Function *, 2>> found;
+            std::vector<size_t> alone, others;
+            for (size_t x = 0, y = 0; x < left.size() || y < right.size();) {
+                const size_t at = x * wide + y;
+                if (x < left.size() && y < right.size() && scores[at] > 0 && best[at] == scores[at] + best[at + wide + 1])
+                    found.push_back({left[x++], right[y++]});
+                else if (y == right.size() || (x < left.size() && best[at] == best[at + wide]))
+                    alone.push_back(x++);
+                else
+                    others.push_back(y++);
+            }
+            for (const size_t x : alone) {
+                const auto like = std::ranges::max_element(others, {}, [&](const size_t y) { return scores[x * wide + y]; });
+                if (like == others.end() || scores[x * wide + *like] <= 0)
+                    continue;
+                found.push_back({left[x], right[*like]});
+                others.erase(like);
+            }
+            return found;
+        }
+
+        // what `maker` hands a function where it makes it, by kind and register
+        std::vector<std::pair<int, int>> Handed(const Function &maker, const Function &made) {
+            const auto &words = CodeOf(maker).words;
+            std::vector<std::pair<int, int>> captures;
+            for (const int32_t start : ssa_oracle::OperationStarts(words)) {
+                const uint32_t word = words[static_cast<size_t>(start)];
+                if (LUAU_INSN_OP(word) == LOP_CAPTURE && !captures.empty() && captures.front().first < 0)
+                    captures.emplace_back(static_cast<int>(LUAU_INSN_A(word)), static_cast<int>(LUAU_INSN_B(word)));
+                else if (!captures.empty())
+                    break;
+                else if (Made(maker, word) == &made)
+                    captures.emplace_back(-1, 0);
+            }
+            if (!captures.empty())
+                captures.erase(captures.begin());
+            return captures;
+        }
+        // What a pair takes along where nothing is known of it: both use their variables in one order.
+        Given Unknown(const std::vector<Pair> &pairs, const std::vector<size_t> &makers, size_t pair) {
+            Given given;
+            if (pair == 0)
+                return given;
+            const auto shared = [&](const auto &self, size_t at, size_t which, size_t upvalue) -> bool {
+                if (at == 0)
+                    return false;
+                const auto captures = Handed(*pairs[makers[at]].functions[which], *pairs[at].functions[which]);
+                if (upvalue >= captures.size())
+                    return false;
+                const auto &[kind, reg] = captures[upvalue];
+                return kind == LCT_REF || (kind == LCT_UPVAL && self(self, makers[at], which, static_cast<size_t>(reg)));
+            };
+            const std::array orders{CodeOf(*pairs[pair].functions[0]).order, CodeOf(*pairs[pair].functions[1]).order};
+            for (size_t which = 0; which < 2; ++which) {
+                for (size_t at = 0; at < pairs[pair].functions[which]->nups; ++at)
+                    given.values[which].push_back({.id = static_cast<int>(1000 * (which + 1) + at)});
+                for (size_t at = 0; at < (std::min)(orders[0].size(), orders[1].size()); ++at) {
+                    const std::array upvalues{static_cast<size_t>(orders[0][at]), static_cast<size_t>(orders[1][at])};
+                    if (upvalues[which] < given.values[which].size())
+                        given.values[which][upvalues[which]] = {
+                            .shared = shared(shared, pair, 0, upvalues[0]) && shared(shared, pair, 1, upvalues[1]), .id = static_cast<int>(at) + 1
+                        };
+                }
+            }
+            return given;
+        }
+        // Walks a pair told about by itself, in every way there is; what comes of it is kept, and the pair taken for the same.
+        void Tell(const std::array<const Function *, 2> &pair, const Given &given) {
+            Verdict before = std::exchange(m_verdict, {}), found;
+            bool proven = Walk(given);
+            found = std::exchange(m_verdict, {});
+            const std::array ways{m_countsOut, m_entersAll, m_anyRoom};
+            for (bool *way : {&m_countsOut, &m_entersAll, &m_anyRoom}) {
+                if (proven || std::exchange(*way, true))
+                    continue;
+                std::erase_if(m_proven, [](const auto &one) { return !one.second; });
+                m_comparing.clear();
+                m_compared.clear();
+                proven = Walk(given);
+                auto other = std::exchange(m_verdict, {});
+                if (proven && m_anyRoom)
+                    found.reason = kRoom, proven = false;
+                else if (!proven && (found.reason == kTooLarge || way == &m_entersAll) && other.reason != kTooLarge)
+                    found = std::move(other);
+                if (found.reason == kRoom)
+                    break;
+            }
+            m_countsOut = ways[0], m_entersAll = ways[1], m_anyRoom = ways[2];
+            m_verdict = std::move(before);
+            if (auto &told = m_told[pair]; !told || told->proven)
+                told = proven ? Verdict{true} : std::move(found);
+        }
+
         // What is given without which constants it holds; one constant stays one value.
         static Given Loosened(Given given) {
             std::map<int, int> named;
@@ -2257,7 +2458,10 @@ namespace fuzz {
             const auto comparing = std::exchange(m_comparing, {});
             auto compared = std::exchange(m_compared, {});
             const auto upvalueCells = m_upvalueCells;
-            const bool proven = Walk(given);
+            const bool told = m_told.contains({&a, &b});
+            if (told)
+                Tell({&a, &b}, given);
+            const bool proven = told || Walk(given);
             m_functions = functions;
             m_comparing = comparing;
             m_compared = std::move(compared);
@@ -2892,6 +3096,11 @@ namespace fuzz {
                             return std::nullopt;
                         }
                         if (step->kind == Step::Split) {
+                            if (trace)
+                                std::cout << std::format(
+                                    "-- program {} at {}: is #{} ({}) {}\n", which + 1, state.sides[which].pc, step->asked, state.symbols[step->asked].table,
+                                    step->constant ? m_constants[static_cast<size_t>(step->constant)].key : "true"
+                                );
                             State other = state;
                             if (Learn(state, step->asked, step->constant, false))
                                 pending.push_back(std::move(state));
@@ -3188,6 +3397,7 @@ namespace fuzz {
         std::map<std::pair<const Function *, int>, bool> m_plain;
         std::unordered_map<const Function *, std::set<std::string>> m_names_of;
         std::map<std::tuple<const Function *, const Function *, Given>, bool> m_proven;
+        std::map<std::array<const Function *, 2>, std::optional<Verdict>> m_told; // see Each
         // the pairs being proven, outermost first, and whether one met itself inside
         std::vector<std::tuple<const Function *, const Function *, Given>> m_open;
         bool m_assumed = false;

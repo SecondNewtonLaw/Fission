@@ -214,10 +214,9 @@ TEST_CASE("Constants: vector constants emit in expr and table positions, not sil
     REQUIRE(result.resultCode == DecompileResult::Success);
     const auto out = std::move(result.decompilationOutput);
     INFO("decompile:\n" << out);
-    CHECK(Contains(out, "local __fissionVectorCtor = vector.create"));
-    CHECK(Contains(out, "__fissionVectorCtor(1, 2, 3)")); // LOADK vector
-    CHECK(Contains(out, "__fissionVectorCtor(4, 5, 6)")); // vector inside a constant table
-    CHECK(Contains(out, "__fissionVectorCtor(7, 8, 9)"));
+    CHECK(Contains(out, "vector.create(1, 2, 3)")); // LOADK vector
+    CHECK(Contains(out, "vector.create(4, 5, 6)")); // vector inside a constant table
+    CHECK(Contains(out, "vector.create(7, 8, 9)"));
     CHECK_FALSE(Contains(out, "nil")); // no constant silently dropped to nil
     integration_test::CheckSource(source, out, opts, "local f=__integration_subject(); local v,t=f(); print(v,t[1],t[2])");
 }

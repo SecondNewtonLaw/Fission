@@ -253,6 +253,47 @@ TEST_CASE("Bytecode proof: every smallest program and some larger ones are decom
         }
 }
 
+TEST_CASE("Bytecode proof: of a whole chunk each function is proven by itself", "[Fuzzing][Proof]") {
+    fuzz::EnableLuauFlags();
+    const auto chunk = [](const std::string &source) {
+        auto read = Deserializer{}.Deserialize(fuzz::CompilePattern(source, 1, 1));
+        REQUIRE(read);
+        return std::move(*read);
+    };
+    const std::string first = "local n = 0\nlocal function add(x) n = n + x return n end\nlocal function name(o) return o.name end\n";
+    const auto original = chunk(first + "return add, name, function(o) return function() return add(o.size) end end");
+    const auto other = chunk(first + "return add, name, function(o) return function() return add(o.width) end end");
+    const auto open = [](const std::vector<fuzz::BytecodeProof::Pair> &pairs) {
+        return std::ranges::count_if(pairs, [](const auto &pair) { return !pair.verdict.proven; });
+    };
+    const auto same = fuzz::BytecodeProof::Each(original, original), changed = fuzz::BytecodeProof::Each(original, other);
+    CHECK(same.size() == 5);
+    CHECK(open(same) == 0);
+    CHECK(changed.size() == 5);
+    CHECK(open(changed) == 1);
+
+    // functions that only pass another one on are told apart by what that one says
+    const std::string head = "local run, x, y = ...\nreturn {\n";
+    const auto passed = [&](std::initializer_list<std::string_view> results) {
+        std::string source = head;
+        for (const auto result : results)
+            source += std::format("function() run(function() return {} end) end,\n", result);
+        return chunk(source + "}");
+    };
+    const auto more = passed({"x.one, y", "x.two", "x.three, y", "x.four"}), less = passed({"x.one", "'two'", "x.three", "'four'"});
+    const auto says = [](const DeserializedFunction &function) {
+        std::string said;
+        for (const auto &constant : function.constants)
+            if (const auto *text = std::get_if<LuauString>(&constant.constantData))
+                said += *text;
+        return said;
+    };
+    const auto pairs = fuzz::BytecodeProof::Each(more, less);
+    CHECK(pairs.size() == 9);
+    for (const auto &pair : pairs)
+        CHECK(says(*pair.functions[0]) == says(*pair.functions[1]));
+}
+
 TEST_CASE("Bytecode proof: an ID stands for one program at one setting", "[Fuzzing][Proof]") {
     std::mt19937_64 random{1};
     auto grammar = *fuzz::PatternEnumerator::Grammar::Named("clhtvenmo6");

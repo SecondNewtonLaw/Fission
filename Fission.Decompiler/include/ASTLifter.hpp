@@ -1198,6 +1198,8 @@ class ASTLifter : private ASTLifterFunctionState {
     bool OpensCell(const LiftedInstruction &inst);
     // A later write to a captured variable whose declaration was never emitted; assigns instead.
     bool AssignsCapturedOrphan(const LiftedInstruction &inst);
+    // True if `inst` writes the first of the values merged into a local recorded from the merge on.
+    bool OpensRecordedMerge(const LiftedInstruction &inst, const SSARef &value);
     // True if `inst`'s write to `target` declares a local although its register was used before.
     bool DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand &target);
     // True if `target` is a by-reference captured value created inside a loop and never carried to the

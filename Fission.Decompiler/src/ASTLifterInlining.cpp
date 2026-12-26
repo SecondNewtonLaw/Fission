@@ -1560,6 +1560,34 @@ bool ASTLifter::StartsCellAnew(const LiftedInstruction &inst, const SSARef &valu
     return ClosedBetween(value.regIndex, written, &inst);
 }
 
+// `local x = a or b`, whose range opens behind both values
+bool ASTLifter::OpensRecordedMerge(const LiftedInstruction &inst, const SSARef &value) {
+    const auto &sameReg = LocalsOf(value.regIndex);
+    const auto opened = std::ranges::upper_bound(sameReg, inst.instructionIndex + 1, {}, &RecordedLocal::start);
+    if (opened == sameReg.end() || (opened != sameReg.begin() && std::prev(opened)->latestEnd > inst.instructionIndex + 1))
+        return false;
+    const auto readers = m_currentFunction->users.find(value);
+    if (readers == m_currentFunction->users.end() ||
+        std::ranges::none_of(readers->second, [&](const LiftedInstruction *reader) { return m_livePhis.contains(reader); }))
+        return false;
+    const auto &stream = m_currentFunction->lpLiftedFunction->instructions;
+    const int32_t at = static_cast<size_t>(opened->start) < stream.size() ? BlockOf(&stream[opened->start]) : -1;
+    const auto joined = at < 0 ? std::nullopt : JoinedFrom(value, BlockOf(&inst), inst.instructionIndex);
+    if (!joined)
+        return false;
+    bool merges = false;
+    for (const int32_t version : *joined) {
+        const auto *written = m_currentFunction->GetDefinition({LiftedOperandType::Register, {value.regIndex}, version});
+        if (!written)
+            return false;
+        if (written->operation == LiftedOperation::PHI)
+            merges |= DefinitionBlock(written) == at;
+        else if (written->instructionIndex >= opened->start)
+            return false;
+    }
+    return merges;
+}
+
 bool ASTLifter::DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand &target) {
     if (m_hoistedRegisters.contains(target.value.reg))
         return false;
@@ -1567,7 +1595,7 @@ bool ASTLifter::DeclaresLocal(const LiftedInstruction &inst, const LiftedOperand
     if (m_declaredAhead.contains(value))
         return false;
     if ((BeginsDebugLocal(inst, target.value.reg) && !JoinsValueFromElsewhere(value, BlockOf(&inst), inst.instructionIndex)) ||
-        DeclaresLoopLocal(inst, target) || StartsCellAnew(inst, value))
+        OpensRecordedMerge(inst, value) || DeclaresLoopLocal(inst, target) || StartsCellAnew(inst, value))
         return true;
     // a closure takes a parameter of an inlined body by value, and that can be a variable other values merge into
     return m_valueCapturedValues.contains(value) && !MergeSpansWrite(value.regIndex, BlockOf(&inst));

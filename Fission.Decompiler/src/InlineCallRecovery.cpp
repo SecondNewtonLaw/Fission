@@ -3909,6 +3909,9 @@ static std::optional<InlineArgument> ArgumentFrom(const InlinedRegion &region, c
         for (; definition && definition->operation == LiftedOperation::MOVE && region.inBody.contains(definition);
              definition = region.analyzed.GetDefinition(read))
             read = definition->operands[1];
+        // code no path reaches reads no value
+        if (read.ssaVersion < 0)
+            return std::nullopt;
         if (!region.inBody.contains(definition))
             return InlineArgument{std::format("r{}.{}", read.value.reg, read.ssaVersion), Register(read.value.reg)};
         // a constant argument the body loads for a register-only operand (`value < low` with `low` = 0)

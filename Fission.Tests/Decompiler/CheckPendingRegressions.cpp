@@ -9881,3 +9881,222 @@ TEST_CASE("A function's own name is numbered past every value's", "[Decompiler][
         for (const auto flags : {DecompilerFlags{}, DecompilerFlags::RecoverInline})
             CheckTraceWith(source, 2, debug, flags);
 }
+
+// a state machine in the register `first` held; `seen` stands where the second state begins, `result` is what it returns
+static std::string MachineAfter(const std::string &first, const std::string &seen, const std::string &result) {
+    return "local fuel, log, t = 0, {}, { sum = 0 }\nlocal function run(a, b)\n" + first +
+           "\n    local s = 81\n    while s ~= 283 do\n        if s == 5 then\n            if a > 5 then s = 176 else s += 278 end\n"
+           "        elseif s == 176 then\n" +
+           seen +
+           "            if fuel > 0 and a < a then s += -95 else s += 107 end\n"
+           "        elseif s == 254 then\n            if not (a < 10) then s += -78 else s = 5 end\n"
+           "        else\n            if fuel > 0 and b > 0 then else s = 254 end\n        end\n    end\n    return " +
+           result + "\nend\nfuel = 0 + #tostring(1) - 1\nprint(run(1, 0), run(7, 0), run(20, 0), t.sum, table.concat(log, ' '))";
+}
+
+TEST_CASE("What an inner branch next to a way out writes goes to the variable of the merge", "[Decompiler][StateMachine]") {
+    const std::string first = GENERATE("    t.sum = (if b <= b then #log else b) % 997", "    t.sum = #log + b");
+    const std::string seen = GENERATE("            log[#log + 1] = s\n", "            log[#log + 1] = s * 2 + a\n");
+    const std::string result = GENERATE("3", "s");
+    for (const int opt : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(MachineAfter(first, seen, result), opt, debug);
+}
+
+TEST_CASE("A gone state machine takes the sums between its states along", "[Decompiler][StateMachine]") {
+    const std::string first = GENERATE("    t.sum = (if b <= b then #log else b) % 997", "    t.sum = #log + b", "");
+    for (const int opt : {1, 2}) {
+        const auto source = MachineAfter(first, "            log[#log + 1] = a\n", "3");
+        CheckTraceWith(source, opt, 1);
+        const auto output = DecompileWith(source, opt, 1, DecompilerFlags{});
+        CAPTURE(output);
+        for (const char *step : {"107", "278", "-95", "-78", "176", "254"})
+            CHECK_FALSE(output.contains(step));
+        // a state the program reads is its own value
+        const auto read = MachineAfter(first, "            log[#log + 1] = s\n", "3");
+        CheckTraceWith(read, opt, 1);
+        CHECK(DecompileWith(read, opt, 1, DecompilerFlags{}).contains("176"));
+    }
+}
+
+TEST_CASE("Arms that leave a loop from inside an arm keep the value of the others", "[Decompiler][StateMachine]") {
+    const std::string source = R"(
+local fuel, log = 4, {}
+local function pick(a, b)
+    log[#log + 1] = a + b
+    local n = b * 2
+    while fuel > 0 do
+        fuel -= 1
+        local kind
+        if a < 10 then
+            if a > 5 then kind = n + 1 else log[#log + 1] = "low" break end
+        else
+            kind = n - 1
+        end
+        log[#log + 1] = kind
+        a += kind
+    end
+    return #log
+end
+for i = 0, 14, 3 do
+    fuel = 4
+    print(pick(i, i % 4), table.concat(log, ","))
+end
+local function deep(a, b, c)
+    local out = {}
+    while #out < 5 do
+        local v
+        if a then
+            if b then
+                if c then v = 1 else break end
+            else
+                v = 2
+            end
+        else
+            if c then return "gone" else v = 3 end
+        end
+        out[#out + 1] = v
+        a, b, c = b, c, a
+    end
+    return table.concat(out, " ")
+end
+print(deep(true, true, true), deep(true, false, true), deep(true, true, false), deep(false, true, false))
+)";
+    for (const int opt : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("A constant captured in an unrolled loop does not take the name of the outer variable", "[Decompiler][Closures][Names]") {
+    const std::string body = GENERATE("local acc = i", "local acc = i * 2 + 1", "local acc = i print(acc)");
+    const std::string source = "local acc = 0\nlocal fs = {}\nlocal function f(a0)\n    for i = 1, 2 do\n        " + body +
+                               "\n        fs[#fs + 1] = function() return acc end\n    end\n    acc = acc + a0\n    return acc\nend\n"
+                               "print(f(3), f(4))\nprint(fs[1](), fs[2](), fs[3](), acc)";
+    for (const int opt : {0, 1, 2})
+        for (const int debug : {1, 2})
+            for (const auto flags : {DecompilerFlags{}, DecompilerFlags::RecoverInline, DecompilerFlags::RerollLoops})
+                CheckTraceWith(source, opt, debug, flags);
+}
+
+TEST_CASE("A sum keeps its order where a value the compiler takes for a number is a table", "[Decompiler][Types]") {
+    const std::string source = R"(
+local log = {}
+local mt = {}
+mt.__add = function(a, b) log[#log + 1] = "+" .. type(a) .. type(b) return 1 end
+mt.__mul = function(a, b) log[#log + 1] = "*" .. type(a) .. type(b) return 1 end
+local function g() return setmetatable({}, mt) end
+local function run(n)
+    local a, b = n, 1
+    a, b = b, a
+    if n > 2 then b = g(a) end
+    return a + b, a * b
+end
+print(run(3), run(1))
+print(table.concat(log, " "))
+)";
+    for (const int debug : {0, 1, 2}) {
+        CheckTraceWith(source, 2, debug);
+        CheckTraceWith(source, 2, debug, DecompilerFlags::InferTypes);
+    }
+    // the same for one of several locals declared at once
+    const std::string several = R"(
+local mt = {}
+mt.__add = function(a, b) print("+", type(a), type(b)) return 1 end
+mt.__mul = function(a, b) print("*", type(a), type(b)) return 1 end
+local function same(x) return x end
+local held, total, step = 1, 2, 3
+local function add(v)
+    total = (step or 1) + same(held)
+    held = v
+    return (step or 1) * same(held)
+end
+print(add(4), total)
+held = setmetatable({}, mt)
+print(add(5), total)
+print(pcall(add, held))
+)";
+    for (const int debug : {0, 1, 2}) {
+        CheckTraceWith(several, 2, debug);
+        CheckTraceWith(several, 2, debug, DecompilerFlags::InferTypes);
+    }
+    // locals declared at once and only ever given numbers stay so
+    const auto numbers = DecompileWith("local a, b = 1, 2\nlocal function add(x) a = 2 + a b = 3 * b return a + b end\nprint(add(2), add)", 2, 2, DecompilerFlags::InferTypes);
+    CAPTURE(numbers);
+    CHECK(numbers.contains("= 1, 2"));
+    // a counter only ever given numbers stays one declaration
+    const auto counter = DecompileWith("local n = 1\nlocal function add(x) n = 2 + n n = 3 * n return n end\nprint(add(2), add)", 2, 1, DecompilerFlags::InferTypes);
+    CAPTURE(counter);
+    CHECK(counter.contains("= 1"));
+    CHECK_FALSE(counter.contains("local v1\n"));
+}
+
+TEST_CASE("A recovered call takes no argument from code its decided tests cut off", "[Decompiler][Inline]") {
+    const std::string source = GENERATE(
+        "local function f(x, y, z)\n    if y and false then x = 4 else local q = x == nil and x == nil end\n    return acc\nend\n"
+        "print(f(nil, true, 3))\nprint(f(1, false, 1))",
+        "local function f(x, y)\n    if y then x = x or 2 end\n    local q = x == 1 or x == 2\n    return total\nend\nprint(f(nil, true), f(1, false), f(2, true))",
+        "local function pick(at, last)\n    if at == last and false then at = 0 end\n    local first, second = at == 1, at == 1 and at ~= last\n    return at\nend\n"
+        "print(pick(1, 2), pick(3, 3))\nprint(pick(1, 1))"
+    );
+    CAPTURE(source);
+    for (const int debug : {0, 1, 2})
+        for (const auto flags : {DecompilerFlags::OptimizeIR, DecompilerFlags::OptimizeIR | DecompilerFlags::RecoverInline, DecompilerFlags::RecoverInline})
+            CheckTraceWith(source, 2, debug, flags);
+}
+
+TEST_CASE("What a repeat stores into a table made right before it is stored on every turn", "[Decompiler][Tables][Loops]") {
+    const std::string source = GENERATE(
+        "local i = 0\nlocal t = {}\nrepeat\n    t[1] = i + 1\n    i = i + 1\nuntil i > 3\nprint(t[1], i)",
+        "local i = 0\nlocal t = { [7] = 0 }\nrepeat\n    t[1] = i + 1\n    t.z = i * 2\n    i = i + 1\nuntil i > 3\nprint(t[1], t.z, t[7], i)",
+        "local function f(i, k)\n    local t = { kind = k }\n    repeat\n        t[k] = i * i\n        i -= 1\n    until i < 2\n    return t\nend\n"
+        "print(f(5, 'a').a, f(4, 'kind').kind)",
+        "for n = 1, 3 do\n    local i, t = n, { n }\n    repeat\n        t[2] = i * n\n        i += 1\n        repeat t[3] = i i += 1 until i > 4\n    until i > 6\n"
+        "    print(t[1], t[2], t[3])\nend"
+    );
+    for (const int opt : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("Writes ahead of a repeat stay in the constructor", "[Decompiler][Tables][Loops]") {
+    const auto output = DecompileWith(
+        "local function f(i)\n    local t = { first = i * 2 }\n    repeat\n        i += 1\n        t.last = i\n    until i > 3\n    return t\nend\nreturn f", 1, 2,
+        DecompilerFlags{}
+    );
+    CAPTURE(output);
+    CHECK(output.contains("{ first = i * 2 }"));
+    CHECK(output.contains("t.last = i"));
+}
+
+TEST_CASE("A function stored to the variable it returns is a new one each time", "[Decompiler][Closures]") {
+    const std::string source = GENERATE(
+        "local t = {}\nfor i = 1, 2 do\n    local cur = i\n    cur = function() return cur end\n    t[i] = cur\nend\nprint(t[1] ~= t[2], t[1]() == t[1])",
+        "local function make()\n    local f\n    f = function(n) return n and f or n end\n    return f\nend\nlocal a, b = make(), make()\n"
+        "print(a == b, a(1) == a, b(1) == b, b())",
+        "local seen = {}\nlocal function listen()\n    local on\n    on = function() seen[on] = (seen[on] or 0) + 1 end\n    return on\nend\n"
+        "local a, b = listen(), listen()\na() b() b()\nprint(seen[a], seen[b])"
+    );
+    for (const int opt : {1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, opt, debug);
+    // one that calls itself and is never written stays a plain local function
+    const auto plain = DecompileWith("local function go(n) return n > 0 and go(n - 1) or n end\nprint(go(3))", 1, 2, DecompilerFlags{});
+    CAPTURE(plain);
+    CHECK(plain.contains("local function go(n"));
+    // nor does one written again need its declaration ahead
+    const auto written = DecompileWith("local function go(n) go = n return go end\nprint(go(3))", 1, 2, DecompilerFlags{});
+    CAPTURE(written);
+    CHECK(written.contains("local function go(n"));
+}
+
+TEST_CASE("A local merged from two values past a loop is not the loop's local of the same name", "[Decompiler][Names][Closures]") {
+    const std::string source = GENERATE(
+        "local fs = {}\nfor i = 1, 3 do\n    local x = i * 2\n    fs[#fs + 1] = function() x = x + 1 return x end\nend\ndo\n    local v = 2\nend\n"
+        "local x = fs[1]() + 1 or 4\nprint(x)",
+        "local fs = {}\nfor i = 1, 2 do\n    local x = i\n    fs[i] = function() x += 1 return x end\nend\ndo\n    local a, b = 1, 2\n    print(a, b)\nend\n"
+        "local x = fs[1]() > 5 and fs[2]() or fs[2]()\nprint(x, fs[1](), fs[2]())"
+    );
+    for (const int opt : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, opt, debug);
+}

@@ -3512,14 +3512,10 @@ static std::optional<FoldValue> FoldKnownArithmetic(LiftedOperation operation, c
     }
     case LiftedOperation::POW:
     case LiftedOperation::POWK: {
-        if (rhsNaN || rhs.number == 0)
+        if ((!rhsNaN && rhs.number == 0) || (!lhsNaN && !lhsInf && lhs.number == 1.0))
             return MakeNumber(1.0);
-        if (lhsNaN)
+        if (lhsNaN || rhsNaN)
             return MakeNaN();
-        if (!lhsInf && lhs.number == 1.0)
-            return MakeNumber(1.0);
-        if (!rhsInf && rhs.number == 0.0)
-            return MakeNumber(1.0);
         const bool root = operation == LiftedOperation::POWK && !rhsInf && rhs.number == 0.5;
         if (root && lhsInf && IsNegative(lhs))
             return MakeNaN();
@@ -3609,6 +3605,22 @@ static bool WritesUpvalue(const LiftedFunction &function, int32_t index, int dep
             ++captureIndex;
         }
     }
+    return false;
+}
+
+bool CaptureWritten(const LiftedFunction &function, uint8_t reg, const std::function<bool(const LiftedInstruction &)> &counts) {
+    const LiftedFunction *capturing = nullptr;
+    int32_t captureIndex = 0;
+    for (const auto &inst : function.instructions)
+        if (inst.operation == LiftedOperation::NEWCLOSURE || inst.operation == LiftedOperation::DUPCLOSURE) {
+            capturing = ClosureProto(function, inst);
+            captureIndex = 0;
+        } else if (inst.operation == LiftedOperation::CAPTURE && inst.operands.size() > 1) {
+            if (EffectiveCaptureMode(inst) == LCT_REF && inst.operands[1].value.reg == reg && counts(inst) &&
+                (!capturing || WritesUpvalue(*capturing, captureIndex, 0)))
+                return true;
+            ++captureIndex;
+        }
     return false;
 }
 
@@ -5580,7 +5592,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                         again = true;
                     }
                 }
-                merge(id, succ, edge, carriesFact ? &withFact : &succ == &block.successors.back() ? &out : nullptr);
+                merge(id, succ, edge, carriesFact ? &withFact : nullptr);
             }
         }
     }
@@ -8159,6 +8171,63 @@ std::vector<int32_t> AnalyzedFunction::IdleStates() const {
             states.test(inst.operands[0].value.reg) && UseCount({static_cast<uint8_t>(inst.operands[0].value.reg), inst.operands[0].ssaVersion}) == 0 &&
             !IsConsumedByPhi(inst.operands[0]))
             idle.push_back(inst.instructionIndex);
+    // steps from one state to the next: numbers, sums and merges of them, read by nothing but one another
+    boost::unordered_flat_map<SSARef, const LiftedInstruction *, std::hash<SSARef>> steps;
+    for (const auto &[made, definition] : definitionMap)
+        if (states.test(made.regIndex) && definition &&
+            ((definition->operation == LiftedOperation::LOAD && definition->operands.size() > 1 &&
+              definition->operands[1].type != LiftedOperandType::Register) ||
+             definition->operation == LiftedOperation::PHI || Arithmetic(definition->operation)))
+            steps.emplace(made, definition);
+    const auto isStep = [&](const LiftedOperand &operand) {
+        return operand.type == LiftedOperandType::Register ? steps.contains({static_cast<uint8_t>(operand.value.reg), operand.ssaVersion})
+                                                           : !NonNumberConstant(*this, operand);
+    };
+    const auto refOf = [](const LiftedOperand &operand) { return SSARef{static_cast<uint8_t>(operand.value.reg), operand.ssaVersion}; };
+    const auto readersOf = [&](const SSARef &value) {
+        const auto found = users.find(value);
+        return found == users.end() ? std::span<LiftedInstruction *const>{} : std::span<LiftedInstruction *const>{found->second};
+    };
+    const auto keep = [&](const auto &holds, const auto &onward) {
+        std::vector<SSARef> gone;
+        for (const auto &step : steps)
+            if (!holds(step))
+                gone.push_back(step.first);
+        while (!gone.empty()) {
+            const auto value = gone.back();
+            gone.pop_back();
+            const auto found = steps.find(value);
+            if (found == steps.end())
+                continue;
+            const auto *definition = found->second;
+            steps.erase(found);
+            onward(value, definition, gone);
+        }
+    };
+    keep(
+        [&](const auto &step) { return std::all_of(step.second->operands.begin() + 1, step.second->operands.end(), isStep); },
+        [&](const SSARef &value, const LiftedInstruction *, std::vector<SSARef> &gone) {
+            for (const auto *reader : readersOf(value))
+                if (!reader->operands.empty() && reader->operands[0].type == LiftedOperandType::Register)
+                    gone.push_back(refOf(reader->operands[0]));
+        }
+    );
+    keep(
+        [&](const auto &step) {
+            return std::ranges::all_of(readersOf(step.first), [&](const LiftedInstruction *reader) {
+                return (reader->operation == LiftedOperation::PHI || Arithmetic(reader->operation)) &&
+                       reader->operands[0].type == LiftedOperandType::Register && isStep(reader->operands[0]);
+            });
+        },
+        [&](const SSARef &, const LiftedInstruction *definition, std::vector<SSARef> &gone) {
+            for (size_t at = 1; at < definition->operands.size(); ++at)
+                if (definition->operands[at].type == LiftedOperandType::Register)
+                    gone.push_back(refOf(definition->operands[at]));
+        }
+    );
+    for (const auto &[made, definition] : steps)
+        if (definition->operation != LiftedOperation::PHI)
+            idle.push_back(definition->instructionIndex);
     return idle;
 }
 
@@ -8344,12 +8413,23 @@ static bool InsertJumpAfter(LiftedFunction &lifted, int32_t tailIndex, int32_t t
             table.insert(table.begin() + at, -1);
     };
     insertMeta(lifted.inlineOrigin);
+    insertMeta(lifted.inlineLine);
     insertMeta(lifted.recoveredCallAt);
-    for (auto &[pc, reg] : lifted.upvalueCloses)
-        if (pc >= at)
+    const auto shift = [&](int32_t &pc) {
+        if (pc >= at && pc <= oldSize)
             ++pc;
-    if (lifted.lpDeserialized)
-        ReencodeLines(*lifted.lpDeserialized, origin, oldSize);
+    };
+    for (auto &[pc, reg] : lifted.upvalueCloses)
+        shift(pc);
+    if (auto *debug = lifted.lpDeserialized) {
+        for (auto &local : debug->locvars) {
+            shift(local.startpc);
+            shift(local.endpc);
+        }
+        for (auto &pc : debug->codeMovedTo)
+            shift(pc);
+        ReencodeLines(*debug, origin, oldSize);
+    }
     return true;
 }
 

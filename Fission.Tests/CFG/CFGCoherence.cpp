@@ -16,12 +16,16 @@
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <optional>
 #include <queue>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -1371,4 +1375,117 @@ repeat a = f(a) until a
                 inside = inside || *at == loop;
             CHECK(table.Contains(loop, block) == inside);
         }
+}
+
+// Code with jumps to named places; a word of 0 behind a two-word instruction is its second one.
+class LabelledCode {
+  public:
+    explicit LabelledCode(Luau::BytecodeBuilder &builder) : m_builder(builder) {}
+    void Global(uint8_t reg, const char *name) {
+        const auto constant = m_builder.addConstantString({name, std::strlen(name)});
+        m_builder.emitABC(LOP_GETGLOBAL, reg, 0, 0);
+        m_builder.emitAux(static_cast<uint32_t>(constant));
+    }
+    void Jump(LuauOpcode op, uint8_t reg, const char *to) {
+        m_jumps.emplace_back(m_builder.emitLabel(), to);
+        m_builder.emitAD(op, reg, 0);
+    }
+    void JumpWith(LuauOpcode op, uint8_t reg, const char *to, uint32_t second) {
+        Jump(op, reg, to);
+        m_builder.emitAux(second);
+    }
+    void Place(const char *name) { m_places[name] = m_builder.emitLabel(); }
+    void Link() {
+        for (const auto &[at, to] : m_jumps)
+            REQUIRE(m_builder.patchJumpD(at, m_places.at(to)));
+    }
+
+  private:
+    Luau::BytecodeBuilder &m_builder;
+    std::vector<std::pair<size_t, std::string>> m_jumps;
+    std::map<std::string, size_t> m_places;
+};
+
+TEST_CASE("A function that takes itself by value is itself in a merged register too", "[CFG][Closures][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    // function(n) if n <= 0 then return 0 end return 1 + self(n - 1) end
+    const auto counts = builder.beginFunction(1, false);
+    LabelledCode inner{builder};
+    builder.emitAD(LOP_LOADN, 1, 0);
+    inner.JumpWith(LOP_JUMPIFNOTLE, 0, "goes on", 1);
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+    inner.Place("goes on");
+    builder.emitABC(LOP_GETUPVAL, 2, 0, 0);
+    builder.emitAD(LOP_LOADN, 4, 1);
+    builder.emitABC(LOP_SUB, 3, 0, 4);
+    builder.emitABC(LOP_CALL, 2, 2, 2);
+    builder.emitAD(LOP_LOADN, 4, 1);
+    builder.emitABC(LOP_ADD, 1, 4, 2);
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+    inner.Link();
+    builder.endFunction(5, 1);
+    const auto main = builder.beginFunction(0, false);
+    LabelledCode code{builder};
+    builder.emitAD(LOP_LOADN, 0, 0);
+    builder.emitAD(LOP_LOADN, 1, 5);
+    builder.emitAD(LOP_LOADN, 4, 1);
+    code.Place("loop");
+    code.JumpWith(LOP_JUMPIFNOTLT, 0, "out", 4);
+    builder.emitAD(LOP_NEWCLOSURE, 1, builder.addChildFunction(counts));
+    builder.emitABC(LOP_CAPTURE, LCT_VAL, 1, 0);
+    builder.emitABC(LOP_ADD, 0, 0, 4);
+    code.Jump(LOP_JUMPBACK, 0, "loop");
+    code.Place("out");
+    builder.emitABC(LOP_MOVE, 2, 1, 0);
+    builder.emitAD(LOP_LOADN, 3, 3);
+    builder.emitABC(LOP_CALL, 2, 2, 2);
+    builder.emitABC(LOP_RETURN, 2, 2, 0);
+    code.Link();
+    builder.endFunction(5, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    CheckDecompiles(builder);
+}
+
+TEST_CASE("A merge an older value comes to through a loop keeps that value's variable", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    LabelledCode code{builder};
+    code.Global(0, "print");
+    code.Global(1, "tostring");
+    code.Jump(LOP_JUMPIFNOT, 0, "short");
+    code.Global(4, "type");
+    code.Jump(LOP_JUMPIFNOT, 4, "away");
+    builder.emitAD(LOP_LOADN, 2, 2);
+    code.Global(3, GENERATE("print", "missing"));
+    code.Jump(LOP_JUMPIF, 3, "call");
+    code.Jump(LOP_JUMP, 0, "loop");
+    code.Place("short");
+    builder.emitAD(LOP_LOADN, 2, 2);
+    code.Place("call");
+    builder.emitABC(LOP_CALL, 1, 2, 2);
+    builder.emitABC(LOP_MOVE, 5, 1, 0);
+    code.Global(1, "type");
+    builder.emitAD(LOP_LOADN, 2, 0);
+    builder.emitAD(LOP_LOADN, 3, 1);
+    builder.emitABC(LOP_ADD, 2, 2, 3);
+    builder.emitAD(LOP_LOADN, 3, 2);
+    code.JumpWith(LOP_JUMPIFLE, 3, "end", 2);
+    code.Place("loop");
+    builder.emitAD(LOP_LOADN, 3, 1);
+    builder.emitABC(LOP_ADD, 2, 2, 3);
+    builder.emitAD(LOP_LOADN, 3, 3);
+    code.JumpWith(LOP_JUMPIFLT, 2, "loop", 3);
+    code.Place("end");
+    builder.emitABC(LOP_CALL, 1, 2, 2);
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+    code.Place("away");
+    builder.emitABC(LOP_RETURN, 0, 1, 0);
+    code.Link();
+    builder.endFunction(7, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    CheckDecompiles(builder);
 }

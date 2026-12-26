@@ -601,6 +601,8 @@ class FunctionDeclarationNode : public Expression {
     // the source closure had no name: a `function name()` declaration would give it a debug name
     bool bAnonymousInSource = false;
     bool bCapturesSelf = false;
+    // `local f; f = function() return f end`: as `local function f`, each time it runs could give one shared function
+    bool bNewEachTime = false;
     bool bPrivateMember = false;
     // the bytecode function this closure runs, -1 for one written here
     int64_t protoId = -1;

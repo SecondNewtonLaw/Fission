@@ -1701,6 +1701,11 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
         bool cellTouched = false;
         for (size_t i = inst.instructionIndex + 1; i < scanEnd; ++i) {
             const auto &candidate = m_currentFunction->lpLiftedFunction->instructions[i];
+            // a `repeat` starts without a jump, and what its body stores is stored on every turn
+            if (const int block = BlockOf(&candidate);
+                block != tableBlock && block >= 0 && tableBlock >= 0 &&
+                std::ranges::any_of(m_loopsOfBlock[block], [&](const uint32_t loop) { return !std::ranges::contains(m_loopsOfBlock[tableBlock], loop); }))
+                break;
             const bool store = candidate.operation == LiftedOperation::SETLIST || candidate.operation == LiftedOperation::SETTABLE ||
                                candidate.operation == LiftedOperation::SETTABLEKS || candidate.operation == LiftedOperation::SETTABLEN;
             const size_t tableOperand = candidate.operation == LiftedOperation::SETLIST ? 0 : 1;
