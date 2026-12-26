@@ -1142,6 +1142,7 @@ class ASTLifter : private ASTLifterFunctionState {
     // whether control gets to the block from where a closure takes the register by reference
     bool PastCapture(uint8_t reg, int32_t block);
     void RenameCell(const SSARef &opening, const std::string &from, const std::string &to);
+    bool CarriesLocal(const SSARef &value, const LiftedInstruction *definition);
     bool OlderLocalEncloses(const SSARef &current, int32_t here);
     void EnsureDominatorIntervals();
     bool BlockDominates(int32_t dominator, int32_t block);
@@ -1155,6 +1156,7 @@ class ASTLifter : private ASTLifterFunctionState {
     const LiftedInstruction *ReachingDefinition(const SSARef &current, int32_t here);
     std::optional<int32_t> ReachingVersion(const SSARef &current, int32_t here);
     // the version a register holds where a loop is entered: the header's merge, or what reaches it
+    bool ComesRound(const SSARef &value, const Fission::LoopInfo &loop);
     std::optional<int32_t> VersionAhead(const Fission::LoopInfo &loop, uint8_t reg);
     // the variables the tests of a loop read that hold a value from ahead of the pass
     std::set<std::string> CarriedIntoTests(const Fission::LoopInfo &loop);
@@ -1248,6 +1250,7 @@ class ASTLifter : private ASTLifterFunctionState {
     bool ClosesBeforeReturn(int32_t closeIndex, int32_t captureIndex) const;
     bool ClosesInPass(int32_t closeIndex, uint32_t loop) const;
     bool ClosedEachPass(int32_t reg, uint32_t loop) const;
+    std::optional<uint32_t> InnermostLoopOf(int32_t block) const;
     // the current function's upvalue closes from the first at or past `from`; all of them when they are not in position order
     std::vector<std::pair<int32_t, uint8_t>>::const_iterator ClosesFrom(int32_t from) const;
     const PhiIndex &Phis();
@@ -1332,6 +1335,8 @@ class ASTLifter : private ASTLifterFunctionState {
     // makes such a call assign its results, the others declared ahead of it; how many declarations that took
     static size_t AssignResults(std::vector<std::shared_ptr<Statement>> &statements, size_t at, const std::string &name);
     static bool AssignInstead(std::vector<std::shared_ptr<Statement>> &statements, const std::string &name, bool inLoops = false);
+    enum class NameAhead { Free, Dead, Read };
+    NameAhead HeldNameAhead(const SSARef &value, int32_t block);
     bool HoistOutlivingLocals(uint32_t header, uint32_t join, const IfStatementNode &branch, std::vector<std::shared_ptr<Statement>> &nodes);
     void HoistPhiLocals(
         int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,

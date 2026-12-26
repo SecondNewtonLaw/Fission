@@ -697,8 +697,36 @@ size_t ASTLifter::AssignResults(std::vector<std::shared_ptr<Statement>> &stateme
     return others.size();
 }
 
-// A captured local written inside the branch, on every way to the join, and read from the join on is declared ahead of the branch. True
-// when another value goes past the join and one arm never ends: the other one then belongs behind the branch.
+// what an older local around `block` that has the value's name, and is another variable, means for the value
+ASTLifter::NameAhead ASTLifter::HeldNameAhead(const SSARef &value, int32_t block) {
+    // two locals of one recorded name are told apart by their registers and ranges
+    if (!m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() && !IsTemporary(value))
+        return NameAhead::Free;
+    auto ahead = NameAhead::Free;
+    const auto name = m_currentFunction->GetVarName(value.regIndex, value.version);
+    for (const int32_t version : OlderValuesOf(value.regIndex).versions) {
+        if (version >= value.version)
+            break;
+        const SSARef older{value.regIndex, version};
+        const auto *definition = m_currentFunction->GetDefinition({LiftedOperandType::Register, {value.regIndex}, version});
+        const int32_t there = definition ? DefinitionBlock(definition) : -1;
+        // an expression's value kept in a statement of its own has a name too
+        const bool written = definition && (definition->operation == LiftedOperation::PHI ? m_livePhis.contains(definition) : !ShouldInline(definition));
+        if (!written || there < 0 || there == block || !BlockDominates(there, block) || m_currentFunction->GetVarName(value.regIndex, version) != name)
+            continue;
+        ahead = NameAhead::Dead;
+        if (const auto readers = m_currentFunction->users.find(older);
+            readers != m_currentFunction->users.end() && std::ranges::any_of(readers->second, [&](const LiftedInstruction *reader) {
+                return (reader->operation != LiftedOperation::PHI || m_livePhis.contains(reader)) && BlockDominates(block, DefinitionBlock(reader));
+            }))
+            return NameAhead::Read;
+    }
+    return ahead;
+}
+
+// A local written inside the branch, on every way to the join, and read from the join on is declared ahead of the branch: a captured one, and
+// one whose name an older local has (the declaration hoister sees to the others). True when another value goes past the join and one arm
+// never ends: the other one then belongs behind the branch.
 bool ASTLifter::HoistOutlivingLocals(uint32_t header, uint32_t join, const IfStatementNode &branch, std::vector<std::shared_ptr<Statement>> &nodes) {
     const auto &blocks = m_currentFunction->basicBlocks;
     const auto test = static_cast<int32_t>(header), past = static_cast<int32_t>(join);
@@ -709,8 +737,7 @@ bool ASTLifter::HoistOutlivingLocals(uint32_t header, uint32_t join, const IfSta
     const auto consider = [&](const SSARef &value) {
         const bool captured = m_valueCapturedValues.contains(value) || m_referenceCapturedValues.contains(value);
         const auto readers = m_currentFunction->users.find(value);
-        if ((!captured && (!endless || apart)) || readers == m_currentFunction->users.end() ||
-            std::ranges::none_of(readers->second, [&](const LiftedInstruction *reader) {
+        if ((!captured && apart) || readers == m_currentFunction->users.end() || std::ranges::none_of(readers->second, [&](const LiftedInstruction *reader) {
                 return (reader->operation != LiftedOperation::PHI || m_livePhis.contains(reader)) && BlockDominates(past, DefinitionBlock(reader));
             }))
             return;
@@ -718,12 +745,16 @@ bool ASTLifter::HoistOutlivingLocals(uint32_t header, uint32_t join, const IfSta
             apart = true;
             return;
         }
+        const auto ahead = captured ? NameAhead::Dead : HeldNameAhead(value, test);
+        if (ahead == NameAhead::Free)
+            return;
         const std::string name = m_currentFunction->GetVarName(value.regIndex, value.version);
         bool found = false;
         for (const auto &arm : {branch.thenBranch, branch.elseBranch})
             if (arm)
                 found |= AssignInstead(arm->body, name);
-        if (!found)
+        // the branch still reads the older one: they stay one variable, as they are one register
+        if (!found || ahead == NameAhead::Read)
             return;
         nodes.push_back(Fission::MakeShared<VariableDeclarationNode>(Fission::MakeShared<Identifier>(name)));
         m_definedRegisters.insert(value.regIndex);
@@ -850,12 +881,11 @@ void ASTLifter::HoistPhiLocals(
             m_currentFunction->lpLiftedFunction->lpDeserialized->locvars.empty() || IsTemporary({static_cast<uint8_t>(reg), phi.operands[0].ssaVersion});
         // a cell every pass closes, first written here, is a local of the pass
         const auto startsInPass = [&] {
-            const auto &around = m_loopsOfBlock[headerBlockId];
-            if (!passBody || !untracked || around.empty() || !m_referenceCapturedValues.contains(merged) ||
+            const auto loop = InnermostLoopOf(static_cast<int32_t>(headerBlockId));
+            if (!passBody || !untracked || !loop || !m_referenceCapturedValues.contains(merged) ||
                 !BlockDominates(static_cast<int32_t>(headerBlockId), mergeIdx))
                 return false;
-            const uint32_t loop = std::ranges::min(around, {}, [&](const uint32_t id) { return m_loops[id].members.size(); });
-            return std::ranges::contains(m_loopsOfBlock[mergeIdx], loop) && ClosedEachPass(reg, loop) &&
+            return std::ranges::contains(m_loopsOfBlock[mergeIdx], *loop) && ClosedEachPass(reg, *loop) &&
                    JoinedFrom(merged, static_cast<int32_t>(headerBlockId), from).has_value();
         };
         const bool ofPass = startsInPass(), joinsHere = ofPass || mergeIdx != static_cast<int32_t>(stopBlockId);

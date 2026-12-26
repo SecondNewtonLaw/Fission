@@ -4294,6 +4294,27 @@ std::vector<const LiftedInstruction *> ASTLifter::ReadersPast(const SSARef &valu
     return readers;
 }
 
+// whether the value comes round to the head of a loop around this one: its variable is there ahead of both
+bool ASTLifter::ComesRound(const SSARef &value, const Fission::LoopInfo &loop) {
+    const auto header = static_cast<int32_t>(loop.header);
+    boost::unordered_flat_set<int32_t> seen{value.version};
+    std::vector<int32_t> pending{value.version};
+    while (!pending.empty()) {
+        const auto readers = m_currentFunction->users.find(SSARef{value.regIndex, pending.back()});
+        pending.pop_back();
+        if (readers == m_currentFunction->users.end())
+            continue;
+        for (const auto *reader : readers->second) {
+            if (reader->operation != LiftedOperation::PHI || !m_livePhis.contains(reader) || !seen.insert(reader->operands[0].ssaVersion).second)
+                continue;
+            if (const int32_t at = DefinitionBlock(reader); at >= 0 && at != header && BlockDominates(at, header))
+                return true;
+            pending.push_back(reader->operands[0].ssaVersion);
+        }
+    }
+    return false;
+}
+
 std::optional<int32_t> ASTLifter::VersionAhead(const Fission::LoopInfo &loop, uint8_t reg) {
     for (const auto &phi : m_currentFunction->basicBlocks[loop.header].phiNodes)
         if (phi.operands[0].value.reg == reg)
@@ -4364,7 +4385,7 @@ void ASTLifter::DeclareOutliving(uint32_t index, std::vector<std::shared_ptr<Sta
         for (const auto &value : *values)
             captured.emplace(value.regIndex, m_currentFunction->GetVarName(value.regIndex, value.version));
     const auto consider = [&](const SSARef &value) {
-        if (ReadersPast(value, loop).empty())
+        if (ReadersPast(value, loop).empty() || ComesRound(value, loop))
             return;
         if (const auto older = VersionAhead(loop, value.regIndex)) {
             // the variable was there before the loop
@@ -4373,6 +4394,9 @@ void ASTLifter::DeclareOutliving(uint32_t index, std::vector<std::shared_ptr<Sta
             const bool needed = users != m_currentFunction->users.end() && std::ranges::any_of(users->second, [&](const LiftedInstruction *user) {
                                     return BlockDominates(static_cast<int32_t>(loop.header), DefinitionBlock(user));
                                 });
+            // one of its name would hide what the loop still reads
+            if (needed && m_currentFunction->GetVarName(before.regIndex, before.version) == m_currentFunction->GetVarName(value.regIndex, value.version))
+                return;
             // past the loop it may be read as one with what other ways there leave in the variable
             if ((needed || (blocks[loop.header].lpHead &&
                             JoinsValueFromElsewhere(value, static_cast<int32_t>(loop.header), blocks[loop.header].lpHead->instructionIndex))) &&
@@ -4380,6 +4404,9 @@ void ASTLifter::DeclareOutliving(uint32_t index, std::vector<std::shared_ptr<Sta
                 return;
         }
         const auto name = m_currentFunction->GetVarName(value.regIndex, value.version);
+        // a parameter is there from the start
+        if (IsParameterRegister(value.regIndex) && name == m_currentFunction->GetVarName(value.regIndex, 0))
+            return;
         if (captured.contains({value.regIndex, name})) {
             // a pass that ends its cell made it; any other cell was there before the loop
             if (std::ranges::any_of(m_currentFunction->lpLiftedFunction->upvalueCloses, [&](const auto &close) {
@@ -4979,8 +5006,7 @@ ControlFlowTask ASTLifter::LiftControlFlow(uint32_t currentBlockId, uint32_t sto
                         std::vector one{nodes[at]};
                         AssignInstead(one, name, true);
                     }
-        if (m_currentFunction->selectorsFrom == 0)
-            MoveOutOfLoop(opened, nodes, start);
+        MoveOutOfLoop(opened, nodes, start);
         std::erase_if(m_leaves, [&](const LoopLeave &leave) {
             const auto flag = [&] { return Fission::MakeShared<IdentifierExpressionNode>(Fission::MakeShared<Identifier>(leave.flag)); };
             const bool here = leave.level + 1 == level;

@@ -1004,11 +1004,10 @@ bool ASTLifter::HoldsLoopVariablePastInnerLoop(int32_t reg, int32_t here) {
 bool ASTLifter::WritesOuterCell(const SSARef &value, int32_t here) const {
     if (here < 0 || !m_referenceCapturedValues.contains(value))
         return false;
-    const auto &around = m_loopsOfBlock[here];
-    if (around.empty())
+    const auto loop = InnermostLoopOf(here);
+    if (!loop)
         return false;
-    const uint32_t loop = std::ranges::min(around, {}, [&](const uint32_t id) { return m_loops[id].members.size(); });
-    const auto latch = m_loops[loop].latch;
+    const auto latch = m_loops[*loop].latch;
     const auto *tail = latch < m_currentFunction->basicBlocks.size() ? m_currentFunction->basicBlocks[latch].lpTail : nullptr;
     if (tail && !tail->operands.empty()) {
         const int32_t base = tail->operands[0].value.reg;
@@ -1018,7 +1017,12 @@ bool ASTLifter::WritesOuterCell(const SSARef &value, int32_t here) const {
             value.regIndex < base + 3 + static_cast<int32_t>(tail->operands[2].value.imm.n & 0xff))
             return true;
     }
-    return !ClosedEachPass(value.regIndex, loop);
+    return !ClosedEachPass(value.regIndex, *loop);
+}
+
+std::optional<uint32_t> ASTLifter::InnermostLoopOf(int32_t block) const {
+    const auto &around = m_loopsOfBlock[block];
+    return around.empty() ? std::nullopt : std::optional{std::ranges::min(around, {}, [&](const uint32_t id) { return m_loops[id].members.size(); })};
 }
 
 // whether a close is on the way from the loop's head back to it; an arm that leaves the loop can be laid out inside it
@@ -1101,6 +1105,25 @@ bool ASTLifter::ReadPastItsLoop(const SSARef &value, int32_t here) {
     });
 }
 
+// whether the version is a variable's value rather than an expression's
+bool ASTLifter::CarriesLocal(const SSARef &value, const LiftedInstruction *definition) {
+    if (!definition)
+        return false;
+    if (definition->operation != LiftedOperation::PHI)
+        return !ShouldInline(definition) && !IsTemporary(value);
+    // a merge nothing reads carries no local
+    if (!m_livePhis.contains(definition) || IsTemporary(value))
+        return false;
+    // a merge read once, in its own block, by an expression that writes below it was that expression's temporary
+    const auto readers = m_currentFunction->users.find(value);
+    if (readers == m_currentFunction->users.end() || readers->second.size() != 1)
+        return true;
+    const auto *reader = *readers->second.begin();
+    return reader->operation == LiftedOperation::PHI || reader->operands.empty() || reader->operands[0].type != LiftedOperandType::Register ||
+           SSABuilder::GetRegisterAccess(*reader, 0) != AccessType::Write || reader->operands[0].value.reg >= value.regIndex ||
+           BlockOf(reader) != DefinitionBlock(definition);
+}
+
 bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
     // a parameter's register holds that parameter for the whole function
     if (m_hoistedRegisters.contains(current.regIndex) || current.regIndex < m_currentFunction->lpLiftedFunction->lpDeserialized->numparams)
@@ -1122,6 +1145,19 @@ bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
     // no local holds a temporary's register
     if (IsTemporary(current))
         return false;
+    // a cell every pass closes is a local of the pass: only what the pass itself declared encloses it
+    if (const auto pass = here >= 0 && m_referenceCapturedValues.contains(current) ? InnermostLoopOf(here) : std::nullopt;
+        pass && ClosedEachPass(current.regIndex, *pass)) {
+        for (int32_t version = 0; version < current.version; ++version) {
+            const auto *older = m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, version});
+            const int32_t there = older ? DefinitionBlock(older) : -1;
+            const bool entry = older && older->operation == LiftedOperation::PHI && static_cast<uint32_t>(there) == m_loops[*pass].header;
+            if (there >= 0 && !entry && std::ranges::contains(m_loopsOfBlock[there], *pass) && BlockDominates(there, here) &&
+                CarriesLocal({current.regIndex, version}, older))
+                return true;
+        }
+        return false;
+    }
     if (m_olderLocalsOf != m_currentFunction) {
         m_olderLocals.clear();
         m_olderLocalsOf = m_currentFunction;
@@ -1170,26 +1206,8 @@ bool ASTLifter::OlderLocalEncloses(const SSARef &current, int32_t here) {
         return false;
     for (int32_t version = known.settled; version < current.version; ++version) {
         const auto *older = m_currentFunction->GetDefinition({LiftedOperandType::Register, {current.regIndex}, version});
-        bool carries = older != nullptr, settled = true;
-        if (older && older->operation != LiftedOperation::PHI) {
-            carries = !ShouldInline(older);
-            settled = m_shouldInlineMemo.contains(older);
-        }
-        // a merge nothing reads carries no local
-        if (older && older->operation == LiftedOperation::PHI && !m_livePhis.contains(older))
-            carries = false;
-        carries = carries && !IsTemporary({current.regIndex, version});
-        // a merge read once, in its own block, by an expression that writes below it was that expression's temporary
-        if (carries && older && older->operation == LiftedOperation::PHI && !older->operands.empty()) {
-            const auto readers = m_currentFunction->users.find({older->operands[0].value.reg, older->operands[0].ssaVersion});
-            if (readers != m_currentFunction->users.end() && readers->second.size() == 1) {
-                const auto *reader = *readers->second.begin();
-                if (reader->operation != LiftedOperation::PHI && !reader->operands.empty() && reader->operands[0].type == LiftedOperandType::Register &&
-                    SSABuilder::GetRegisterAccess(*reader, 0) == AccessType::Write && reader->operands[0].value.reg < current.regIndex &&
-                    BlockOf(reader) == DefinitionBlock(older))
-                    carries = false;
-            }
-        }
+        const bool carries = CarriesLocal({current.regIndex, version}, older);
+        const bool settled = !older || older->operation == LiftedOperation::PHI || m_shouldInlineMemo.contains(older);
         const int32_t there = carries ? DefinitionBlock(older) : 0;
         if (settled && version == known.settled) {
             known.settled = version + 1;

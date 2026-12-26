@@ -10062,6 +10062,95 @@ TEST_CASE("A chosen value a closure changes is a new local on every turn of a re
             CheckTraceWith(source, opt, debug);
 }
 
+TEST_CASE("A local of a loop's body that an arm writes again for a closure is a new one on every turn", "[Decompiler][Closures][Loops]") {
+    const std::string head = "local kept, n = {}, 0\nlocal function keep(f) kept[#kept + 1] = f end\n";
+    // the register held the value the exchange was done with
+    const std::string body = GENERATE(
+        "repeat\n    local x = 1\n    if n % 2 == 0 then x = q keep(function() x += 1 return x end) end\n    n += 1\n    print(x)\nuntil n > 5",
+        "while n < 5 do\n    local x = 1\n    if n % 2 == 0 then x = q + n keep(function() x += 1 return x end) end\n    n += 1\n    print(x)\nend",
+        "for i = 1, 5 do\n    local x = i\n    if i % 2 == 0 then x = q keep(function() x += 1 return x end) else print(i) end\n    print(x)\nend",
+        "repeat\n    local x = 1\n    keep(function() x += 1 return x end)\n    if n % 2 == 0 then x = q end\n    n += 1\n    print(x)\nuntil n > 5",
+        // one variable for all turns
+        "local x = 1\nrepeat\n    if n % 2 == 0 then x = q keep(function() x += 1 return x end) end\n    n += 1\n    print(x)\nuntil n > 5"
+    );
+    const std::string source = head + "local function run(p, q)\nq, p = p, q\n" + body + "\nreturn p, q\nend\nprint(run(5, 6))\n"
+                               "for turn = 1, 2 do for _, f in kept do print(f()) end end";
+    CAPTURE(source);
+    for (const int opt : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("A state machine entered again from the arms of a loop in it goes on where each arm says", "[Decompiler][ControlFlow][Routes]") {
+    const std::string source = GENERATE(
+        "local fuel, log = 0, {}\nlocal function run(n)\n    local s = 200\n    while s ~= 44 do\n        if s == 118 then\n            print('a', n)\n"
+        "            fuel -= 1\n            if fuel > 0 then s = 307 else s = 273 end\n        elseif s == 33 then\n            s = 118\n"
+        "        elseif s == 307 then\n            s += -274\n        elseif s == 216 then\n            if 4 >= n then s = 44 else s = 44 end\n"
+        "        elseif s == 200 then\n            s = 33\n        else\n            fuel -= 1\n"
+        "            if fuel > 0 and n == #log then s += 0 else s += -57 end\n        end\n    end\n    return n\nend\n"
+        "for k = 0, 3 do fuel = 5 print(run(k)) end",
+        "local fuel = 0\nlocal function run(n)\n    local s, seen = 7, ''\n    while s ~= 1 do\n        seen ..= s .. ' '\n        if s == 7 then\n"
+        "            print('head', n)\n            fuel -= 1\n            if fuel > n then s = 20 else s = 30 end\n        elseif s == 8 then\n            s = 7\n"
+        "        elseif s == 20 then\n            s -= 12\n        elseif s == 16 then\n            print('last')\n            s = 1\n        else\n"
+        "            fuel -= 1\n            if fuel > 0 and n == 2 then s += 0 else s -= 14 end\n        end\n    end\n    return seen\nend\n"
+        "for k = 0, 3 do fuel = 6 print(run(k)) end"
+    );
+    CAPTURE(source);
+    for (const int opt : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, opt, debug);
+}
+
+TEST_CASE("With routes forced, a variable from ahead of a loop stays that variable in it", "[Decompiler][ControlFlow][Routes]") {
+    const std::string source = "local log, t, fuel = {}, { 5, 8, 2, sum = 0 }, 0\n" + std::string{GENERATE(
+        // one the loop reads before it writes it
+        "local function run(n)\n    print(6, n)\n    local n = n\n    n = n % 997\n    n += (5 == n and n or 7)\n    while true do\n        fuel -= 1\n"
+        "        n += (n + n)\n        if fuel < 0 or n > 0 then break end\n        n = t.sum % 997\n        t.sum = n\n    end\n"
+        "    log[#log + 1] = (if n ~= #log then #log else 4) % 997\n    return n\nend\n",
+        // one an outer loop carries
+        "local function run(n)\n    local i = 7 - n\n    while true do\n        fuel -= 1\n        local a = if i <= 6 and n then n else #log\n"
+        "        if fuel < 0 then print('out', i) break end\n        i += 1\n        repeat\n            fuel -= 1\n            a = (a % 3 + n) % 997\n"
+        "            i = a % 997\n        until fuel < 3\n        print(9, i)\n    end\n    return n, i\nend\n",
+        // a parameter
+        "local function run(n)\n    for i = 5, 1, -2 do\n        if #log <= n then\n            n = n % 997\n            repeat\n                fuel -= 1\n"
+        "                n = (#log + 3) % 997\n            until fuel < 0\n            break\n        elseif i ~= i then\n            print(n - 8)\n"
+        "        end\n    end\n    return n, n\nend\n"
+    )} + "for k = 0, 3 do fuel = 8 print(run(k)) end";
+    CAPTURE(source);
+    for (const int routes : {1, 2, 3}) {
+        struct Forced {
+            explicit Forced(int count) { Fission::g_routesForced = count; }
+            ~Forced() { Fission::g_routesForced = 0; }
+        } const forced{routes};
+        for (const int opt : {0, 1, 2})
+            for (const int debug : {0, 1, 2})
+                CheckTraceWith(source, opt, debug);
+    }
+}
+
+TEST_CASE("What one arm works out for the code behind the branch is not an older local of its register", "[Decompiler][ControlFlow]") {
+    const std::string source =
+        "local fuel, later, log, t = 0, {}, {}, { 5, 8, 2, sum = 0 }\nlocal function put(a) t[1 + a % 3] = 2 end\nlocal function run(n)\n"
+        "    t[1 + n % 3] = (put(7) or 3) % 997\n    if n <= n then\n        local a = 90\n        repeat\n            if a == 90 then\n"
+        "                a += 111\n            elseif a == 8 then\n                later[#later + 1] = n\n                a = 104\n"
+        "            elseif a == 201 then\n                a = 8\n            elseif a == 104 then\n"
+        "                if fuel > 0 and #log == 3 then a = 222 else a = 138 end\n            else\n                fuel -= 1\n"
+        "                if fuel > 0 and #log ~= n then a = 201 else a = 104 end\n            end\n        until a == 138\n    end\n    n = n % 997\n"
+        "    local s = 215\n    repeat\n        if s == 303 then\n            if 10 < n then s = 28 else s += -192 end\n"
+        "        elseif s == 360 then\n            s += -156\n        elseif s == 204 then\n            repeat\n                fuel -= 1\n"
+        "                local v = if 10 >= n then #log * 6 else nil\n                if fuel < 0 then break end\n                while true do\n"
+        "                    fuel -= 1\n                    if fuel < 0 then\n                        print(\"out\", v or 0)\n"
+        "                        break\n                    end\n                end\n            until false\n"
+        "            if #log == n then return t.sum end\n            s = 396\n        elseif s == 28 then\n            s = 111\n"
+        "        elseif s == 396 then\n            if #log >= #log then s += -93 else s = 303 end\n        else\n            s = 204\n        end\n"
+        "    until s == 111\n    return #log + n\nend\nfor k = 0, 3 do fuel = 25 print(run(k)) end";
+    for (const int opt : {0, 1, 2})
+        for (const int debug : {0, 1, 2}) {
+            CheckTraceWith(source, opt, debug);
+            CheckTraceWith(source, opt, debug, DecompilerFlags::OptimizeIR);
+        }
+}
+
 TEST_CASE("A field read from a global ahead of a choice is read whichever way it goes", "[Decompiler][Semantics]") {
     const std::string source = GENERATE(
         "local function pick(on)\n    local part = missing.part\n    part = on and part\n    return part\nend\nprint((pcall(pick, false)), (pcall(pick, 1)))",

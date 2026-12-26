@@ -94,11 +94,14 @@ threading, routes, block copies, every undo) and handle the table in each. A new
   that of an outer variable the function writes further down.
 - `local x = a or b` behind a loop: its first value was written without `local`, as the register had held another local.
   The loop's own `x` then lost its `local` to one declaration ahead of both.
+- What one arm works out for the code behind the branch was left to the pass that puts a `local` over names without one.
+  An older local of the same register had the name, so the read behind the branch got that one's value.
 - Tests: "two inlined helpers whose parameters share a name, one chosen by a test", "a local hides the library its list
   is made with", "a local function given a new body beside a captured one of its name", "a shared variable keeps its
   register's later values out of its name", "a function's own name is numbered past every value's", "a value a closure
-  took goes by the local that opens on it", "a local opened on the way out does not hide the variable the loop tests", "a value read back past a later local of the
-  same register is the earlier one".
+  took goes by the local that opens on it", "a local opened on the way out does not hide the variable the loop tests",
+  "a value read back past a later local of the same register is the earlier one", "what one arm works out for the code
+  behind the branch is not an older local of its register".
 
 **Rule.** Compare bindings (`ScopeMap`), never strings. A renamer renames every value of a cell or none. A declaration
 put ahead of a loop first asks whether the variable already holds a value there; if it does, the new one hides it.
@@ -119,8 +122,10 @@ without naming them.
 - `a = a` was taken for a new value nobody reads, and the call that had made `a` went with it.
 - `repeat local x = if c then a else b`, with a closure that changes `x`, got no local of its own where the register had held
   an older one: the values meet in the loop's last block, which was taken for a place outside the body. All turns then
-  shared one variable. The prover had it as "a variable closures share holds different values", open, not broken: its runs
-  did not call a kept function a second time.
+  shared one variable. `local x = 1`, written again in an arm for a closure, had the same in every loop: the older local
+  dominates the body, so it was taken for the one written. A cell each pass closes was declared in that pass. The prover had
+  it as "a variable closures share holds different values", open, not broken: its runs did not call a kept function a second
+  time.
 - Asking for a register's name marked the register as declared. A caller that asked too early printed no `local`, and the
   value went to a global.
 - A call whose result nobody reads was printed without one, though a named local opens with it.
@@ -286,9 +291,15 @@ cannot reach. The instructions still say otherwise.
   part of the cycle. It was written in the loop and once more behind the test.
 - Whether a merge takes a value from ahead of the test was asked of what it joins directly. A loop in one arm has a merge
   of its own that hands the older value on; the variable got a second declaration, and the other arm called `nil`.
-- Tests: "a choice that may be nil is still tested inside a threaded state machine", "code a loop's end runs through is kept
-  once a state machine is threaded", "what a loop in one arm returns from is no join of both arms", "a merge an older value
-  comes to through a loop keeps that value's variable".
+- The arms that leave a loop are written inside it and are no blocks of its cycle. Variables read past a loop were declared
+  ahead of it for the cycle's blocks alone, so an arm that said where to go on said it to a `local` of its own, and a state
+  machine ran for ever. Two ways to declare such variables stood side by side; the one for routed code did not know arms.
+- That second way also opened a new `local` where the variable was there already: one the loop reads first, one an outer
+  loop carries, a parameter.
+- Tests: "a state machine entered again from the arms of a loop in it goes on where each arm says", "with routes forced, a
+  variable from ahead of a loop stays that variable in it", "a choice that may be nil is still tested inside a threaded state
+  machine", "code a loop's end runs through is kept once a state machine is threaded", "what a loop in one arm returns from
+  is no join of both arms", "a merge an older value comes to through a loop keeps that value's variable".
 
 **Rule.** Whatever deletes or decides code asks the instructions (`ReachedCode`, `EdgeTaken`), not the links. A set found by
 walking back from a loop's end is a loop only when it does not hold the function's entry. Code a loop's header dominates

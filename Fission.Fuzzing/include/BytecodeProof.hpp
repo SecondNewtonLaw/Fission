@@ -1633,7 +1633,8 @@ namespace fuzz {
                         side.carried = read(c);
                     const int left = read(c - 1 - side.part), right = side.carried;
                     const bool last = c - 1 - side.part == b;
-                    if (const auto first = TextOf(state, left), second = TextOf(state, right); first && second) {
+                    // a loop that joins a text with itself doubles it on every turn
+                    if (const auto first = TextOf(state, left), second = TextOf(state, right); first && second && first->size() + second->size() <= 4096) {
                         const int whole = Known(state, Text(*first + *second));
                         if (last) {
                             write(a, whole);

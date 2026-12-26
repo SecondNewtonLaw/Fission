@@ -775,3 +775,25 @@ return function(p, q)
     local u = { [1] = p, [2] = f(q), [3] = t }
     return t, u, { [p] = f(1), [q] = function() return t end, c = u }
 end
+--@ a local of each turn in a register an exchange used, written again for a closure
+return function(p, q)
+    q, p = p, q
+    repeat
+        local x1 = 1
+        if more() then
+        else
+            x1 = q
+            keep(function() x1 = step(x1) return x1 end)
+        end
+    until x1
+    return p, q
+end
+--@ a loop that joins a text with itself
+return function(p, q)
+    local x1 = "a"
+    while x1 do
+        x1 = x1 .. x1
+        if p then x1 = "b" .. x1 end
+    end
+    return x1
+end

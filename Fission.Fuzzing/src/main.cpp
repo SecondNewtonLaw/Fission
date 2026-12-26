@@ -315,6 +315,7 @@ namespace {
             "  --recover-inline            recover inlined calls\n"
             "  --server-flags              auto-name, vanilla environment, no Fission comments\n"
             "  --optimize-ir               fold and prune as for obfuscated code\n"
+            "  --force-routes <n>          give n shared blocks of each function one way in before lifting\n"
             "  --prove                     prove small programs, then random ones, unchanged by decompiling until stopped; breaks go to\n"
             "                              <out>/proof by ID; takes --threads, runs at idle priority. Ctrl+C or a file <out>/proof/stop\n"
             "                              pauses it; started again it goes on from there and proves all it knew anew if Fission changed\n"
@@ -477,6 +478,8 @@ int main(int argc, char **argv) {
         else if (a == "--server-flags")
             fuzz::decompileFlags =
                 fuzz::decompileFlags | DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
+        else if (a == "--force-routes" && i + 1 < argc)
+            Fission::g_routesForced = std::atoi(argv[++i]);
         else if (a == "--optimize-ir")
             fuzz::decompileFlags = fuzz::decompileFlags | DecompilerFlags::OptimizeIR;
         else if (a == "--prove")
