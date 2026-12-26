@@ -3011,7 +3011,7 @@ TEST_CASE("A chain of comparisons used as a value is one expression", "[Decompil
 
 TEST_CASE("Fields beside a list belong to its constructor as far as the table was sized for them", "[Decompiler][Behaviour][Tables]") {
     fuzz::EnableLuauFlags();
-    const auto [body, stores] = GENERATE(table<std::string, int>({
+    const auto [body, stores] = GENERATE(table<std::string, size_t>({
         {"return { 1, k = f(3) and f(4) == 2, l = x == 2 or f(1) }\n", 0},
         {"local t = { \"a\", \"b\", on = x == 3 and f(4) == 1 }\nf(t)\nreturn t\n", 0},
         {"return { { x, f = function() return x end }, { 2, keys = { { 3, n = f(x) or 1 }, { 4, n = 2 } }, o = f(x) } }\n", 0},
@@ -3044,12 +3044,12 @@ TEST_CASE("Without lines, a call given constants or giving one back is rebuilt",
     fuzz::EnableLuauFlags();
     const auto [source, calls, body] = GENERATE(
         // a constant argument that ends up in a builtin's own operand
-        std::tuple{"local t = {}\nlocal function f(k)\ntable.insert(t, k)\nreturn #t\nend\nprint(f(\"b\"))\nreturn f\n", 1, "table.insert("},
-        std::tuple{"local t = {}\nlocal function f(k)\nprint(math.max(#t, k))\nprint(#t)\nend\nf(3)\nf(4)\nreturn f\n", 2, "math.max("},
+        std::tuple{"local t = {}\nlocal function f(k)\ntable.insert(t, k)\nreturn #t\nend\nprint(f(\"b\"))\nreturn f\n", 1uz, "table.insert("},
+        std::tuple{"local t = {}\nlocal function f(k)\nprint(math.max(#t, k))\nprint(#t)\nend\nf(3)\nf(4)\nreturn f\n", 2uz, "math.max("},
         std::tuple{"local t = {}\nlocal function f(k)\ntable.insert(t, k)\nnote(t)\nreturn false\nend\n"
-                   "return function(a)\nlocal b = if a then g(a) else f(\"b\")\nlocal c = if t.a then g(b) else f(\"c\")\nreturn b, c\nend, f\n", 2, "table.insert("},
+                   "return function(a)\nlocal b = if a then g(a) else f(\"b\")\nlocal c = if t.a then g(b) else f(\"c\")\nreturn b, c\nend, f\n", 2uz, "table.insert("},
         // a helper that is set again is no constant: what stands in its place is the caller's own
-        std::tuple{"local t = {}\nlocal f = function(k)\nnote(t, k)\nprint(k, #t)\nend\nif mode then\nf = other\nend\nnote(t, 1)\nprint(1, #t)\nreturn f\n", 0,
+        std::tuple{"local t = {}\nlocal f = function(k)\nnote(t, k)\nprint(k, #t)\nend\nif mode then\nf = other\nend\nnote(t, 1)\nprint(1, #t)\nreturn f\n", 0uz,
                    "note("}
     );
     const auto code = Output(source, 2, 0);

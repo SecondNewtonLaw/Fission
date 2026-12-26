@@ -679,7 +679,8 @@ namespace {
         };
 
         std::string text(int value) { return std::to_string(value); }
-        const std::string &any(const std::vector<std::string> &from) { return from[b.rnd(static_cast<int>(from.size()))]; }
+        // a copy: what is built next to it may change the list
+        std::string any(const std::vector<std::string> &from) { return from[b.rnd(static_cast<int>(from.size()))]; }
         std::string fresh(const std::vector<std::string> &like) {
             static const std::array<const char *, 9> common = {"_", "x", "y", "i", "v", "v1", "arg0", "f", "value"};
             if (messy && b.chance(75))
