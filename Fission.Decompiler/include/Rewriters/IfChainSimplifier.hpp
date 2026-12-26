@@ -755,8 +755,13 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
     }
 
     // `link`: the one `if` keeps its else, which goes on the chain
-    void Simplify(std::vector<std::shared_ptr<Statement>> &stmts, const bool link = false) {
+    void Simplify(std::vector<std::shared_ptr<Statement>> &stmts, bool link = false) {
         ForgetRendered();
+        // a lone `break` the test itself jumps to had no `else` to stand on a chain with, unless its test is one turned round
+        if (const auto *branch = link ? NodeAs<IfStatementNode>(stmts.front()) : nullptr;
+            branch && !branch->bArmJumped && !Negated(branch->condition) && branch->thenBranch && branch->thenBranch->body.size() == 1 && branch->elseBranch &&
+            !branch->elseBranch->body.empty() && NodeAs<BreakStatementNode>(branch->thenBranch->body.front()))
+            link = false;
         // `if c then ...; continue else B end` is `if c then ...; continue end; B`; B's locals would outlive it unless nothing follows
         for (size_t i = 0; i < stmts.size() && !link; ++i) {
             auto *const branch = NodeAs<IfStatementNode>(stmts[i]);
@@ -821,12 +826,7 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
                 }
             }
 
-            bool condNegated = false;
-            if (auto u = NodeCast<UnaryExpressionNode>(ifS->condition); u && u->op == "not ")
-                condNegated = true;
-            if (auto b = NodeCast<BinaryExpressionNode>(ifS->condition); b && b->op == "~=")
-                condNegated = true;
-
+            const bool condNegated = Negated(ifS->condition);
             const bool thenLeadsWithIf = NodeCast<IfStatementNode>(ifS->thenBranch->body.front()) != nullptr;
             const bool elseLeadsWithIf = NodeCast<IfStatementNode>(ifS->elseBranch->body.front()) != nullptr;
             // a relational test cannot invert, so it arrives as `not (a < b)` with the arms swapped
@@ -883,6 +883,12 @@ class IfChainSimplifier : public Fission::ScopedRewriter {
             }
             ++i;
         }
+    }
+
+    static bool Negated(const std::shared_ptr<Expression> &condition) {
+        const auto *unary = NodeAs<UnaryExpressionNode>(condition);
+        const auto *binary = NodeAs<BinaryExpressionNode>(condition);
+        return (unary && unary->op == "not ") || (binary && binary->op == "~=");
     }
 
     // a literal test, possibly negated, is constant folding's to settle

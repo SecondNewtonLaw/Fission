@@ -195,17 +195,64 @@ class LoopReroller {
             });
     }
 
+    // `body` with `if c then return x else R end` at its end opened to `if c then return x end R`, where R tests on the same line again; and
+    // the first test opened
+    static std::pair<std::vector<Stmt>, Stmt> Opened(const std::vector<Stmt> &body) {
+        std::vector<Stmt> open;
+        Stmt first;
+        for (const auto *rest = &body;;) {
+            const auto guard = rest->empty() ? nullptr : NodeCast<IfStatementNode>(rest->back());
+            const bool opens = guard && guard->sourceLine >= 0 && guard->thenBranch && guard->elseBranch && !guard->thenBranch->body.empty() &&
+                               NodeAs<ReturnStatementNode>(guard->thenBranch->body.back()) &&
+                               std::ranges::any_of(guard->elseBranch->body, [&](const Stmt &later) {
+                                   return NodeAs<IfStatementNode>(later) && later->sourceLine == guard->sourceLine;
+                               });
+            open.insert(open.end(), rest->begin(), rest->end() - opens);
+            if (!opens)
+                return {std::move(open), std::move(first)};
+            const auto alone = Fission::MakeShared<IfStatementNode>(*guard);
+            alone->elseBranch = nullptr;
+            open.push_back(alone);
+            first = first ? first : alone;
+            rest = &guard->elseBranch->body;
+        }
+    }
+
     void WalkBlock(std::vector<Stmt> &body) {
         Fission::CheckDecompileDeadline();
-        // a chain is folded whole before its inner suffixes are walked
-        for (auto &statement : body)
-            if (auto loop = RerollGuardChain(statement)) {
+        if (auto [open, first] = Opened(body); first) {
+            Reroll(open);
+            const bool whole = !std::ranges::contains(open, first);
+            for (const auto &statement : whole ? std::vector<Stmt>{} : open)
                 Count(statement, -1);
-                statement = std::move(*loop);
+            for (const auto &statement : whole ? std::vector<Stmt>{} : body)
                 Count(statement, 1);
+            if (whole)
+                body = std::move(open);
+        }
+        // a chain is folded whole before its inner suffixes are walked
+        for (size_t at = 0; at < body.size(); ++at)
+            if (auto loop = RerollGuardChain(body, at)) {
+                const auto first = body.begin() + static_cast<std::ptrdiff_t>(loop->first), last = body.begin() + static_cast<std::ptrdiff_t>(at) + 1;
+                for (auto copy = first; copy != last; ++copy)
+                    Count(*copy, -1);
+                *first = std::move(loop->second);
+                Count(*first, 1);
+                body.erase(first + 1, last);
+                at = loop->first;
             }
-        for (const auto &statement : body) {
+        for (size_t at = 0; at < body.size(); ++at) {
+            const auto statement = body[at];
+            // an `elseif` chain behind an arm that leaves that is no chain any more follows the first test
+            const auto test = NodeCast<IfStatementNode>(statement);
+            const auto links = [&] { return test->elseBranch->body.size() == 1 && NodeAs<IfStatementNode>(test->elseBranch->body.front()); };
+            const bool chain = test && test->thenBranch && test->elseBranch && !test->thenBranch->body.empty() && links() &&
+                               (NodeAs<ReturnStatementNode>(test->thenBranch->body.back()) || NodeAs<BreakStatementNode>(test->thenBranch->body.back()));
             ForEachChildBlock(statement, [&](std::vector<Stmt> &nested) { WalkBlock(nested); });
+            if (chain && !links()) {
+                const auto rest = std::exchange(test->elseBranch, nullptr);
+                body.insert(body.begin() + static_cast<std::ptrdiff_t>(at) + 1, rest->body.begin(), rest->body.end());
+            }
             const Slot closures = [&](Expr &slot, bool) {
                 if (slot->nodeKind == ASTNodeKind::FunctionDeclarationNode)
                     if (const auto &function = std::static_pointer_cast<FunctionDeclarationNode>(slot)->lpFunctionBody) {
@@ -264,13 +311,19 @@ class LoopReroller {
         if (memo)
             if (const auto found = m_hashes.find(statement.get()); found != m_hashes.end())
                 return found->second.second;
-        size_t hash = static_cast<size_t>(statement->nodeKind) * 0x9e3779b97f4a7c15ULL;
+        // `local x = f()` is a call with a result or a declaration, by the register the call ran in
+        const auto *held = NodeAs<ExpressionStatementNode>(statement);
+        const auto *call = held ? NodeAs<CallExpressionNode>(held->expression) : nullptr;
+        const bool named = call && call->bIsLocalDeclaration && call->rets.size() == 1 && !call->bSpreadsVarArgs;
+        size_t hash = static_cast<size_t>(named ? ASTNodeKind::VariableDeclaration : statement->nodeKind) * 0x9e3779b97f4a7c15ULL;
         const auto mix = [&](size_t value) { hash = (hash ^ value) * 0x100000001b3ULL; };
+        if (named)
+            mix(call->bConst);
         if (const auto declaration = NodeCast<VariableDeclarationNode>(statement))
             mix(declaration->extraIdentifiers.size() * 31 + declaration->extraValues.size() * 7 + declaration->bConst);
         if (const auto compound = NodeCast<CompoundBinaryExpressionNode>(statement))
             mix(std::hash<std::string>{}(compound->op));
-        if (statement->nodeKind == ASTNodeKind::VariableDeclaration || statement->nodeKind == ASTNodeKind::ForNumeric ||
+        if (named || statement->nodeKind == ASTNodeKind::VariableDeclaration || statement->nodeKind == ASTNodeKind::ForNumeric ||
             statement->nodeKind == ASTNodeKind::ForGeneral) {
             WalkStatement(statement, [&](Expr &slot, bool declares) { mix(declares ? 0xdec1 : (slot->nodeKind == ASTNodeKind::LiteralValue && IsNumber(slot)) ? 0x4e : static_cast<size_t>(slot->nodeKind)); });
         } else {
@@ -814,7 +867,7 @@ class LoopReroller {
         return std::pair{entries[start + trips - 1].last + 1 - head.first, Stmt(loop)};
     }
 
-    // whether the statements from `from` on declare each name again before they read it
+    // whether the statements from `from` on read none of the names before they declare it again
     static bool Redeclared(const std::vector<Stmt> &body, size_t from, std::unordered_set<std::string> names) {
         bool read = false;
         for (; from < body.size() && !names.empty() && !read; ++from) {
@@ -824,7 +877,7 @@ class LoopReroller {
             });
             Fission::ForEachDeclaredName(body[from], [&](const std::string &name) { names.erase(name); });
         }
-        return !read && names.empty();
+        return !read;
     }
 
     // folds `trips` copies of `width` entries starting at `start`; returns the statements consumed
@@ -855,6 +908,10 @@ class LoopReroller {
                 shared.insert(name);
         }
         if (!Redeclared(body, entries[start + trips * width - 1].last + 1, std::move(shared)))
+            return std::nullopt;
+        // two copies of a body that only declares locals nothing reads are rather two locals
+        if (trips == 2 &&
+            std::ranges::all_of(groups.front().statements, [](const auto &statement) { return statement->nodeKind == ASTNodeKind::VariableDeclaration; }))
             return std::nullopt;
         const auto shape = Shape(groups.front(), facts.front(), declared);
         for (size_t trip = 1; trip < trips; ++trip)
@@ -903,49 +960,69 @@ class LoopReroller {
         return Fission::MakeShared<UnaryExpressionNode>("not ", condition);
     }
 
-    static std::shared_ptr<IfStatementNode> Guard(const Stmt &statement) {
-        const auto guard = NodeCast<IfStatementNode>(statement);
-        return guard && guard->thenBranch && !guard->thenBranch->body.empty() && (!guard->elseBranch || guard->elseBranch->body.empty())
-                   ? guard
-                   : nullptr;
-    }
-
-    // `for i = a, b do if c(i) then break end ... end` unrolled leaves each copy guarding the rest: `if not c(a) then ...; if not c(a + 1) ...`
-    std::optional<Stmt> RerollGuardChain(const Stmt &statement) {
-        std::vector<Stmt> flat;
-        std::unordered_set<const Statement *> exits;
-        size_t trips = 0;
-        for (auto guard = Guard(statement); guard; ++trips) {
-            if (trips > kMaxTrips)
-                return std::nullopt;
-            const auto &arm = guard->thenBranch->body;
-            const auto next = Guard(arm.back());
-            const auto exit = Fission::MakeShared<IfStatementNode>();
-            exit->condition = Inverted(guard->condition);
-            exit->thenBranch = Fission::MakeShared<BlockStatementNode>();
-            exit->thenBranch->body.push_back(Fission::MakeShared<BreakStatementNode>());
-            exits.insert(exit->thenBranch->body.back().get());
-            exit->sourceLine = guard->sourceLine;
-            flat.push_back(exit);
-            flat.insert(flat.end(), arm.begin(), next ? arm.end() - 1 : arm.end());
-            guard = next;
+    // The loop that `body[at]`, with the statements ahead of it from the index returned on, is the unrolled copies of. In each copy a test
+    // leaves the loop and holds all that runs on: `for i = a, b do P(i); if c(i) then A(i); break end; R(i) end` is
+    // `P(a); if c(a) then A(a) else R(a); P(a + 1); if c(a + 1) then ... end end`, with the test turned round where there is no `A`.
+    std::optional<std::pair<size_t, Stmt>> RerollGuardChain(const std::vector<Stmt> &body, size_t at) {
+        std::vector<std::shared_ptr<IfStatementNode>> guards;
+        std::vector<const std::vector<Stmt> *> rests;
+        const auto holds = [](const std::shared_ptr<BlockStatementNode> &arm) { return arm && !arm->body.empty(); };
+        auto guard = NodeCast<IfStatementNode>(body[at]);
+        const bool acts = guard && holds(guard->thenBranch) && holds(guard->elseBranch);
+        static const std::vector<Stmt> none;
+        while (guard && guard->thenBranch && guards.size() <= kMaxTrips) {
+            if (acts ? guard->thenBranch->body.empty() : holds(guard->elseBranch))
+                break;
+            const auto &rest = !acts ? guard->thenBranch->body : guard->elseBranch ? guard->elseBranch->body : none;
+            guards.push_back(guard);
+            rests.push_back(&rest);
+            guard = rest.empty() ? nullptr : NodeCast<IfStatementNode>(rest.back());
         }
-        if (trips < 2 || flat.size() % trips != 0)
+        // without a line only a long run is a loop, and one of `elseif`s none
+        if (guards.size() < 2 || guards.size() > kMaxTrips || (LineOf(guards.front()) < 0 && (acts || guards.size() < 3)))
             return std::nullopt;
-        std::vector<Entry> entries;
-        Entries(flat, 0, entries);
-        if (entries.size() % trips != 0)
-            return std::nullopt;
-        const size_t width = entries.size() / trips;
-        for (size_t at = width; at < entries.size(); ++at)
-            if (!SameCopy(entries[at], entries[at % width]) || entries[at].first != entries[at % width].first + (at / width) * (flat.size() / trips))
-                return std::nullopt;
-        m_exits = std::move(exits);
-        const auto rerolled = TryReroll(flat, entries, 0, width, trips);
-        m_exits.clear();
-        if (!rerolled || rerolled->first != flat.size())
-            return std::nullopt;
-        return rerolled->second;
+        // the last test found can stand in the last copy
+        for (size_t trips = guards.size(); trips >= 2 && trips + 1 >= guards.size(); --trips) {
+            const size_t behind = rests[trips - 1]->size(), between = rests.front()->size() - 1;
+            if (between < behind || between - behind > at)
+                continue;
+            const size_t ahead = between - behind;
+            if (!std::all_of(rests.begin(), rests.begin() + static_cast<std::ptrdiff_t>(trips) - 1, [&](const auto *rest) {
+                    return rest->size() == between + 1;
+                }))
+                continue;
+            std::vector<Stmt> flat(body.begin() + static_cast<std::ptrdiff_t>(at - ahead), body.begin() + static_cast<std::ptrdiff_t>(at));
+            std::unordered_set<const Statement *> exits;
+            for (size_t trip = 0; trip < trips; ++trip) {
+                const auto exit = Fission::MakeShared<IfStatementNode>();
+                exit->condition = acts ? guards[trip]->condition : Inverted(guards[trip]->condition);
+                exit->thenBranch = Fission::MakeShared<BlockStatementNode>();
+                if (acts)
+                    exit->thenBranch->body = guards[trip]->thenBranch->body;
+                exit->thenBranch->body.push_back(Fission::MakeShared<BreakStatementNode>());
+                exits.insert(exit->thenBranch->body.back().get());
+                exit->sourceLine = guards[trip]->sourceLine;
+                flat.push_back(exit);
+                flat.insert(flat.end(), rests[trip]->begin(), rests[trip]->begin() + static_cast<std::ptrdiff_t>(trip + 1 < trips ? between : behind));
+            }
+            std::vector<Entry> entries;
+            Entries(flat, 0, entries);
+            if (flat.size() % trips != 0 || entries.size() % trips != 0)
+                continue;
+            const size_t width = entries.size() / trips;
+            bool alike = true;
+            for (size_t entry = width; entry < entries.size() && alike; ++entry)
+                alike = SameCopy(entries[entry], entries[entry % width]) &&
+                        entries[entry].first == entries[entry % width].first + (entry / width) * (flat.size() / trips);
+            if (!alike)
+                continue;
+            m_exits = std::move(exits);
+            const auto rerolled = TryReroll(flat, entries, 0, width, trips);
+            m_exits.clear();
+            if (rerolled && rerolled->first == flat.size())
+                return std::pair{at - ahead, rerolled->second};
+        }
+        return std::nullopt;
     }
 
     // copies of one unrolled body share its lines; hand-written repeats sit on lines of their own

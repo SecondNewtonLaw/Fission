@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <format>
 #include <map>
 #include <optional>
@@ -46,11 +47,9 @@ namespace fuzz {
 
             static constexpr std::string_view kLetters = "clhtvenmo";
 
-            // e.g. `clh3`
+            // e.g. `clh3`, or `sclh3` in one block
             std::string Name() const {
-                if (blocks || straight)
-                    return (blocks ? "b" : "s") + std::to_string(size);
-                std::string name;
+                std::string name = blocks ? "b" : straight ? "s" : "";
                 size_t at = 0;
                 for (const bool has : {closures, loops, helper, tables, values, deep, nested, lists, objects})
                     if (const char letter = kLetters[at++]; has)
@@ -59,12 +58,11 @@ namespace fuzz {
             }
             static std::optional<Grammar> Named(std::string_view name) {
                 const auto digits = (std::min)(name.find_first_of("0123456789"), name.size());
-                const auto parts = name.substr(0, digits);
-                if ((parts != "b" && parts != "s" && parts.find_first_not_of(kLetters) != std::string_view::npos) || name.size() - digits > 3)
+                const bool blocks = name.starts_with('b'), straight = name.starts_with('s');
+                const auto parts = name.substr(blocks || straight, digits - (blocks || straight));
+                if (parts.find_first_not_of(kLetters) != std::string_view::npos || name.size() - digits > 3)
                     return std::nullopt;
-                Grammar grammar{
-                    0, parts.contains('c'), parts.contains('l'), parts.contains('h'), parts.contains('t'), parts.contains('v'), parts == "b", parts == "s"
-                };
+                Grammar grammar{0, parts.contains('c'), parts.contains('l'), parts.contains('h'), parts.contains('t'), parts.contains('v'), blocks, straight};
                 grammar.deep = parts.contains('e');
                 grammar.nested = parts.contains('n');
                 grammar.lists = parts.contains('m');
@@ -831,7 +829,7 @@ namespace fuzz {
     // Runs the function a chunk returns and writes down what it calls, gives and leaves behind.
     class PatternRunner {
       public:
-        PatternRunner() : m_state(luaL_newstate()) {
+        PatternRunner() : m_state(lua_newstate(Allocate, this)) {
             luaL_openlibs(m_state);
             for (const auto &[name, function] :
                  {std::pair<const char *, lua_CFunction>{"f", F}, {"more", More}, {"two", Two}, {"keep", Keep}, {"step", Step}}) {
@@ -941,7 +939,7 @@ namespace fuzz {
                     }
                 lua_settop(thread, 0);
                 lua_getglobal(thread, "t");
-                lua_getfield(thread, -1, "k");
+                lua_rawgetfield(thread, -1, "k");
                 Write(thread, -1);
                 lua_settop(thread, 0);
                 lua_pop(m_state, 1);
@@ -1083,6 +1081,24 @@ namespace fuzz {
 
       private:
         static constexpr int kSteps = 400;
+        static constexpr size_t kMemory = size_t{24} << 20;
+        // a text joined to itself over and over outgrows any machine: the run ends there, as an endless one does
+        static void *Allocate(void *runner, void *block, size_t before, size_t after) {
+            auto &self = *static_cast<PatternRunner *>(runner);
+            if (after == 0) {
+                self.m_memory -= before;
+                std::free(block);
+                return nullptr;
+            }
+            if (after > before && self.m_memory + after - before > kMemory) {
+                self.m_cut = (std::min)(self.m_cut, self.m_log.size());
+                return nullptr;
+            }
+            void *moved = std::realloc(block, after);
+            if (moved)
+                self.m_memory += after - before;
+            return moved;
+        }
         static constexpr int kFar = 10 * kSteps; // in a made-up world
         static constexpr size_t kLog = 4000;
         static constexpr std::array kEvents{"__index", "__newindex", "__call",   "__add", "__sub", "__mul", "__div", "__mod", "__pow",
@@ -1284,7 +1300,7 @@ namespace fuzz {
             const int ids = lua_gettop(state);
             std::vector<std::pair<std::string, int>> keys;
             lua_pushnil(state);
-            for (; keys.size() < 200 && lua_next(state, at) != 0; luaL_checkstack(state, 8, "keys")) {
+            for (; keys.size() < 4000 && lua_next(state, at) != 0; luaL_checkstack(state, 8, "keys")) {
                 lua_pop(state, 1);
                 std::string spelled = lua_typename(state, lua_type(state, -1));
                 if (const auto kind = lua_type(state, -1); kind == LUA_TNUMBER) {
@@ -1374,7 +1390,7 @@ namespace fuzz {
                 m_log += lua_istable(state, -1) ? "table" : "";
                 if (!lua_istable(state, -1))
                     Write(state, -1);
-                lua_getfield(state, at, "k");
+                lua_rawgetfield(state, at, "k");
                 if (!lua_istable(state, -1))
                     Write(state, -1);
                 lua_pop(state, 2);
@@ -1447,6 +1463,7 @@ namespace fuzz {
             return 0;
         }
 
+        size_t m_memory = 0;
         lua_State *m_state;
         bool m_commutes = false;
         int m_padding = 0; // objects made ahead of a made-up world

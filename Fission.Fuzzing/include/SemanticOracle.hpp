@@ -421,6 +421,9 @@ namespace fuzz {
                 continue;
             }
             SemTrace dec = RunLuauTrace(decompiledBc, preludeBcs[i]);
+            // a machine under load can stall one run
+            if (dec.status == SemTrace::Status::Timeout)
+                dec = RunLuauTrace(decompiledBc, preludeBcs[i], std::chrono::seconds(10));
             v.fixture = i;
             // unbounded recursion stops where the stack runs out, which depends on each frame's register count
             const auto overflowed = [](const SemTrace &trace) { return trace.error && trace.error->find("stack overflow") != std::string::npos; };

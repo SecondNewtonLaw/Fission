@@ -79,37 +79,63 @@ class MultipleAssignmentFolder : public ASTRewriter {
 
   private:
     std::vector<std::shared_ptr<Statement>> *m_root = nullptr;
-    // per function, the variables closures made in it hold
-    std::unordered_map<const FunctionDeclarationNode *, std::unordered_set<std::string>> m_held;
+    // the variables closures hold, and those they share by reference
+    struct Held {
+        std::unordered_set<std::string> names, shared;
+    };
+    std::unordered_map<const FunctionDeclarationNode *, Held> m_held;
 
-    static void Holds(const std::shared_ptr<Expression> &expression, std::unordered_set<std::string> &names) {
+    static void Holds(const FunctionDeclarationNode &function, Held &held) {
+        held.names.insert(function.capturedNames.begin(), function.capturedNames.end());
+        for (const auto &name : function.capturedNames)
+            if (!function.valueCaptures.contains(name))
+                held.shared.insert(name);
+    }
+
+    static void Holds(const std::shared_ptr<Expression> &expression, Held &held) {
         if (const auto *function = NodeAs<FunctionDeclarationNode>(expression)) {
-            names.insert(function->capturedNames.begin(), function->capturedNames.end());
+            Holds(*function, held);
             return;
         }
-        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { Holds(child, names); });
+        ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) { Holds(child, held); });
     }
 
-    static void Holds(const std::vector<std::shared_ptr<Statement>> &body, std::unordered_set<std::string> &names) {
+    static void Holds(const std::vector<std::shared_ptr<Statement>> &body, Held &held) {
         for (const auto &statement : body) {
             if (const auto *function = NodeAs<FunctionDeclarationNode>(statement)) {
-                names.insert(function->capturedNames.begin(), function->capturedNames.end());
+                Holds(*function, held);
                 continue;
             }
-            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { Holds(expression, names); });
+            ForEachStatementExpression(statement, [&](const std::shared_ptr<Expression> &expression) { Holds(expression, held); });
             if (const auto expression = AsExpression(statement))
-                Holds(expression, names);
-            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { Holds(nested, names); });
+                Holds(expression, held);
+            ForEachChildBlock(statement, [&](const std::vector<std::shared_ptr<Statement>> &nested) { Holds(nested, held); });
         }
     }
 
-    // code a value runs can read and write such a variable without naming it
-    bool HeldByClosure(const std::string &name) {
+    // what the closures made in the function around hold
+    const Held &HeldHere() {
         const auto *function = m_functionStack.empty() ? nullptr : m_functionStack.back();
         const auto [held, fresh] = m_held.try_emplace(function);
         if (fresh)
             Holds(function ? function->lpFunctionBody->body : *m_root, held->second);
-        return held->second.contains(name);
+        return held->second;
+    }
+
+    // code a value runs can read and write such a variable without naming it
+    bool HeldByClosure(const std::string &name) { return HeldHere().names.contains(name); }
+
+    // whether code a value runs can change where the store goes, which a list works out ahead of every value
+    bool PlaceMayChange(const std::shared_ptr<Expression> &target) {
+        return std::ranges::any_of(TargetSlots(target), [&](const auto *slot) {
+            const auto *read = NodeAs<IdentifierExpressionNode>(*slot);
+            if (!read || !read->identifier)
+                return (*slot)->nodeKind != ASTNodeKind::LiteralValue;
+            const auto *function = m_functionStack.empty() ? nullptr : m_functionStack.back();
+            const auto &name = read->identifier->name;
+            return read->identifier->bIsGlobal || HeldHere().shared.contains(name) ||
+                   (function && function->capturedNames.contains(name) && !function->valueCaptures.contains(name));
+        });
     }
 
     static bool RunsCode(const std::shared_ptr<Expression> &expression) {
@@ -250,6 +276,9 @@ class MultipleAssignmentFolder : public ASTRewriter {
                     break;
             }
             const auto *name = next->extraLeft.empty() ? LocalName(next->left) : nullptr;
+            if (!name && std::ranges::any_of(joined, [](const auto *before) { return RunsCode(before->right); }) &&
+                (PlaceMayChange(next->left) || std::ranges::any_of(next->extraLeft, [&](const auto &target) { return PlaceMayChange(target); })))
+                break;
             joined.push_back(next);
             // the stores come after every value
             if (!name)
@@ -384,7 +413,9 @@ class MultipleAssignmentFolder : public ASTRewriter {
         if (!m_folded.contains(whole[folded].get()))
             return FoldLists(body, true);
         // the scope keeps what it still declares, the list now inside it
-        const size_t from = (std::min)(at, folded), to = whole.size() - (stmts.size() - at - 1);
+        const size_t from = (std::min)(at, folded), after = stmts.size() - at - 1;
+        // a list that runs on past the scope took what followed it
+        const size_t to = (std::max)(whole.size() > after ? whole.size() - after : 0, folded + 1);
         const auto first = whole.begin() + static_cast<std::ptrdiff_t>(from), last = whole.begin() + static_cast<std::ptrdiff_t>(to);
         if (std::any_of(first, last, Declares)) {
             auto scope = Fission::MakeShared<BlockStatementNode>();
@@ -557,6 +588,10 @@ class MultipleAssignmentFolder : public ASTRewriter {
         bool constant = true;
         const auto take = [&](const std::shared_ptr<Expression> &identifier, const std::shared_ptr<Expression> &value) {
             const auto local = NodeCast<IdentifierExpressionNode>(identifier);
+            // the compiler foresees the fields of a table only where its statement declares nothing else
+            if (const auto table = value && value->nodeKind == ASTNodeKind::LiteralValue ? NodeAs<TableLiteralNode>(value) : nullptr;
+                table && table->expressions.empty() && (table->newTableHashSize > 0 || table->newTableArraySize > 0))
+                return false;
             // a value sees the names outside the statement, never the ones it declares
             if (!local || !local->identifier ||
                 (value && std::ranges::any_of(names, [&](const std::string &name) { return DeclarationHoister::ExpressionMentions(value, name); })))

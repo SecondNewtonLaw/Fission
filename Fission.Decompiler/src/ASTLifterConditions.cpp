@@ -249,8 +249,12 @@ std::optional<ASTLifter::ValueChain> ASTLifter::DetectValueChain(uint32_t header
             if (!value)
                 return std::nullopt;
             const auto &tested = blocks[from].lpTail->operands[0];
-            if (!compares && tested.value.reg == value->value.reg && tested.ssaVersion == value->ssaVersion)
+            if (!compares && tested.value.reg == value->value.reg && tested.ssaVersion == value->ssaVersion) {
+                // `if not (b and a) then a = c end`: a later test of what the variable held before is no term of its new value
+                if (const auto *made = m_currentFunction->GetDefinition(tested); from != headerId && (!made || BlockOf(made) != static_cast<int32_t>(from)))
+                    return std::nullopt;
                 return truthy ? kTruthy : kFalsy;
+            }
             write = writeIn(*value, from);
             const auto constant = write ? constantOf(*write) : std::nullopt;
             if (!constant || !leaves(*constant))
@@ -739,7 +743,7 @@ bool ASTLifter::HoistOutlivingLocals(uint32_t header, uint32_t join, const IfSta
 
 void ASTLifter::HoistPhiLocals(
     int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,
-    std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches
+    std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches, int32_t from
 ) {
     if (mergeIdx < 0 || mergeIdx >= static_cast<int32_t>(m_currentFunction->basicBlocks.size()))
         return;
@@ -780,7 +784,6 @@ void ASTLifter::HoistPhiLocals(
         return *declared;
     };
 
-    constexpr int32_t afterTest = std::numeric_limits<int32_t>::max();
     for (const auto &phi : mergeBlock.phiNodes) {
         if (phi.operands.empty() || phi.operands[0].type != LiftedOperandType::Register)
             continue;
@@ -815,7 +818,8 @@ void ASTLifter::HoistPhiLocals(
         // binding (`local x = a or b` keeps the tested `a`), so the arms must keep assigning it.
         const bool mergesPriorValue = std::any_of(phi.operands.begin() + 1, phi.operands.end(), [&](const LiftedOperand &operand) {
             const auto *definition = operand.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(operand) : nullptr;
-            return definition && dominatesHeader(DefinitionBlock(definition));
+            const bool own = definition && definition->operation != LiftedOperation::PHI && definition->instructionIndex >= from;
+            return definition && !own && dominatesHeader(DefinitionBlock(definition));
         });
         if ((hoist || (untracked && mergeIdx != static_cast<int32_t>(stopBlockId))) && definedBeforeBranches.contains(reg)) {
             // The register slot already holds a value from an enclosing scope, but that alone does not
@@ -844,16 +848,16 @@ void ASTLifter::HoistPhiLocals(
             };
             // without debug locals the slot's earlier values say whether a binding still holds it
             if (untracked)
-                hoist = !mergesPriorValue && !NamedInBranch(merged.regIndex, headerBlockId) && !fillsDeclaration() &&
-                        (!OlderLocalEncloses(merged, static_cast<int32_t>(headerBlockId)) ||
-                         MergeStartsLocal(merged, static_cast<int32_t>(headerBlockId), afterTest));
+                hoist =
+                    !mergesPriorValue && !NamedInBranch(merged.regIndex, headerBlockId, from) && !fillsDeclaration() &&
+                    (!OlderLocalEncloses(merged, static_cast<int32_t>(headerBlockId)) || MergeStartsLocal(merged, static_cast<int32_t>(headerBlockId), from));
             else
                 hoist = nameNamesAJoint && !nameOpenBeforeTest && !mergesPriorValue && !declaredInBlock().contains(name);
         }
         // a captured local's arms assign it
         const auto assigns = [&](const auto &self, const std::vector<std::shared_ptr<Statement>> &body) -> bool {
             return std::ranges::any_of(body, [&](const std::shared_ptr<Statement> &stmt) {
-                if (const auto store = NodeCast<AssignmentStatementNode>(stmt); store && named(store->left))
+                if (const auto store = NodeCast<AssignmentStatementNode>(stmt); (store && named(store->left)) || ResultNamed(stmt, name))
                     return true;
                 bool below = false;
                 if (NodeCast<IfStatementNode>(stmt))
@@ -863,7 +867,7 @@ void ASTLifter::HoistPhiLocals(
         };
         if (!hoist && untracked && !definedBeforeBranches.contains(reg) && mergeIdx != static_cast<int32_t>(stopBlockId) &&
             std::ranges::any_of(branches, [&](const auto *body) { return assigns(assigns, *body); }))
-            hoist = JoinedFrom(merged, static_cast<int32_t>(headerBlockId), afterTest).has_value();
+            hoist = JoinedFrom(merged, static_cast<int32_t>(headerBlockId), from).has_value();
         // the arms write a local that is recorded from the merge on
         if (!hoist && !untracked && !mergesPriorValue && mergeIdx != static_cast<int32_t>(stopBlockId) && !declaredInBlock().contains(name) &&
             std::ranges::any_of(branches, [&](const auto *body) { return assigns(assigns, *body); })) {
@@ -871,7 +875,7 @@ void ASTLifter::HoistPhiLocals(
                 return local.reg == reg && !local.varname.empty() && RendersAsDebugLocal(name, m_currentFunction->DebugLocalName(local.varname));
             };
             const auto &locals = m_currentFunction->lpLiftedFunction->lpDeserialized->locvars;
-            hoist = std::ranges::any_of(locals, ofName) && JoinedFrom(merged, static_cast<int32_t>(headerBlockId), afterTest) &&
+            hoist = std::ranges::any_of(locals, ofName) && JoinedFrom(merged, static_cast<int32_t>(headerBlockId), from) &&
                     std::ranges::none_of(locals, [&](const LuauLocalVar &local) {
                         return ofName(local) && local.startpc <= headerIndex && headerIndex < local.endpc;
                     });
@@ -898,7 +902,7 @@ void ASTLifter::HoistPhiLocals(
                 const auto *user = pendingUsers[index];
                 if (user->operation == LiftedOperation::JUMPIF || user->operation == LiftedOperation::JUMPIFNOT ||
                     user->operation == LiftedOperation::JUMPXEQK || user->operation == LiftedOperation::CAPTURE) {
-                    hoist = JoinedFrom(merged, static_cast<int32_t>(headerBlockId), afterTest).has_value();
+                    hoist = JoinedFrom(merged, static_cast<int32_t>(headerBlockId), from).has_value();
                     break;
                 }
                 if (user->operation == LiftedOperation::MOVE && !user->operands.empty() && user->operands[0].type == LiftedOperandType::Register) {
@@ -1653,6 +1657,24 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             }
             return false;
         };
+        // nor is what a loop in an arm runs into without a way on from there: it is lifted inside that loop
+        const auto endsOtherLoop = [&](uint32_t id) {
+            EnsureDominatorIntervals();
+            const uint32_t first = (std::min)(branchA, branchB);
+            for (auto above = m_dominators->find(static_cast<int32_t>(id)); above != m_dominators->end();) {
+                const int32_t at = above->second.idom;
+                if (at < static_cast<int32_t>(first) || at == above->first)
+                    return false;
+                const uint32_t loop = LoopToOpen(static_cast<uint32_t>(at));
+                if (loop != Fission::LoopTable::kNone) {
+                    const auto &follow = table.loops[loop].follow;
+                    if (!follow || (*follow != id && !m_forwardReach.try_emplace(*follow, *follow).first->second.Contains(id, flowsForward)))
+                        return true;
+                }
+                above = m_dominators->find(at);
+            }
+            return false;
+        };
         // nearest block (BFS from branchB) that post-dominates both branches is the immediate merge.
         boost::unordered_flat_set<uint32_t> visited;
         std::queue<uint32_t> q;
@@ -1670,7 +1692,7 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             // the retry looks for a join before the region's shared exit, not the exit itself
             const bool sharedExit = loopJumpsExit && sharedReturn(cur);
             if (!sharedExit && (branchA == loopExit || reachedFromA(cur)) && !insideOtherLoop(cur) && !witnessFails(cur, branchB) &&
-                postDominates(cur, branchA) && postDominates(cur, branchB)) {
+                postDominates(cur, branchA) && postDominates(cur, branchB) && !endsOtherLoop(cur)) {
                 result = static_cast<int32_t>(cur);
                 break;
             }
@@ -1733,7 +1755,7 @@ int32_t ASTLifter::FindMergeBlock(uint32_t branchA, uint32_t branchB, bool loopJ
             // the fallthrough arm is the `then` body, never the join
             for (uint32_t cur = (std::min)(branchA, branchB); cur < blocks.size(); ++cur)
                 if ((visited.contains(cur) || reachedFromA(cur)) && cur != branchB && !insideOtherLoop(cur) && !witnessFails(cur, branchB) &&
-                    postDominates(cur, staying) && postDominates(cur, leaving)) {
+                    postDominates(cur, staying) && postDominates(cur, leaving) && !endsOtherLoop(cur)) {
                     result = static_cast<int32_t>(cur);
                     break;
                 }
@@ -3056,7 +3078,8 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
     const auto detectTerm = [&](uint32_t entryId) { return detectValueTerm(entryId); };
     enum class Walk { Complete, TooManyExits, Rejected };
     std::set<uint32_t> oneSided;
-    // tests with ids above `lastTerm` are exits rather than terms
+    // Tests with ids above `lastTerm` are exits rather than terms. An exit is looked at ahead of a test, so a long nest is left at its
+    // third exit.
     const auto walk = [&](uint32_t lastTerm) {
         headers.clear();
         leaves.clear();
@@ -3065,6 +3088,13 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
         valueTerms.clear();
         termEntryOf.clear();
         std::vector<uint32_t> pending{headerId};
+        const auto follow = [&](const BasicBlock &test) {
+            pending.push_back(*test.ifStatementTrue);
+            pending.push_back(*test.ifStatementFalse);
+            const auto tests = [&](uint32_t id) { return id < blocks.size() && blocks[id].bType == BlockType::IfHeader; };
+            if (tests(pending.back()) && !tests(*test.ifStatementTrue))
+                std::swap(pending.back(), pending[pending.size() - 2]);
+        };
         while (!pending.empty()) {
             const auto id = pending.back();
             pending.pop_back();
@@ -3088,11 +3118,9 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                     termBlocks.insert(testId);
                     headers.insert(testId);
                     termEntryOf[testId] = id;
-                    for (const auto successor : {*blocks[testId].ifStatementTrue, *blocks[testId].ifStatementFalse}) {
-                        if (successor <= testId)
-                            return Walk::Rejected;
-                        pending.push_back(successor);
-                    }
+                    if (*blocks[testId].ifStatementTrue <= testId || *blocks[testId].ifStatementFalse <= testId)
+                        return Walk::Rejected;
+                    follow(blocks[testId]);
                     valueTerms.emplace(id, *term);
                     continue;
                 }
@@ -3126,11 +3154,9 @@ std::optional<ASTLifter::OrChainInfo> ASTLifter::DetectGuardRegion(uint32_t head
                 continue;
             }
             headers.insert(id);
-            for (const auto successor : {*block.ifStatementTrue, *block.ifStatementFalse}) {
-                if (successor <= id)
-                    return Walk::Rejected;
-                pending.push_back(successor);
-            }
+            if (*block.ifStatementTrue <= id || *block.ifStatementFalse <= id)
+                return Walk::Rejected;
+            follow(block);
         }
         return leaves.size() > 2 ? Walk::TooManyExits : Walk::Complete;
     };

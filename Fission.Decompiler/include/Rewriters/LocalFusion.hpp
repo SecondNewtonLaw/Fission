@@ -36,8 +36,7 @@ class LocalFusion : public ASTRewriter {
 
   protected:
     void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
-        // a repeat body stays as lifted: its `until` shares the scope
-        if (m_tailScopeExpr || stmts.size() < 2)
+        if (stmts.size() < 2)
             return;
         bool found = false;
         for (size_t index = 0; index + 1 < stmts.size() && !found; ++index)
@@ -389,6 +388,9 @@ class LocalFusion : public ASTRewriter {
         }
         case ASTNodeKind::ExpressionStatement:
             found = Fission::FindRead(static_cast<ExpressionStatementNode *>(statement.get())->expression, read, place);
+            break;
+        case ASTNodeKind::CompoundAssignment:
+            found = Fission::FindRead(static_cast<CompoundBinaryExpressionNode *>(statement.get())->right, read, place);
             break;
         case ASTNodeKind::ReturnExpression: {
             auto &values = static_cast<ReturnStatementNode *>(statement.get())->returnValues;

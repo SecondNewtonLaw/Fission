@@ -221,8 +221,8 @@ class TableConstructorRebuilder : public ASTRewriter {
 
     // Luau compiles 1..32 named records as a DUPTABLE template and any other keyed constructor as a NEWTABLE
     // sized by its item count, so a table lifted from a NEWTABLE keeps its stores unless the constructor
-    // would compile back to that same NEWTABLE.
-    static bool ReproducesNewTable(const TableLiteralNode &table, int32_t hashSize, int32_t arraySize) {
+    // would compile back to that same NEWTABLE. `numbered`: the room is for keys that are numbers, as unoptimized code makes it.
+    static bool ReproducesNewTable(const TableLiteralNode &table, int32_t hashSize, int32_t arraySize, bool numbered = false) {
         if (hashSize < 0 || std::ranges::none_of(table.expressions, Fission::IsKeyedEntry) ||
             (arraySize > 0 && !std::ranges::all_of(table.expressions, Fission::IsKeyedEntry)))
             return true;
@@ -236,14 +236,14 @@ class TableConstructorRebuilder : public ASTRewriter {
                 continue;
             }
             const auto number = keyed ? AsLiteral<NumberLiteralNode>(keyed->left) : nullptr;
-            if (arraySize == 0 && (!keyed || number || AsLiteral<IntegerLiteralNode>(keyed->left)))
+            if (arraySize == 0 && (!keyed || (!numbered && (number || AsLiteral<IntegerLiteralNode>(keyed->left)))))
                 return false;
             indices += number && number->value == static_cast<double>(indices + 1);
         }
         if (records == count && count <= 32)
             return false;
         // keys counting up from 1 beside nothing but named fields are array items
-        const bool counted = indices > 0 && records + indices == count;
+        const bool counted = !numbered && indices > 0 && records + indices == count;
         const size_t hashed = counted ? records : count;
         int32_t encoded = hashed > 0;
         while (hashed > 0 && (size_t{1} << (encoded - 1)) < hashed)
@@ -300,7 +300,7 @@ class TableConstructorRebuilder : public ASTRewriter {
         return whole || NamesStored(table, room / 2 + 1) <= room / 2 ? room : 0;
     }
 
-    // how many stores to the table are none of a number, up to `limit`
+    // how many stores to the table are of a name, up to `limit`
     size_t NamesStored(uint32_t table, size_t limit) {
         size_t names = 0;
         for (const uint32_t use : Map().Bindings()[table].occurrences) {
@@ -312,7 +312,7 @@ class TableConstructorRebuilder : public ASTRewriter {
                                     : nullptr;
             const auto *member = store ? NodeAs<MemberExpressionNode>(store->left) : nullptr;
             const auto *element = store ? NodeAs<IndexExpressionNode>(store->left) : nullptr;
-            names += !AsLiteral<NumberLiteralNode>(member ? member->key : element ? element->right : nullptr);
+            names += AsLiteral<StringLiteralNode>(member ? member->key : element ? element->right : nullptr) != nullptr;
             if (names >= limit)
                 break;
         }
@@ -432,6 +432,11 @@ class TableConstructorRebuilder : public ASTRewriter {
         const size_t room = RoomOf(stmts, index, table, literal);
         const bool unlisted = literal.newTableHashSize > 0 && literal.newTableArraySize == 0;
         auto unfilled = literal.unfilled;
+        // nobody names a field twice in one constructor
+        std::set<std::string> given;
+        for (const auto &entry : literal.expressions)
+            if (const auto name = Fission::FieldName(entry); name && !unfilled.contains(*name))
+                given.insert(*name);
         const auto &model = ModelOf(table);
         std::vector<size_t> ahead;
         size_t placed = 0;
@@ -443,7 +448,8 @@ class TableConstructorRebuilder : public ASTRewriter {
             if (kind == ASTNodeKind::Comment)
                 return true;
             if (ahead.size() == kLeadLimit || Uses(stmts[at], table) ||
-                (kind != ASTNodeKind::VariableDeclaration && kind != ASTNodeKind::ExpressionStatement && kind != ASTNodeKind::IfStatement))
+                (kind != ASTNodeKind::VariableDeclaration && kind != ASTNodeKind::ExpressionStatement && kind != ASTNodeKind::IfStatement &&
+                 kind != ASTNodeKind::AssignmentStatement))
                 return false;
             const auto moved = model.OfStatement(stmts[at]);
             if (moved.leaves)
@@ -452,8 +458,11 @@ class TableConstructorRebuilder : public ASTRewriter {
                 for (const auto &entry : literal.expressions)
                     passed.push_back(model.OfExpression(Fission::FieldName(entry) ? static_cast<BinaryExpressionNode *>(entry.get())->right : entry));
             for (; placed < entries.size(); ++placed) {
-                if (const auto key = KeyOf(stmts[entries[placed].at], table))
+                if (const auto key = KeyOf(stmts[entries[placed].at], table)) {
                     passed.push_back(model.OfExpression(key));
+                    // nil is no key
+                    passed.back().raises |= key->nodeKind != ASTNodeKind::LiteralValue;
+                }
                 if (const auto *store = NodeAs<AssignmentStatementNode>(stmts[entries[placed].at]))
                     passed.push_back(model.OfExpression(store->right));
             }
@@ -509,7 +518,8 @@ class TableConstructorRebuilder : public ASTRewriter {
                 enter(at, item);
                 const auto name = AsLiteral<StringLiteralNode>(key);
                 keyed += !item;
-                if (item || (name && unfilled.erase(name->value)) || ((items > 0 || unlisted) && keyed <= room)) {
+                const bool again = !item && name && !given.insert(name->value).second;
+                if (item || (!again && name && unfilled.erase(name->value)) || (!again && (items > 0 || unlisted) && keyed <= room)) {
                     items += item;
                     fields = keyed;
                     end = at + 1;
@@ -705,7 +715,10 @@ class TableConstructorRebuilder : public ASTRewriter {
         // how many entries, the first ones, have no key
         size_t items = 0;
         size_t next = index + 1, written = next;
+        // where each entry's store ends
+        std::vector<size_t> ends;
         const size_t room = RoomOf(stmts, index, table, literal);
+        const bool roomy = room > 0 && literal.newTableArraySize == 0;
         while (next < stmts.size()) {
             // `local v = expr; t.k = v` is the same field as `t.k = expr`
             const bool staged = next + 1 < stmts.size() && NodeAs<VariableDeclarationNode>(stmts[next]);
@@ -713,8 +726,7 @@ class TableConstructorRebuilder : public ASTRewriter {
             const auto key = FieldAt(stmts[at], table);
             if (!key)
                 break;
-            if (!staged && !(room > 0 && literal.newTableArraySize == 0) && at >= written && UnrolledCopy(stmts, at, *stmts[index], table) &&
-                (written = WrittenOut(stmts, at, table)) == at)
+            if (!staged && !roomy && at >= written && UnrolledCopy(stmts, at, *stmts[index], table) && (written = WrittenOut(stmts, at, table)) == at)
                 break;
             const auto *store = static_cast<AssignmentStatementNode *>(stmts[at].get());
             auto value = store->right;
@@ -736,13 +748,25 @@ class TableConstructorRebuilder : public ASTRewriter {
                 break;
             }
             next = at + 1;
+            ends.push_back(next);
         }
-        if (room > 0 && literal.newTableArraySize == 0) {
-            if (next > index + 1 && StoredPast(stmts[next - 1], table))
+        // `local t = {[1] = a}; t[2] = b`: the table was made for the first of the stores only
+        const auto shorten = [&] {
+            entries.pop_back();
+            items = (std::min)(items, entries.size());
+            next = ends[entries.size() - 1];
+        };
+        if (roomy) {
+            while (literal.newTableHashSize > 0 && entries.size() > room)
+                shorten();
+            if (next > index + 1 && entries.size() <= room / 2 && StoredPast(stmts[next - 1], table))
                 return;
             Bracket(entries);
+        } else if (entries.size() <= 256) {
+            while (entries.size() > 1 && !ReproducesNewTable(*built, literal.newTableHashSize, literal.newTableArraySize))
+                shorten();
         }
-        if (entries.empty() || !ReproducesNewTable(*built, literal.newTableHashSize, literal.newTableArraySize))
+        if (entries.empty() || !ReproducesNewTable(*built, literal.newTableHashSize, literal.newTableArraySize, roomy))
             return;
         // the SETLIST stored one value of a call it ended on; a constructor would spread it
         if (items == entries.size())

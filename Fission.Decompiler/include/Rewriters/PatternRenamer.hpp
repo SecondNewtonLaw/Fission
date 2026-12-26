@@ -228,6 +228,9 @@ class PatternRenamer {
                     for (const auto &[library, at, count, leaf] : kArgumentNames)
                         if (function == library && call->arguments.size() == count)
                             tell(call->arguments[at], leaf);
+            } else if (const auto step = NodeCast<CompoundBinaryExpressionNode>(node)) {
+                if (NameUse *found = use(step->left))
+                    found->Add(step->op.starts_with('+') ? PropertyRenamer::Leaf(step->right) : "");
             } else if (const auto member = NodeCast<MemberExpressionNode>(node)) {
                 if (const std::string *key = KeyOf(member->key); key && (*key == "UserInputType" || *key == "UserInputState" || *key == "KeyCode"))
                     tell(member->table, "input");
@@ -252,9 +255,14 @@ class PatternRenamer {
             if (const auto declaration = NodeCast<VariableDeclarationNode>(node); declaration && IsClockReading(declaration->value)) {
                 if (NameUse *found = use(declaration->identifier))
                     found->clock = true;
+            } else if (declaration && IsZero(declaration->value)) {
+                if (NameUse *found = use(declaration->identifier))
+                    found->zeroed = true;
             } else if (const auto assignment = NodeCast<AssignmentStatementNode>(node)) {
-                if (NameUse *found = use(assignment->left))
+                if (NameUse *found = use(assignment->left)) {
                     found->rewritten = true;
+                    found->replaced |= !IsZero(assignment->right);
+                }
             } else if (const auto held = NodeCast<ExpressionStatementNode>(node); held && IsClockReading(held->expression)) {
                 const auto &rets = NodeCast<CallExpressionNode>(held->expression) ? NodeCast<CallExpressionNode>(held->expression)->rets
                                                                                  : NodeCast<NameCallExpressionNode>(held->expression)->rets;
@@ -270,7 +278,7 @@ class PatternRenamer {
         std::unordered_map<const Statements *, Candidates> candidates;
         for (const auto &[scope, uses] : scopes)
             for (const auto &name : uses.order)
-                if (std::string leaf{uses.uses.at(name).Leaf()}; !leaf.empty())
+                if (std::string leaf = uses.uses.at(name).Leaf(); !leaf.empty())
                     candidates[scope].emplace_back(name, std::move(leaf));
         if (!candidates.empty())
             ScopeAwareRenamer::Run(root, [&candidates](const Statements &scope) {
@@ -284,19 +292,31 @@ class PatternRenamer {
 
     struct NameUse {
         std::string_view leaf;
+        // the one field it adds up
+        std::string added;
         bool disagree = false;
         bool clock = false, elapsedFrom = false, rewritten = false;
+        // it starts at zero, is given anything else, or grows by more than that field
+        bool zeroed = false, replaced = false, mixed = false;
 
         void Tell(std::string_view told) {
             disagree |= !leaf.empty() && leaf != told;
             leaf = told;
         }
-        std::string_view Leaf() const {
+        void Add(const std::string &field) {
+            mixed |= field.empty() || (!added.empty() && added != field);
+            added = field;
+        }
+        std::string Leaf() const {
             if (disagree || !leaf.empty())
-                return disagree ? std::string_view{} : leaf;
+                return disagree ? "" : std::string{leaf};
             if (elapsedFrom)
                 return rewritten ? "lastTime" : "startTime";
-            return clock && !rewritten ? "now" : std::string_view{};
+            if (zeroed && !replaced && !mixed && !added.empty()) {
+                const std::string one = ScopeAwareRenamer::Singular(added);
+                return (one.empty() ? added : one) + "Sum";
+            }
+            return clock && !rewritten ? "now" : "";
         }
     };
     struct ScopeUses {
@@ -324,6 +344,11 @@ class PatternRenamer {
         const auto library = member ? NodeCast<IdentifierExpressionNode>(member->table) : nullptr;
         const std::string *key = library && library->identifier && library->identifier->bIsGlobal ? KeyOf(member->key) : nullptr;
         return key ? library->identifier->name + "." + *key : "";
+    }
+
+    static bool IsZero(const std::shared_ptr<Expression> &node) {
+        const auto number = AsLiteral<NumberLiteralNode>(node);
+        return number && number->value == 0;
     }
 
     static bool IsClockReading(const std::shared_ptr<Expression> &node) {
@@ -703,6 +728,27 @@ class PatternRenamer {
         return ScopeAwareRenamer::Singular(name);
     }
 
+    // what a key finds in a table not named in the plural: `playerByName[k]` is a player, `damage[k]` an entry
+    static std::string EntryName(const std::shared_ptr<Expression> &table) {
+        const auto member = NodeCast<MemberExpressionNode>(table);
+        const auto id = NodeCast<IdentifierExpressionNode>(table);
+        const bool local = id && id->identifier && !id->identifier->bIsGlobal && !IsAutoName(id->identifier->name);
+        std::string name = member ? Key(member->key) : local ? id->identifier->name : "";
+        // an instance's children go by their own names
+        if (name == "Parent")
+            return "";
+        if (std::string constant = ScopeAwareRenamer::CamelFromConstant(name); !constant.empty())
+            name = std::move(constant);
+        name = ScopeAwareRenamer::LowerFirst(name);
+        if (name.size() < 3 || !ScopeAwareRenamer::IsBareIdentifier(name) || ScopeAwareRenamer::IsGeneratedArgument(name) || name == "self")
+            return "";
+        if (const size_t by = name.find("By"); by != std::string::npos && by + 2 < name.size() && std::isupper(static_cast<unsigned char>(name[by + 2]))) {
+            const std::string of = name.substr(0, by), one = ScopeAwareRenamer::Singular(of);
+            return one.empty() ? of : one;
+        }
+        return name + "Entry";
+    }
+
     // `setmetatable(t, Class)`: what a class's constructors call its instance
     static bool IsInstanceCall(const CallExpressionNode &call) {
         const auto callee = NodeCast<IdentifierExpressionNode>(call.callee);
@@ -767,8 +813,10 @@ class PatternRenamer {
         if (const auto member = NodeCast<MemberExpressionNode>(value); member && Key(member->key) == "Magnitude" && IsDifference(member->table))
             return "distance";
         // an element read out of a named collection
-        if (const auto index = NodeCast<IndexExpressionNode>(value); index && !AsLiteral<StringLiteralNode>(index->right))
-            return ElementName(index->left);
+        if (const auto index = NodeCast<IndexExpressionNode>(value); index && !AsLiteral<StringLiteralNode>(index->right)) {
+            const std::string element = ElementName(index->left);
+            return element.empty() && !AsLiteral<NumberLiteralNode>(index->right) ? EntryName(index->left) : element;
+        }
         return "";
     }
 

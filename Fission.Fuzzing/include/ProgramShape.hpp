@@ -237,25 +237,20 @@ namespace fuzz {
             std::vector<size_t> seen(m_blocks.size());
             for (size_t block = 0; block < m_blocks.size(); ++block)
                 seen[block] = static_cast<size_t>(m_blocks[block].exit) * 64 + before[block].size();
-            for (int round = 0; round < 1; ++round) {
-                std::vector<size_t> wider;
-                for (size_t block = 0; block < m_blocks.size(); ++block) {
-                    Hash hash{m_setting + 2};
-                    hash.Put(seen[block]);
-                    for (const int next : m_blocks[block].next) {
-                        hash.Put(static_cast<size_t>(next) <= block);
-                        hash.Put(seen[static_cast<size_t>(next)]);
-                    }
-                    hash.Put(1000);
-                    for (const int previous : before[block]) {
-                        hash.Put(static_cast<size_t>(previous) >= block);
-                        hash.Put(seen[static_cast<size_t>(previous)]);
-                    }
-                    wider.push_back(hash.value);
+            for (size_t block = 0; block < m_blocks.size(); ++block) {
+                Hash hash{m_setting + 2};
+                hash.Put(seen[block]);
+                for (const int next : m_blocks[block].next) {
+                    hash.Put(static_cast<size_t>(next) <= block);
+                    hash.Put(seen[static_cast<size_t>(next)]);
                 }
-                seen = std::move(wider);
+                hash.Put(1000);
+                for (const int previous : before[block]) {
+                    hash.Put(static_cast<size_t>(previous) >= block);
+                    hash.Put(seen[static_cast<size_t>(previous)]);
+                }
+                parts.push_back(hash.value);
             }
-            parts.insert(parts.end(), seen.begin(), seen.end());
         }
 
         static size_t Of(const Role &role) {

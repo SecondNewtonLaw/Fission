@@ -527,20 +527,24 @@ class ImpliedTestFolder : Fission::LiteralValues {
         Learn(env, std::move(fact));
     }
 
-    void Assume(Env &env, const Expr &test, bool outcome) const {
+    // `splits`: how many tests around this one were taken both ways
+    void Assume(Env &env, const Expr &test, bool outcome, int splits = 0) const {
         if (const auto operand = Fission::Conditions::NotOperand(test))
-            return Assume(env, operand, !outcome);
+            return Assume(env, operand, !outcome, splits);
         if (const auto *logical = NodeAs<BinaryExpressionNode>(test); logical && (logical->op == "and" || logical->op == "or")) {
             if (outcome == (logical->op == "and")) {
-                Assume(env, logical->left, outcome);
-                Assume(env, logical->right, outcome);
+                Assume(env, logical->left, outcome, splits);
+                Assume(env, logical->right, outcome, splits);
                 return;
             }
+            // each split doubles the walk: a deeper one teaches nothing
+            if (splits >= 8)
+                return;
             // one of two operands came out so: what holds either way
             Env first = env, second = std::move(env);
-            Assume(first, logical->left, outcome);
-            Assume(second, logical->left, !outcome);
-            Assume(second, logical->right, outcome);
+            Assume(first, logical->left, outcome, splits + 1);
+            Assume(second, logical->left, !outcome, splits + 1);
+            Assume(second, logical->right, outcome, splits + 1);
             env = Joined(first, second);
             return;
         }

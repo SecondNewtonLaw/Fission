@@ -198,7 +198,8 @@ class DeadStoreEliminator : Fission::KnownValues {
                 if (!declaration || !declaration->extraIdentifiers.empty() || declaration->bExported || !AsLiteral<NumberLiteralNode>(declaration->value))
                     continue;
                 const uint32_t binding = map.Of(declaration->identifier);
-                if (binding == Map::kNone)
+                // an `until` names it, which a guard's `continue` goes on to
+                if (binding == Map::kNone || !last || map.Occurrences()[map.Bindings()[binding].occurrences.back()].at >= last->end)
                     continue;
                 for (size_t next = index + 1; next < body.size() && IsGuard(body[next]); ++next) {
                     const auto span = map.SpanOf(body[next].get());

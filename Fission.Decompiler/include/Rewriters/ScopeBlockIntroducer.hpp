@@ -106,6 +106,8 @@ class ScopeBlockIntroducer {
         }
         if (auto declaration = NodeCast<VariableDeclarationNode>(stmt)) {
             CollectExprRefs(declaration->value, refs); // the declared identifier is the binding, not a read
+            for (const auto &value : declaration->extraValues)
+                CollectExprRefs(value, refs);
             return;
         }
         if (auto expression = NodeCast<ExpressionStatementNode>(stmt)) {
@@ -204,6 +206,9 @@ class ScopeBlockIntroducer {
         if (const auto declaration = NodeCast<VariableDeclarationNode>(stmt)) {
             if (const auto id = NodeCast<IdentifierExpressionNode>(declaration->identifier); id && id->identifier)
                 out.push_back(id->identifier->name);
+            for (const auto &identifier : declaration->extraIdentifiers)
+                if (const auto id = NodeCast<IdentifierExpressionNode>(identifier); id && id->identifier)
+                    out.push_back(id->identifier->name);
             return;
         }
         if (const auto fn = NodeCast<FunctionDeclarationNode>(stmt); fn && fn->bIsLocalDeclaration && !fn->bAnonymousInline) {
@@ -591,6 +596,7 @@ class ScopeBlockIntroducer {
     static std::string DeclaredLocalName(const std::shared_ptr<Statement> &stmt, bool &multi) {
         multi = false;
         if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
+            multi = !decl->extraIdentifiers.empty();
             if (auto id = NodeCast<IdentifierExpressionNode>(decl->identifier); id && id->identifier)
                 return id->identifier->name;
             return "";
@@ -668,10 +674,13 @@ class ScopeBlockIntroducer {
             return;
         if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
             ScanExpr(decl->value, refs, captures); // RHS only; the bound LHS name is the declaration, not a use
+            for (const auto &value : decl->extraValues)
+                ScanExpr(value, refs, captures);
             return;
         }
         if (auto fn = NodeCast<FunctionDeclarationNode>(stmt)) {
             InsertAll(fn->capturedNames, captures);
+            InsertFunctionPathRef(fn, refs);
             if (fn->lpFunctionBody)
                 ProcessList(fn->lpFunctionBody->body, refs);
             return;

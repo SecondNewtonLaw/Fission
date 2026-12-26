@@ -16,6 +16,7 @@
 #include "Rewriters/BoolStoreFolder.hpp"
 #include "Rewriters/ChildLookupRenamer.hpp"
 #include "Rewriters/ClassMethodRewriter.hpp"
+#include "Rewriters/ClassNameRestorer.hpp"
 #include "Rewriters/CommutedNumberGuard.hpp"
 #include "Rewriters/ConditionFolder.hpp"
 #include "Rewriters/ConstLiteralFolder.hpp"
@@ -105,6 +106,47 @@
 
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(LuauExportValueSyntax)
+
+// Marks the names several classes of the program share, but for a class kept in a global, so that each is a variable of its own.
+static void NameClassesApart(LiftedFunction &root) {
+    struct Use {
+        LiftedFunction *function;
+        LiftedOperand *shape;
+    };
+    std::map<std::string, std::vector<Use>> named;
+    for (std::vector<LiftedFunction *> pending{&root}; !pending.empty();) {
+        auto *function = pending.back();
+        pending.pop_back();
+        for (auto &inner : function->subfunctions)
+            pending.push_back(&inner);
+        const auto &constants = function->lpDeserialized->constants;
+        const auto constantAt = [&](const LiftedOperand &operand) {
+            const auto index = static_cast<size_t>(operand.value.imm.k);
+            return operand.type == LiftedOperandType::ImmediateConstant && index < constants.size() ? &constants[index] : nullptr;
+        };
+        std::unordered_set<std::string> stored;
+        for (const auto &instruction : function->instructions)
+            if (instruction.operation == LiftedOperation::SETGLOBAL && instruction.operands.size() > 1)
+                if (const auto *name = constantAt(instruction.operands[1]); name && name->kType == LUA_TSTRING)
+                    stored.insert(std::get<std::string>(name->constantData));
+        for (auto &instruction : function->instructions) {
+            const size_t at = instruction.operation == LiftedOperation::NEWCLASS ? 3 : instruction.operation == LiftedOperation::LOAD ? 1 : SIZE_MAX;
+            if (at >= instruction.operands.size())
+                continue;
+            if (const auto *shape = constantAt(instruction.operands[at]); shape && shape->IsClassShape())
+                if (const auto &name = std::get<LuauClassShape>(shape->constantData).className; !name.empty() && !stored.contains(name))
+                    named[name].push_back({function, &instruction.operands[at]});
+        }
+    }
+    for (const auto &[name, uses] : named)
+        for (size_t number = 0; uses.size() > 1 && number < uses.size(); ++number) {
+            auto &constants = uses[number].function->lpDeserialized->constants;
+            auto shape = constants[static_cast<size_t>(uses[number].shape->value.imm.k)];
+            std::get<LuauClassShape>(shape.constantData).className = std::format("{}{}{}", name, kClassNameMark, number + 1);
+            constants.push_back(std::move(shape));
+            uses[number].shape->value.imm.k = static_cast<int32_t>(constants.size() - 1);
+        }
+}
 
 // Private members are unnamed slots: name each once and rewrite its accesses to plain field operations.
 static void NamePrivateMembers(DeserializedBytecode &bytecode, Fission::InstructionDecoder *decoder) {
@@ -850,6 +892,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     controlFlowAnalyzer.SetOptimizing(
         attempt.settleTests || settings.deepDeadArms.value_or((flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR)
     );
+    controlFlowAnalyzer.SettleTests(attempt.settleTests);
     controlFlowAnalyzer.KeepDispatchers(attempt.keepDispatchers);
     auto controlFlowAnalyzedFunction = controlFlowAnalyzer.DetermineBasicBlocks(&liftedBytecode);
     const auto basicBlockIdentificationEnd = std::chrono::steady_clock::now();
@@ -927,6 +970,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     const auto irOptimizationEnd = std::chrono::steady_clock::now();
 
     const auto astStart = std::chrono::steady_clock::now();
+    NameClassesApart(liftedBytecode);
     astLifter.SetInlineSources(inlineSources);
     const bool deepArms = settings.deepDeadArms.value_or((flags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR);
     astLifter.SetKeepUnreadLocals(!deepArms);
@@ -985,8 +1029,8 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
     timeRewriter("Short-Circuit Chain Folder", [&] { ShortCircuitChainFolder{inlineSources->constantOperands}.Run(liftedAST.statements); });
     timeRewriter("Guarded Arm Opener", [&] { GuardedArmOpener{}.Run(liftedAST.statements); });
     // Hoisting must run while names still identify registers and before later passes reshape scopes.
-    timeRewriter("Pcall Result Renamer", [&] { PcallResultRenamer{}.Run(liftedAST.statements); });
     timeRewriter("Declaration Hoister 1", [&] { DeclarationHoister{}.Run(liftedAST.statements); });
+    timeRewriter("Pcall Result Renamer", [&] { PcallResultRenamer{}.Run(liftedAST.statements); });
     // an allocator that moves registers around re-tests a condition to split one arm in pieces
     if (shuffledAllocator)
         timeRewriter("Repeated Guard Merger", [&] { RepeatedGuardMerger{}.Run(liftedAST.statements); });
@@ -1238,6 +1282,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
         InlineRegionMarker{inlineSources}.NoteRecovered(liftedAST.statements);
 
     Fission::ScopeMap names{liftedAST.statements};
+    ClassNameRestorer::Run(names, liftedAST.statements);
     const auto recorded = [&](const std::string &name) { return recordedNames.Spells(name); };
     ScopeAwareRenamer::NumberParameters(names, recorded);
     ScopeAwareRenamer::NumberLocals(names, recorded);
@@ -1248,7 +1293,7 @@ Decompiler::CommonDecompilerEntryImpl(const std::string &bytecode, Fission::Inst
 
     sourceGenerator.bOmitInformationalComments = (flags & DecompilerFlags::OmitFissionComments) == DecompilerFlags::OmitFissionComments;
     sourceGenerator.vectorConstructor = vanillaHost ? "vector.create" : "Vector3.new";
-    sourceGenerator.m_bUseMathHugeForInfinity = !LibraryMayChange(names, "math", vanillaHost);
+    sourceGenerator.m_bNamesMathConstants = !LibraryMayChange(names, "math", vanillaHost);
     const auto sgenStart = std::chrono::steady_clock::now();
     auto generator = sourceGenerator.GenerateSource(&root);
     if (sourceGenerator.SawVectorConstant()) {

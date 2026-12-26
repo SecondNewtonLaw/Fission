@@ -853,6 +853,8 @@ class ControlFlowAnalyzer {
     boost::unordered_flat_set<const LiftedFunction *> m_opaqueTests;
     // functions whose blocks were out of compiler order
     boost::unordered_flat_set<const LiftedFunction *> m_relaid;
+    // functions with a numeric loop entered or ended where no `for` is
+    boost::unordered_flat_set<const LiftedFunction *> m_oddCounters;
     // the register each function's inserted loop dispatchers keep their state in
     boost::unordered_flat_map<const LiftedFunction *, int32_t> m_entryStates;
     // registers a folded test read: what only fed such tests is junk, never a local the source wrote
@@ -863,6 +865,8 @@ class ControlFlowAnalyzer {
     bool m_deferInlineSelects = false, m_deferredInlineSelect = false;
     // the caller asked for more than the program's own shape
     bool m_optimizing = false;
+    // every test that goes one way is decided, the program's own included
+    bool m_settling = false;
 
     // Lays shuffled code back out in compiler order; true when the instruction stream was rewritten.
     bool NormalizeLayout(AnalyzedFunction &func, bool force = false);
@@ -901,6 +905,7 @@ class ControlFlowAnalyzer {
         m_threadingUndone.clear();
         m_opaqueTests.clear();
         m_relaid.clear();
+        m_oddCounters.clear();
         m_entryStates.clear();
         m_foldedTests.clear();
         m_threadingAllowed = false;
@@ -913,6 +918,7 @@ class ControlFlowAnalyzer {
     // the program carries a flattened state machine: junk around it is the obfuscator's, not the source's
     [[nodiscard]] bool Flattened() const { return m_flattened; }
     void SetOptimizing(bool optimizing) { m_optimizing = optimizing; }
+    void SettleTests(bool settle) { m_settling = settle; }
     // leaves loops that dispatch on a state as they are
     void KeepDispatchers(bool keep) { m_keepDispatchers = keep; }
     bool Threaded() const { return !m_dispatchStates.empty(); }

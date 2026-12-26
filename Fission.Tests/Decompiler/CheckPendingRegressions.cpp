@@ -9147,3 +9147,737 @@ print("\none\ntwo\nthree\nfour\n", "one\ntwo\nthree\nfour\n", "\n\none\n\n\n")
     CHECK(output.find(R"(print("one\n", "one\ntwo\n", "([^\n]*)\n", "a\nb]]\nc\nd\ne\n", "a\nb\nc\nd\ne]"))") != std::string::npos);
     CHECK(output.find("print([[\n\none\ntwo\nthree\nfour\n]], [[one\ntwo\nthree\nfour\n]], ") != std::string::npos);
 }
+
+TEST_CASE("A local whose nested arms all call is declared", "[Decompiler][Conditions]") {
+    const auto use = GENERATE("if not reset then g(label) end", "g(label)", "for i = 1, 2 do if h == i then g(label) end end");
+    const std::string source = std::string(R"LUA(
+local function f(x) print("f", x) return x end
+local function g(x) print("g", x) end
+local function render(v, h, reset)
+    local label =
+        if not v then
+            if h == 0 then
+                f(1)
+            else
+                f(2)
+        else
+            if h == 0 then
+                f(3)
+            else
+                f(4)
+    )LUA") + use +
+                               "\n    return h\nend\nfor _, v in { true, false } do for h = 0, 1 do render(v, h, v) render(v, h, not v) end end\nprint(label)";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2}) {
+            const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+            INFO(output);
+            if (debug == 2)
+                CHECK((output.find("local label") != std::string::npos || output.find("const label") != std::string::npos));
+            CheckTraceWith(source, optimization, debug);
+        }
+}
+
+TEST_CASE("An argument of a helper with typed parameters is no local", "[Decompiler][Inline]") {
+    const auto [attribute, optimization] = GENERATE(table<std::string, int>({{"", 2}, {"--!native\n", 0}, {"--!native\n", 1}}));
+    const auto body = GENERATE(
+        "return { mins = vec(buf, o), maxs = vec(buf, o + 12) }", "g(vec(buf, o), vec(buf, o + 12))", "local mins = vec(buf, o) local maxs = vec(buf, o + 12) return maxs, mins"
+    );
+    const std::string source = attribute + "local function vec(b: buffer, o: number)\n    return q(b, o, 1)\nend\nreturn function(buf: buffer, r)\n" +
+                               "    return r(function(o)\n        " + body + "\n    end)\nend";
+    for (const int debug : {0, 1, 2}) {
+        const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+        INFO(output);
+        CHECK(output.find(": buffer = ") == std::string::npos);
+        CHECK(output.find(" + 12)") != std::string::npos);
+    }
+}
+
+TEST_CASE("A typed local the caller reads itself stays one", "[Decompiler][Inline]") {
+    const std::string source = R"LUA(--!native
+local function vec(b: buffer, o: number)
+    return q(b, o, 1)
+end
+return function(r, o)
+    local data: buffer = r(o)
+    g(data)
+    local at: number = o + 12
+    return vec(data, at), at
+end
+)LUA";
+    const auto output = DecompileWith(source, 2, 1, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+    INFO(output);
+    CHECK(output.find(": buffer = ") != std::string::npos);
+    CHECK(output.find(": number = ") != std::string::npos);
+}
+
+
+TEST_CASE("A call worked out above a local that dies in it begins no list of locals", "[Decompiler][Locals]") {
+    const auto [source, listed] = GENERATE(table<std::string, bool>(
+        {{"local a = game.a\nlocal b = game.b\nprint(a, a)\nlocal first = require(b.x)\nlocal second = {}\nsecond.k = first\nsecond.j = 1\nprint(second)\nreturn second", false},
+         {"local a = game.a\nlocal b = game.b\nprint(a, a)\nlocal first = require(b.x)\nlocal second = require(game.y)\nreturn function() return first, second end", false},
+         {"local a = game.a\nlocal b = game.b\nprint(a, a)\nlocal first = b:x(1)\nlocal second = first.k\nreturn function() return first, second end", false},
+         {"local first, second = require(game.x), {}\nsecond.k = first\nprint(second)\nreturn second", true},
+         {"local a = game.a\nlocal b = game.b\nprint(a, a)\nlocal first, second = require(b.x), require(game.y)\nreturn function() return first, second end", true},
+         {"local function trim(s) return (s:gsub('^%s+', '')) end\nlocal first, second = trim(game.x or ''), trim(game.y or '')\nreturn function() return first, second end", true}}
+    ));
+    for (const int optimization : {1, 2}) {
+        const auto output = DecompileWith(source, optimization, 0, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+        INFO(output);
+        CHECK(std::regex_search(output, std::regex(R"((local|const) \w+(: \w+)?, \w+(: \w+)? = )")) == listed);
+    }
+}
+
+TEST_CASE("A field given twice is stored after the constructor", "[Decompiler][Tables]") {
+    const auto [source, stored] = GENERATE(table<std::string, std::string>(
+        {{"local t = { a = c }\n    t.a = 7\n    return t", ".a = 7"},
+         {"local t = { n = 0, m = c }\n    t.n = g\n    g(t)\n    return t", ".n = "},
+         {"local t = { b = nil }\n    t.b = 5\n    return t", ".b = 5"},
+         {"local t = { n = 0, c, g }\n    t.n = c\n    return t", ".n = "},
+         {"local t = { a = c, b = g }\n    g(1)\n    return t", ""},
+         {"local t = {}\n    t.a = c\n    t.b = 7\n    return t", ""}}
+    ));
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 2}) {
+            const auto output = DecompileWith("return function(c, g)\n    " + source + "\nend", optimization, debug, DecompilerFlags::OmitFissionComments);
+            INFO(output);
+            if (!stored.empty())
+                CHECK(output.find(stored) != std::string::npos);
+            else
+                CHECK(std::regex_search(output, std::regex(R"(a = \w+[\s\S]*b("\])? = \w+)")));
+        }
+}
+
+TEST_CASE("A power of numbers in registers is written as the source had it", "[Decompiler][Math]") {
+    const std::string power = GENERATE("1.3 ^ 3", "(-0) ^ 0.5", "1.1 ^ 2");
+    const auto output = DecompileWith("return function(x)\n    return " + power + ", x ^ 3\nend", 0, 0, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find(power) != std::string::npos);
+    CHECK(output.find(" ^ 3\n") != std::string::npos);
+}
+
+TEST_CASE("A number compared with itself becomes a boolean", "[Decompiler][Types]") {
+    const std::string test = GENERATE("x == 1", "x > 5", "x ~= 1");
+    for (const int optimization : {0, 1, 2}) {
+        const auto output = DecompileWith("local x = 10\nf(function() return x end)\nx = " + test + "\nprint(x)", optimization, 1, DecompilerFlags::OmitFissionComments | DecompilerFlags::InferTypes);
+        INFO(output);
+        CHECK(output.find(": number") == std::string::npos);
+    }
+}
+
+
+TEST_CASE("A returned local that chooses its value stays one choice", "[Decompiler][Conditions]") {
+    const auto [source, whole] = GENERATE(table<std::string, bool>(
+        {{"local s = n > 0 and \"pos\" or \"neg\"\n    return s", true},
+         {"local s = if n > 0 then \"pos\" else \"neg\"\n    return s", true},
+         {"local s = n > 0 and \"pos\" or n < 0 and \"low\" or \"neg\"\n    return s", true},
+         {"if n > 0 then\n        return \"pos\"\n    end\n    local s = \"neg\"\n    return s", false}}
+    ));
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {1, 2}) {
+            const auto output = DecompileWith("return function(n)\n    " + source + "\nend", optimization, debug, DecompilerFlags::OmitFissionComments);
+            INFO(output);
+            CHECK((output.find("return \"pos\"") == std::string::npos) == whole);
+        }
+}
+
+TEST_CASE("Two tables made alike are no loop", "[Decompiler][Reroll]") {
+    const auto output = DecompileWith("return function()\n    local a, b = { v = 2 }, { v = 1 }\n    return a.v, b.v\nend", 2, 1, DecompilerFlags::OmitFissionComments | DecompilerFlags::RerollLoops);
+    INFO(output);
+    CHECK(output.find("for ") == std::string::npos);
+}
+
+TEST_CASE("A value chosen in a repeat loop goes straight to its variable", "[Decompiler][Conditions]") {
+    const std::string value = GENERATE("a and v or b", "a and b or v", "a and v");
+    const std::string until = GENERATE("v == 3", "g()");
+    for (const int debug : {0, 1, 2}) {
+        const std::string source = "return function(a, b, g)\n    local v = 1\n    repeat\n        v = " + value + "\n        g(v)\n    until " + until + "\n    return v\nend";
+        const auto output = DecompileWith(source, 1, debug, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("const ") == std::string::npos);
+        CHECK(lifting_semantics_test::CountOccurrences(output, "local ") == 1);
+    }
+}
+
+TEST_CASE("A temporary the until test reads stays in the loop", "[Decompiler][Conditions]") {
+    const std::string source = "local n = 0\nlocal function g(x) n += 1 print(x) return n end\nrepeat\n    local y = g(n)\n    local z = y and y + 1 or 0\n    g(z)\nuntil y > 3 and z > 4";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, optimization, debug);
+}
+
+TEST_CASE("A test that breaks out behind another arm is a guard", "[Decompiler][Conditions]") {
+    const auto output = DecompileWith(
+        "return function(h, k, a, m)\n    while true do\n        if h() then\n            a()\n            continue\n        end\n        if k() then\n            break\n        end\n        m()\n    end\nend",
+        GENERATE(0, 1, 2), GENERATE(0, 1, 2), DecompilerFlags::OmitFissionComments
+    );
+    INFO(output);
+    CHECK(output.find("if not ") == std::string::npos);
+    CHECK(std::regex_search(output, std::regex(R"(then\s+break\s+end)")));
+}
+
+TEST_CASE("A call among a constructor's entries needs no parentheses", "[Decompiler][Tables]") {
+    const auto [table_, bare] = GENERATE(table<std::string, bool>(
+        {{"{ f(2), n = 1 }", true}, {"{ n = 1, f(2), m = x }", true}, {"{ f(2), x, n = 1 }", true}, {"{ x, (f(2)) }", false}, {"{ n = 1, (f(2)) }", false}}
+    ));
+    for (const int optimization : {0, 1, 2}) {
+        const auto output = DecompileWith("return function(f, x)\n    return " + table_ + "\nend", optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK((output.find("(2))") == std::string::npos) == bare);
+    }
+}
+
+TEST_CASE("A list of returned values keeps the choice in it", "[Decompiler][Conditions]") {
+    const std::string values = GENERATE("g(x), x or g(2)", "x.a, x and g(1) or g(2)", "g(1), if x then g(2) else 3");
+    for (const int optimization : {1, 2}) {
+        const auto output = DecompileWith("return function(g, x)\n    return " + values + "\nend", optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("const ") == std::string::npos);
+        const auto apart = DecompileWith("return function(g, x)\n    local a = g(x)\n    local b = x or g(2)\n    return a, b\nend", optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(apart);
+        CHECK(lifting_semantics_test::CountOccurrences(apart, "const ") == 2);
+    }
+}
+
+TEST_CASE("One return behind an if and its else is written once", "[Decompiler][Conditions]") {
+    const auto [arms, once] = GENERATE(table<std::string, bool>(
+        {{"if c then y = 1 else y = 2 end return x, y", true},
+         {"if c then y = 1 elseif x then y = 2 else y = x end return y, x", true},
+         {"if c then y = 1 x = 2 else y = 2 end return x, y", false},
+         {"if c then y = 1 return x, y end g(x) y = 2 return x, y", true},
+         {"if c then y = 1 return x, y end y = 2 return y, x", false}}
+    ));
+    for (const int optimization : {1, 2}) {
+        const auto output = DecompileWith("return function(c, g)\n    local x = g()\n    local y\n    " + arms + "\nend", optimization, 0, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(lifting_semantics_test::CountOccurrences(output, "return ") == (once ? 2 : 3));
+    }
+}
+
+TEST_CASE("An inlined call whose value is an argument stays one without line info", "[Decompiler][Inline]") {
+    const std::string source = "local n = 0\nlocal function f() n += 1 return n end\nreturn function(x)\n    " + std::string(GENERATE("P(f(), x)", "return P(x, f())", "local y = f() P(y, x) return y")) + "\nend";
+    const auto output = DecompileWith(source, 2, 0, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+    INFO(output);
+    CHECK(output.find("= P\n") == std::string::npos);
+    CHECK(output.find("_0()\n    P(") == std::string::npos);
+}
+
+
+TEST_CASE("An unrolled loop with a way out is a loop again", "[Decompiler][Reroll]") {
+    const std::string loop = GENERATE(
+        "for i = 1, 2 do\n        last = a[i]\n        if last == nil then\n            break\n        end\n    end",
+        "for i = 1, 3 do\n        if a[i] == x then\n            last = i\n            break\n        end\n    end",
+        "for i = 1, 3 do\n        local v = a[i]\n        if v == x then\n            break\n        end\n        last = v\n    end",
+        "for i = 2, 8, 2 do\n        print(i)\n        if a[i] then\n            print(a[i])\n            break\n        end\n        last = i\n    end"
+    );
+    const std::string function = "local function f(a, x)\n    local last\n    " + loop + "\n    return last\nend\n";
+    for (const int debug : {1, 2}) {
+        const auto output = DecompileWith(function + "return f", 2, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::RerollLoops);
+        INFO(output);
+        CHECK(output.find("for i = ") != std::string::npos);
+        CHECK(lifting_semantics_test::CountOccurrences(output, "if ") == lifting_semantics_test::CountOccurrences(loop, "if "));
+    }
+    const std::string source = function + "print(f({ 1, 2, 3, 4 }, 2))\nprint(f({}, 1))\nprint(f({ 1, 2 }))\nprint(f({ nil, 4, 7 }, 7))";
+    for (const int debug : {0, 1, 2})
+        CheckTraceWith(source, 2, debug);
+}
+
+TEST_CASE("An unrolled loop whose last test joins its way out runs the same", "[Decompiler][Reroll]") {
+    const std::string source = "local function f(a, x)\n    local last\n    for i = 1, 3 do\n        if a[i] then\n            break\n        end\n        if x then\n            last = i\n        end\n    end\n    return last\nend\n"
+                               "print(f({}, true))\nprint(f({}, false))\nprint(f({ nil, nil, 1 }, true))\nprint(f({ 1 }, true))";
+    for (const int debug : {0, 1, 2})
+        CheckTraceWith(source, 2, debug);
+}
+
+TEST_CASE("A generic loop that only leaves for a return keeps its body in place", "[Decompiler][Loop]") {
+    const std::string tail = GENERATE("return n, list", "return", "return n");
+    const auto output = DecompileWith("return function(list, n)\n    n += 1\n    for _, value in pairs(list) do\n        break\n    end\n    " + tail + "\nend", 1, 2, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find("function(list, n") != std::string::npos);
+    CHECK(output.find("for _, value in pairs(list) do") != std::string::npos);
+}
+
+TEST_CASE("A function that is a loop's own test stays in it", "[Decompiler][Loop]") {
+    const std::string leave = GENERATE("", "    if k() then\n        break\n    end\n");
+    const std::string test = GENERATE("function(p)\n    p()\nend", "not function(p)\n    p()\nend");
+    for (const int optimization : {1, 2}) {
+        const auto output = DecompileWith("repeat\n    h(1)\n" + leave + "until " + test + "\nreturn 1", optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find((leave.empty() ? "until " : "until k() or ") + test.substr(0, test.find('('))) != std::string::npos);
+    }
+    const auto named = DecompileWith("repeat\n    local f = function(p)\n        p()\n    end\n    h(f)\nuntil f(1)\nreturn 1", 1, 2, DecompilerFlags::OmitFissionComments);
+    INFO(named);
+    CHECK(named.find("until f(1)") != std::string::npos);
+}
+
+TEST_CASE("A value read ahead of a call that changes its variable stays ahead", "[Decompiler][Pruner]") {
+    const std::string first = GENERATE("(function() return n end)()", "(if true then n else 0)", "(true and n)", "(function() local a = 1 return n end)()");
+    const std::string rest = GENERATE(" - (function() n = n + 9 return n end)()", " < (function() n = n + 9 return n end)()", " .. (function() n = n + 9 return n end)()", " + (n + 1)");
+    const std::string source = "local function run(n)\n    print(" + first + rest + ")\n    return n, function() n += 1 return n end\nend\nprint((run(1)))\nprint((run(4)))";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1})
+            CheckTraceWith(source, optimization, debug, DecompilerFlags::OptimizeIR);
+}
+
+TEST_CASE("A captured choice keeps its value into the loop that shares it", "[Decompiler][Captures]") {
+    const std::string first = GENERATE("n % 2 == 1 and 1 - g or g + g", "if n > 2 then g else -g", "n - g");
+    const std::string leave = GENERATE("a = a + a", "a = 3", "print(a)");
+    const std::string source = "local later = {}\nlocal function run(n, g)\n    local a = " + first +
+                               "\n    while true do\n        if n >= g then\n            print('out')\n            break\n        end\n"
+                               "        later[1] = function(v) a = a + v return a end\n        if n >= 5 then\n            " +
+                               leave + "\n            break\n        end\n        n += 1\n    end\n    return n, a\nend\n"
+                               "print(run(3, 1))\nprint(run(3, 9))\nprint(later[1](2))\nprint(run(4, 5))";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, optimization, debug);
+}
+
+TEST_CASE("Code a loop's end runs through is kept once a state machine is threaded", "[Decompiler][Dispatch]") {
+    const std::string source = R"LUA(
+local fuel = 9
+local function h(a) print("h", a) end
+local function run(n, go)
+    for _, value in { 4, 7, n } do
+        local s = 223
+        repeat
+            if s == 129 then
+                print(value) s = 42
+            elseif s == 223 then
+                n += (h(value) or 3) s = 7
+            else
+                fuel -= 1
+                if fuel > 0 and go then s += 216 else s = 42 end
+            end
+        until s == 42
+    end
+    return n
+end
+print(run(1), run(2, nil), run(3, true))
+)LUA";
+    for (const int optimization : {0, 1, 2})
+        for (const auto flags : {static_cast<DecompilerFlags>(0), DecompilerFlags::OptimizeIR})
+            CheckTraceWith(source, optimization, 1, flags);
+}
+
+TEST_CASE("A value set around a state machine is read behind the loop", "[Decompiler][Dispatch]") {
+    const std::string source = R"LUA(
+local fuel, log = 4, {}
+local function run(n, w)
+    local v1 = n - 5
+    for _, v in { 4, 7, n } do
+        while true do
+            v1 = #log % 997
+            if fuel < 0 then
+                break
+            end
+            local s = 209
+            repeat
+                if s == 12 then
+                    if n > #log then s = 59 end
+                elseif s == 209 then
+                    s = 278
+                elseif s == 170 then
+                    if fuel > 0 and (v > #log or w) then s = 368 else s = 59 end
+                elseif s == 59 then
+                    s = 76
+                elseif s == 368 then
+                    fuel -= 1
+                    if fuel > 0 then s = 209 else s = 278 end
+                else
+                    fuel -= 1
+                    if fuel > 0 and n ~= #log then s += -69 else s += -108 end
+                    if s == 209 and fuel < 3 then s = 12 end
+                end
+            until s == 76
+        end
+    end
+    return n, v1
+end
+print(run(1, false))
+)LUA";
+    for (const int optimization : {0, 1, 2})
+        for (const auto flags : {static_cast<DecompilerFlags>(0), DecompilerFlags::OptimizeIR})
+            CheckTraceWith(source, optimization, 1, flags);
+}
+
+TEST_CASE("Tests written out one by one are no loop", "[Decompiler][Reroll]") {
+    const auto output = DecompileWith(
+        "return function(a, x)\n    local r\n    if x == 1 then\n        r = 1\n    elseif x == 2 then\n        r = 2\n    elseif x == 3 then\n        r = 3\n    end\n    print(a[r])\n    if a[1] then\n        if a[2] then\n            x = 1\n        end\n    end\n    return r, x\nend",
+        2, GENERATE(0, 1, 2), DecompilerFlags::OmitFissionComments | DecompilerFlags::RerollLoops
+    );
+    INFO(output);
+    CHECK(output.find("for ") == std::string::npos);
+}
+
+TEST_CASE("A deep nest of tests on one line stays statements", "[Decompiler][Conditions]") {
+    const int tests = GENERATE(3, 30, 640);
+    std::string nest = "r = 0";
+    for (int test = 0; test < tests; ++test)
+        nest = "if x > " + std::to_string(test) + " then " + nest + " else r = " + std::to_string(test) + " end";
+    const auto output = DecompileWith("local x = ...\nlocal r\n" + nest + "\nreturn r", 1, 1, DecompilerFlags::OmitFissionComments);
+    CHECK(output.find("failed") == std::string::npos);
+    if (tests > 3)
+        CHECK(output.find("= if ") == std::string::npos);
+}
+
+
+TEST_CASE("An unrolled loop that returns stays a loop at the end of another", "[Decompiler][Reroll]") {
+    const std::string leaves = GENERATE("return n", "return i, c", "print(c)\n                return c");
+    const std::string source = "local function f(n)\n    local c = 0\n    for i = 1, n do\n        for j = 1, 3 do\n            c = c + 1\n            if c > n then\n                " +
+                               leaves + "\n            end\n        end\n    end\n    return -c\nend\n";
+    for (const int debug : {1, 2}) {
+        const auto output = DecompileWith(source + "return f", 2, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::RerollLoops);
+        INFO(output);
+        CHECK(lifting_semantics_test::CountOccurrences(output, "for ") == 2);
+        CHECK(lifting_semantics_test::CountOccurrences(output, "if ") == 1);
+        CheckTraceWith(source + "print(f(1))\nprint(f(4))\nprint(f(0))", 2, debug);
+    }
+}
+
+TEST_CASE("Tests that return one after another keep their arms", "[Decompiler][Reroll]") {
+    const auto output = DecompileWith("return function(a, b)\n    for i = 1, a do\n        if a > i then return a end\n        if b > i then\n            return b\n        else\n            b += 1\n            if b > a then return i end\n        end\n    end\nend",
+                                      2, GENERATE(1, 2), DecompilerFlags::OmitFissionComments | DecompilerFlags::RerollLoops);
+    INFO(output);
+    CHECK(lifting_semantics_test::CountOccurrences(output, "for ") == 1);
+    CHECK(lifting_semantics_test::CountOccurrences(output, "if ") == 3);
+}
+
+TEST_CASE("An inlined helper that only sets the caller's local is a call again", "[Decompiler][Inline]") {
+    const auto [helper, call] = GENERATE(table<std::string, std::string>(
+        {{"local function f()\n    x = 1\n    return 1\nend", "P(f())"},
+         {"local function f()\n    x = true\nend", "f()"},
+         {"local function f(a)\n    x = a\nend", "f(5)"},
+         {"local function f(a)\n    x = a\nend", "f(y)"},
+         {"local function f(a)\n    x = a\n    y = 2\nend", "f(P())"},
+         {"local function f(a, b)\n    y = b\n    x = a\n    return b\nend", "P(f(7, x))"}}
+    ));
+    const std::string source = "local x, y = 0, 1\n" + helper + "\nP(x)\n" + call + "\nP(x, y)";
+    for (const int debug : {1, 2}) {
+        const auto output = DecompileWith(source, 2, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+        INFO(output);
+        CHECK(lifting_semantics_test::CountOccurrences(output, "f(") == 2);
+    }
+    for (const int debug : {0, 1, 2})
+        CheckTraceWith("local function P(...) print(...) return ... end\n" + source, 2, debug);
+}
+
+TEST_CASE("A store the caller makes itself is no inlined helper", "[Decompiler][Inline]") {
+    const auto output = DecompileWith("local x = 0\nlocal function f()\n    x = 1\nend\nP(x, f)\nx = 1\nP(x)", 2, GENERATE(0, 1, 2),
+                                      DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+    INFO(output);
+    CHECK(output.find("f()\nP(") == std::string::npos);
+    CHECK(lifting_semantics_test::CountOccurrences(output, " = 1\n") == 2);
+}
+
+TEST_CASE("An inlined call given the result of another stays inside it", "[Decompiler][Inline]") {
+    const std::string use = GENERATE("P(g(f(), a))", "return g(f(), a)", "P(1, g(f(), a), a)", "local z = g(f(), a)\nP(z, z)");
+    const std::string source = "local a = 1\nlocal function f()\n    a = a + 1\n    return a\nend\nlocal function g(p, q)\n    return p + q\nend\n" + use;
+    for (const int debug : {1, 2}) {
+        const auto output = DecompileWith(source, 2, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+        INFO(output);
+        CHECK(output.find("g(f(), ") != std::string::npos);
+    }
+}
+
+TEST_CASE("Two choices of one test in a list of returned values stay in it", "[Decompiler][Conditions]") {
+    const std::string source = "return function(a, c, g)\n    local big = #a > 3\n    return\n        if big then c else g(c.x),\n        g(c.y),\n        if big then \"gold\" else c.id\nend";
+    for (const int optimization : {1, 2}) {
+        const auto output = DecompileWith(source, optimization, GENERATE(1, 2), DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(lifting_semantics_test::CountOccurrences(output, "return ") == 2);
+        CHECK(lifting_semantics_test::CountOccurrences(output, "const ") == 1);
+    }
+}
+
+
+TEST_CASE("A table given functions by name stays in reach of them", "[Decompiler][Scopes]") {
+    const std::string made = GENERATE("(function() return { [2] = a, a } end)()", "{ a, 1 }", "#{ 5 } * (function() q = 3 return 3 end)()");
+    const std::string source = "local G = {}\nlocal function h() return 2 end\nG.f = function(...) return ... end\nlocal c = 4\nc = " + made +
+                               "\nc = 7\nlocal v = h() + h()\nlocal function get() c += 1 return c, b end\nprint(v, get())";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2}) {
+            const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+            INFO(output);
+            CHECK(output.find("do\n") == std::string::npos);
+            CheckTraceWith(source, optimization, debug);
+        }
+}
+
+
+TEST_CASE("A loop over an inlined helper's iterator calls the helper", "[Decompiler][Inline]") {
+    const std::string argument = GENERATE("s", "#s", "s.n + 1", "#s, 2", "3");
+    const std::string source = "local function iter(n, step)\n    local i = 0\n    return function()\n        i = i + (step or 1)\n        if i <= n then return i end\n    end\nend\n"
+                               "local function use(s)\n    for k in iter(" + argument + ") do\n        print(k)\n    end\nend\n";
+    for (const int debug : {1, 2}) {
+        const auto output = DecompileWith(source + "return use", 2, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+        INFO(output);
+        CHECK(std::regex_search(output, std::regex(R"(for \w+ in iter\()")));
+    }
+    if (argument != "s")
+        CheckTraceWith(source + "use(setmetatable({ 1, 2, 3, n = 2 }, {}))", 2, GENERATE(0, 1, 2));
+}
+
+TEST_CASE("A function the until test calls keeps its name", "[Decompiler][Loops]") {
+    const std::string source = "local v = 0\nrepeat\n    local t = v\n    local function f()\n        t = t + 1\n        return t\n    end\n    v = v + 2\nuntil f() > 5\nprint(v)";
+    for (const int optimization : {0, 1, 2}) {
+        const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("until (function") == std::string::npos);
+        CheckTraceWith(source, optimization, 1);
+    }
+    const auto direct = DecompileWith("local v = 0\nrepeat\n    v += 1\nuntil (function() return v end)() > 5\nprint(v)", 1, 1, DecompilerFlags::OmitFissionComments);
+    INFO(direct);
+    CHECK(direct.find("until (function") != std::string::npos);
+}
+
+TEST_CASE("A local only written stays with its stores", "[Decompiler][Locals]") {
+    const std::string source = "local a = f()\nlocal r\nif a > 0 then\n    g(a)\nelse\n    r = 5\nend\nreturn a";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2}) {
+            const auto output = DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments);
+            INFO(output);
+            CHECK(output.find(" = 5\n") != std::string::npos);
+            CHECK(DecompileWith(source, optimization, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::OptimizeIR).find(" = 5\n") == std::string::npos);
+        }
+    const auto alone = DecompileWith("local a = f()\nlocal r\nreturn a", 0, 1, DecompilerFlags::OmitFissionComments);
+    INFO(alone);
+    CHECK(alone.find("local ") == std::string::npos);
+}
+
+// `locals` values live to the end of a function that also hands `arguments` of them, picked and worked out, to one call and one list
+static std::string CrowdedProgram(int locals, int arguments, int seed) {
+    uint32_t state = static_cast<uint32_t>(seed) * 2654435761u + 1;
+    const auto pick = [&](uint32_t below) {
+        state = state * 1664525u + 1013904223u;
+        return (state >> 8) % below;
+    };
+    const auto local = [&] { return "a" + std::to_string(pick(static_cast<uint32_t>(locals))); };
+    const auto argument = [&]() -> std::string {
+        switch (pick(5)) {
+        case 0:
+            return "(if " + local() + " > " + local() + " then " + local() + " else h(" + local() + "))";
+        case 1:
+            return "h(" + local() + ")";
+        case 2:
+            return "(" + local() + " > " + std::to_string(pick(50)) + " and " + local() + " or h(" + local() + "))";
+        case 3:
+            return local() + " + " + std::to_string(pick(9));
+        default:
+            return local();
+        }
+    };
+    const auto listed = [&] {
+        std::string list = argument();
+        for (int at = 1; at < arguments; ++at)
+            list += ", " + argument();
+        return list;
+    };
+    std::string source = "local seen = 0\n"
+                         "local function f(...)\n    local s = 0\n    for k = 1, select(\"#\", ...) do\n        s = (s * 3 + (select(k, ...))) % 1000003\n    end\n    return s\nend\n"
+                         "local function h(x)\n    if x % 3 == 0 then\n        seen += 1\n        return x + 1\n    end\n    return x * 2\nend\n"
+                         "local function g(n, t)\n";
+    for (int at = 0; at < locals; ++at)
+        source += "    local a" + std::to_string(at) + " = t[" + std::to_string(at % 7 + 1) + "] * " + std::to_string(at + 1) + " + n\n";
+    source += "    if n > 0 then\n        seen = f(" + listed() + ")\n    end\n    local list = { " + listed() + " }\n    local s = f(table.unpack(list))\n";
+    for (int at = 0; at < locals; ++at)
+        source += "    s += a" + std::to_string(at) + "\n";
+    return source + "    return s\nend\nprint(g(1, { 1, 2, 3, 4, 5, 6, 7 }))\nprint(g(-2, { 3, 1, 4, 1, 5, 9, 2 }))\nprint(seen)";
+}
+
+TEST_CASE("A long call among many live locals leaves room for its registers", "[Decompiler][Limits]") {
+    const auto [locals, arguments] = GENERATE(std::pair{90, 120}, std::pair{60, 150}, std::pair{40, 180}, std::pair{100, 130});
+    const std::string source = CrowdedProgram(locals, arguments, locals);
+    for (const int optimization : {0, 2})
+        CheckTraceWith(source, optimization, 0);
+}
+
+TEST_CASE("Few values stay locals however long the call", "[Decompiler][Limits]") {
+    const auto output = DecompileWith(CrowdedProgram(12, 60, 3), 2, 1, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+    INFO(output);
+    CHECK(output.find("spilled") == std::string::npos);
+}
+
+TEST_CASE("A helper call whose answer nobody takes is a call again", "[Decompiler][Inline]") {
+    const std::string answer = GENERATE("tool.Parent == holder", "tool.Parent ~= holder", "tool.Parent == holder and tool.Ready", "true");
+    const std::string source = "local function equip(player, tool)\n    local holder = player.Character\n    if not holder or holder.Health <= 0 then\n"
+                               "        return false\n    end\n    tool.Parent = holder\n    return " + answer + "\nend\n"
+                               "local function use(player, tool)\n    if player.Ready then\n        equip(player, tool)\n    end\n    print(player.Name, tool.Parent)\nend\n";
+    for (const int debug : {1, 2}) {
+        const auto output = DecompileWith(source + "return use, equip", 2, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+        INFO(output);
+        CHECK(std::regex_search(output, std::regex(R"(then\s+equip\(\w+, \w+\)\s+end)")));
+    }
+    CheckTraceWith(source + "use({ Ready = true, Name = 'a', Character = { Health = 1 } }, {})\nuse({ Ready = true, Name = 'b' }, {})", 2, GENERATE(0, 1, 2));
+}
+
+TEST_CASE("A helper's own locals do not end the call it was inlined for", "[Decompiler][Inline]") {
+    const std::string source = "local function array(n, f)\n    local r = {}\n    for i = 0, n - 1 do\n        r[i] = f(i)\n    end\n    return r\nend\n"
+                               "local function put(t, make)\n    t.auto = array(3, make)\n    t.fast = array(4, make)\n    return { axis = array(2, function(i)\n        return make(i) + 1\n    end), t = t }\nend\n";
+    for (const int debug : {1, 2}) {
+        const auto output = DecompileWith(source + "return put", 2, debug, DecompilerFlags::OmitFissionComments | DecompilerFlags::RecoverInline);
+        INFO(output);
+        CHECK(lifting_semantics_test::CountOccurrences(output, "array(") == 4);
+        CHECK(output.find("array(0") == std::string::npos);
+    }
+    CheckTraceWith(source + "local made = put({}, function(i) return i * 2 end)\nprint(made.axis[1], made.t.auto[2], made.t.fast[3], made.t.fast[4])", 2, 2);
+}
+
+TEST_CASE("A captured choice is not declared again ahead of an endless loop", "[Decompiler][Scopes]") {
+    const std::string start = GENERATE("(n % 2 == 1 and 1 - #later or #later + 7)", "n + 1", "if n > 2 then n else #later");
+    const std::string source = "local later = {}\nlocal function run(n)\n    local total = " + start + "\n    n = 3\n    while true do\n        if n >= #later then\n"
+                               "            print('out')\n            break\n        end\n        later[#later + 1] = function() return total end\n        if 5 <= n then\n"
+                               "            local v = total\n            total = (total + v) % 997\n            local w = total + v\n            total = (total + w) % 997\n"
+                               "            break\n        end\n    end\n    return n, total\nend\nfor k = 0, 5 do print(run(k)) end";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, optimization, debug);
+}
+
+TEST_CASE("A discarded test does not hide a local of the discard name", "[Decompiler][OptimizeIR]") {
+    const std::string test = GENERATE("5 == _ and 11 < 5", "_ == n and 1 > 2");
+    const std::string source = "local t = { 5, 8, 2, sum = 0 }\nlocal log = {}\nlocal function run(n)\n    if n < 7 then\n        local _ = t.sum\n        if " + test +
+                               " then\n            print('a')\n        else\n            if #log < _ then\n                print('b')\n            end\n            _ = _ + 5\n"
+                               "            _ %= 997\n            print(_)\n        end\n    end\nend\n"
+                               "for k = 0, 3 do\n    log[k] = k\n    t.sum += 1\n    run(k)\nend";
+    for (const int optimization : {0, 1, 2})
+        CheckTraceWith(source, optimization, 2, DecompilerFlags::OptimizeIR);
+}
+
+TEST_CASE("A parameter two functions capture keeps one name", "[Decompiler][Upvalues]") {
+    const std::string source =
+        "local log = {}\nlocal function run(n)\n    if #log == n and n >= n then\n        n = (if n < n then 1 * n else #log) % 997\n"
+        "        if not (3 <= 5 and n == n) then\n            local state = 211\n            while state ~= 317 do\n                if state == 211 then\n"
+        "                    state = 141\n                elseif state == 141 then\n                    if n ~= #log then\n                        state += -123\n"
+        "                    end\n                elseif state == 18 then\n                    local function add(v)\n                        return n + v\n"
+        "                    end\n                    if 10 <= n then\n                        state = 317\n                    end\n                end\n            end\n"
+        "        else\n            n = n + 4\n            n += (function() return n end)()\n            return n, n\n        end\n        return n % 3, n\n    end\nend\n"
+        "for k = 0, 3 do print(run(k)) end";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, optimization, debug);
+}
+
+TEST_CASE("A choice that may be nil is still tested inside a threaded state machine", "[CFG][Dispatch]") {
+    const std::string choice = GENERATE("if k ~= k then 3 else nil", "if k then 3 else nil", "if k then nil else 3", "if k then false else nil", "if k then 3 else 4");
+    const std::string test = GENERATE("v ~= nil", "v", "v == 3");
+    const std::string source = "local function run(n, k)\n    local v = " + choice + "\n    local state = 39\n    while state ~= 156 do\n        if state == 39 then\n"
+                               "            n -= 1\n            state = 6\n        elseif state == 6 then\n            state = 125\n        elseif state == 74 then\n"
+                               "            state = 156\n        else\n            if " + test + " then\n            else\n                n = 9\n            end\n"
+                               "            state = 74\n        end\n    end\n    return n\nend\nprint(run(0), run(0, true), run(4, false))";
+    for (const int optimization : {0, 1, 2})
+        for (const auto flags : {DecompilerFlags{}, DecompilerFlags::OptimizeIR})
+            CheckTraceWith(source, optimization, 0, flags);
+}
+
+TEST_CASE("Writes in arms beside each other leave the declaration outside", "[Decompiler][Scopes]") {
+    const std::string source = "local function run(a, b)\n    local r\n    if a then\n        if b then\n            r = f(a)\n        else\n            r = g(b)\n        end\n"
+                               "        print(r)\n    else\n        r = f(b)\n        if b then\n            r = g(r)\n        end\n    end\n    return r\nend\n"
+                               "function f(x) return tostring(x) .. 'f' end\nfunction g(x) return tostring(x) .. 'g' end\n"
+                               "print(run(true, true), run(true, false), run(false, true), run(false, false))";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, optimization, debug);
+}
+
+TEST_CASE("What a loop in one arm returns from is no join of both arms", "[Decompiler][Conditions]") {
+    const std::string test = GENERATE("c1 or c3", "(c1 and c2) or c3", "c1");
+    const std::string tail = GENERATE("    if c4 then\n        if c5 then\n            print('n')\n        else\n            return 7\n        end\n    end\n", "    if c4 then print('n') end\n",
+                                      "    for k = 1, 2 do print(k) end\n");
+    const std::string source = "local fuel = 1\nlocal function h(a, b)\n    if " + test +
+                               " then\n        print(a)\n    else\n        while true do\n            fuel -= 1\n            if fuel < 0 then\n                local q\n"
+                               "                while true do\n                    fuel -= 1\n                    if fuel < -3 then\n                        print(2)\n"
+                               "                        q = nil or 1\n                        break\n                    end\n                end\n                return q or 3\n"
+                               "            end\n        end\n    end\n" + tail + "    return b\nend\n"
+                               "for mask = 0, 31 do\n    fuel = 1\n    c1, c2, c3 = mask % 2 == 1, mask % 4 > 1, mask % 8 > 3\n    c4, c5 = mask % 16 > 7, mask > 15\n"
+                               "    print(h(mask, 5))\nend";
+    for (const int optimization : {0, 1, 2}) {
+        const auto output = DecompileWith(source, optimization, 1, DecompilerFlags::OmitFissionComments);
+        INFO(output);
+        CHECK(output.find("could not decompile") == std::string::npos);
+        CheckTraceWith(source, optimization, 1);
+    }
+}
+
+TEST_CASE("A local opened on the way out does not hide the variable the loop tests", "[Decompiler][Loops]") {
+    const std::string value = GENERATE("if n <= 2 then (fuel - n) else nil", "n > 1 and fuel or nil", "fuel + n");
+    const std::string source = "local fuel = 5\nlocal function run(n)\n    local s = 123\n    while s ~= 105 do\n        if s == 63 then\n            return n + 6\n"
+                               "        elseif s == 163 then\n            s += -100\n        else\n            fuel -= 1\n            if fuel > 0 then\n"
+                               "            else\n                s += 40\n            end\n        end\n    end\n    local v = " + value +
+                               "\n    while true do\n        if fuel < 0 or n <= n then\n            print('out', v or 1)\n            break\n        end\n"
+                               "        return n, print(v or 1)\n    end\n    return n\nend\nfor k = 0, 3 do print(run(k)) end";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, optimization, debug);
+}
+
+TEST_CASE("What a loop variable's register held ahead of the loop is no captured value", "[Decompiler][Captures]") {
+    const std::string list = GENERATE("f({ 7, 8 }, g(nil, false))", "f({ 7, 8 }, g(nil, 'x'))", "f({ 7, 8 }, g(1, 2, 3))");
+    const std::string inner = GENERATE("repeat\n        b = function() return a, b end\n        n += 1\n    until n % 3 == 0\n",
+                                       "while n % 3 ~= 0 do\n        b = function() return a, b end\n        n += 1\n    end\n",
+                                       "repeat\n        local c = b\n        b = function() return b, c end\n        n += 1\n    until n % 3 == 0\n");
+    const std::string source = "local n = 1\nlocal function f(t, ...) print(...) return ipairs(t) end\nlocal function g(...) print(...) return 5 end\nfor a, b in " + list +
+                               " do\n    " + inner + "    print(a, type(b), type(b) == 'function' and select('#', b()))\n    n += 1\nend";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, optimization, debug);
+}
+
+TEST_CASE("Writes on one line stay apart where the first moves where the second stores", "[Decompiler][Assignments]") {
+    const std::string body = GENERATE("n = push(n) + 2 log[#log + 1] = t.sum % 7", "n = push(n) + 2 log[t.at] = t.sum % 7", "n = swap(n) t[1] = 5",
+                                      "n = swap(n) shared[1] = 5");
+    const std::string source = "local log, t = {}, { sum = 5, at = 1 }\nshared = t\nlocal function push(a)\n    log[#log + 1] = a\n    t.at += 1\n    return 3\nend\n"
+                               "local function swap(a)\n    t = { sum = a, at = 1 }\n    shared = t\n    return a + 1\nend\nlocal function run(n)\n    " + body +
+                               "\n    return n\nend\nfor k = 1, 3 do print(run(k), #log, log[1], log[2], t[1], shared[1], shared == t) end";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {1, 2})
+            CheckTraceWith(source, optimization, debug);
+}
+
+TEST_CASE("A list whose places no call can move stays one statement", "[Decompiler][Assignments]") {
+    const std::string source = "local function run(n, box)\n    n, box.at = f(n), 6\n    return n\nend\nreturn run";
+    const auto output = DecompileWith(source, 1, 2, DecompilerFlags::OmitFissionComments);
+    INFO(output);
+    CHECK(output.find("n, box.at = f(n), 6") != std::string::npos);
+}
+
+TEST_CASE("A shared variable keeps its register's later values out of its name", "[Decompiler][Captures]") {
+    const std::string last = GENERATE("n, (keep(n) or 1)", "(keep(n) or 1), n", "n, n, (keep(n) or 1)", "keep(n)");
+    const std::string source = "local log, later, t = {}, {}, { 5, 8, 2, sum = 0 }\nlocal function look(a, b)\n    local x = #log\n"
+                               "    local value = if b == 6 then t[1] else nil\n    b -= 1\n    return b\nend\nlocal function keep(a)\n    log[#log + 1] = t.sum\n"
+                               "    a += a % 5\n    local function add(i)\n        a = (a + i) % 997\n        return a\n    end\n    later[#later + 1] = add\n"
+                               "    local _ = look(a, 1)\nend\nlocal function run(n)\n    local s = 1\n    while s ~= 9 do\n        if s == 1 then\n"
+                               "            if look(n, 1) <= #log then\n                log[#log + 1] = (keep(6) or 1) % 997\n            end\n            s = 4\n"
+                               "        elseif s == 4 then\n            n += 1\n            if n > 2 then\n                s = 9\n            end\n        end\n"
+                               "    end\n    print(1)\n"
+                               "    return " + last + "\n"
+                               "end\nfor k = 0, 3 do print(run(k)) end\nfor _, g in later do print(g(1), g(2)) end\n";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, optimization, debug);
+}
+
+TEST_CASE("A value a closure took goes by the local that opens on it", "[Decompiler][Names]") {
+    const std::string source = "local t, later = { 5, 8, 2 }, {}\nlocal function wrap(a)\n    local function read(v) return a + v, a end\n"
+                               "    later[#later + 1] = read\n    return a\nend\nlocal function store(a)\n    t[1 + a % 3] = (a + 2) % 997\nend\n"
+                               "local function run(n)\n    local f = wrap(n)\n    f = f + 8\n    f %= 997\n    store(y or 2)\n    if f % 4 == 1 then\n"
+                               "        print(\"odd\", f)\n    end\n    n += 1\n    return n, f\nend\nfor k = 0, 3 do print(run(k)) end\n"
+                               "for _, read in later do print(read(1)) end\n";
+    for (const int optimization : {0, 1, 2})
+        for (const int debug : {0, 1, 2})
+            CheckTraceWith(source, optimization, debug);
+}
+
+TEST_CASE("A function's own name is numbered past every value's", "[Decompiler][Names]") {
+    const int before = GENERATE(0, 1, 2, 3, 4);
+    std::string helpers, calls;
+    for (int k = 0; k < before; ++k)
+        helpers += "local function p" + std::to_string(k) + "(a) return a, a end\n";
+    for (int k = 0; k < 6; ++k)
+        calls += "    print(" + std::to_string(k) + ", (#log * (function() y -= 1 return #log end)()))\n";
+    const std::string name = GENERATE("v3", "v4", "read");
+    const std::string source = "local log, c1, c2, c3, c4, c5, c6 = {}, {}, {}, {}, {}, {}, {}\n" + helpers + "local function run(n)\n    local function " + name +
+                               "(q) return q end\n    local y = #log\n    c1.x, c2.x, c3.x, c4.x, c5.x, c6.x = 1, 2, 3, 4, 5, 6\n" + calls + "    return " + name +
+                               "(10), y\nend\nprint(run(1), c1.x + c2.x + c3.x + c4.x + c5.x + c6.x)";
+    for (const int debug : {1, 2})
+        for (const auto flags : {DecompilerFlags{}, DecompilerFlags::RecoverInline})
+            CheckTraceWith(source, 2, debug, flags);
+}

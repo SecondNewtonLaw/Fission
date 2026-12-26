@@ -4,10 +4,10 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "Rewriters/ScopeAwareRenamer.hpp"
 
+#include <cctype>
 #include <memory>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -30,14 +30,28 @@ class ReverseFieldRenamer {
         std::vector<std::pair<std::string, std::string>> candidates;
         for (const auto &s : scope)
             CollectCandidate(s, candidates, wanted);
-        // stored in fields of different names, a local is none of them
-        std::unordered_map<std::string, const std::string *> leaves;
-        std::unordered_set<std::string> several;
+        // stored in fields of different names, a local is what their last words share: `health` for `MaxHealth` and `Health`
+        std::unordered_map<std::string, std::string> leaves;
         for (const auto &[name, leaf] : candidates)
-            if (const auto [known, fresh] = leaves.try_emplace(name, &leaf); !fresh && *known->second != leaf)
-                several.insert(name);
-        std::erase_if(candidates, [&](const auto &candidate) { return several.contains(candidate.first); });
+            if (const auto [known, fresh] = leaves.try_emplace(name, leaf); !fresh)
+                known->second = SharedTail(known->second, leaf);
+        std::erase_if(candidates, [&](const auto &candidate) { return leaves.at(candidate.first).empty(); });
+        for (auto &[name, leaf] : candidates)
+            leaf = leaves.at(name);
         return candidates;
+    }
+
+    // the longest run of words both names end in, lower-first; "" when they share none
+    static std::string SharedTail(const std::string &a, const std::string &b) {
+        for (size_t at = 0; at + 3 <= a.size(); ++at) {
+            if (at != 0 && !std::isupper(static_cast<unsigned char>(a[at])))
+                continue;
+            std::string word = a.substr(at);
+            word[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(word[0])));
+            if (const std::string tail = ScopeAwareRenamer::LowerFirst(word); b == tail || b.ends_with(word))
+                return tail;
+        }
+        return "";
     }
 
     // The field name written to: `obj.field` / `obj["field"]`.

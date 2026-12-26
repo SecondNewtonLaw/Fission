@@ -184,6 +184,9 @@ namespace fuzz {
                 m_runs = m_runner.Run(m_bytecode);
             const auto compilersOwn = [&] { return !verdict.proven && m_optimization == 2 && AgreeBelow(output); };
             const auto onlyInlined = [&] { return ProofResult{ProofResult::Open, "inlined it differs: " + verdict.reason, {}, {}, verdict}; };
+            if (const auto recompiled = Deserializer{}.Deserialize(compiled); m_original && recompiled)
+                if (auto stray = BytecodeProof::Stray(*m_original, *recompiled))
+                    return {ProofResult::Broken, "names a global the program does not", std::move(*stray), {}, verdict};
             if (auto parting = PatternRunner::Parting(*m_runs, m_runner.Run(compiled)))
                 return compilersOwn() ? onlyInlined()
                                       : ProofResult{

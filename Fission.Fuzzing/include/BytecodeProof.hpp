@@ -27,8 +27,10 @@
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -80,6 +82,18 @@ namespace fuzz {
         }
         static constexpr const char *kRoom = "a table starts with another size";
 
+        // a global `b` writes, or reads outside the library, that `a` does not: a local lost its declaration
+        static std::optional<std::string> Stray(const DeserializedBytecode &a, const DeserializedBytecode &b) {
+            const auto known = Globals(a), named = Globals(b);
+            for (const auto &name : named[1])
+                if (!known[1].contains(name))
+                    return "writes the global " + name;
+            for (const auto &name : named[0])
+                if (!known[0].contains(name) && !Library().contains("s:" + name))
+                    return "reads the global " + name;
+            return std::nullopt;
+        }
+
         // tells what both programs do next, step by step
         static inline bool trace = false;
 
@@ -96,6 +110,21 @@ namespace fuzz {
                 return names;
             }();
             return library;
+        }
+        // the names a chunk reads and the ones it writes
+        static std::array<std::set<std::string>, 2> Globals(const DeserializedBytecode &chunk) {
+            std::array<std::set<std::string>, 2> names;
+            for (const auto &function : chunk.functions)
+                for (size_t at = 0; at < function.instructions.size(); at += static_cast<size_t>((std::max)(function.instructions[at].GetOpCodeSize(), 1))) {
+                    const auto operation = function.instructions[at].GetOpCode();
+                    if ((operation != LOP_SETGLOBAL && operation != LOP_GETGLOBAL && operation != LOP_GETIMPORT) || at + 1 >= function.instructions.size())
+                        continue;
+                    const uint32_t extra = function.instructions[at + 1].instruction, index = operation == LOP_GETIMPORT ? extra >> 20 & 1023 : extra;
+                    if (index < function.constants.size())
+                        if (const auto *name = std::get_if<LuauString>(&function.constants[index].constantData))
+                            names[operation == LOP_SETGLOBAL].insert(std::string(*name));
+                }
+            return names;
         }
         // the names of the standard library neither chunk gives another value: they hold the same wherever they are read
         void FixGlobals(std::initializer_list<const DeserializedBytecode *> chunks) {
@@ -120,8 +149,9 @@ namespace fuzz {
         static constexpr int kSilentSteps = 2000; // between two things a program can notice
         static constexpr int kLoneTests = 8, kLoneFunctions = 32;
         static constexpr int kSteps = 20000;
-        static constexpr double kTurns = 16; // of a loop walked turn by turn
-        static constexpr size_t kCalls = 8;  // walked into, one in another
+        static constexpr size_t kShapes = 12, kMostShapes = 96, kMostTold = size_t{256} << 20; // at one place; of all states met, in bytes
+        static constexpr double kTurns = 16;                                                   // of a loop walked turn by turn
+        static constexpr size_t kCalls = 8;                                                    // walked into, one in another
         static constexpr const char *kTooLarge = "too large";
 
         // apart at one pair of places before what they agree on is taken instead
@@ -505,6 +535,29 @@ namespace fuzz {
             into.runs.push_back(run);
             into.parts.insert(into.parts.end(), values.begin(), values.end());
         }
+        // Puts a value over the one a table holds under a constant that is no text, where the last one put there is known.
+        bool Replaces(const State &state, Symbol &into, int key, int value) const {
+            const int constant = state.symbols[key].constant;
+            const auto index = NumberOf(state, key);
+            size_t at = into.parts.size();
+            for (size_t run = into.runs.size(); run-- > 0;) {
+                const auto &[first, count] = into.runs[run];
+                at -= static_cast<size_t>(std::abs(count));
+                if (first == 0) {
+                    const auto other = NumberOf(state, into.parts[at]);
+                    if (index && other ? *index == *other : state.symbols[into.parts[at]].constant == constant) {
+                        into.parts[at + 1] = value;
+                        return true;
+                    }
+                } else if (count < 0) {
+                    return false;
+                } else if (index && *index >= first && *index < first + count && std::floor(*index) == *index) {
+                    into.parts[at + static_cast<size_t>(*index) - static_cast<size_t>(first)] = value;
+                    return true;
+                }
+            }
+            return false;
+        }
         // the text of a constant string, or what a number becomes that no exponent is written for
         std::optional<std::string> TextOf(const State &state, int symbol) const {
             const auto &key = m_constants[static_cast<size_t>(state.symbols[symbol].constant)].key;
@@ -515,14 +568,26 @@ namespace fuzz {
         }
         // `a` of the first program and `b` of the second, or two of one
         bool Same(const State &state, int a, int b) {
-            // what holds itself is the same if nothing else tells the two apart
-            if (a == b || std::ranges::contains(m_comparing, std::pair{a, b}))
+            if (a == b)
                 return true;
             if (a < 0 || b < 0)
                 return false;
+            // what holds itself is the same if nothing else tells the two apart
+            if (const auto asked = std::ranges::find(m_comparing, std::pair{a, b}); asked != m_comparing.end()) {
+                m_leansOn = std::min(m_leansOn, static_cast<size_t>(asked - m_comparing.begin()));
+                return true;
+            }
+            if (m_comparing.empty())
+                m_compared.clear();
+            else if (const auto known = m_compared.find({a, b}); known != m_compared.end())
+                return known->second;
+            const size_t depth = m_comparing.size(), before = std::exchange(m_leansOn, depth);
             m_comparing.emplace_back(a, b);
             const bool same = Equal(state, a, b);
             m_comparing.pop_back();
+            if (!same || m_leansOn >= depth)
+                m_compared.emplace(std::pair{a, b}, same);
+            m_leansOn = m_leansOn < depth ? std::min(before, m_leansOn) : before;
             return same;
         }
         bool Equal(const State &state, int a, int b) {
@@ -905,6 +970,9 @@ namespace fuzz {
                 from.computed && from.parts.empty() && from.table.starts_with("global ") ? Library().find(from.table.substr(7)) : Library().end();
             if (library == Library().end() || !library->second || !name.starts_with("s:"))
                 return std::nullopt;
+            // optimized code holds these as numbers
+            if (from.table == "global s:math" && (name == "s:huge" || name == "s:pi"))
+                return Known(state, Number(name == "s:pi" ? std::numbers::pi : std::numeric_limits<double>::infinity()));
             return Compute(state, from.table + " " + name, {}, false);
         }
 
@@ -1148,6 +1216,8 @@ namespace fuzz {
                     const auto &facts = m_constants[static_cast<size_t>(state.symbols[key].constant)];
                     if (!into.IsTable() || state.symbols[key].constant == 0 || facts.falsy || (facts.number && std::isnan(*facts.number)))
                         return false;
+                    if (!facts.key.starts_with("s:") && Replaces(state, into, key, value))
+                        return true;
                     if (facts.number && *facts.number >= 1 && *facts.number <= RoomOf(into) && std::floor(*facts.number) == *facts.number) {
                         Lists(into, static_cast<int>(*facts.number), {value}, false);
                         return true;
@@ -1877,7 +1947,9 @@ namespace fuzz {
         std::string Settle(State &state) {
             std::string key;
             const auto name = [&](const Function *function) { key.append(reinterpret_cast<const char *>(&function), sizeof function); };
+            m_place.clear();
             for (Side &side : state.sides) {
+                const size_t from = key.size();
                 name(side.function);
                 for (const int part : {side.pc, side.part, side.tail, side.tailCount})
                     Put(key, part);
@@ -1886,6 +1958,7 @@ namespace fuzz {
                     for (const int part : {caller.next, caller.into, caller.count, static_cast<int>(caller.open)})
                         Put(key, part);
                 }
+                m_place.append(key, from);
                 EachPlace(side, [&](const Place &place) { Put(key, place.shared ? place.at : -1); });
             }
             for (const Cell &cell : state.cells)
@@ -2152,17 +2225,47 @@ namespace fuzz {
             return false;
         }
 
-        bool Functions(const Function &a, const Function &b, const Given &given) {
+        // What is given without which constants it holds; one constant stays one value.
+        static Given Loosened(Given given) {
+            std::map<int, int> named;
+            const auto loosen = [&](const auto &self, typename Given::One &one) -> void {
+                if (const int constant = std::exchange(one.constant, 0); constant && !one.shared)
+                    one.id = 1000 + named.try_emplace(constant, static_cast<int>(named.size())).first->second;
+                for (auto &inner : one.lent)
+                    self(self, inner);
+            };
+            for (auto &side : given.values)
+                for (auto &one : side)
+                    loosen(loosen, one);
+            return given;
+        }
+
+        bool Functions(const Function &a, const Function &b, const Given &asked) {
+            // a function that makes itself again with a number one higher each time (`go(at + 1)`) is proven for any number
+            const auto inside = std::ranges::count_if(m_open, [&](const auto &open) { return std::get<0>(open) == &a && std::get<1>(open) == &b; });
+            const Given given = inside >= 2 ? Loosened(asked) : asked;
             const std::tuple place{&a, &b, given};
             if (const auto met = m_proven.find(place); met != m_proven.end())
                 return met->second;
+            // met again inside its own proof, it does the same if the rest of that proof holds
+            if (std::ranges::contains(m_open, place)) {
+                m_assumed = true;
+                return true;
+            }
+            m_open.push_back(place);
             const auto functions = std::exchange(m_functions, std::array<const Function *, 2>{&a, &b});
             const auto comparing = std::exchange(m_comparing, {});
+            auto compared = std::exchange(m_compared, {});
             const auto upvalueCells = m_upvalueCells;
             const bool proven = Walk(given);
             m_functions = functions;
             m_comparing = comparing;
+            m_compared = std::move(compared);
             m_upvalueCells = upvalueCells;
+            m_open.pop_back();
+            // what was proven inside took this one for proven
+            if (!proven && std::exchange(m_assumed, false))
+                m_proven.clear();
             m_proven.emplace(place, proven);
             return proven;
         }
@@ -2261,6 +2364,21 @@ namespace fuzz {
                         pending.push_back(place.at);
                     else if (Cell &cell = state.cells[place.at]; !cell.given)
                         give(cell);
+            }
+        }
+
+        // What calling the functions both programs have does is known no more, so that a loop making ever more of them ends.
+        void ForgetCalls(State &state) {
+            for (int at = 0; at < std::ssize(state.symbols); ++at) {
+                if (!state.symbols[at].calls || state.symbols[at].alone || state.symbols[at].lent.empty())
+                    continue;
+                if (!std::ranges::all_of(state.symbols[at].lent, [&](const Place &place) {
+                        return !place.shared || Same(state, state.cells[place.at].held[0], state.cells[place.at].held[1]);
+                    }))
+                    continue;
+                HandOut(state, {at});
+                state.symbols[at].calls = nullptr;
+                state.symbols[at].lent.clear();
             }
         }
 
@@ -2754,6 +2872,8 @@ namespace fuzz {
                 std::optional<State> merged;
             };
             std::unordered_map<std::string, Met> met;
+            std::unordered_map<std::string, std::unordered_set<std::string>> shapes;
+            size_t told = 0;
             std::vector<State> pending;
             pending.push_back(std::move(start));
             for (int walked = 0; !pending.empty(); ++walked) {
@@ -2842,7 +2962,18 @@ namespace fuzz {
                 }
                 if (!SettleCells(state))
                     return Fail(state, "a variable closures share is left with different values");
-                const std::string key = Settle(state);
+                std::string key = Settle(state);
+                auto &forms = shapes[m_place];
+                forms.insert(m_shape);
+                if (forms.size() > kShapes) {
+                    ForgetCalls(state);
+                    if (!SettleCells(state))
+                        return Fail(state, "a variable closures share is left with different values");
+                    key = Settle(state);
+                }
+                told += key.size();
+                if (forms.size() > kMostShapes || told > kMostTold)
+                    return Fail(state, kTooLarge);
                 if (!std::exchange(state.settled, false)) {
                     Met &here = met[m_shape];
                     if (!here.keys.insert(key).second)
@@ -3039,11 +3170,13 @@ namespace fuzz {
         }
 
         Verdict m_verdict;
-        std::string m_shape;
+        std::string m_shape, m_place; // of the state settled last
         bool m_countsOut = false, m_entersAll = false, m_anyRoom = false;
         std::set<std::string> m_fixed; // see FixGlobals
         std::vector<int *> m_alsoHeld; // symbols in hand while objects are united
         std::vector<std::pair<int, int>> m_comparing;
+        std::map<std::pair<int, int>, bool> m_compared; // the answers found below the first of m_comparing
+        size_t m_leansOn = 0;                           // the first of m_comparing an answer took for granted
         std::vector<Constant> m_constants;
         std::unordered_map<std::string, int> m_constantIds;
         int m_nil = 0, m_false = 0, m_true = 0;
@@ -3055,6 +3188,9 @@ namespace fuzz {
         std::map<std::pair<const Function *, int>, bool> m_plain;
         std::unordered_map<const Function *, std::set<std::string>> m_names_of;
         std::map<std::tuple<const Function *, const Function *, Given>, bool> m_proven;
+        // the pairs being proven, outermost first, and whether one met itself inside
+        std::vector<std::tuple<const Function *, const Function *, Given>> m_open;
+        bool m_assumed = false;
         size_t m_upvalueCells = 0;
     };
 } // namespace fuzz

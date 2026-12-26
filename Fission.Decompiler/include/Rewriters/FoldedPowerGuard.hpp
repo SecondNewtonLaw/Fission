@@ -72,7 +72,7 @@ class FoldedPowerGuard {
             return;
         ForEachSubExpression(expression, [&](const Expr &child) { Collect(child, powers); });
         const auto *binary = NodeAs<BinaryExpressionNode>(expression);
-        if (!binary || binary->op != "^" || !binary->left || !AsLiteral<NumberLiteralNode>(binary->right))
+        if (!binary || binary->op != "^" || binary->bRaisedByRegister || !binary->left || !AsLiteral<NumberLiteralNode>(binary->right))
             return;
         if (binary->left->nodeKind == ASTNodeKind::IdentifierExpression)
             powers.push_back(binary);

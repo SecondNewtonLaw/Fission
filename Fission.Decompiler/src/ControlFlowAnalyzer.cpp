@@ -186,9 +186,13 @@ void ControlFlowAnalyzer::LinkBasicBlocks(std::vector<BasicBlock> &blocks) {
             return before;
         const auto *body = through(named + 1);
         const auto *after = through(latch + 1);
+        // of several, the one right ahead
         const auto pick = [&](const auto &belongs) {
-            const auto found = std::ranges::find_if(preps, [&](LiftedInstruction *prep) { return own(prep) && belongs(prep); });
-            return found == preps.end() ? nullptr : *found;
+            LiftedInstruction *found = nullptr;
+            for (auto *prep : preps)
+                if ((!found || (found < prep && prep < latch)) && own(prep) && belongs(prep))
+                    found = prep;
+            return found;
         };
         if (auto *prep = pick([&](LiftedInstruction *at) { return through(at + 1) == body; }))
             return prep;
@@ -253,12 +257,11 @@ void ControlFlowAnalyzer::LinkBasicBlocks(std::vector<BasicBlock> &blocks) {
             } else {
                 int32_t offset = GetJumpOffset(currentBlock.lpTail);
                 // a skip threaded past the loop lands one word short, on a sibling loop's FORNLOOP that reuses these registers
-                if (const auto *landing = currentBlock.lpTail + offset; currentBlock.lpTail->operation == LiftedOperation::FORNPREP &&
-                                                                        landing->operation == LiftedOperation::FORNLOOP &&
-                                                                        landing->operands[0].value.reg == currentBlock.lpTail->operands[0].value.reg &&
-                                                                        landing + GetJumpOffset(landing) != currentBlock.lpTail &&
-                                                                        (landing + GetJumpOffset(landing))->operation == LiftedOperation::FORNPREP)
-                    ++offset;
+                if (auto *landing = currentBlock.lpTail + offset; currentBlock.lpTail->operation == LiftedOperation::FORNPREP &&
+                                                                  landing->operation == LiftedOperation::FORNLOOP &&
+                                                                  landing->operands[0].value.reg == currentBlock.lpTail->operands[0].value.reg)
+                    if (const auto *opener = prepOf(landing); opener && opener != currentBlock.lpTail)
+                        ++offset;
 
                 switch (currentBlock.lpTail->operation) {
                 case LiftedOperation::JUMPIFNOT:
@@ -837,7 +840,8 @@ static bool RunsAlike(const LiftedFunction &lifted, int32_t a, int32_t b);
 
 // A compiler's `for` begins at one FORNPREP, ends its passes at one FORNLOOP and leaves its counter alone. Where code does not, both
 // become the step and the tests they stand for, which any loop can hold.
-static bool SpellOutCounters(LiftedFunction &lifted) {
+// `ask` only tells whether there are such loops.
+static bool SpellOutCounters(LiftedFunction &lifted, bool ask = false) {
     auto &code = lifted.instructions;
     const auto size = static_cast<int32_t>(code.size());
     const auto prepares = [&](int32_t at) { return code[at].operation == LiftedOperation::FORNPREP; };
@@ -937,6 +941,8 @@ static bool SpellOutCounters(LiftedFunction &lifted) {
         }
     }
     std::erase_if(counters, [&](const auto &entry) { return !strange.contains(entry.first); });
+    if (ask)
+        return !counters.empty();
     AppendedCopies copies;
     bool changed = false;
     // no pass of such a loop reaches its end; where the skip was sent straight on, it names no end either and gets one that nothing runs
@@ -1033,8 +1039,123 @@ static bool SpellOutCounters(LiftedFunction &lifted) {
     return changed;
 }
 
+// A generic loop's prep jumps to its end, and the code behind the prep is taken for the body. Where the end goes on elsewhere, the prep
+// moves ahead of a jump there.
+static void PutPrepsAheadOfBodies(LiftedFunction &lifted) {
+    auto &code = lifted.instructions;
+    const auto size = static_cast<int32_t>(code.size());
+    const auto settle = [&](int32_t at) {
+        for (int32_t hops = 0; hops <= size && at >= 0 && at < size; ++hops) {
+            if (code[at].operation == LiftedOperation::JUMP && !code[at].operands.empty())
+                at = Fission::JumpTargetOf(code[at], at);
+            else if (code[at].operation == LiftedOperation::NOP)
+                ++at;
+            else
+                break;
+        }
+        return at;
+    };
+    std::bitset<256> captured;
+    for (const auto &instruction : code)
+        if (instruction.operation == LiftedOperation::CAPTURE && instruction.operands.size() > 1 && EffectiveCaptureMode(instruction) == LCT_REF)
+            captured.set(static_cast<uint8_t>(instruction.operands[1].value.reg));
+    // goes from a prep's target to the end of its loop over code the prep may as well come after
+    const auto findEnd = [&](int32_t at, uint8_t base, std::vector<int32_t> &between) {
+        for (int32_t steps = 0; steps <= size; ++steps) {
+            at = settle(at);
+            if (at < 0 || at >= size)
+                return -1;
+            const auto &instruction = code[at];
+            switch (instruction.operation) {
+            case LiftedOperation::FORGLOOP:
+                return instruction.operands[0].value.reg == base ? at : -1;
+            case LiftedOperation::LOAD:
+            case LiftedOperation::MOVE:
+            case LiftedOperation::NOT:
+            case LiftedOperation::AND:
+            case LiftedOperation::OR:
+            case LiftedOperation::ANDK:
+            case LiftedOperation::ORK:
+            case LiftedOperation::NEWTABLE:
+                break;
+            default:
+                return -1;
+            }
+            const auto changed = Fission::RegistersChanged(instruction), touched = changed | Fission::RegistersRead(instruction);
+            if ((changed & captured).any() || touched.test(base) || touched.test(base + 1) || touched.test(base + 2))
+                return -1;
+            between.push_back(at++);
+        }
+        return -1;
+    };
+    struct Prep {
+        int32_t at, end, body;
+        std::vector<int32_t> between;
+    };
+    std::vector<Prep> preps;
+    boost::unordered_flat_map<int32_t, int32_t> movedTo; // a loop's end -> its prep's new place, once one of its preps has to move
+    for (int32_t at = 0; at < size; ++at) {
+        if (!Fission::LoopForest::Prepares(code[at].operation) || code[at].operation == LiftedOperation::FORNPREP)
+            continue;
+        Prep prep{at, -1, -1, {}};
+        prep.end = findEnd(Fission::JumpTargetOf(code[at], at), static_cast<uint8_t>(code[at].operands[0].value.reg), prep.between);
+        if (prep.end < 0)
+            continue;
+        prep.body = Fission::JumpTargetOf(code[prep.end], prep.end);
+        if (prep.body < 0 || prep.body >= size)
+            continue;
+        if (!prep.between.empty() || settle(at + 1) != settle(prep.body)) {
+            // a body that only leaves for a return holds a copy of it, and the loop's end names the other
+            if (const int32_t target = settle(prep.body); prep.between.empty() && target >= 0 && target < size &&
+                                                          code[at + 1].operation == LiftedOperation::RETURN && SameInstruction(code[at + 1], code[target])) {
+                Fission::PointJumpAt(code[prep.end], prep.end, at + 1);
+                continue;
+            }
+            movedTo.emplace(prep.end, -1);
+        }
+        preps.push_back(std::move(prep));
+    }
+    AppendedCopies copies;
+    for (const auto &[at, end, body, between] : preps) {
+        const auto place = movedTo.find(end);
+        if (place == movedTo.end())
+            continue;
+        const int32_t first = size + static_cast<int32_t>(copies.instructions.size());
+        for (const int32_t from : between) {
+            copies.instructions.push_back(code[from]);
+            copies.origin.push_back(from);
+        }
+        const int32_t moved = size + static_cast<int32_t>(copies.instructions.size());
+        LiftedOperand offset{};
+        offset.type = LiftedOperandType::ImmediateInteger;
+        LiftedInstruction enter{LiftedOperation::JUMP, moved + 1, {offset}};
+        if (place->second < 0) {
+            LiftedInstruction prep = code[at];
+            Fission::PointJumpAt(prep, moved, end);
+            Fission::PointJumpAt(enter, moved + 1, body);
+            copies.instructions.push_back(std::move(prep));
+            copies.instructions.push_back(std::move(enter));
+            copies.origin.insert(copies.origin.end(), {at, at});
+            Fission::PointJumpAt(code[end], end, moved + 1);
+            place->second = moved;
+        } else if (copies.instructions[place->second - size].operation == code[at].operation) {
+            enter.instructionIndex = moved;
+            Fission::PointJumpAt(enter, moved, place->second);
+            copies.instructions.push_back(std::move(enter));
+            copies.origin.push_back(at);
+        } else
+            continue;
+        code[at].operation = LiftedOperation::JUMP;
+        code[at].operands = {offset};
+        Fission::PointJumpAt(code[at], at, first);
+    }
+    if (!copies.instructions.empty())
+        CommitRegionCopies(lifted, size, copies);
+}
+
 AnalyzedFunction ControlFlowAnalyzer::DetermineBasicBlocksInternal(LiftedFunction *lpLiftedFunction) {
     FoldCounterSelfTests(*lpLiftedFunction);
+    PutPrepsAheadOfBodies(*lpLiftedFunction);
     JoinLoopCopies(*lpLiftedFunction);
     SetDebugFunction(lpLiftedFunction);
     auto basicBlocks = PartitionBlocks(lpLiftedFunction);
@@ -1735,12 +1856,15 @@ static bool RestoreReturnJumps(AnalyzedFunction &func) {
                });
     };
     constexpr int32_t kLongestArm = 4096;
-    // the last test that passes over all code up to each place
-    std::vector<int32_t> testPast(static_cast<size_t>(size) + 1, -1);
+    // the last and the first test that pass over all code up to each place
+    std::vector<int32_t> testPast(static_cast<size_t>(size) + 1, -1), firstPast = testPast;
     for (int32_t at = 0; at < size; ++at)
         if (const int32_t target = targetOf(at); target > at && target <= size && code[at].operation != LiftedOperation::JUMP &&
-                                                 !Fission::LoopForest::Prepares(code[at].operation) && !Fission::LoopForest::EndsPass(code[at].operation))
+                                                 !Fission::LoopForest::Prepares(code[at].operation) && !Fission::LoopForest::EndsPass(code[at].operation)) {
             testPast[target] = at;
+            if (firstPast[target] < 0)
+                firstPast[target] = at;
+        }
     // whether `reg` holds a local where the test at `test` runs: a temporary is read on the line that makes it
     const auto holdsLocal = [&](int32_t reg, int32_t test) {
         for (int32_t at = test - 1; at >= 0 && test - at < kLongestArm; --at) {
@@ -1769,6 +1893,15 @@ static bool RestoreReturnJumps(AnalyzedFunction &func) {
         const int64_t values = code[at].operands[1].value.imm.n - 1;
         return (values == 0 && lineOf(testPast[at + 1]) != lineOf(at)) || (values == 1 && holdsLocal(code[at].operands[0].value.reg, testPast[at + 1]));
     };
+    // whether a test ahead already goes on to the return at `to` with a value of its own: both are what one choice gives
+    const auto joins = [&](int32_t at, int32_t to) {
+        const int32_t test = firstPast[to];
+        if (test < 0 || test > at || (lineOf(at) >= 0 && lineOf(at) != lineOf(at - 1)) || code[at].operands[1].value.imm.n != 2)
+            return false;
+        const int32_t reg = code[at].operands[0].value.reg;
+        return Fission::RegistersRead(code[test]).test(reg) &&
+               std::any_of(code.begin() + test, code.begin() + at, [&](const LiftedInstruction &made) { return Fission::RegistersChanged(made).test(reg); });
+    };
     // unfolded, a `break` still jumps
     const bool keepsJumps = std::ranges::any_of(std::views::iota(0, size), [&](int32_t at) {
         const int32_t to = targetOf(at);
@@ -1784,11 +1917,13 @@ static bool RestoreReturnJumps(AnalyzedFunction &func) {
         Fission::PointJumpAt(code[at], at, to);
     };
     for (int32_t at = 0; at < size; ++at) {
-        if (code[at].operation != LiftedOperation::RETURN || !endsArm(at))
+        if (code[at].operation != LiftedOperation::RETURN)
             continue;
+        const bool ends = endsArm(at);
         int32_t reach = at + 1;
         for (int32_t to = at + 1; to < size && to - at < kLongestArm; ++to) {
-            if (code[to].operation == LiftedOperation::RETURN && reach <= to && lineOf(to) > lineOf(to - 1) && same(code[at], code[to])) {
+            if (code[to].operation == LiftedOperation::RETURN && same(code[at], code[to]) &&
+                ((ends && reach <= to && lineOf(to) > lineOf(to - 1)) || joins(at, to))) {
                 jumpTo(at, to);
                 break;
             }
@@ -2627,10 +2762,13 @@ void ControlFlowAnalyzer::DetermineBasicBlocksInternalAdvanced(AnalyzedFunction 
                         }
                 }
                 bool cleared = false;
+                // a loop's end is linked to its prep, whatever its own jump runs through first
+                auto &code = func.lpLiftedFunction->instructions;
+                const auto run = ReachedCode(code.data(), static_cast<int32_t>(code.size()));
                 for (auto &block : func.basicBlocks)
                     if (!live[block.dwBlockId] && block.lpHead)
                         for (auto *inst = block.lpHead; inst <= block.lpTail; ++inst)
-                            if (inst->operation != LiftedOperation::NOP) {
+                            if (inst->operation != LiftedOperation::NOP && !run[inst - code.data()]) {
                                 inst->operation = LiftedOperation::NOP;
                                 inst->operands.clear();
                                 cleared = true;
@@ -3029,7 +3167,11 @@ bool ControlFlowAnalyzer::FoldConditionValues(AnalyzedFunction &func) {
 
 // whether a test settled as `decision` goes to `succ`; both its ways can lead to one block
 static bool EdgeTaken(const std::vector<BasicBlock> &blocks, const BasicBlock &block, uint32_t succ, const LiftedInstruction *takenHead, bool decision) {
-    return (blocks[succ].lpHead == takenHead) == decision || std::ranges::all_of(block.successors, [&](const uint32_t other) { return other == succ; });
+    // a block of nothing on the way is linked past
+    const auto *at = takenHead;
+    while (at != blocks[succ].lpHead && at >= blocks.front().lpHead && at < blocks.back().lpTail && at->operation == LiftedOperation::NOP)
+        ++at;
+    return (blocks[succ].lpHead == at) == decision || std::ranges::all_of(block.successors, [&](const uint32_t other) { return other == succ; });
 }
 
 // The VM nils every frame slot above the parameters on entry, so a register can be known before any write.
@@ -3037,8 +3179,9 @@ static bool EdgeTaken(const std::vector<BasicBlock> &blocks, const BasicBlock &b
 struct FoldTableShape;
 // a register's value as constant folding knows it; a table is one no other register or call can reach
 struct FoldValue {
-    // Falsy, Truthy and Range (numbers in [number, upper]) are what a join of differing values still knows; only tests read them
-    enum class Kind : uint8_t { Nil, Bool, Number, String, Table, Falsy, Truthy, Range } kind;
+    // Object is a table or function other code may hold too, and OneOf, Falsy, Truthy and Range (numbers in [number, upper]) are what a
+    // join of differing values still knows; only tests read these
+    enum class Kind : uint8_t { Nil, Bool, Number, String, Table, Falsy, Truthy, Range, Object, OneOf } kind;
     bool boolean = false;
     double number = 0;
     const std::string *text = nullptr;
@@ -3048,8 +3191,13 @@ struct FoldValue {
     enum class Special : uint8_t { None, NaN, PosInf, NegInf } special = Special::None;
     // 0 or -0: what `x == 0` tells, and what paths holding one each leave
     bool eitherZero = false;
+    // the values it is one of, all true to a test; owned like `table`
+    const std::vector<FoldValue> *choices = nullptr;
+    // where a table was made that only registers hold yet; `boolean` tells that this runs once
+    const LiftedInstruction *site = nullptr;
     bool Truthy() const { return kind != Kind::Nil && kind != Kind::Falsy && (kind != Kind::Bool || boolean); }
-    bool Lossy() const { return kind == Kind::Falsy || kind == Kind::Truthy || kind == Kind::Range; }
+    bool Lossy() const { return kind >= Kind::Falsy; }
+    bool Refers() const { return kind == Kind::Table || kind == Kind::Object; }
     bool IsNaN() const { return kind == Kind::Number && (special == Special::NaN || Fission::IsNaNDouble(number)); }
     bool IsFinite() const { return kind != Kind::Number || (special == Special::None && Fission::IsFiniteDouble(number)); }
     // as `==` in Luau, which takes 0 and -0 for one
@@ -3068,6 +3216,8 @@ bool FoldValue::operator==(const FoldValue &other) const {
     case Kind::Falsy:
     case Kind::Truthy:
         return true;
+    case Kind::Object:
+        return site == other.site;
     case Kind::Range:
         return number == other.number && upper == other.upper;
     case Kind::Bool:
@@ -3078,10 +3228,109 @@ bool FoldValue::operator==(const FoldValue &other) const {
         return special == Special::None ? number == other.number : true;
     case Kind::String:
         return *text == *other.text;
+    case Kind::OneOf:
+        return choices == other.choices || *choices == *other.choices;
     case Kind::Table:
         return table == other.table || (table && other.table && table->array == other.table->array && table->fields == other.table->fields);
     }
     return false;
+}
+
+static std::span<const FoldValue> ChoicesOf(const FoldValue &value) {
+    return value.kind == FoldValue::Kind::OneOf ? std::span<const FoldValue>{*value.choices} : std::span{&value, 1};
+}
+
+// The least and the greatest number it can be, where it is one and no NaN.
+static std::optional<std::pair<double, double>> NumberSpan(const FoldValue &value) {
+    std::optional<std::pair<double, double>> span;
+    for (const auto &choice : ChoicesOf(value)) {
+        if (choice.kind != FoldValue::Kind::Range && (choice.kind != FoldValue::Kind::Number || choice.IsNaN()))
+            return std::nullopt;
+        const double upper = choice.kind == FoldValue::Kind::Range ? choice.upper : choice.number;
+        span = span ? std::pair{(std::min)(span->first, choice.number), (std::max)(span->second, upper)} : std::pair{choice.number, upper};
+    }
+    return span;
+}
+
+// What `test` says of every pair of values the two can be, where that is one answer.
+template <typename Test> static std::optional<bool> ForEveryChoice(const FoldValue &a, const FoldValue &b, Test &&test) {
+    std::optional<bool> every;
+    for (const auto &left : ChoicesOf(a))
+        for (const auto &right : ChoicesOf(b)) {
+            const std::optional<bool> one = test(left, right);
+            if (!one || (every && *every != *one))
+                return std::nullopt;
+            every = one;
+        }
+    return every;
+}
+
+// Whether `a == b`, which values of two types never are, whatever metamethods they have.
+static std::optional<bool> KnownEqual(const FoldValue &a, const FoldValue &b) {
+    using Kind = FoldValue::Kind;
+    return ForEveryChoice(a, b, [](const FoldValue &left, const FoldValue &right) -> std::optional<bool> {
+        if (left.Truthy() != right.Truthy())
+            return false;
+        const auto typeOf = [](const FoldValue &value) { return value.kind == Kind::Range ? Kind::Number : value.Refers() ? Kind::Object : value.kind; };
+        const auto untyped = [](Kind kind) { return kind == Kind::Truthy || kind == Kind::Falsy; };
+        if (untyped(left.kind) || untyped(right.kind))
+            return std::nullopt;
+        if (typeOf(left) != typeOf(right))
+            return false;
+        // a known table is in no other register, and one with no metatable equals itself alone
+        if (left.Refers() && (left.kind != right.kind || (left.site && right.site && left.site != right.site)))
+            return false;
+        if (left.kind == Kind::Object && left.site && left.site == right.site && left.boolean)
+            return true;
+        if (const auto x = NumberSpan(left), y = NumberSpan(right); x && y && (x->second < y->first || y->second < x->first))
+            return false;
+        return left.Lossy() || right.Lossy() || left.Refers() ? std::nullopt : std::optional{left == right};
+    });
+}
+
+// Whether `a < b`, or `a <= b`, for numbers.
+static std::optional<bool> KnownOrdered(const FoldValue &a, const FoldValue &b, bool orEqual) {
+    return ForEveryChoice(a, b, [orEqual](const FoldValue &left, const FoldValue &right) -> std::optional<bool> {
+        const auto counts = [](const FoldValue &value) { return value.kind == FoldValue::Kind::Number || value.kind == FoldValue::Kind::Range; };
+        if (!counts(left) || !counts(right))
+            return std::nullopt;
+        if (left.IsNaN() || right.IsNaN())
+            return false;
+        const auto x = *NumberSpan(left), y = *NumberSpan(right);
+        if (orEqual ? x.second <= y.first : x.second < y.first)
+            return true;
+        return (orEqual ? y.second < x.first : y.second <= x.first) ? std::optional{false} : std::nullopt;
+    });
+}
+
+static bool IsArithmetic(LiftedOperation operation) {
+    switch (operation) {
+    case LiftedOperation::ADD:
+    case LiftedOperation::SUB:
+    case LiftedOperation::MUL:
+    case LiftedOperation::DIV:
+    case LiftedOperation::MOD:
+    case LiftedOperation::POW:
+    case LiftedOperation::IDIV:
+    case LiftedOperation::ADDK:
+    case LiftedOperation::SUBK:
+    case LiftedOperation::MULK:
+    case LiftedOperation::DIVK:
+    case LiftedOperation::MODK:
+    case LiftedOperation::POWK:
+    case LiftedOperation::IDIVK:
+    case LiftedOperation::SUBRK:
+    case LiftedOperation::DIVRK:
+    case LiftedOperation::MINUS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// `and` and `or` give one of their operands
+static bool IsSelection(LiftedOperation operation) {
+    return operation == LiftedOperation::AND || operation == LiftedOperation::OR || operation == LiftedOperation::ANDK || operation == LiftedOperation::ORK;
 }
 
 static FoldValue MakeNaN() {
@@ -3121,7 +3370,60 @@ static FoldValue EitherZero() {
 }
 
 static bool SameValue(const FoldValue &a, const FoldValue &b) {
+    if (a.kind == FoldValue::Kind::OneOf && b.kind == FoldValue::Kind::OneOf)
+        return a.choices == b.choices || std::ranges::equal(*a.choices, *b.choices, SameValue);
     return a == b && (a.kind != FoldValue::Kind::Number || (a.eitherZero == b.eitherZero && (a.eitherZero || IsNegative(a) == IsNegative(b))));
+}
+
+// A table once a second register holds it.
+static FoldValue Shared(const FoldValue &table) {
+    FoldValue shared{FoldValue::Kind::Object, table.boolean};
+    shared.site = table.site;
+    return shared;
+}
+
+// What a register still holds where paths holding `a` and `b` meet.
+static std::optional<FoldValue> JoinValues(const FoldValue &a, const FoldValue &b, std::deque<std::vector<FoldValue>> &owned) {
+    using Kind = FoldValue::Kind;
+    if (SameValue(a, b))
+        return a;
+    if (a == b && a.kind == Kind::Number)
+        return EitherZero();
+    if (a.Truthy() != b.Truthy())
+        return std::nullopt;
+    if (!a.Truthy())
+        return FoldValue{Kind::Falsy};
+    if (a.kind != Kind::Truthy && b.kind != Kind::Truthy) {
+        const auto x = NumberSpan(a), y = NumberSpan(b);
+        std::vector<FoldValue> choices;
+        for (const auto &side : {ChoicesOf(a), ChoicesOf(b)})
+            for (auto choice : side) {
+                if (choice.kind == Kind::Table)
+                    choice = Shared(choice);
+                const auto same = std::ranges::find_if(choices, [&](const FoldValue &other) { return other == choice; });
+                if (same == choices.end())
+                    choices.push_back(choice);
+                else if (!SameValue(*same, choice))
+                    *same = EitherZero();
+            }
+        constexpr size_t kChoices = 8;
+        if (choices.size() == 1)
+            return choices.front();
+        for (const auto *side : {&a, &b})
+            if (std::ranges::equal(choices, ChoicesOf(*side), SameValue))
+                return *side;
+        if (choices.size() <= kChoices && std::ranges::none_of(choices, [](const FoldValue &choice) { return choice.kind == Kind::Range; })) {
+            FoldValue either{Kind::OneOf};
+            either.choices = &owned.emplace_back(std::move(choices));
+            return either;
+        }
+        if (x && y) {
+            FoldValue range{Kind::Range, false, (std::min)(x->first, y->first)};
+            range.upper = (std::max)(x->second, y->second);
+            return range;
+        }
+    }
+    return FoldValue{Kind::Truthy};
 }
 
 static std::optional<FoldValue> FoldKnownArithmetic(LiftedOperation operation, const FoldValue &lhs, const FoldValue &rhs) {
@@ -3352,6 +3654,7 @@ std::array<uint64_t, 4> ControlFlowAnalyzer::FoldDigest(const LiftedFunction *li
             mix(((bits >> (word * 64)) & std::bitset<256>(~0ull)).to_ullong());
     }
     mix(m_entryStates.contains(lifted));
+    mix(m_oddCounters.contains(lifted));
     mix(m_threadingAllowed | m_deferInlineSelects << 1 | m_flattened << 2 | m_deferredInlineSelect << 3);
     return std::array<uint64_t, 4>{reinterpret_cast<uintptr_t>(lifted), lifted->instructions.size(), first, second};
 }
@@ -3389,6 +3692,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
     };
     auto &blocks = func.basicBlocks;
     std::deque<FoldTableShape> shapes;
+    std::deque<std::vector<FoldValue>> choices;
     const auto newShape = [&shapes](FoldTableShape shape = {}) { return &shapes.emplace_back(std::move(shape)); };
     if (blocks.empty())
         return false;
@@ -3423,15 +3727,9 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             return instruction.operands.size() >= 2 && instruction.operands[1].type != LiftedOperandType::Register;
         case LiftedOperation::MOVE:
         case LiftedOperation::NOT:
-        case LiftedOperation::ADD:
-        case LiftedOperation::SUB:
-        case LiftedOperation::MUL:
-        case LiftedOperation::ADDK:
-        case LiftedOperation::SUBK:
-        case LiftedOperation::MULK:
             return true;
         default:
-            return isBranch(instruction.operation);
+            return isBranch(instruction.operation) || IsArithmetic(instruction.operation) || IsSelection(instruction.operation);
         }
     };
     // a table nothing is ever put into, and what a predicate asks of it
@@ -3642,7 +3940,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 for (const auto *instruction = blocks[id].lpHead; instruction <= blocks[id].lpTail; ++instruction) {
                     std::bitset<256> used;
                     touch(*instruction, used);
-                    if ((used & ~registers).none() && predicateOp(*instruction))
+                    if ((used & ~registers).none() && (predicateOp(*instruction) || asksTable(instruction->operation)))
                         continue;
                     if (!readsCount && (!ControlFlowAnalyzer::JumpOperand(instruction->operation) || isBranch(instruction->operation)) && instruction->operation != LiftedOperation::CALL &&
                         instruction->operation != LiftedOperation::CALLFB && instruction->operation != LiftedOperation::NAMECALL &&
@@ -3803,13 +4101,6 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 return immediate(operand);
             return fixed[operand.value.reg];
         };
-        const auto numberSpan = [](const Value &value) -> std::optional<std::pair<double, double>> {
-            if (value.kind == Value::Kind::Number && value.IsFinite())
-                return std::pair{value.number, value.number};
-            if (value.kind == Value::Kind::Range)
-                return std::pair{value.number, value.upper};
-            return std::nullopt;
-        };
         const auto evaluate = [&](const LiftedInstruction &inst, uint8_t reg) -> std::optional<Value> {
             collectWriters(inst, written);
             if (written.size() != 1 || written[0] != reg)
@@ -3838,8 +4129,8 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 const auto lhs = arg(1), rhs = arg(2);
                 if (!lhs || !rhs)
                     return std::nullopt;
-                const auto x = numberSpan(*lhs), y = numberSpan(*rhs);
-                if (!x || !y)
+                const auto x = NumberSpan(*lhs), y = NumberSpan(*rhs);
+                if (!x || !y || !std::ranges::all_of(std::array{x->first, x->second, y->first, y->second}, Fission::IsFiniteDouble))
                     return std::nullopt;
                 double low = 0, high = 0;
                 switch (inst.operation) {
@@ -3869,6 +4160,23 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             case LiftedOperation::NEWTABLE:
                 if (tables.test(reg))
                     return Value{Value::Kind::Table, false, 0, nullptr, tableShapes[reg]};
+                return Value{Value::Kind::Object};
+            case LiftedOperation::DUPTABLE:
+            case LiftedOperation::NEWCLOSURE:
+            case LiftedOperation::DUPCLOSURE:
+                return Value{Value::Kind::Object};
+            case LiftedOperation::AND:
+            case LiftedOperation::OR:
+            case LiftedOperation::ANDK:
+            case LiftedOperation::ORK: {
+                const auto left = arg(1);
+                if (!left)
+                    return std::nullopt;
+                return left->Truthy() == (inst.operation == LiftedOperation::OR || inst.operation == LiftedOperation::ORK) ? left : arg(2);
+            }
+            case LiftedOperation::MINUS:
+                if (const auto source = arg(1); source && source->kind == Value::Kind::Number && source->IsFinite())
+                    return FoldNegate(*source);
                 return std::nullopt;
             case LiftedOperation::LENGTH:
                 if (const auto source = arg(1)) {
@@ -3888,36 +4196,11 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 }
                 return std::nullopt;
             default:
+                if (const auto lhs = arg(1), rhs = arg(2); lhs && rhs && IsArithmetic(inst.operation))
+                    if (const auto result = FoldArithmetic(inst.operation, *lhs, *rhs); result && result->IsFinite())
+                        return result;
                 return std::nullopt;
             }
-        };
-        const auto joinFixed = [](const Value &a, const Value &b) -> std::optional<Value> {
-            if (a.kind == Value::Kind::Table || b.kind == Value::Kind::Table) {
-                if (a.kind == Value::Kind::Table && b.kind == Value::Kind::Table && a.table == b.table)
-                    return a;
-                return std::nullopt;
-            }
-            if (a == b)
-                return SameValue(a, b) ? a : EitherZero();
-            const auto span = [](const Value &value) -> std::optional<std::pair<double, double>> {
-                if (value.kind == Value::Kind::Number && !value.IsNaN())
-                    return std::pair{value.number, value.number};
-                if (value.kind == Value::Kind::Range)
-                    return std::pair{value.number, value.upper};
-                return std::nullopt;
-            };
-            const auto x = span(a), y = span(b);
-            if (x && y) {
-                const double low = (std::min)(x->first, y->first), high = (std::max)(x->second, y->second);
-                if (!Fission::IsFiniteDouble(low) || !Fission::IsFiniteDouble(high))
-                    return std::nullopt;
-                return Value{Value::Kind::Range, false, low, nullptr, nullptr, high};
-            }
-            if (!a.Truthy() && !b.Truthy())
-                return Value{Value::Kind::Falsy};
-            if (a.Truthy() && b.Truthy())
-                return Value{Value::Kind::Truthy};
-            return std::nullopt;
         };
         for (int iteration = 0; iteration < 64; ++iteration) {
             bool changed = false;
@@ -3934,7 +4217,11 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                     }
                     if (!joined)
                         joined = *value;
-                    else if (auto next = joinFixed(*joined, *value))
+                    else if (
+                        auto next = joined->kind == Value::Kind::Table && value->kind == Value::Kind::Table && joined->table != value->table
+                                        ? std::optional{Value{Value::Kind::Object}}
+                                        : JoinValues(*joined, *value, choices)
+                    )
                         joined = std::move(*next);
                     else {
                         known = false;
@@ -4163,7 +4450,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
         const auto dominators = ImmediateDominators(func);
         const DominatorIntervals intervals(dominators);
         const auto dominates = [&](int32_t ancestor, int32_t block) { return intervals.Dominates(ancestor, block); };
-        irreducible = Irreducible(blocks, dominates);
+        irreducible = m_settling || Irreducible(blocks, dominates) || m_oddCounters.contains(func.lpLiftedFunction);
         if (!irreducible && stateRegisters.none() && std::ranges::none_of(blocks, testsCandidates) && std::ranges::none_of(blocks, testsArithmetic) &&
             std::ranges::none_of(blocks, testsOwnLiteral))
             return false;
@@ -4181,28 +4468,12 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
         return value && value->Lossy() ? std::nullopt : value;
     };
     // what a register still holds where paths holding `a` and `b` meet
-    const auto join = [](const Value &a, const Value &b) -> std::optional<Value> {
-        if (a == b)
-            return SameValue(a, b) ? a : EitherZero();
-        if (!a.Truthy() && !b.Truthy())
-            return Value{Value::Kind::Falsy};
-        if (!a.Truthy() || !b.Truthy())
-            return std::nullopt;
-        const auto span = [](const Value &v) -> std::optional<std::pair<double, double>> {
-            if (v.kind == Value::Kind::Number && !v.IsNaN())
-                return std::pair{v.number, v.number};
-            if (v.kind == Value::Kind::Range)
-                return std::pair{v.number, v.upper};
-            return std::nullopt;
-        };
-        const auto x = span(a), y = span(b);
-        if (!x || !y)
-            return Value{Value::Kind::Truthy};
-        Value range{Value::Kind::Range, false, std::min(x->first, y->first)};
-        range.upper = std::max(x->second, y->second);
-        return range;
-    };
+    const auto join = [&choices](const Value &a, const Value &b) { return JoinValues(a, b, choices); };
 
+    const auto madeOnce = [&](const LiftedInstruction *made) {
+        const auto &entry = blocks.front();
+        return entry.predecessors.empty() && entry.lpHead && entry.lpHead <= made && made <= entry.lpTail;
+    };
     const auto tableOf = [](const State &state, const LiftedOperand &operand) -> const Value * {
         if (operand.type != LiftedOperandType::Register)
             return nullptr;
@@ -4304,7 +4575,8 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             for (size_t index = first; index < last && primitive; ++index)
                 if (instruction.operands[index].type == LiftedOperandType::Register) {
                     const auto value = state.find(instruction.operands[index].value.reg);
-                    primitive = value != state.end() && value->second.kind != Value::Kind::Truthy && value->second.kind != Value::Kind::Table;
+                    primitive =
+                        value != state.end() && value->second.kind != Value::Kind::Truthy && std::ranges::none_of(ChoicesOf(value->second), &Value::Refers);
                 }
             if (primitive)
                 return;
@@ -4315,29 +4587,86 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
         }
         eraseIf(state, [&](const auto &entry) { return cells.test(entry.first); });
     };
+    // the tables `value` may be can be reached from elsewhere from now on, and get a metatable there
+    const auto release = [&](const Value &value, State &state) {
+        boost::container::small_vector<const LiftedInstruction *, 4> sites;
+        for (const auto &choice : ChoicesOf(value))
+            if (choice.site)
+                sites.push_back(choice.site);
+        if (sites.empty())
+            return;
+        const auto among = [&](const Value &held) { return held.kind == Value::Kind::Object && held.site && std::ranges::contains(sites, held.site); };
+        for (auto &[reg, held] : state) {
+            if (among(held))
+                held = Value{Value::Kind::Object};
+            if (held.kind != Value::Kind::OneOf || std::ranges::none_of(*held.choices, among))
+                continue;
+            std::optional<Value> met;
+            for (const auto &choice : std::vector(*held.choices))
+                met = met             ? *JoinValues(*met, among(choice) ? Value{Value::Kind::Object} : choice, choices)
+                      : among(choice) ? Value{Value::Kind::Object}
+                                      : choice;
+            held = *met;
+        }
+    };
     const auto step = [&](const LiftedInstruction &instruction, State &state) {
         const auto *inst = &instruction;
         const auto &ops = inst->operands;
         const auto operation = inst->operation;
         dropCells(instruction, state);
         // a fresh table read anywhere but as the subject of its own length, index or store can be reached from elsewhere
+        const bool copies = operation == LiftedOperation::MOVE || IsSelection(operation);
         for (size_t index = 0; index < ops.size(); ++index) {
-            if (!tableOf(state, ops[index]))
+            if (ops[index].type != LiftedOperandType::Register || SSABuilder::GetRegisterAccess(instruction, index) == AccessType::Write)
                 continue;
-            const bool subject = (index == 1 && (operation == LiftedOperation::LENGTH || operation == LiftedOperation::GETTABLEN || operation == LiftedOperation::GETTABLE ||
-                                                 operation == LiftedOperation::GETTABLEKS || operation == LiftedOperation::SETTABLEN ||
-                                                 operation == LiftedOperation::SETTABLEKS)) ||
-                                 (index == 0 && operation == LiftedOperation::SETLIST) ||
-                                 (operation == LiftedOperation::MOVE && ops.size() >= 2 && ops[0].value.reg == ops[1].value.reg);
-            if (!subject)
-                state.erase(ops[index].value.reg);
+            const auto held = state.find(ops[index].value.reg);
+            if (held == state.end())
+                continue;
+            const bool subject =
+                (index == 1 && (operation == LiftedOperation::NOT || operation == LiftedOperation::LENGTH || operation == LiftedOperation::GETTABLEN ||
+                                operation == LiftedOperation::GETTABLE || operation == LiftedOperation::GETTABLEKS || operation == LiftedOperation::SETTABLEN ||
+                                operation == LiftedOperation::SETTABLEKS)) ||
+                (index == 0 && operation == LiftedOperation::SETLIST) ||
+                (operation == LiftedOperation::MOVE && ops.size() >= 2 && ops[0].value.reg == ops[1].value.reg);
+            if (subject)
+                continue;
+            if (held->second.kind == Value::Kind::Table)
+                held->second = Shared(held->second);
+            if (!copies)
+                release(Value{held->second}, state);
+        }
+        switch (operation) {
+        case LiftedOperation::SETLIST:
+        case LiftedOperation::CONCAT:
+        case LiftedOperation::CALL:
+        case LiftedOperation::CALLFB:
+        case LiftedOperation::NAMECALL:
+        case LiftedOperation::FORGPREP:
+        case LiftedOperation::FORGPREP_INEXT:
+        case LiftedOperation::FORGPREP_NEXT:
+        case LiftedOperation::FORGLOOP: {
+            // these reach registers above the ones they name
+            boost::container::small_vector<Value, 8> reached;
+            uint32_t first = 256;
+            for (size_t index = operation == LiftedOperation::SETLIST || operation == LiftedOperation::CONCAT ? 1 : 0; index < ops.size(); ++index)
+                if (ops[index].type == LiftedOperandType::Register)
+                    first = (std::min)(first, static_cast<uint32_t>(ops[index].value.reg));
+            for (const auto &[reg, held] : state)
+                if (reg >= first && (held.kind == Value::Kind::Object || held.kind == Value::Kind::OneOf))
+                    reached.push_back(held);
+            for (const auto &held : reached)
+                release(held, state);
+            break;
+        }
+        default:
+            break;
         }
         const auto reshape = [&](uint8_t reg, auto &&edit) {
             auto *shape = newShape(*state[reg].table);
             if (edit(*shape))
                 state[reg].table = shape;
             else
-                state.erase(reg);
+                state[reg] = Value{Value::Kind::Object};
         };
         switch (operation) {
         case LiftedOperation::SETLIST:
@@ -4347,7 +4676,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 for (int32_t offset = 0; offset < count && ops[1].value.reg + offset <= 0xFF; ++offset)
                     if (const auto source = state.find(static_cast<uint8_t>(ops[1].value.reg + offset));
                         source != state.end() && source->second.kind == Value::Kind::Table && source->first != ops[0].value.reg)
-                        state.erase(source);
+                        source->second = Value{Value::Kind::Object};
                 if (!tableOf(state, ops[0]))
                     return;
                 reshape(ops[0].value.reg, [&](FoldTableShape &shape) {
@@ -4400,7 +4729,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             return;
         case LiftedOperation::SETTABLE:
             if (ops.size() >= 2 && tableOf(state, ops[1]))
-                state.erase(ops[1].value.reg);
+                state[ops[1].value.reg] = Value{Value::Kind::Object};
             return;
         default:
             break;
@@ -4453,7 +4782,8 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 result = FoldNegate(*value);
             break;
         case LiftedOperation::NEWTABLE:
-            result = Value{Value::Kind::Table, false, 0, nullptr, newShape()};
+            result = Value{Value::Kind::Table, madeOnce(inst), 0, nullptr, newShape()};
+            result->site = inst;
             break;
         case LiftedOperation::DUPTABLE: {
             // the template's keys start nil unless the constant carries their values
@@ -4477,7 +4807,8 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             if (!known)
                 break;
             std::ranges::sort(shape->fields, {}, &std::pair<std::string, FoldValue>::first);
-            result = Value{Value::Kind::Table, false, 0, nullptr, shape};
+            result = Value{Value::Kind::Table, madeOnce(inst), 0, nullptr, shape};
+            result->site = inst;
             break;
         }
         case LiftedOperation::LENGTH:
@@ -4512,8 +4843,10 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             break;
         case LiftedOperation::GETGLOBAL:
         case LiftedOperation::GETIMPORT:
+            break;
         case LiftedOperation::NEWCLOSURE:
         case LiftedOperation::DUPCLOSURE:
+            result = Value{Value::Kind::Object};
             break;
         case LiftedOperation::CONCAT:
             if (auto text = concatenation(instruction, state))
@@ -4523,9 +4856,9 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
         case LiftedOperation::OR:
         case LiftedOperation::ANDK:
         case LiftedOperation::ORK:
-            if (const auto lhs = ops.size() >= 3 ? read(state, ops[1]) : std::nullopt) {
+            if (const auto lhs = ops.size() >= 3 ? loose(state, ops[1]) : std::nullopt) {
                 const bool keep = lhs->Truthy() == (operation == LiftedOperation::OR || operation == LiftedOperation::ORK);
-                result = keep ? lhs : read(state, ops[2]);
+                result = keep ? lhs : loose(state, ops[2]);
             }
             break;
         case LiftedOperation::FASTCALL:
@@ -4635,66 +4968,29 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
             if (ops.size() < 4 || ops[3].type != LiftedOperandType::ImmediateBool)
                 return std::nullopt;
             const auto lhs = loose(state, ops[0]), rhs = immediate(ops[2]);
-            if (lhs && rhs && lhs->kind == Value::Kind::Range && rhs->kind == Value::Kind::Number && !rhs->IsNaN() &&
-                (rhs->number < lhs->number || rhs->number > lhs->upper))
-                return ops[3].value.imm.b;
-            return lhs && rhs && !lhs->Lossy() ? std::optional{(*lhs == *rhs) != ops[3].value.imm.b} : std::nullopt;
+            const auto equal = lhs && rhs ? KnownEqual(*lhs, *rhs) : std::nullopt;
+            return equal ? std::optional{*equal != ops[3].value.imm.b} : std::nullopt;
         }
         if (ops.size() < 3)
             return std::nullopt;
         const auto lhs = loose(state, ops[0]), rhs = loose(state, ops[2]);
         if (!lhs || !rhs)
             return std::nullopt;
-        if (lhs->Lossy() || rhs->Lossy()) {
-            const auto span = [](const Value &v) -> std::optional<std::pair<double, double>> {
-                if (v.kind == Value::Kind::Number && !v.IsNaN())
-                    return std::pair{v.number, v.number};
-                if (v.kind == Value::Kind::Range)
-                    return std::pair{v.number, v.upper};
-                return std::nullopt;
-            };
-            const auto x = span(*lhs), y = span(*rhs);
-            if (!x || !y)
-                return std::nullopt;
-            switch (branch->operation) {
-            case LiftedOperation::JUMPIFEQ:
-            case LiftedOperation::JUMPIFNOTEQ:
-                if (x->second < y->first || y->second < x->first)
-                    return branch->operation == LiftedOperation::JUMPIFNOTEQ;
-                return std::nullopt;
-            case LiftedOperation::JUMPIFLT:
-            case LiftedOperation::JUMPIFNOTLT:
-                if (x->second < y->first || x->first >= y->second)
-                    return (x->second < y->first) == (branch->operation == LiftedOperation::JUMPIFLT);
-                return std::nullopt;
-            case LiftedOperation::JUMPIFLE:
-            case LiftedOperation::JUMPIFNOTLE:
-                if (x->second <= y->first || x->first > y->second)
-                    return (x->second <= y->first) == (branch->operation == LiftedOperation::JUMPIFLE);
-                return std::nullopt;
-            default:
-                return std::nullopt;
-            }
-        }
         if (branch->operation == LiftedOperation::JUMPIFEQ || branch->operation == LiftedOperation::JUMPIFNOTEQ) {
             // a known table was never copied or passed on, so two registers hold two tables, neither with a metatable
-            if (lhs->kind == Value::Kind::Table && rhs->kind == Value::Kind::Table)
-                return std::optional{(ops[0].value.reg == ops[2].value.reg) == (branch->operation == LiftedOperation::JUMPIFEQ)};
-            return (*lhs == *rhs) == (branch->operation == LiftedOperation::JUMPIFEQ);
+            const auto equal =
+                lhs->kind == Value::Kind::Table && rhs->kind == Value::Kind::Table ? ops[0].value.reg == ops[2].value.reg : KnownEqual(*lhs, *rhs);
+            return equal ? std::optional{*equal == (branch->operation == LiftedOperation::JUMPIFEQ)} : std::nullopt;
         }
+        const bool strict = branch->operation == LiftedOperation::JUMPIFLT || branch->operation == LiftedOperation::JUMPIFNOTLT;
+        const bool holds = branch->operation == LiftedOperation::JUMPIFLT || branch->operation == LiftedOperation::JUMPIFLE;
         // Luau compares strings bytewise, as std::string::compare does
         if (strings && lhs->kind == Value::Kind::String && rhs->kind == Value::Kind::String) {
             const int order = lhs->text->compare(*rhs->text);
-            if (branch->operation == LiftedOperation::JUMPIFLT || branch->operation == LiftedOperation::JUMPIFNOTLT)
-                return (order < 0) == (branch->operation == LiftedOperation::JUMPIFLT);
-            return (order <= 0) == (branch->operation == LiftedOperation::JUMPIFLE);
+            return (strict ? order < 0 : order <= 0) == holds;
         }
-        if (lhs->kind != Value::Kind::Number || rhs->kind != Value::Kind::Number)
-            return std::nullopt;
-        const bool unordered = lhs->IsNaN() || rhs->IsNaN();
-        if (branch->operation == LiftedOperation::JUMPIFLT || branch->operation == LiftedOperation::JUMPIFNOTLT)
-            return (!unordered && lhs->number < rhs->number) == (branch->operation == LiftedOperation::JUMPIFLT);
-        return (!unordered && lhs->number <= rhs->number) == (branch->operation == LiftedOperation::JUMPIFLE);
+        const auto ordered = KnownOrdered(*lhs, *rhs, !strict);
+        return ordered ? std::optional{*ordered == holds} : std::nullopt;
     };
 
     // `reg == K` holds along one edge of an equality test against a constant: numbers, strings, booleans and nil compare raw
@@ -5109,8 +5405,8 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
     boost::unordered_flat_map<uint32_t, bool> singleEntry;
     const auto summarize = [&](uint32_t header, const State &atEntry) -> std::optional<Summary> {
         const auto &body = loopOf(header);
-        // a way into the middle of the loop would leave it unsummarized
-        auto [entry, fresh] = singleEntry.try_emplace(header, true);
+        // a way into the middle of the loop would leave it unsummarized; walked back over, one from ahead takes the function's entry in
+        auto [entry, fresh] = singleEntry.try_emplace(header, header == 0 || !inLoop(body, 0));
         if (fresh)
             for (uint32_t member = 0; member < blocks.size() && entry->second; ++member)
                 if (member != header && inLoop(body, member))
@@ -5164,7 +5460,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 continue;
             }
             const auto next = std::ranges::find_if(block.successors, [&](uint32_t succ) {
-                return succ < blocks.size() && (blocks[succ].lpHead == last + 1) == *fallthrough;
+                return succ < blocks.size() && EdgeTaken(blocks, block, succ, last + 1, *fallthrough);
             });
             if (next == block.successors.end())
                 return std::nullopt;
@@ -6186,17 +6482,13 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                 if (isBranch(block.lpTail->operation))
                     kept |= readsOf(*block.lpTail) & scratch;
             }
-        const auto arithmetic = [](LiftedOperation operation) {
-            return operation == LiftedOperation::ADD || operation == LiftedOperation::SUB || operation == LiftedOperation::MUL ||
-                   operation == LiftedOperation::ADDK || operation == LiftedOperation::SUBK || operation == LiftedOperation::MULK;
-        };
         // the registers something other than a number is ever put in: arithmetic on one can fail
         std::bitset<256> mixed;
         for (bool grew = true; grew;) {
             grew = false;
             for (const auto *cursor : reached) {
                 const auto &ops = cursor->operands;
-                if (cursor->operation == LiftedOperation::NOP || !definesFirst(*cursor) || mixed.test(ops[0].value.reg) || arithmetic(cursor->operation))
+                if (cursor->operation == LiftedOperation::NOP || !definesFirst(*cursor) || mixed.test(ops[0].value.reg) || IsArithmetic(cursor->operation))
                     continue;
                 const auto value = cursor->operation == LiftedOperation::LOAD && ops.size() > 1 ? immediate(ops[1]) : std::nullopt;
                 if (cursor->operation == LiftedOperation::MOVE ? mixed.test(ops[1].value.reg) : !value || value->kind != Value::Kind::Number) {
@@ -6217,7 +6509,7 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                     const auto value = read(state, operand);
                     return value && value->kind == Value::Kind::Number;
                 };
-                if (arithmetic(cursor->operation) && !std::all_of(cursor->operands.begin() + 1, cursor->operands.end(), counts)) {
+                if (IsArithmetic(cursor->operation) && !std::all_of(cursor->operands.begin() + 1, cursor->operands.end(), counts)) {
                     failing.insert(cursor);
                     kept |= readsOf(*cursor) & scratch;
                 }
@@ -6227,7 +6519,8 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
         for (bool grew = true; grew;) {
             grew = false;
             for (const auto *cursor : reached)
-                if (cursor->operation != LiftedOperation::NOP && definesFirst(*cursor) && kept.test(cursor->operands[0].value.reg)) {
+                if (cursor->operation != LiftedOperation::NOP && definesFirst(*cursor) &&
+                    (kept.test(cursor->operands[0].value.reg) || !computed.test(cursor->operands[0].value.reg))) {
                     const auto sources = readsOf(*cursor) & scratch & ~kept;
                     grew |= sources.any();
                     kept |= sources;
@@ -6236,8 +6529,8 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
         for (auto *cursor : reached) {
             auto &instruction = *cursor;
             const bool plain = instruction.operation == LiftedOperation::LOAD || instruction.operation == LiftedOperation::MOVE ||
-                               instruction.operation == LiftedOperation::NOT;
-            if ((plain || arithmetic(instruction.operation)) && definesFirst(instruction) && computed.test(instruction.operands[0].value.reg) &&
+                               instruction.operation == LiftedOperation::NOT || IsSelection(instruction.operation);
+            if ((plain || IsArithmetic(instruction.operation)) && definesFirst(instruction) && computed.test(instruction.operands[0].value.reg) &&
                 !kept.test(instruction.operands[0].value.reg) && !failing.contains(cursor) &&
                 std::ranges::all_of(instruction.operands, [&](const LiftedOperand &operand) {
                     return operand.type != LiftedOperandType::Register || scratch.test(operand.value.reg);
@@ -6337,18 +6630,12 @@ bool ControlFlowAnalyzer::FoldConstantBranchesOnce(AnalyzedFunction &func, bool 
                     case LiftedOperation::GETTABLEN:
                         safe = ops.size() >= 2 && tableOf(state, ops[1]);
                         break;
-                    case LiftedOperation::ADD:
-                    case LiftedOperation::SUB:
-                    case LiftedOperation::MUL:
-                    case LiftedOperation::ADDK:
-                    case LiftedOperation::SUBK:
-                    case LiftedOperation::MULK:
-                        safe = std::all_of(ops.begin() + 1, ops.end(), [&](const LiftedOperand &operand) {
-                            const auto value = read(state, operand);
-                            return value && value->kind == Value::Kind::Number;
-                        });
-                        break;
                     default:
+                        safe = IsSelection(inst->operation) ||
+                               (IsArithmetic(inst->operation) && std::all_of(ops.begin() + 1, ops.end(), [&](const LiftedOperand &operand) {
+                                    const auto value = read(state, operand);
+                                    return value && value->kind == Value::Kind::Number;
+                                }));
                         break;
                     }
                 }
@@ -8618,8 +8905,9 @@ void ControlFlowAnalyzer::IdentifyStructures(AnalyzedFunction &func) {
         OptimiseGraphInternal(func.basicBlocks);
         PruneUnreachableBlocks(func.basicBlocks);
     };
-    pairLoops();
-    if (SpellOutCounters(*func.lpLiftedFunction)) {
+    const auto spellOutCounters = [&] {
+        if (!SpellOutCounters(*func.lpLiftedFunction))
+            return false;
         func.basicBlocks = PartitionBlocks(func.lpLiftedFunction);
         LinkBasicBlocks(func.basicBlocks);
         if (NormalizeLayout(func, true)) {
@@ -8628,9 +8916,8 @@ void ControlFlowAnalyzer::IdentifyStructures(AnalyzedFunction &func) {
         }
         OptimiseGraphInternal(func.basicBlocks);
         PruneUnreachableBlocks(func.basicBlocks);
-    }
-    joinCopies();
-    normalizePeeledAndEntries();
+        return true;
+    };
     const auto runFlagThreadTests = [&] {
         const bool hadLayoutEdge = hasLayoutEdge();
         std::optional<std::vector<LiftedInstruction>> saved;
@@ -8652,8 +8939,32 @@ void ControlFlowAnalyzer::IdentifyStructures(AnalyzedFunction &func) {
         }
         return true;
     };
-    if (runFlagThreadTests())
+    pairLoops();
+    // a way into the middle of a loop is mostly one no run takes
+    if (SpellOutCounters(*func.lpLiftedFunction, true)) {
+        m_oddCounters.insert(func.lpLiftedFunction);
+        bool folded = false, threaded = true;
+        for (int round = 0; round < 64 && std::exchange(threaded, false) && FoldConstantBranches(func, threaded); ++round) {
+            folded = true;
+            func.basicBlocks = PartitionBlocks(func.lpLiftedFunction);
+            LinkBasicBlocks(func.basicBlocks);
+            OptimiseGraphInternal(func.basicBlocks);
+            PruneUnreachableBlocks(func.basicBlocks);
+        }
+        if (folded)
+            relayout();
+        if (runFlagThreadTests() || folded)
+            pairLoops();
+    }
+    spellOutCounters();
+    joinCopies();
+    normalizePeeledAndEntries();
+    if (runFlagThreadTests()) {
         pairLoops();
+        // the tests settled may have been what hid which way a loop counts
+        if (spellOutCounters())
+            joinCopies();
+    }
     // splitting a loop's entries can leave copies of the header it settled on
     for (int round = 0; round < 4; ++round) {
         const bool split = SplitIrreducibleEntries(func);

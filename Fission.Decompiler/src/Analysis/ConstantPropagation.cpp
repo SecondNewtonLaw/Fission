@@ -739,6 +739,7 @@ namespace Fission::ConstantPropagationDetail {
                 guardOf[call] = at;
             }
             size_t folded = 0;
+            std::unordered_set<const LiftedInstruction *> known;
             std::unordered_map<SSARef, bool> memo;
             for (size_t at = 0; at < m_code.size(); ++at) {
                 auto &instruction = m_code[at];
@@ -761,7 +762,26 @@ namespace Fission::ConstantPropagationDetail {
                     }
                 }
                 Materialize(m_function, instruction, *result, value.constant);
+                known.insert(&instruction);
                 ++folded;
+            }
+            // what only folded instructions read is gone with them
+            const auto &locals = m_function.lpLiftedFunction->lpDeserialized->locvars;
+            for (size_t at = 0; folded > 0 && at < m_code.size(); ++at) {
+                auto &load = m_code[at];
+                if (guarded[at] || load.operation != LiftedOperation::LOAD || load.operands.size() < 2 || load.operands[1].type == LiftedOperandType::Register)
+                    continue;
+                const auto *result = SingleResult(load);
+                const auto users = result ? m_function.users.find(*result) : m_function.users.end();
+                if (users == m_function.users.end() || users->second.empty() ||
+                    !std::ranges::all_of(users->second, [&](const LiftedInstruction *user) { return known.contains(user); }) ||
+                    std::ranges::any_of(locals, [&](const LuauLocalVar &local) {
+                        return local.reg == result->regIndex && local.startpc <= static_cast<int64_t>(at) + 1 && local.endpc > static_cast<int64_t>(at);
+                    }))
+                    continue;
+                load.operation = LiftedOperation::NOP;
+                load.operands.clear();
+                load.instructionRemarks.reset();
             }
             return folded;
         }

@@ -2,6 +2,7 @@
 
 #pragma once
 #include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Effects.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
 #include "Rewriters/Conditions.hpp"
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -204,19 +206,77 @@ class IfExpressionFolder {
         return Store{taken->target, choose(branch->condition, taken->value, chosen->value)};
     }
 
-    // `local v = <value expression>; return v` closing a block returns the expression directly.
+    // `local v = <choice>; return v` closing a block returns the choice directly, and so does a list of values with one among them; a
+    // `return` on a line of its own reads locals.
     static void InlineReturnedValue(std::vector<std::shared_ptr<Statement>> &stmts) {
-        if (stmts.size() < 2)
+        const auto ret = stmts.empty() ? nullptr : NodeCast<ReturnStatementNode>(stmts.back());
+        const size_t count = ret ? ret->returnValues.size() : 0;
+        if (count == 0 || ret->ownLine)
             return;
-        const auto ret = NodeCast<ReturnStatementNode>(stmts.back());
-        const auto local = ret && ret->returnValues.size() == 1 ? Fission::AsVariableStore(stmts[stmts.size() - 2]) : std::nullopt;
-        if (!local || !local->declares || local->call || !Fission::Conditions::SameOperand(local->target, ret->returnValues.front()))
+        // the first values can be the ones above it, with the others in place already
+        size_t above = 0;
+        while (above < count && above + 1 < stmts.size() && Fission::AsVariableStore(stmts[stmts.size() - 2 - above]))
+            ++above;
+        while (above > 0 && !Fission::Conditions::SameOperand(Fission::AsVariableStore(stmts[stmts.size() - 1 - above])->target, ret->returnValues.front()))
+            --above;
+        if (above == 0)
             return;
-        if (!NodeCast<IfExpressionNode>(local->value) && !Fission::Conditions::AsLogical(local->value, "and") &&
-            !Fission::Conditions::AsLogical(local->value, "or"))
+        const auto first = stmts.end() - 1 - static_cast<std::ptrdiff_t>(above);
+        std::vector<std::shared_ptr<Expression>> values;
+        const auto isChoice = [](const std::shared_ptr<Expression> &value) {
+            return NodeCast<IfExpressionNode>(value) || Fission::Conditions::AsLogical(value, "and") || Fission::Conditions::AsLogical(value, "or");
+        };
+        bool chooses = std::any_of(ret->returnValues.begin() + static_cast<std::ptrdiff_t>(above), ret->returnValues.end(), isChoice);
+        for (size_t at = 0; at < above; ++at) {
+            const auto &statement = first[static_cast<std::ptrdiff_t>(at)];
+            const auto local = Fission::AsVariableStore(statement);
+            if (!local || !local->declares || (local->call && count == 1) || !Fission::Conditions::SameOperand(local->target, ret->returnValues[at]))
+                return;
+            const auto &name = std::static_pointer_cast<IdentifierExpressionNode>(local->target)->identifier;
+            const auto mentions = [&](const auto &later) { return DeclarationHoister::Mentions(later, name->name); };
+            if (count > 1 && ((!name->bTemporary && !name->bSynthetic && !ScopeAwareRenamer::IsGeneratedName(name->name)) ||
+                              std::any_of(first + static_cast<std::ptrdiff_t>(at) + 1, stmts.end() - 1, mentions) ||
+                              std::any_of(ret->returnValues.begin() + static_cast<std::ptrdiff_t>(above), ret->returnValues.end(), mentions)))
+                return;
+            chooses = chooses || isChoice(local->value);
+            values.push_back(at + 1 == count ? Fission::AdjustedToOne(local->value) : local->value);
+        }
+        if (!chooses)
             return;
-        ret->returnValues.front() = local->value;
-        stmts.erase(stmts.end() - 2);
+        values.insert(values.end(), ret->returnValues.begin() + static_cast<std::ptrdiff_t>(above), ret->returnValues.end());
+        ret->returnValues = std::move(values);
+        stmts.erase(first, stmts.end() - 1);
+    }
+
+    // Whether `body` does nothing but store to locals `ret` returns, on every path.
+    static bool OnlyStoresReturned(std::span<const std::shared_ptr<Statement>> body, const ReturnStatementNode &ret) {
+        return !body.empty() && std::ranges::all_of(body, [&](const std::shared_ptr<Statement> &statement) {
+            if (const auto *branch = NodeAs<IfStatementNode>(statement))
+                return branch->thenBranch && branch->elseBranch && OnlyStoresReturned(branch->thenBranch->body, ret) &&
+                       OnlyStoresReturned(branch->elseBranch->body, ret);
+            const auto *store = NodeAs<AssignmentStatementNode>(statement);
+            return store && store->extraLeft.empty() && store->left->nodeKind == ASTNodeKind::IdentifierExpression &&
+                   std::ranges::any_of(ret.returnValues, [&](const auto &value) { return Fission::Conditions::SameOperand(value, store->left); });
+        });
+    }
+
+    // `if c then v = a; return v, w end; v = b; return v, w`: the compiler copies the one `return` behind an if/else into its arm
+    static bool JoinReturns(std::vector<std::shared_ptr<Statement>> &stmts, const size_t at) {
+        auto &branch = static_cast<IfStatementNode &>(*stmts[at]);
+        if (branch.elseBranch || !branch.thenBranch || branch.thenBranch->body.size() < 2 || at + 2 >= stmts.size())
+            return false;
+        auto &arm = branch.thenBranch->body;
+        const auto left = NodeCast<ReturnStatementNode>(arm.back()), last = NodeCast<ReturnStatementNode>(stmts.back());
+        if (!left || !last || left->ownLine || left->returnValues.empty() ||
+            !std::ranges::equal(left->returnValues, last->returnValues, Fission::Conditions::SameOperand) ||
+            !OnlyStoresReturned(std::span(arm).first(arm.size() - 1), *last) ||
+            !OnlyStoresReturned(std::span(stmts).subspan(at + 1, stmts.size() - at - 2), *last))
+            return false;
+        arm.pop_back();
+        branch.elseBranch = Fission::MakeShared<BlockStatementNode>();
+        branch.elseBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(at + 1), stmts.end() - 1);
+        stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(at + 1), stmts.end() - 1);
+        return true;
     }
 
     static std::shared_ptr<ReturnStatementNode> OnlyReturn(const std::shared_ptr<BlockStatementNode> &arm) {
@@ -238,7 +298,7 @@ class IfExpressionFolder {
     }
 
     // Whether no `else` or `end` fits between the lines of two returned values: they are the arms of one expression
-    static bool SharesLines(const IfStatementNode &branch, const ReturnStatementNode &yes, const ReturnStatementNode &no) {
+    static bool SharesLines(const IfStatementNode &branch, const ReturnStatementNode &yes, const Statement &no) {
         if (branch.sourceLine < 0 || yes.sourceLine < branch.sourceLine || no.sourceLine < 0)
             return false;
         return no.sourceLine == yes.sourceLine || (no.sourceLine == yes.sourceLine + 1 && yes.sourceLine > branch.sourceLine);
@@ -276,8 +336,34 @@ class IfExpressionFolder {
     // two returns of the same first values, made before the test between them: `return a, if c then b else d`
     static bool ChoosesLast(const ReturnStatementNode &yes, const ReturnStatementNode &no) {
         const auto &left = yes.returnValues, &right = no.returnValues;
-        return left.size() > 1 && left.size() == right.size() && yes.firstValueAt >= 0 && yes.firstValueAt == no.firstValueAt &&
+        return left.size() > 1 && left.size() == right.size() && yes.firstValue.first >= 0 && yes.firstValue == no.firstValue &&
                std::equal(left.begin(), left.end() - 1, right.begin(), Fission::Conditions::SameArm);
+    }
+
+    // `local v = if c then a else b; return v`: the arm a jump leaves returns at once, on the line of the choice, and the other makes `v`
+    static bool FoldReturnedLocal(std::vector<std::shared_ptr<Statement>> &stmts, const size_t at) {
+        const auto &branch = static_cast<const IfStatementNode &>(*stmts[at]);
+        const bool trailing = !branch.elseBranch && at + 3 == stmts.size();
+        if (!trailing && (!branch.elseBranch || at + 1 != stmts.size()))
+            return false;
+        const auto pair = [](const std::shared_ptr<BlockStatementNode> &arm) { return arm && arm->body.size() == 2; };
+        const bool kept = trailing || pair(branch.elseBranch);
+        if (!kept && !pair(branch.thenBranch))
+            return false;
+        const auto &arm = trailing ? stmts : kept ? branch.elseBranch->body : branch.thenBranch->body;
+        const auto left = SingleReturn(kept ? branch.thenBranch : branch.elseBranch);
+        const auto last = NodeCast<ReturnStatementNode>(arm.back());
+        const auto local = NodeCast<VariableDeclarationNode>(arm[arm.size() - 2]);
+        if (!left || left->ownLine || !last || !local || !local->value || local->bExported || !local->extraIdentifiers.empty() ||
+            last->returnValues.size() != 1 || !Fission::Conditions::SameOperand(local->identifier, last->returnValues.front()) ||
+            local->declRegister != left->valueRegister || !last->ownLine || !SharesLines(branch, *left, *local))
+            return false;
+        auto &yes = left->returnValues.front(), &no = local->value;
+        local->value = Fission::MakeShared<IfExpressionNode>(branch.condition, kept ? yes : no, kept ? no : yes);
+        stmts.resize(at);
+        stmts.push_back(local);
+        stmts.push_back(last);
+        return true;
     }
 
     // `return if c then a else b` tests in a temporary above the returned register, or copies a local it chooses, or stands on one line;
@@ -286,7 +372,9 @@ class IfExpressionFolder {
         for (size_t i = stmts.size(); i-- > 0;) {
             const auto ifStmt = NodeCast<IfStatementNode>(stmts[i]);
             const bool trailing = ifStmt && !ifStmt->elseBranch && i + 2 == stmts.size();
-            if (ifStmt && (trailing || i + 1 == stmts.size()) && FoldDefault(stmts, i))
+            if (ifStmt && JoinReturns(stmts, i))
+                continue;
+            if (ifStmt && (((trailing || i + 1 == stmts.size()) && FoldDefault(stmts, i)) || FoldReturnedLocal(stmts, i)))
                 continue;
             auto yes = ifStmt ? SingleReturn(ifStmt->thenBranch) : nullptr;
             auto no = trailing ? ValueReturn(stmts.back()) : ifStmt ? SingleReturn(ifStmt->elseBranch) : nullptr;
@@ -438,6 +526,27 @@ class IfExpressionFolder {
     // the later links of such a chain
     std::unordered_set<std::shared_ptr<Statement>> m_links;
 
+    // tests nested deeper than read well in one expression stay statements, all of them
+    void KeepNest(const std::shared_ptr<IfStatementNode> &statement) {
+        constexpr size_t kDeepest = 6, kMostTests = 1024;
+        if (m_links.contains(statement))
+            return;
+        std::vector<std::pair<std::shared_ptr<Statement>, size_t>> tests{{statement, 0}};
+        bool deep = false;
+        for (size_t at = 0; at < tests.size() && tests.size() < kMostTests; ++at) {
+            const auto [test, depth] = tests[at];
+            const auto &branch = static_cast<const IfStatementNode &>(*test);
+            if (const auto then = OnlyStmt(branch.thenBranch); NodeAs<IfStatementNode>(then))
+                tests.emplace_back(then, depth + 1);
+            if (const auto otherwise = OnlyStmt(branch.elseBranch); NodeAs<IfStatementNode>(otherwise))
+                tests.emplace_back(otherwise, depth);
+            deep = deep || depth >= kDeepest;
+        }
+        if (deep)
+            for (const auto &[test, depth] : tests)
+                m_links.insert(test);
+    }
+
     void KeepLinks(const std::shared_ptr<IfStatementNode> &statement) {
         const auto &branch = *statement;
         if (!ChainsUnlined(branch) || branch.thenBranch->body.empty())
@@ -475,6 +584,7 @@ class IfExpressionFolder {
             if (!ifStmt)
                 continue;
             KeepLinks(ifStmt);
+            KeepNest(ifStmt);
             if (m_links.contains(ifStmt))
                 continue;
             if (i > 0)

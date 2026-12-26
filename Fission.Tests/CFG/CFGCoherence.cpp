@@ -1206,6 +1206,150 @@ TEST_CASE("CFG: what follows an inner loop may be laid out ahead of it", "[CFG][
     CheckDecompiles(builder);
 }
 
+static std::string DecompiledFrom(Luau::BytecodeBuilder &builder) {
+    CheckDecompiles(builder);
+    Decompiler decompiler;
+    return decompiler.DecompileVanillaBytecode(builder.getBytecode()).decompilationOutput;
+}
+
+TEST_CASE("CFG: a generic loop with its body away from its prep, or code ahead of its end, stays a loop", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    const auto table = [&] {
+        builder.emitAD(LOP_LOADN, 0, 0);
+        builder.emitAD(LOP_LOADN, 7, 1);
+        builder.emitABC(LOP_NEWTABLE, 1, 0, 0);
+        builder.emitAux(0);
+        builder.emitAD(LOP_LOADN, 5, 3);
+        builder.emitABC(LOP_SETTABLEN, 5, 1, 0);
+        builder.emitABC(LOP_SETTABLEN, 5, 1, 1);
+        builder.emitABC(LOP_MOVE, 2, 1, 0);
+        builder.emitABC(LOP_LOADNIL, 3, 0, 0);
+        builder.emitABC(LOP_LOADNIL, 4, 0, 0);
+    };
+    SECTION("Something else behind the prep") {
+        table();
+        builder.emitAD(LOP_FORGPREP, 2, 4);
+        builder.emitABC(LOP_RETURN, 0, 2, 0);
+        builder.emitABC(LOP_ADD, 0, 0, 7);
+        builder.emitABC(LOP_ADD, 0, 0, 6);
+        builder.emitAD(LOP_LOADN, 7, 100);
+        builder.emitAD(LOP_FORGLOOP, 2, -4);
+        builder.emitAux(2);
+    }
+    // the store ahead of the end runs before the first pass as well
+    SECTION("A store ahead of the end") {
+        table();
+        builder.emitAD(LOP_FORGPREP, 2, 3);
+        builder.emitABC(LOP_ADD, 0, 0, 7);
+        builder.emitABC(LOP_ADD, 0, 0, 6);
+        builder.emitAD(LOP_LOADN, 7, 100);
+        builder.emitAD(LOP_LOADN, 7, 7);
+        builder.emitAD(LOP_FORGLOOP, 2, -5);
+        builder.emitAux(2);
+    }
+    SECTION("Both") {
+        table();
+        builder.emitAD(LOP_FORGPREP, 2, 4);
+        builder.emitABC(LOP_RETURN, 0, 2, 0);
+        builder.emitABC(LOP_ADD, 0, 0, 7);
+        builder.emitABC(LOP_ADD, 0, 0, 6);
+        builder.emitAD(LOP_LOADN, 7, 100);
+        builder.emitAD(LOP_LOADN, 7, 7);
+        builder.emitAD(LOP_FORGLOOP, 2, -5);
+        builder.emitAux(2);
+    }
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(8, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    const std::string output = DecompiledFrom(builder);
+    CHECK(output.contains(" in v"));
+}
+
+TEST_CASE("CFG: a test that goes one way between a prep and its body does not take the loop apart", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto main = builder.beginFunction(0, false);
+    builder.emitAD(LOP_LOADN, 0, 0);
+    builder.emitABC(LOP_NEWTABLE, 1, 0, 0);
+    builder.emitAux(0);
+    builder.emitABC(LOP_NEWTABLE, 2, 0, 0);
+    builder.emitAux(0);
+    builder.emitABC(LOP_NOT, 3, 1, 0);
+    builder.emitAD(LOP_LOADN, 4, 3);
+    builder.emitAD(LOP_LOADN, 5, 1);
+    builder.emitAD(LOP_LOADN, 6, 1);
+    SECTION("Whether a table is nil") {
+        builder.emitAD(LOP_FORNPREP, 4, 6);
+        builder.emitAD(LOP_JUMPXEQKNIL, 1, 5);
+        builder.emitAux(0);
+    }
+    SECTION("Whether two tables are one") {
+        builder.emitAD(LOP_FORNPREP, 4, 6);
+        builder.emitAD(LOP_JUMPIFEQ, 1, 5);
+        builder.emitAux(2);
+    }
+    SECTION("What a negation gives") {
+        builder.emitAD(LOP_FORNPREP, 4, 6);
+        builder.emitAD(LOP_JUMPIFEQ, 3, 5);
+        builder.emitAux(1);
+    }
+    builder.emitAD(LOP_JUMP, 0, 1);
+    builder.emitABC(LOP_RETURN, 6, 2, 0);
+    builder.emitABC(LOP_ADD, 0, 0, 6);
+    builder.emitAD(LOP_FORNLOOP, 4, -2);
+    builder.emitABC(LOP_RETURN, 0, 2, 0);
+    builder.endFunction(7, 0);
+    builder.setMainFunction(main);
+    builder.finalize();
+    const std::string output = DecompiledFrom(builder);
+    CHECK(output.contains("for i = 1, 3 do"));
+}
+
+TEST_CASE("CFG: a test of a parameter between a prep and its body decides whether the loop runs", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto child = builder.beginFunction(1, false);
+    builder.emitAD(LOP_LOADN, 1, 0);
+    builder.emitAD(LOP_LOADN, 2, 3);
+    builder.emitAD(LOP_LOADN, 3, 1);
+    builder.emitAD(LOP_LOADN, 4, 1);
+    builder.emitAD(LOP_FORNPREP, 2, 6);
+    builder.emitAD(LOP_JUMPXEQKNIL, 0, 2);
+    builder.emitAux(0);
+    builder.emitAD(LOP_JUMP, 0, 1);
+    builder.emitABC(LOP_RETURN, 4, 2, 0);
+    builder.emitABC(LOP_ADD, 1, 1, 4);
+    builder.emitAD(LOP_FORNLOOP, 2, -2);
+    builder.emitABC(LOP_RETURN, 1, 2, 0);
+    builder.endFunction(5, 0);
+    CheckParameterized(builder, child);
+}
+
+TEST_CASE("CFG: every list that shares an element holds it", "[CFG][Regression][Integration]") {
+    EnableLuauFFlagsOnce();
+    Luau::BytecodeBuilder builder;
+    const auto child = builder.beginFunction(1, false);
+    builder.emitABC(LOP_NEWTABLE, 1, 0, 0);
+    builder.emitAux(2);
+    builder.emitAD(LOP_LOADN, 2, 5);
+    builder.emitAD(LOP_JUMPIF, 0, 5);
+    builder.emitAD(LOP_LOADN, 3, 6);
+    builder.emitABC(LOP_SETLIST, 1, 2, 3);
+    builder.emitAux(1);
+    builder.emitABC(LOP_GETTABLEN, 4, 1, 0);
+    builder.emitABC(LOP_RETURN, 4, 2, 0);
+    builder.emitAD(LOP_LOADN, 3, 7);
+    builder.emitABC(LOP_SETLIST, 1, 2, 3);
+    builder.emitAux(1);
+    builder.emitABC(LOP_GETTABLEN, 4, 1, 0);
+    builder.emitABC(LOP_RETURN, 4, 2, 0);
+    builder.endFunction(5, 0);
+    CheckParameterized(builder, child);
+}
+
 TEST_CASE("CFG: a loop table tells nested loops from loops side by side", "[CFG]") {
     const auto snippet = CompileAndAnalyze(R"LUA(
 local a, b = ...

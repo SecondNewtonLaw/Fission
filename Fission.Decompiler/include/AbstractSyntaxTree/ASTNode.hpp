@@ -21,6 +21,9 @@
 // A generated-shaped debug name (`v3`, `arg0`) travels under this prefix so rewriters do not take it for an automatic name.
 inline constexpr std::string_view kReservedNamePrefix = "__fission_dbg_";
 
+// Classes of one name go under their name, this and a number until ClassNameRestorer runs.
+inline constexpr std::string_view kClassNameMark = "__fission_class";
+
 inline std::string RestoreReservedNames(std::string text) {
     for (size_t at = text.find(kReservedNamePrefix); at != std::string::npos; at = text.find(kReservedNamePrefix, at))
         text.erase(at, kReservedNamePrefix.size());
@@ -324,6 +327,8 @@ class BinaryExpressionNode : public Expression {
   public:
     std::string op;
     std::shared_ptr<Expression> left, right;
+    // a power whose exponent lay in a register, which the VM leaves to `pow` as the compiler does
+    bool bRaisedByRegister = false;
     BinaryExpressionNode(const std::string &op, const std::shared_ptr<Expression> &left, const std::shared_ptr<Expression> &right)
         : op(op), left(left), right(right) {
         this->nodeKind = ASTNodeKind::BinaryExpression;
@@ -628,6 +633,8 @@ class FunctionDeclarationNode : public Expression {
 class ClassDeclarationNode : public Statement {
   public:
     std::string className;
+    // the name the bytecode records, where the class goes under another
+    std::string declaredName;
     std::shared_ptr<Expression> superclass;
     bool bOpen = false;
     bool bExported = false;
@@ -736,7 +743,7 @@ class ReturnStatementNode : public Statement {
     // the register a single fixed return value leaves from; -1 otherwise
     int32_t valueRegister = -1;
     // the instruction that made the first of several values; -1 otherwise
-    int32_t firstValueAt = -1;
+    std::pair<int32_t, int32_t> firstValue{-1, -1};
     // the value is a local copied into a temporary first, as only the arm of a choice is: `return x` leaves from x's own register
     bool copiesLocal = false;
     // the value is an upvalue, which a register of its own is loaded with

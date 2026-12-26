@@ -952,6 +952,7 @@ class ASTLifter : private ASTLifterFunctionState {
     const LuauConstant &ConstantAt(long idx) const;
     // `class Name` at statement level stores the class into the global Name
     bool BindsClassGlobal(const LiftedInstruction &store) const;
+    void BindClassName(ClassDeclarationNode &declaration, const SSARef &classRef);
     bool ClassIsLocal(const SSARef &classRef) const;
 
     ControlFlowTask LiftControlFlow(uint32_t currentBlockId, uint32_t stopBlockId, boost::unordered_flat_set<uint32_t> &visited);
@@ -1153,8 +1154,15 @@ class ASTLifter : private ASTLifterFunctionState {
     int32_t DefinitionBlock(const LiftedInstruction *definition);
     const LiftedInstruction *ReachingDefinition(const SSARef &current, int32_t here);
     std::optional<int32_t> ReachingVersion(const SSARef &current, int32_t here);
-    bool NamedInBranch(uint8_t reg, uint32_t header);
+    // the version a register holds where a loop is entered: the header's merge, or what reaches it
+    std::optional<int32_t> VersionAhead(const Fission::LoopInfo &loop, uint8_t reg);
+    // the variables the tests of a loop read that hold a value from ahead of the pass
+    std::set<std::string> CarriedIntoTests(const Fission::LoopInfo &loop);
+    // whether `value` was made before the loop, or its header merges one that was
+    bool MadeAhead(const Fission::LoopInfo &loop, const SSARef &value);
+    bool NamedInBranch(uint8_t reg, uint32_t header, int32_t before);
     bool ArmLocalOutlives(uint32_t header, uint32_t join, int32_t reg);
+    bool ReadOnlyInArms(uint32_t header, uint32_t join, int32_t reg);
     bool OnlyBoundsNumericFor(const LiftedOperand &target);
     // whether `def` is the nil a bare `local x` loads, read by nothing but merges nothing reads
     bool UnreadNilDeclaration(const LiftedInstruction *def) const;
@@ -1209,6 +1217,9 @@ class ASTLifter : private ASTLifterFunctionState {
     bool FreedByRebuiltCall(const LiftedInstruction &reader, int32_t reg);
     bool ReplacedByRebuiltCall(const LiftedInstruction &reader, int32_t reg) const;
     bool OutlivesRead(const SSARef &value);
+    // The first register above the targets of the list that `call`, copied down from `temp` into `target`, is a value of; -1 when a local
+    // lived between the two.
+    int32_t ListFrame(const LiftedInstruction &call, int32_t target, int32_t temp) const;
     bool KeptInLocal(const SSARef &value);
     bool ReadLater(int32_t written, const LiftedInstruction &reader) const;
     bool ReadOnLaterLine(const SSARef &value, const LiftedInstruction &reader);
@@ -1322,7 +1333,8 @@ class ASTLifter : private ASTLifterFunctionState {
     bool HoistOutlivingLocals(uint32_t header, uint32_t join, const IfStatementNode &branch, std::vector<std::shared_ptr<Statement>> &nodes);
     void HoistPhiLocals(
         int32_t mergeIdx, uint32_t stopBlockId, uint32_t headerBlockId, int32_t headerIndex, const std::shared_ptr<IfStatementNode> &ifStmt,
-        std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches
+        std::vector<std::shared_ptr<Statement>> &nodes, const boost::unordered_flat_set<int32_t> &definedBeforeBranches,
+        int32_t from = std::numeric_limits<int32_t>::max() // the header's instruction the merged value starts to be worked out at
     );
 
     // Materialized comparison encoded as a LOADB diamond.

@@ -225,9 +225,11 @@ std::shared_ptr<Expression> ASTLifter::LiftExpression(const LiftedOperand &__ope
             }
             auto value = std::move(values.back());
             values.pop_back();
-            if (binary)
-                value = Fission::MakeShared<BinaryExpressionNode>(binary, frame.left, value);
-            else if (current->operation == LiftedOperation::GETTABLE)
+            if (binary) {
+                auto computed = Fission::MakeShared<BinaryExpressionNode>(binary, frame.left, value);
+                computed->bRaisedByRegister = current->operation == LiftedOperation::POW;
+                value = std::move(computed);
+            } else if (current->operation == LiftedOperation::GETTABLE)
                 value = Fission::MakeShared<IndexExpressionNode>(frame.left, value);
             else if (current->operation == LiftedOperation::GETTABLEKS) {
                 const auto &key = ConstantAt(current->operands[2].value.imm.k);
@@ -808,7 +810,7 @@ bool ASTLifter::RenderClosureInPlace(
 ) {
     const SSARef ref{static_cast<uint8_t>(closure.operands[0].value.reg), closure.operands[0].ssaVersion};
     // storing into a captured cell is a write other closures observe
-    if (m_capturedVariableWrites.contains(ref))
+    if (m_capturedVariableWrites.contains(ref) || (IsParameterRegister(ref.regIndex) && m_capturedRegisters.contains(ref.regIndex)))
         return false;
     if (const auto slots = m_closureSlots.find(ref); slots != m_closureSlots.end()) {
         function->bAnonymousInline = true;
@@ -924,14 +926,16 @@ std::shared_ptr<Expression> ASTLifter::LiftStoreTarget(const LiftedInstruction &
     }
 }
 
-static std::unordered_set<std::string> TemplateKeys(const LiftedInstruction &inst, const std::vector<LuauConstant> &constants) {
+// The record fields a table's template names, or only those it gives a value.
+static std::unordered_set<std::string> TemplateKeys(const LiftedInstruction &inst, const std::vector<LuauConstant> &constants, bool filled = false) {
     std::unordered_set<std::string> keys;
     if (inst.operation == LiftedOperation::DUPTABLE && inst.operands[1].value.imm.k >= 0 &&
         static_cast<size_t>(inst.operands[1].value.imm.k) < constants.size())
         if (const auto &constant = constants[inst.operands[1].value.imm.k]; constant.kType == LUA_TTABLE) {
             const auto &shape = constant.GetValue<LuauTable>();
             for (size_t i = 0; i < shape.keys.size(); ++i)
-                if (i >= shape.nonStringKeyConstants.size() || shape.nonStringKeyConstants[i] < 0)
+                if ((i >= shape.nonStringKeyConstants.size() || shape.nonStringKeyConstants[i] < 0) &&
+                    (!filled || (i < shape.valueConstantIndices.size() && shape.valueConstantIndices[i] >= 0)))
                     keys.insert(shape.keys[i]);
         }
     return keys;
@@ -1429,12 +1433,20 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
 
     const auto templateKeys = TemplateKeys(inst, constants);
     // unoptimized code stores a template field through a key loaded into a register
-    const auto templateKey = [&](const LiftedOperand &key) {
+    const auto loadedName = [&](const LiftedOperand &key) -> const std::string * {
         const auto *def = key.type == LiftedOperandType::Register ? m_currentFunction->GetDefinition(key) : nullptr;
         if (!def || def->operation != LiftedOperation::LOAD || def->operands.size() < 2 || def->operands[1].type != LiftedOperandType::ImmediateConstant)
-            return false;
-        const auto *name = std::get_if<std::string>(&ConstantAt(def->operands[1].value.imm.k).constantData);
+            return nullptr;
+        return std::get_if<std::string>(&ConstantAt(def->operands[1].value.imm.k).constantData);
+    };
+    const auto templateKey = [&](const LiftedOperand &key) {
+        const auto *name = loadedName(key);
         return name && templateKeys.contains(*name);
+    };
+    const auto nameStored = [&](const LiftedInstruction &store) {
+        return store.operation == LiftedOperation::SETTABLEKS ? std::get_if<std::string>(&ConstantAt(store.operands[2].value.imm.k).constantData)
+               : store.operation == LiftedOperation::SETTABLE ? loadedName(store.operands[2])
+                                                              : nullptr;
     };
 
     // a closure built for this local table renders in its constructor; the closure's handler, which runs
@@ -1869,9 +1881,24 @@ std::optional<ASTLifter::TableLiteralPlan> ASTLifter::PlanTableLiteral(const Lif
             planned.insert(static_cast<int64_t>(store.index));
         const auto stranded = std::ranges::find_if(carried, [&](const auto &effect) { return !planned.contains(static_cast<int64_t>(effect.second)); });
         if (stranded == carried.end()) {
+            // nobody names a field twice in one constructor: the second store came after it
+            const auto &lifted = m_currentFunction->lpLiftedFunction->instructions;
+            auto given = TemplateKeys(inst, constants, true);
+            size_t again = plan.stores.size();
+            for (size_t k = 0; k < plan.stores.size(); ++k) {
+                const auto &stored = lifted[plan.stores[k].index];
+                if (stored.operation == LiftedOperation::SETLIST)
+                    again = plan.stores.size();
+                else if (const auto *name = nameStored(stored); name && !given.insert(*name).second && again == plan.stores.size())
+                    again = k;
+            }
+            if (again < plan.stores.size()) {
+                scanEnd = static_cast<size_t>(plan.stores[again].index);
+                continue;
+            }
             // a constructor reserves its keyed fields in NEWTABLE's hash size, so stores past the longest prefix that
             // size counts came after the constructor
-            if (inst.operation == LiftedOperation::NEWTABLE && !lengthRescue && !plan.stores.empty() && inst.operands.size() > 2) {
+            if (inst.operation == LiftedOperation::NEWTABLE && (!lengthRescue || bFoundSetList) && !plan.stores.empty() && inst.operands.size() > 2) {
                 size_t keep = 0, keyed = 0, records = 0;
                 int32_t indices = 0;
                 for (size_t count = 1; count <= plan.stores.size(); ++count) {
@@ -2082,6 +2109,14 @@ std::shared_ptr<TableLiteralNode> ASTLifter::RenderTableLiteral(const LiftedInst
         const auto name = std::static_pointer_cast<IdentifierExpressionNode>(last->left);
         if (name->identifier)
             elements.back() = Fission::MakeShared<BinaryExpressionNode>("=", Fission::MakeShared<StringLiteralNode>(name->identifier->name), last->right);
+    }
+
+    // only the last entry could give more than one value
+    for (size_t i = 0; i + 1 < elements.size(); ++i) {
+        if (const auto call = NodeCast<CallExpressionNode>(elements[i]))
+            call->bAdjustToOne = false;
+        else if (const auto method = NodeCast<NameCallExpressionNode>(elements[i]))
+            method->bAdjustToOne = false;
     }
 
     auto table = Fission::MakeShared<TableLiteralNode>(elements);

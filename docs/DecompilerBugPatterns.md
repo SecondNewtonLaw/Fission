@@ -22,6 +22,8 @@ being right later.
 | 12 | Code order is taken for time order | Accident |
 | 13 | A kept result forgets what making it did | Decision |
 | 14 | Two passes decide the same thing apart | Accident |
+| 15 | Our own edit is read as the compiler's evidence | Accident |
+| 16 | The graph's links are taken for the flow of the code | Accident |
 
 ## 1. A table keyed by position is not moved with the code
 
@@ -31,6 +33,11 @@ removes instructions has to move all of them.
 - A method call behind a rebuilt inlined call lost all results but the first: the range of a typed local still pointed
   at the old position. The same mistake gave many needless locals.
 - `NormalizeLayout` moved the code but not `inlineLine`.
+- `NormalizeLayout` drops the recorded local names, because their ranges end. A step ahead of it that moved the start of a
+  generic loop for no need sent plain compiler output there, and the function lost its names. Do not move code that
+  already lies where its reader wants it.
+- A rewriter replaced nodes and looked variables up by node address. A freed node's address went to a new one, which
+  then answered for the old. Replaced nodes stay alive until the table that knows them is gone.
 - The stores a removed dispatcher leaves behind were listed by position before the lift. A lift that has to share blocks
   lays the code out again and starts over, and the list then dropped other values' definitions. It holds registers now,
   and the positions are looked up when a lift begins. Keep no position where it can be asked for.
@@ -67,11 +74,23 @@ threading, routes, block copies, every undo) and handle the table in each. A new
   saw the change.
 - A register held two locals of one name in turn. A reader looked back past the second to a statement that read the
   first, and took the second one's `nil` for it: `x and 1 or 2` became `2`.
+- A test kept for its effects was written as `local _ = a == b`, ahead of an arm that reads a local the source calls `_`.
+  The check for that name looked at the code behind the test, before the arm was put there.
+- With the recorded locals gone, two functions capturing one parameter got two names for it, and only one was declared.
+- The first value of a captured variable kept its register's default name, and so did an unrelated value written to that
+  register later: `n` captured in one arm was `nil` once another arm had run.
+- `x += 1` was written under the name of the value it updates, after the pass that keeps names apart had run on the
+  other one. The next local of that name took over its reads.
+- A free name was looked for among the variables open so far. A register written further down already had it.
+- A local opened on the way out of a `repeat` had the name of the variable its test reads.
 - Tests: "two inlined helpers whose parameters share a name, one chosen by a test", "a local hides the library its list
-  is made with", "a local function given a new body beside a captured one of its name", "a value read back past a later local of the
+  is made with", "a local function given a new body beside a captured one of its name", "a shared variable keeps its
+  register's later values out of its name", "a function's own name is numbered past every value's", "a value a closure
+  took goes by the local that opens on it", "a local opened on the way out does not hide the variable the loop tests", "a value read back past a later local of the
   same register is the earlier one".
 
-**Rule.** Compare bindings (`ScopeMap`), never strings. A renamer renames every value of a cell or none.
+**Rule.** Compare bindings (`ScopeMap`), never strings. A renamer renames every value of a cell or none. A declaration
+put ahead of a loop first asks whether the variable already holds a value there; if it does, the new one hides it.
 
 ## 4. Reads and writes that no operand shows
 
@@ -142,8 +161,10 @@ path of the VM. Check `nan`, `inf`, `-0`, strings and tables.
 
 - Luau allows 200 locals, 255 registers and a fixed nesting depth. Output went past them for sums passed to calls and for
   tests nested in tests, which `LocalLimiter` (`de9b2b0f`) and `DeepChainSplitter` (`45593671`) did not cover.
+- 190 locals fit and the program still did not compile: a call with many arguments needs a register for each beside them.
+  A counter has to count what the limit counts, and to know the most a statement holds at one time.
 - Tests: "A long sum passed to a call fits the registers beside many locals", "Tests nested past the locals Luau allows
-  take over the variables of those done with".
+  take over the variables of those done with", "A long call among many live locals leaves room for its registers".
 
 **Rule.** A step that stops at a budget leaves its input as it was. For each limit, test one below, at and one above.
 
@@ -153,6 +174,10 @@ path of the VM. Check `nan`, `inf`, `-0`, strings and tables.
 - One assignment stored into a place its own names had chosen, then changed those names.
 - `local s = G  if f() == s` was printed as `f() == G`. `<` can be turned round so that what was read first stands first;
   `==` cannot, because `__eq` takes its operands in order. The local has to stay.
+- Folding an operand such as `x + 0` down to a bare local moved the read of that local behind the right operand, which
+  can change it. An operand that is worked out is read at once; a bare local is read when the operation runs.
+- `n = push(n) log[#log + 1] = 1`, two statements on one line, became `n, log[#log + 1] = push(n), 1`. A list works out
+  where it stores before any of its values, so `#log` was read ahead of the call.
 - Tests: "a store of a line is written again by a call or a metamethod after it", "one assignment stores into a place its
   own names chose, then changes them", "a list item computed from a call after a named field".
 
@@ -206,9 +231,33 @@ Some shapes tell what the source looked like: a jump right after a test means an
   arms, and `if x then else ... end` was printed where the source returned early.
 - A call put back into a function's own body and into the copies of it lands in other registers in each. Matching the two
   took one of our register copies for a read of the callee, and the outer call was not put back.
+- The same goes for evidence that belongs to another function. A local that opens and stays ends an inlined region, but
+  the callee's own locals open there too. A value left behind and never read shows that the call's result was wanted, but
+  a comparison leaves one by itself.
 
 **Rule.** An instruction we add is marked as ours, and whatever reads evidence skips it. A pass has to give the same answer
 on a graph it has already changed.
+
+## 16. The graph's links are taken for the flow of the code
+
+The block graph links a loop's end straight to its start, links past empty blocks, and leaves out what a decided branch
+cannot reach. The instructions still say otherwise.
+
+- Code no link leads to was cleared once a dispatcher was gone. The own jump of a loop's end ran through part of it, and
+  the loop lost its body.
+- A decided branch was matched to its edge by the block its jump names. That block was empty and linked past, so the
+  branch fed neither edge and the code behind it was decided on half the facts.
+- "The blocks of this loop" were collected by walking back from its end. In a loop with two ways in that walk goes past the
+  header up to the function's entry, and then no way in from outside is left to see. The loop was summed up from one way
+  in, and a test the other way decides was folded.
+- What a loop returns from inside its body was taken for the place where two arms meet, because no block of that code is
+  part of the cycle. It was written in the loop and once more behind the test.
+- Tests: "a choice that may be nil is still tested inside a threaded state machine", "code a loop's end runs through is kept
+  once a state machine is threaded", "what a loop in one arm returns from is no join of both arms".
+
+**Rule.** Whatever deletes or decides code asks the instructions (`ReachedCode`, `EdgeTaken`), not the links. A set found by
+walking back from a loop's end is a loop only when it does not hold the function's entry. Code a loop's header dominates
+belongs to that loop until its follow is reached.
 
 ## The prover
 

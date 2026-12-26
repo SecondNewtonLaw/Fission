@@ -2,6 +2,7 @@
 // Created by Dottik on 5/10/2025.
 //
 
+#include "Analysis/ProgramEquivalence.hpp"
 #include "BytecodeLifter.hpp"
 #include "ControlFlowAnalyzer.hpp"
 #include "Decompiler.hpp"
@@ -282,7 +283,10 @@ int main(int argc, char **argv) {
             Luau::CompileOptions sopts{};
             sopts.optimizationLevel = testOptimizationLevel;
             sopts.debugLevel = 1;
-            const std::string bc = Luau::compile(ssrc, sopts);
+            // bytecode opens with its version, which no source does
+            const std::string bc = !ssrc.empty() && static_cast<unsigned char>(ssrc[0]) < '\t' + 24 && ssrc[0] != '\t' && ssrc[0] != '\n' && ssrc[0] != '\r'
+                                       ? ssrc
+                                       : Luau::compile(ssrc, sopts);
             if (bc.empty() || bc[0] == '\0') {
                 std::fprintf(stderr, "[ssa-dump] compile failed\n");
                 return 1;
@@ -297,12 +301,36 @@ int main(int argc, char **argv) {
             BytecodeLifter lifter{&decoder};
             LiftedFunction lifted = lifter.LiftDeserializedBytecode(*d);
             ControlFlowAnalyzer cfa{};
-            AnalyzedFunction fn = cfa.DetermineBasicBlocks(&lifted);
-            cfa.OptimizeGraph(fn);
-            cfa.PruneUnreachable(fn);
-            cfa.IdentifyStructures(fn);
-            SSABuilder ssa{};
-            ssa.Build(fn);
+            cfa.SetOptimizing((outputFlags & DecompilerFlags::OptimizeIR) == DecompilerFlags::OptimizeIR);
+            AnalyzedFunction fn;
+            try {
+                fn = cfa.DetermineBasicBlocks(&lifted);
+                cfa.OptimizeGraph(fn);
+                cfa.PruneUnreachable(fn);
+                cfa.IdentifyStructures(fn);
+                SSABuilder ssa{};
+                ssa.Build(fn);
+            } catch (const std::exception &error) {
+                // what it cannot lay out it lists as lifted
+                std::printf("!! %s\n", error.what());
+                const auto list = [](const auto &self, const LiftedFunction &function) -> void {
+                    std::printf("== function (params=%d) ==\n", function.numparams);
+                    for (size_t at = 0; at < function.instructions.size(); ++at) {
+                        const auto &instruction = function.instructions[at];
+                        std::string text;
+                        for (const auto &operand : instruction.operands)
+                            text += operand.type == LiftedOperandType::Register ? std::format(" R{}", operand.value.reg) : std::format(" {}", operand.value.imm.n);
+                        std::printf("  _%zu %s%s", at, std::string(OperationToString(instruction.operation)).c_str(), text.c_str());
+                        if (ControlFlowAnalyzer::JumpOperand(instruction.operation))
+                            std::printf(" -> _%d", Fission::JumpTargetOf(instruction, static_cast<int32_t>(at)));
+                        std::printf("\n");
+                    }
+                    for (const auto &inner : function.subfunctions)
+                        self(self, inner);
+                };
+                list(list, lifted);
+                return 1;
+            }
 
             std::function<void(const AnalyzedFunction &, int)> dump = [&](const AnalyzedFunction &f, int depth) {
                 const std::string pad(depth * 2, ' ');

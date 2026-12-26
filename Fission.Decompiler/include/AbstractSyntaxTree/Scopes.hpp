@@ -372,39 +372,6 @@ class ScopeMap {
         return true;
     }
 
-    // Before locals are declared a name is one variable to a whole function and to the closures that take it from there. Renames that
-    // variable to a name the function does not spell; only Spells() stays true.
-    void RenameRegister(uint32_t function, const std::string &name, const std::string &to) {
-        const uint32_t from = Intern(name), target = Intern(to);
-        const auto lists = [&](uint32_t at) { return m_functions[at].node && m_functions[at].node->capturedNames.contains(name); };
-        std::vector<uint32_t> places;
-        boost::unordered_flat_set<uint32_t> owners;
-        for (const uint32_t index : SpelledAt(from)) {
-            const auto &occurrence = m_occurrences[index];
-            if (occurrence.name != from || occurrence.global || !WithinFunction(occurrence.function, function))
-                continue;
-            places.push_back(index);
-            if (occurrence.access != Access::Read && !lists(occurrence.function))
-                owners.insert(occurrence.function);
-        }
-        const auto isHere = [&](uint32_t at) {
-            while (at != function && !owners.contains(at))
-                at = m_functions[at].parent;
-            return at == function;
-        };
-        for (uint32_t at = function + 1; at <= m_functions[function].last; ++at)
-            if (lists(at) && isHere(at))
-                m_functions[at].node->RenameCapture(name, to);
-        boost::unordered_flat_map<const Identifier *, std::shared_ptr<Identifier>> renamed;
-        for (const uint32_t index : places) {
-            if (!isHere(m_occurrences[index].function))
-                continue;
-            m_occurrences[index].name = target;
-            m_moved[target].insert(index);
-            RespellAt(index, name, to, renamed);
-        }
-    }
-
     // Makes the code of `function` spell a variable around it `to`, which some other variable is to have. The map keeps the old meaning.
     void RespellIn(uint32_t function, uint32_t binding, const std::string &to) {
         const std::string name = m_bindings[binding].name;

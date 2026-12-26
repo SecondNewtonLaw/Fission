@@ -734,6 +734,9 @@ struct RecoveryState {
         std::bitset<256> captured;
         // filled on demand: variables captured by reference and still open on some path here, and registers read from here on
         std::vector<std::bitset<256>> open, live;
+        // filled on demand: where each register is changed, in order, and whether a list takes the closure made at a place
+        std::map<int32_t, std::vector<int32_t>> changedAt;
+        boost::unordered_flat_map<int32_t, bool> listed;
     };
     std::unordered_map<const LiftedFunction *, FlowFacts> facts;
     // (function, its upvalue, the closure known not to run) -> whether running the function may store the upvalue
@@ -943,7 +946,7 @@ static const std::vector<std::bitset<256>> &LiveAt(const LiftedFunction &functio
 // Whether `reg` may hold something else at `until` than `creation`, which every path there passes, left in it; asked of a captured
 // variable, whether it may have ended.
 static bool Disturbed(const LiftedFunction &function, int32_t creation, int32_t until, int32_t reg, bool variable, RecoveryState &state) {
-    const auto &facts = FactsOf(function, state);
+    auto &facts = FactsOf(function, state);
     const auto &instructions = function.instructions;
     int32_t end = until;
     for (bool grown = true; grown;) {
@@ -954,10 +957,13 @@ static bool Disturbed(const LiftedFunction &function, int32_t creation, int32_t 
                 grown = true;
             }
     }
-    std::vector<int32_t> pending;
-    for (int32_t pc = creation + 1; pc < end; ++pc)
-        if (variable ? facts.closes[pc] <= reg : facts.changed[pc].test(static_cast<size_t>(reg)))
-            pending.push_back(pc);
+    const auto [found, fresh] = facts.changedAt.try_emplace(variable ? -1 - reg : reg);
+    auto &places = found->second;
+    if (fresh)
+        for (int32_t pc = 0; pc < static_cast<int32_t>(instructions.size()); ++pc)
+            if (variable ? facts.closes[pc] <= reg : facts.changed[pc].test(static_cast<size_t>(reg)))
+                places.push_back(pc);
+    std::vector<int32_t> pending(std::ranges::upper_bound(places, creation), std::ranges::lower_bound(places, (std::max)(end, creation + 1)));
     if (pending.empty())
         return false;
     std::vector<bool> seen(instructions.size(), false);
@@ -977,12 +983,15 @@ static bool Disturbed(const LiftedFunction &function, int32_t creation, int32_t 
 }
 
 // Whether a list takes the closure from the register it is created in, which a function with a name is copied out of.
-static bool WrittenInList(const LiftedFunction &function, int32_t creation) {
+static bool WrittenInList(const LiftedFunction &function, int32_t creation, RecoveryState &state) {
+    const auto [known, fresh] = FactsOf(function, state).listed.try_emplace(creation, false);
+    if (!fresh)
+        return known->second;
     const int32_t reg = function.instructions[creation].operands[0].value.reg;
     for (auto pc = static_cast<size_t>(creation) + 1; pc < function.instructions.size(); ++pc) {
         const auto &instruction = function.instructions[pc];
         if (instruction.operation == LiftedOperation::SETLIST && Fission::RegistersRead(instruction).test(static_cast<size_t>(reg)))
-            return instruction.operands[0].value.reg != reg;
+            return known->second = instruction.operands[0].value.reg != reg;
         if (Writes(instruction).test(static_cast<size_t>(reg)))
             return false;
     }
@@ -993,7 +1002,7 @@ static bool WrittenInList(const LiftedFunction &function, int32_t creation) {
 static std::optional<int32_t> CreationHeld(const LiftedFunction &owner, const DeserializedFunction *function, int32_t until, RecoveryState &state) {
     for (const int32_t creation : Creations(owner, function, state) | std::views::reverse)
         if (creation < until && Dominates(owner, creation, until, state) &&
-            !Disturbed(owner, creation, until, owner.instructions[creation].operands[0].value.reg, false, state) && !WrittenInList(owner, creation))
+            !Disturbed(owner, creation, until, owner.instructions[creation].operands[0].value.reg, false, state) && !WrittenInList(owner, creation, state))
             return creation;
     return std::nullopt;
 }
@@ -4623,6 +4632,10 @@ static std::optional<Recovery> ProveCall(const InlinedRegion &region, const std:
                 return block.bType == BlockType::Dead && block.lpHead && block.lpHead <= &instructions[pc] && &instructions[pc] <= block.lpTail;
             });
         };
+        // and so is what follows a loop without an end: SSA knows nothing of what the body writes there
+        for (int32_t pc = lo; pc <= hi; ++pc)
+            if (!runs(static_cast<size_t>(pc)))
+                bodyWrites |= Writes(instructions[static_cast<size_t>(pc)]);
         auto held = bodyWrites;
         for (size_t pc = static_cast<size_t>(hi) + 1; held.any() && pc < instructions.size() && pc < static_cast<size_t>(hi) + 512; ++pc) {
             if (const auto read = held & Fission::RegistersRead(instructions[pc]); read.any() && !runs(pc))
@@ -4639,6 +4652,29 @@ static std::optional<Recovery> ProveCall(const InlinedRegion &region, const std:
                 [&](const LiftedInstruction &between) { return JumpTarget(between) || Writes(between).test(local.reg); }
             ))
             results.set(local.reg);
+    // a value left on the line of the callee's return that nothing reads was wanted all the same: an unread local took it
+    if (results.none() && mostReturned > 0 && region.map.hasLineInfo) {
+        const auto returnsOn = [&](int32_t pc) {
+            const auto line = function.lpDeserialized->LineAt(pc);
+            return line && std::ranges::any_of(calleeBody, [&](const LiftedInstruction *instruction) {
+                       return instruction->operation == LiftedOperation::RETURN && callee->LineAt(instruction->instructionIndex) == line;
+                   });
+        };
+        int32_t above = -1;
+        for (int32_t pc = hi, left = mostReturned; pc >= lo && left > 0; --pc) {
+            const auto &given = instructions[static_cast<size_t>(pc)];
+            if (given.operation == LiftedOperation::NOP)
+                continue;
+            const int32_t reg = given.operation == LiftedOperation::LOAD || given.operation == LiftedOperation::MOVE ? given.operands[0].value.reg : -1;
+            // a comparison writes its truth down whether or not anyone wants it
+            const bool truth = pc > lo && instructions[static_cast<size_t>(pc) - 1].operation == LiftedOperation::LOADNJUMP;
+            if (reg < 0 || truth || !unread.test(static_cast<size_t>(reg)) || (above >= 0 && reg != above - 1) || !returnsOn(pc))
+                break;
+            results.set(static_cast<size_t>(reg));
+            above = reg;
+            --left;
+        }
+    }
     // a function that returns nothing leaves nil on its own last line for each value the caller wants
     const auto leavesNil = [&] {
         const auto line = function.lpDeserialized->LineAt(hi);
@@ -4672,6 +4708,13 @@ static std::optional<Recovery> ProveCall(const InlinedRegion &region, const std:
                     return true;
             return false;
         };
+        // every slot of a result list gets its value, nil past the last one returned
+        std::bitset<256> written;
+        for (const auto *instruction : body)
+            written |= Writes(*instruction);
+        for (int32_t slot = first; slot < last; ++slot)
+            if (!written.test(static_cast<size_t>(slot)))
+                return std::nullopt;
         // a body local can reuse a dead caller register below the result: a temporary only the body reads, never an unread result slot
         const auto temporary = [&](int32_t reg) {
             const auto at = static_cast<size_t>(reg);
@@ -4828,6 +4871,12 @@ static std::optional<Recovery> ProveCall(const InlinedRegion &region, const std:
                        instruction.operands[0].value.reg == reg && !Disturbed(function, instruction.instructionIndex, lo, reg, false, state);
             });
         };
+        const auto clear = [&] {
+            for (int32_t reg = base; reg < region.frame; ++reg)
+                if (open.test(static_cast<size_t>(reg)) || (!results.test(static_cast<size_t>(reg)) && needed(reg)))
+                    return false;
+            return true;
+        };
         // an inlined body runs at the stack top: scratch at base+1 or right above the arguments there, or a body folded whole, means the
         // call can land on its result register directly instead of being copied down from above the frame; it runs over every register from there up
         const auto vacant = [&] {
@@ -4852,10 +4901,7 @@ static std::optional<Recovery> ProveCall(const InlinedRegion &region, const std:
                 if (LiveAt(function, state)[start].test(static_cast<size_t>(base)))
                     return false;
             }
-            for (int32_t reg = base; reg < region.frame; ++reg)
-                if (open.test(static_cast<size_t>(reg)) || (!results.test(static_cast<size_t>(reg)) && needed(reg)))
-                    return false;
-            return true;
+            return clear();
         };
         // several results land where the locals they open live, unless a closure holds one of those by reference
         const auto capturedResult = [&] {
@@ -4911,7 +4957,23 @@ static std::optional<Recovery> ProveCall(const InlinedRegion &region, const std:
         const bool lands = (!assigns || chosen) && base >= region.analyzed.lpLiftedFunction->lpDeserialized->numparams && count >= 1 &&
                            (count == 1 || count > mostReturned || !capturedResult()) && base + passed + 1 <= 255 &&
                            (closure->upvalue || closure->index < base) && std::ranges::all_of(std::views::iota(0, passed), placed) && vacant();
-        const int32_t frame = lands ? base : region.frame;
+        // the three values a generic loop goes by are made where it reads them, with the arguments worked out above
+        const bool drives = [&] {
+            const auto reader = std::find_if(instructions.begin() + hi + 1, instructions.end(), [](const LiftedInstruction &next) {
+                return next.operation != LiftedOperation::NOP;
+            });
+            if (count != 3 || reader == instructions.end() || reader->operands.empty() || reader->operands[0].value.reg != base ||
+                (reader->operation != LiftedOperation::FORGPREP && reader->operation != LiftedOperation::FORGPREP_NEXT &&
+                 reader->operation != LiftedOperation::FORGPREP_INEXT) ||
+                base + passed + 1 > 255 || (!closure->upvalue && closure->index >= base))
+                return false;
+            for (int32_t slot = 0; slot < passed; ++slot)
+                if (const auto &operand = arguments[static_cast<size_t>(slot)].operand;
+                    operand.type == LiftedOperandType::Register && operand.value.reg >= base && operand.value.reg <= base + slot)
+                    return false;
+            return clear();
+        }();
+        const int32_t frame = lands || drives ? base : region.frame;
 
         Recovery recovery{lo, hi, region.source, {}};
         recovery.unread = region.unread;
@@ -5513,10 +5575,35 @@ static std::optional<Recovery> TryRegion(
             matchOf[a] = -1;
         }
     const auto works = Works;
+    // a constant or an argument the callee stores to a variable of the caller's own is put straight into it
+    std::vector<int32_t> storedBy(m, -1);
+    if (const auto creation = map.hasLineInfo ? CreationHeld(function, callee, lo, state) : std::nullopt)
+        for (size_t a = 0, from = 0; a < m; ++a) {
+            if (calleeBody[a]->operation != LiftedOperation::SETUPVAL)
+                continue;
+            const auto capture = static_cast<size_t>(*creation) + 1 + static_cast<size_t>(calleeBody[a]->operands[1].value.imm.n);
+            if (capture >= instructions.size() || instructions[capture].operation != LiftedOperation::CAPTURE ||
+                EffectiveCaptureMode(instructions[capture]) != LCT_REF)
+                continue;
+            const auto variable = static_cast<size_t>(instructions[capture].operands[1].value.reg);
+            const int32_t value = calleeBody[a]->operands[0].value.reg;
+            const auto writer = LastWriter(calleeBody, a, value);
+            if (writer ? calleeBody[*writer]->operation != LiftedOperation::LOAD : value >= callee->numparams)
+                continue;
+            size_t b = from;
+            while (b < n &&
+                   !(sets(*body[b]) && Writes(*body[b]).test(variable) && (!bodyMatched[b] || (writer && matchOf[*writer] == static_cast<int32_t>(b)))))
+                ++b;
+            if (b == n)
+                continue;
+            storedBy[a] = static_cast<int32_t>(b);
+            bodyMatched[b] = true;
+            from = b + 1;
+        }
     // unless the line info marks the loads as the callee's: its arguments are then solved back from the constants left
     const bool foldedBody = region.folded =
         std::ranges::any_of(calleeBody, [&](const LiftedInstruction *instruction) { return works(*instruction); }) &&
-        std::ranges::none_of(std::views::iota(size_t{0}, m), [&](size_t a) { return matchOf[a] >= 0 && works(*calleeBody[a]); });
+        std::ranges::none_of(std::views::iota(size_t{0}, m), [&](size_t a) { return (matchOf[a] >= 0 || storedBy[a] >= 0) && works(*calleeBody[a]); });
     const auto foldedLoad = [&](const LiftedInstruction *instruction) {
         return instruction->operation == LiftedOperation::LOAD && instruction->operands.size() > 1 &&
                (FoldLiteral(instruction->operands[1], function.lpDeserialized->constants) ||
@@ -5889,6 +5976,12 @@ static std::optional<Recovery> TryRegion(
             if (operand.type != LiftedOperandType::Register || operand.value.reg >= parameters || written.contains(operand.value.reg) ||
                 (access != AccessType::Read && access != AccessType::ReadWrite))
                 continue;
+            if (storedBy[a] >= 0) {
+                const auto argument = argumentFrom(body[static_cast<size_t>(storedBy[a])]->operands[1]);
+                if (!argument || !bind(operand.value.reg, *argument))
+                    return std::nullopt;
+                continue;
+            }
             // the place a copy is read from tells it from its neighbours, which the alignment cannot
             const auto placed = instruction.operation == LiftedOperation::MOVE && index == 1 ? loadedInstead(a) : std::nullopt;
             if (placed || matchOf[a] < 0) {
@@ -6111,6 +6204,11 @@ static std::optional<Recovery> TryRegion(
         }
         if (evaluated) {
             const auto &[pc, value] = *evaluated;
+            // worked out on one of the ways into the region only: what stands here is the caller's, past a call that left no body
+            for (auto at = std::ranges::lower_bound(cache.blocks, pc + 1, {}, [](const BasicBlock *block) { return block->lpHead->instructionIndex; });
+                 at != cache.blocks.end() && (*at)->lpHead->instructionIndex <= lo; ++at)
+                if ((*at)->predecessors.size() > 1)
+                    return std::nullopt;
             bound[parameter] = InlineArgument{std::format("r{}.{}", value.regIndex, value.version), Register(value.regIndex)};
             region.unread.push_back(pc);
             if (called)
@@ -6241,7 +6339,7 @@ static std::optional<Recovery> RecoverRegion(
 }
 
 // Gives the locals the compiler typed the instructions `place` answers for theirs; one it answers nothing for is dropped.
-static void MoveTypedLocals(DeserializedFunction &function, const std::function<std::optional<std::pair<int32_t, int32_t>>(int32_t, int32_t)> &place) {
+static void MoveTypedLocals(DeserializedFunction &function, const std::function<std::optional<std::pair<int32_t, int32_t>>(int32_t, int32_t, int32_t)> &place) {
     if (function.typeinfo.empty())
         return;
     BinaryReader reader{function.typeinfo.data(), function.typeinfo.size()};
@@ -6267,7 +6365,7 @@ static void MoveTypedLocals(DeserializedFunction &function, const std::function<
         const auto length = reader.ReadVariableInteger32();
         if (reader.HasFailed())
             break;
-        const auto range = place(static_cast<int32_t>(start), static_cast<int32_t>(start + length));
+        const auto range = place(static_cast<int32_t>(start), static_cast<int32_t>(start + length), reg);
         if (!range || range->first >= range->second)
             continue;
         locals.push_back(type);
@@ -6374,11 +6472,30 @@ static void Splice(LiftedFunction &function, const std::vector<Recovery> &recove
     auto &locals = function.lpDeserialized->locvars;
     std::erase_if(locals, [&](const LuauLocalVar &local) { return insideBody(local.startpc, local.endpc); });
     auto &shifted = function.lpDeserialized->codeMovedTo;
-    MoveTypedLocals(*function.lpDeserialized, [&](int32_t start, int32_t end) -> std::optional<std::pair<int32_t, int32_t>> {
+    // so does a parameter, which starts where its argument is worked out
+    const auto argumentOf = [&](int32_t start, int32_t end, int32_t reg) {
+        const auto readsIt = [&](const LiftedInstruction &instruction) {
+            return !Writes(instruction).test(static_cast<size_t>(reg)) &&
+                   (Takes(instruction, reg) || std::ranges::any_of(instruction.operands, [&](const LiftedOperand &operand) {
+                        return operand.type == LiftedOperandType::Register && operand.value.reg == reg;
+                    }));
+        };
+        return std::ranges::any_of(recoveries, [&](const Recovery &recovery) {
+            if (start >= recovery.lo || end <= recovery.lo || std::any_of(rebuilt.begin() + moved[start], rebuilt.begin() + moved[recovery.lo], readsIt))
+                return false;
+            // copying the result out of the frame still belongs to the body
+            int32_t past = recovery.hi + 1;
+            while (past < end && (instructions[past].operation == LiftedOperation::NOP || instructions[past].operation == LiftedOperation::MOVE) &&
+                   !readsIt(rebuilt[moved[past]]))
+                ++past;
+            return end <= past;
+        });
+    };
+    MoveTypedLocals(*function.lpDeserialized, [&](int32_t start, int32_t end, int32_t reg) -> std::optional<std::pair<int32_t, int32_t>> {
         for (auto *pc : {&start, &end})
             if (!shifted.empty())
                 *pc = shifted[(std::min)(static_cast<size_t>(*pc), shifted.size() - 1)];
-        if (start < 0 || end < start || end > size || insideBody(start, end))
+        if (start < 0 || end < start || end > size || insideBody(start, end) || argumentOf(start, end, reg))
             return std::nullopt;
         return std::pair{moved[start], moved[end]};
     });
@@ -6630,7 +6747,8 @@ struct AlignmentSite {
     }
 
     struct Extent {
-        // the last instruction it takes to show the work, and the load behind it of a constant the candidate can return, or the same
+        // the last instruction it takes to show the work, and the load behind it of a constant or variable the candidate can return, or the
+        // same
         int32_t work, result;
     };
 
@@ -6669,12 +6787,18 @@ struct AlignmentSite {
         if (!last || next < candidate.work.size())
             return std::nullopt;
         int32_t result = *last;
+        bool variable = false;
         if (const auto *leave = candidate.body.back(); leave->operation == LiftedOperation::RETURN && leave->operands[1].value.imm.n != 1) {
             ++result;
             while (result < limit && instructions[result].operation == LiftedOperation::NOP)
                 ++result;
+            const auto made =
+                std::find_if(candidate.body.rbegin() + 1, candidate.body.rend(), [](const auto *step) { return step->operation != LiftedOperation::NOP; });
+            variable = made != candidate.body.rend() && (*made)->operation == LiftedOperation::GETUPVAL;
         }
-        return Extent{*last, result <= limit && instructions[result].operation == LiftedOperation::LOAD ? result : *last};
+        const bool loads = result <= limit && (instructions[result].operation == LiftedOperation::LOAD ||
+                                               (variable && instructions[result].operation == LiftedOperation::GETUPVAL));
+        return Extent{*last, loads ? result : *last};
     }
 
     // whether [lo, hi] holds no more of any operation than the candidate has, as a body must unless a loop of it was unrolled
@@ -7312,6 +7436,13 @@ static bool RecoverFunction(AnalyzedFunction &analyzed, std::vector<const Lifted
         int32_t hi = pc;
         while (hi + 1 < size && origin[hi + 1] == origin[pc])
             ++hi;
+        // a local of the caller that opens in it and stays holds the value of one call: what follows is the next one's body; the body's
+        // own are recorded here too
+        if (function.lpDeserialized)
+            for (const auto &local : function.lpDeserialized->locvars)
+                if (local.startpc > pc && local.startpc <= hi && local.endpc > hi + 1 && !local.varname.empty() &&
+                    std::ranges::none_of(map.sources[origin[pc]].function->locvars, [&](const LuauLocalVar &own) { return own.varname == local.varname; }))
+                    hi = local.startpc - 1;
         // a call rebuilt inside it above is part of the body from the next round on
         if (std::any_of(prepassed.begin() + pc, prepassed.begin() + hi + 1, std::identity{})) {
             pc = hi + 1;

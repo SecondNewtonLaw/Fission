@@ -289,6 +289,8 @@ class DeadArmPruner : Fission::LiteralValues {
     // the statements already run in the block a test sits in, while that test is decided
     using Statements = std::span<const std::shared_ptr<Statement>>;
     mutable const Statements *m_straight = nullptr;
+    // the body of the innermost `repeat` and the test that still sees its locals
+    std::pair<const std::vector<std::shared_ptr<Statement>> *, std::shared_ptr<Statement>> m_until;
     // an arm entered without running code, and the statements its enclosing block ran before the test; a loop's body
     // sees them only for a local the loop never writes
     struct Enclosing {
@@ -3235,7 +3237,20 @@ class DeadArmPruner : Fission::LiteralValues {
             Simplify(choice->elseExpr);
             return;
         }
+        std::shared_ptr<Expression> *left = nullptr, *right = nullptr;
+        if (slot->nodeKind == ASTNodeKind::BinaryExpression && std::static_pointer_cast<BinaryExpressionNode>(slot)->op != "..") {
+            auto &binary = static_cast<BinaryExpressionNode &>(*slot);
+            left = &binary.left, right = &binary.right;
+        } else if (slot->nodeKind == ASTNodeKind::IndexExpression) {
+            auto &index = static_cast<IndexExpressionNode &>(*slot);
+            left = &index.left, right = &index.right;
+        }
+        const auto before = left ? *left : nullptr;
         ForEachSubExpression(slot, [&](const std::shared_ptr<Expression> &child) { Simplify(const_cast<std::shared_ptr<Expression> &>(child)); });
+        // an operator reads a bare local only once its other operand has run
+        if (before && *left && *right && !NameOf(before) && NameOf(*left) && !NameOf(*right) && (*right)->nodeKind != ASTNodeKind::LiteralValue)
+            if (const auto *binding = Find(*NameOf(*left)); !binding || !(binding->fixed || binding->open))
+                *left = before;
         if (const auto inlined = Outlined(slot, false))
             slot = inlined;
     }
@@ -3457,7 +3472,8 @@ class DeadArmPruner : Fission::LiteralValues {
             auto &statement = body[index];
             // a loop nothing breaks out of and that never ends on its own: what follows it never runs
             bool endless = false;
-            const auto residueOf = [&](const std::shared_ptr<Expression> &residue) {
+            // `arm` goes on behind it
+            const auto residueOf = [&](const std::shared_ptr<Expression> &residue, const std::shared_ptr<BlockStatementNode> &arm = nullptr) {
                 bool clear = clearFrom != unknown && index + 1 >= clearFrom;
                 if (!clear && !(mentionAt != unknown && mentionAt > index && body[mentionAt].get() == mentioning)) {
                     const auto found = std::find_if(body.begin() + static_cast<std::ptrdiff_t>(index) + 1, body.end(),
@@ -3470,7 +3486,7 @@ class DeadArmPruner : Fission::LiteralValues {
                         mentioning = found->get();
                     }
                 }
-                return Residue(residue, clear);
+                return Residue(residue, clear && !(arm && DeclarationHoister::Mentions(arm, "_")));
             };
             Fission::CheckDecompileDeadline();
             m_replayStale = false;
@@ -3506,7 +3522,7 @@ class DeadArmPruner : Fission::LiteralValues {
                 if (const auto condition = decided) {
                     const auto chosen = *condition ? branch->thenBranch : branch->elseBranch;
                     if (residue)
-                        kept.push_back(residueOf(residue));
+                        kept.push_back(residueOf(residue, chosen));
                     if (!chosen || chosen->body.empty())
                         continue;
                     // an arm that declares nothing and runs to its end goes on as this block, where what ran before it is in view
@@ -3540,7 +3556,7 @@ class DeadArmPruner : Fission::LiteralValues {
                 if (m_deep && branch->thenBranch && branch->elseBranch && !branch->thenBranch->body.empty() &&
                     SameShape(branch->thenBranch->body, branch->elseBranch->body) && Render(branch->thenBranch->body) == Render(branch->elseBranch->body)) {
                     if (!Pure(branch->condition))
-                        kept.push_back(residueOf(branch->condition));
+                        kept.push_back(residueOf(branch->condition, branch->thenBranch));
                     unreachable = Splice(kept, branch->thenBranch->body);
                     continue;
                 }
@@ -3649,10 +3665,15 @@ class DeadArmPruner : Fission::LiteralValues {
                     }
                 }
                 m_scopes.emplace_back();
-                if (loop->body)
+                if (loop->body) {
+                    const auto outer = std::exchange(m_until, {&loop->body->body, Fission::MakeShared<ExpressionStatementNode>(loop->condition)});
                     WalkBlock(loop->body->body);
+                    m_until = outer;
+                }
                 TrimContinue(loop->body);
                 Simplify(loop->condition);
+                const auto until = ValueOfTest(loop->condition);
+                endless = until && !Truthy(*until) && loop->body && !LeavesLoop(loop->body->body, false);
                 PopScope();
                 // `if c then break end` right before `until d`, with no `continue` able to skip it, is `until c or d`
                 while (loop->body && loop->condition && !loop->body->body.empty()) {
@@ -3663,8 +3684,6 @@ class DeadArmPruner : Fission::LiteralValues {
                     loop->condition = Fission::MakeShared<BinaryExpressionNode>("or", guard->condition, loop->condition);
                     loop->body->body.pop_back();
                 }
-                if (const auto until = ValueOfTest(loop->condition); until && !Truthy(*until) && loop->body && !LeavesLoop(loop->body->body, false))
-                    endless = true;
                 break;
             }
             case ASTNodeKind::ForNumeric: {
@@ -3790,7 +3809,8 @@ class DeadArmPruner : Fission::LiteralValues {
             case ASTNodeKind::BlockStatement: {
                 const auto block = std::static_pointer_cast<BlockStatementNode>(subject);
                 // a block printed without a scope shares its locals with what follows it
-                const bool joins = Splices(block->body, std::span(body).subspan(index + 1));
+                const bool joins =
+                    Splices(block->body, std::span(body).subspan(index + 1)) && (m_until.first != &body || Splices(block->body, std::span(&m_until.second, 1)));
                 if (block->bEmitAsDoBlock ? m_deep && joins : m_deep || !joins) {
                     auto inner = std::move(block->body);
                     body.insert(body.begin() + static_cast<std::ptrdiff_t>(index) + 1, inner.begin(), inner.end());

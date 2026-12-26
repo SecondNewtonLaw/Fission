@@ -18,7 +18,7 @@ struct ReadPlace {
     const CallExpressionNode *argumentOf = nullptr;
     // the last of a list, which takes every value a call gives
     bool last = false;
-    // nothing but operators, plain calls and the left of an index is around it
+    // nothing but operators, plain calls, the test of a choice and the left of an index is around it
     bool plain = true;
 };
 
@@ -79,7 +79,7 @@ inline bool FindRead(std::shared_ptr<Expression> &expression, const ASTNode *rea
     }
     case ASTNodeKind::IfExpression: {
         auto *choice = static_cast<IfExpressionNode *>(expression.get());
-        return in(choice->condition, false) || in(choice->thenExpr, false) || in(choice->elseExpr, false);
+        return in(choice->condition, true) || in(choice->thenExpr, false) || in(choice->elseExpr, false);
     }
     case ASTNodeKind::LiteralValue: {
         const auto table = AsLiteral<TableLiteralNode>(expression);

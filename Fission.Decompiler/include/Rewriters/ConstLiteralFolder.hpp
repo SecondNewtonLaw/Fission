@@ -83,6 +83,14 @@ class ConstLiteralFolder : Fission::LiteralValues {
         return {std::move(value), names};
     }
 
+    // an operator reads a bare local only once its other operand has run; what a closure may set by then stays worked out ahead
+    void KeepReadAhead(std::shared_ptr<Expression> &left, std::shared_ptr<Expression> before, const std::shared_ptr<Expression> &right) const {
+        const uint32_t binding = left == before ? Fission::ScopeMap::kNone : m_map->Of(left);
+        if (binding != Fission::ScopeMap::kNone && m_map->Bindings()[binding].writtenInClosure && right &&
+            right->nodeKind != ASTNodeKind::IdentifierExpression && right->nodeKind != ASTNodeKind::LiteralValue)
+            left = std::move(before);
+    }
+
     // `spreads`: it stands where a call gives all its results.
     Result Transform(std::shared_ptr<Expression> &expression, const bool spreads = false) {
         if (!expression)
@@ -112,8 +120,11 @@ class ConstLiteralFolder : Fission::LiteralValues {
         }
         case ASTNodeKind::BinaryExpression: {
             auto *binary = static_cast<BinaryExpressionNode *>(expression.get());
+            const auto before = binary->left;
             const auto left = Transform(binary->left);
             const auto right = Transform(binary->right);
+            if (binary->op != "..")
+                KeepReadAhead(binary->left, before, binary->right);
             std::optional<Constant> value;
             if (left.value && (binary->op == "and" || binary->op == "or"))
                 value = Truthy(*left.value) == (binary->op == "and") ? right.value : left.value;
@@ -151,8 +162,11 @@ class ConstLiteralFolder : Fission::LiteralValues {
         }
         case ASTNodeKind::IndexExpression: {
             auto *index = static_cast<IndexExpressionNode *>(expression.get());
+            const auto before = index->left;
             const bool names = Transform(index->left).names;
-            return {std::nullopt, Transform(index->right).names || names};
+            const bool keyNames = Transform(index->right).names;
+            KeepReadAhead(index->left, before, index->right);
+            return {std::nullopt, keyNames || names};
         }
         case ASTNodeKind::CompoundAssignment:
             Transform(static_cast<CompoundBinaryExpressionNode *>(expression.get())->right);

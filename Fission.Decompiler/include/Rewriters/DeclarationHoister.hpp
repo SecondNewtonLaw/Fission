@@ -4,6 +4,7 @@
 #include "AbstractSyntaxTree/ASTNode.hpp"
 #include "AbstractSyntaxTree/Traversal.hpp"
 #include "FissionAllocator.hpp"
+#include "Rewriters/DeadCodeSupport.hpp"
 #include "SafetyGuard.hpp"
 
 #include <algorithm>
@@ -1204,10 +1205,10 @@ class DeclarationHoister {
         };
         const auto &reads = m_readSites[name];
         const auto &writes = m_writeSites[name];
-        // any write between them may be what the read sees, save those that go to the declared one itself
+        // a write between them in an arm of its own leaves what the read sees on the other ways
         const auto killed = [&](int declared, size_t from, const std::pair<int, size_t> &read) {
             return std::any_of(writes.begin(), writes.end(), [&](const auto &write) {
-                return write.second > from && write.second < read.second && !IsAncestorOrSelf(declared, write.first);
+                return write.second > from && write.second < read.second && write.first != declared && IsAncestorOrSelf(write.first, declared);
             });
         };
         const auto inLoopBelowTarget = [&](int scopeId) {
@@ -1725,6 +1726,23 @@ class DeclarationHoister {
             // a declaration put in since the walk already stands above every use
             if (target == declScope && (*declBody)[declIdx] != m_declaredBy[name])
                 continue;
+
+            // the target declares one of its own behind the block this one is in: they are two variables
+            if (target != declScope) {
+                const auto &own = sitesOf(*m_scopes[target].body);
+                const auto found = own.find(name);
+                const auto behind = [&](const auto &site) {
+                    if (site.second != SiteKind::Variable)
+                        return false;
+                    std::vector<std::shared_ptr<Statement>> ahead(m_scopes[target].body->begin(), m_scopes[target].body->begin() + site.first);
+                    bool holds = false;
+                    auto look = [&](std::vector<std::shared_ptr<Statement>> &inner) { holds = holds || &inner == declBody; };
+                    Fission::VisitEveryBlock(ahead, look);
+                    return holds;
+                };
+                if (found != own.end() && std::ranges::any_of(found->second, behind))
+                    continue;
+            }
 
             // rewrite: `local name = expr` becomes `name = expr`; declare `local name` at target front
             if (functionDecl)

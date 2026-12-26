@@ -580,7 +580,7 @@ TEST_CASE("Compiler audit: one-line closure factories inlined into each other re
         INFO(output);
         // a recovery adds a capture to the closure its callee creates, which the copies inlined into the next level lack
         for (int level = 0; level < 7; ++level)
-            CHECK(std::regex_search(output, std::regex(std::format(R"(= f{}\(\w+ \+ 1\)\n)", level))));
+            CHECK(std::regex_search(output, std::regex(std::format(R"(= f{0}\(\w+\), f{0}\(\w+ \+ 1\)\n)", level))));
         CHECK(output.size() < 12288);
     }
     const auto counters = fuzz::FullDecompile(shapes[2]).output;
@@ -613,7 +613,7 @@ TEST_CASE("Compiler audit: closures a function creates of its own stay where it 
     const auto calls = fuzz::FullDecompile(lined).output;
     INFO(calls);
     CHECK(calls.find("-- Fission: INFO: call to 'f0' recovered from its inlined body\n") != std::string::npos);
-    CHECK(std::regex_search(calls, std::regex(R"(= f0\(\w+\)\n)")));
+    CHECK(std::regex_search(calls, std::regex(R"(= f0\(\w+\), f0\(\w+ \+ 1\)\n)")));
 }
 
 TEST_CASE("Compiler audit: a short-circuit value of calls stays one expression", "[Decompiler][ReplayRegress][Semantics]") {

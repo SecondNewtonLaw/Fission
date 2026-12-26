@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <format>
 #include <memory>
+#include <numbers>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -640,8 +641,8 @@ class SourceGenerator : public Visitor {
     bool bOmitInformationalComments = false;
     // Roblox compiles `Vector3.new` to vector constants; stock Luau only has `vector.create`.
     std::string vectorConstructor = "Vector3.new";
-    // `math.huge` reads the library table, so it is only emitted when nothing in the chunk can change what that holds.
-    bool m_bUseMathHugeForInfinity = false;
+    // `math.huge` and `math.pi` read the library table, so they are only emitted when nothing in the chunk can change what that holds.
+    bool m_bNamesMathConstants = false;
     int m_superTempCounter = 0;
 
     void Visit(CommentNode *lpNode) override {
@@ -1043,14 +1044,19 @@ class SourceGenerator : public Visitor {
         const uint64_t magnitude = bits & 0x7fffffffffffffffULL;
         // a leading minus lexes as unary, which binds looser than `^`; `0 / 0` folds to the NaN with the sign bit set
         const bool nan = magnitude > 0x7ff0000000000000ULL;
-        const bool leadingMinus = nan ? !(bits >> 63) : (bits >> 63) && magnitude < 0x7ff0000000000000ULL;
+        const bool infinite = magnitude == 0x7ff0000000000000ULL;
+        const bool leadingMinus = nan ? !(bits >> 63) : (bits >> 63) && (!infinite || m_bNamesMathConstants);
         const bool wrap = lpNode->bUseParenthesis || (leadingMinus && kUnaryPrec < m_minPrecedence);
         if (wrap)
             buffer << "(";
         if (nan)
             buffer << ((bits >> 63) ? "(0 / 0)" : "-(0 / 0)");
-        else if (magnitude == 0x7ff0000000000000ULL)
+        else if (infinite && m_bNamesMathConstants)
+            buffer << ((bits >> 63) ? "-math.huge" : "math.huge");
+        else if (infinite)
             buffer << ((bits >> 63) ? "(-1 / 0)" : "(1 / 0)");
+        else if (magnitude == std::bit_cast<uint64_t>(std::numbers::pi) && m_bNamesMathConstants)
+            buffer << ((bits >> 63) ? "-math.pi" : "math.pi");
         else {
             // `3e6`, not `3e+06`
             auto text = std::format("{}", lpNode->value);
@@ -1424,7 +1430,7 @@ class SourceGenerator : public Visitor {
                 // same vector constant).
                 buffer << ((bits >> 63) ? "(0 / 0)" : "-(0 / 0)");
             } else if (magnitude == 0x7ff0000000000000ULL) {
-                if (m_bUseMathHugeForInfinity)
+                if (m_bNamesMathConstants)
                     buffer << ((bits >> 63) ? "-math.huge" : "math.huge");
                 else {
                     NumberLiteralNode literal{value};

@@ -333,9 +333,12 @@ namespace {
         );
     }
 
-    // Works its way through programs until stopped; leaves the computer to everything else.
     std::string ReadText(const fs::path &path) {
         std::ifstream file(path, std::ios::binary);
+        if (!file) {
+            std::fprintf(stderr, "cannot read %s\n", path.string().c_str());
+            std::exit(2);
+        }
         return {std::istreambuf_iterator<char>(file), {}};
     }
 
@@ -351,6 +354,7 @@ namespace {
         return std::format("{}-{}", fs::file_size(path, failed), fs::last_write_time(path, failed).time_since_epoch().count());
     }
 
+    // Works its way through programs until stopped; leaves the computer to everything else.
     int RunProof(fuzz::ProofCampaign::Options options) {
 #ifdef _WIN32
         SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
@@ -469,8 +473,8 @@ int main(int argc, char **argv) {
         else if (a == "--recover-inline")
             fuzz::decompileFlags = fuzz::decompileFlags | DecompilerFlags::RecoverInline;
         else if (a == "--server-flags")
-            fuzz::decompileFlags = fuzz::decompileFlags | DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment |
-                                   DecompilerFlags::OmitFissionComments;
+            fuzz::decompileFlags =
+                fuzz::decompileFlags | DecompilerFlags::AutoNameVariables | DecompilerFlags::VanillaEnvironment | DecompilerFlags::OmitFissionComments;
         else if (a == "--optimize-ir")
             fuzz::decompileFlags = fuzz::decompileFlags | DecompilerFlags::OptimizeIR;
         else if (a == "--prove")

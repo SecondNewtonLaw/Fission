@@ -6,6 +6,7 @@
 #include "../../Fission.Fuzzing/include/ProofCampaign.hpp"
 #include <array>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -30,7 +31,7 @@ static bool ProvenSame(const std::string &first, const std::string &second, int 
 
 TEST_CASE("Bytecode proof: programs a run can tell apart are not proven the same", "[Fuzzing][Proof]") {
     fuzz::EnableLuauFlags();
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 78> pairs{{
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 81> pairs{{
         {"return p", "return q"},
         {"return f(p)", "return (f(p))"},
         {"return f(p), nil", "return f(p)"},
@@ -127,6 +128,11 @@ TEST_CASE("Bytecode proof: programs a run can tell apart are not proven the same
         {"return f(p) == G", "local a = G return f(p) == a"},
         {"local a = f(p) keep(a) return a == f(q)", "keep(f(p)) return f(p) == f(q)"},
         {"local a = p a = f(p) return a", "f(p) return p"},
+        // the value put in last
+        {"local a = {} a[1] = p a[1] = q return a", "local a = {} a[1] = q a[1] = p return a"},
+        {"local a = { p, q } a[1] = 1 return a", "local a = { p, q } a[2] = 1 return a"},
+        {"local a = {} for k, v in f do a[1] = function() return v end v = step(v) end return a",
+         "local a = {} for k, v in f do a[1] = function() return v end end return a"},
     }};
     for (const auto &[first, second] : pairs)
         for (int optimization = 0; optimization < 3; ++optimization) {
@@ -137,7 +143,7 @@ TEST_CASE("Bytecode proof: programs a run can tell apart are not proven the same
 
 TEST_CASE("Bytecode proof: programs written another way are proven the same", "[Fuzzing][Proof]") {
     fuzz::EnableLuauFlags();
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 37> pairs{{
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 41> pairs{{
         {"return p", "local a = p return a"},
         {"return not (p == 1)", "return p ~= 1"},
         {"if p then return 1 else return 2 end", "if not p then return 2 end return 1"},
@@ -177,6 +183,13 @@ TEST_CASE("Bytecode proof: programs written another way are proven the same", "[
         {"local a = p a = a return a", "return p"},
         {"local a = 0 return function() if 1 then return end a = step(a) end", "return function() end"},
         {"local a = { p } local b = #a return a[1]", "local a = { p } return a[1]"},
+        {"local a = { 1, q } a[1] = p return a", "return { p, q }"},
+        {"local a = {} a[1] = p a[true] = q a[1] = q return a", "local a = {} a[1] = q a[true] = q return a"},
+        // loops that make ever more functions
+        {"local a = {} for k, v in f do a[1] = function() return v end v = step(v) end return a",
+         "local a = {} for k, v in f do local b = v a[1] = function() return b end b = step(b) end return a"},
+        {"local a for k, v in f do local b = a a = function() return v, b end v = step(v) end return a",
+         "local a for k, v in f do local b, c = a, v a = function() return c, b end c = step(c) end return a"},
     }};
     for (const auto &[first, second] : pairs)
         for (int optimization = 0; optimization < 3; ++optimization) {
@@ -233,7 +246,7 @@ TEST_CASE("Bytecode proof: every smallest program and some larger ones are decom
     while (const auto program = every.Next())
         CheckProven(program->source, "clhtv1");
     std::mt19937_64 random{20261225};
-    for (const char *grammar : {"clhtv4", "clhtvem5", "clhno4", "b3", "s6"})
+    for (const char *grammar : {"clhtv4", "clhtvem5", "clhno4", "b3", "s6", "sclhtvm6"})
         for (int count = 0; count < 12; ++count) {
             const auto program = fuzz::PatternEnumerator::Random(*fuzz::PatternEnumerator::Grammar::Named(grammar), random);
             CheckProven(program.source, grammar + std::string("-") + fuzz::ProofId::Letters(program.choices));
@@ -242,8 +255,12 @@ TEST_CASE("Bytecode proof: every smallest program and some larger ones are decom
 
 TEST_CASE("Bytecode proof: an ID stands for one program at one setting", "[Fuzzing][Proof]") {
     std::mt19937_64 random{1};
+    auto grammar = *fuzz::PatternEnumerator::Grammar::Named("clhtvenmo6");
+    const int made = GENERATE(0, 1, 2);
+    grammar.straight = made == 1;
+    grammar.blocks = made == 2;
     for (const auto &setting : fuzz::PatternSettings()) {
-        const auto program = fuzz::PatternEnumerator::Random(*fuzz::PatternEnumerator::Grammar::Named("clhtvenmo6"), random);
+        const auto program = fuzz::PatternEnumerator::Random(grammar, random);
         const fuzz::ProofId id{program.grammar, setting, program.choices};
         const auto read = fuzz::ProofId::Named(id.Name());
         REQUIRE(read);
